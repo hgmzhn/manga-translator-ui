@@ -692,6 +692,10 @@ class LamaLargeInpainter(LamaMPEInpainter):
         return self._restore_large_output(img_inpainted, prep)
 
     async def _infer(self, image: np.ndarray, mask: np.ndarray, config: InpainterConfig, inpainting_size: int = 1024, verbose: bool = False) -> np.ndarray:
+        # 512px 变体把推理画布钉在 512，避免调用方传入更大的 inpainting_size
+        canvas_limit = getattr(self, 'canvas_limit', 0)
+        if canvas_limit:
+            inpainting_size = min(int(inpainting_size), int(canvas_limit))
         # ✅ ONNX推理，失败时自动降级到PyTorch
         if hasattr(self, 'backend') and self.backend == 'onnx':
             try:
@@ -747,6 +751,20 @@ class LamaLargeInpainter(LamaMPEInpainter):
             
         except Exception:
             raise
+
+
+class LamaLarge512Inpainter(LamaLargeInpainter):
+    """
+    与 lama_large 同一份权重（dreMaz/AnimeMangaInpainting lama_large_512px.ckpt，
+    即 BallonsTranslator 的 `lama_large_512px`），但推理画布上限钉在 512。
+
+    适用场景：显存紧张、或逐块修复时希望每块都固定 512²，避免大块吃满显存。
+    代价是超过 512 的气泡会被缩小再放大，边缘细节不如 lama_large。
+    """
+
+    canvas_limit = 512
+
+    _MODEL_MAPPING = LamaLargeInpainter._MODEL_MAPPING
 
 
 

@@ -300,6 +300,7 @@
 
 - **修复模型 (inpainter)**：图像修复算法
   - **lama_large**：大型 LaMa 修复模型（推荐，效果最好）
+  - **lama_large_512px**：与 lama_large 同一份权重，推理画布上限 512，更省显存、更快，超大气泡细节略降
   - **lama_mpe**：LaMa MPE 修复模型（速度快）
   - **default**：AOT 修复器（默认）
 

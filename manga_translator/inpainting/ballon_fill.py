@@ -1,4 +1,6 @@
 """纯色气泡填色与逐块修复辅助。"""
+import logging
+import os
 from typing import Dict, List, Tuple
 
 import cv2
@@ -7,8 +9,153 @@ import numpy as np
 from ..rendering.ballon_extractor import enlarge_window
 from ..utils.bubble import calc_bbox_mask_overlap_ratio
 
+logger = logging.getLogger(__name__)
+
 
 MODEL_BUBBLE_SHRINK_RATIO = 0.02
+
+# 检测框常常只是一条细长笔画时，比例外扩几乎不涨；额外补足绝对边距，
+# 否则裁窗落在气泡内部、看不到闭合边界，轮廓推导必然失败
+LOCAL_BALLOON_MIN_PAD = 48
+LOCAL_BALLOON_PAD_RATIO = 0.8
+# 背景纯度阈值：非文字像素相对中位色的最大通道标准差
+UNIFORM_STD_THRESHOLD = 7.0
+UNIFORM_STD_THRESHOLD_NOISE = 10.0
+# 太小的连通块不值得单独推导气泡（噪点、标点）
+MIN_BALLOON_FILL_AREA = 12
+
+
+def _balloon_window(x1: int, y1: int, x2: int, y2: int, im_w: int, im_h: int):
+    """
+    局部裁窗：先按比例外扩，再补足绝对边距，保证气泡边界能进画面。
+    细长检测框（手写拟声词常被框成一条竖笔画）只靠比例外扩是没用的。
+    """
+    w, h = x2 - x1, y2 - y1
+    pad_x = max(int(round(w * LOCAL_BALLOON_PAD_RATIO)), LOCAL_BALLOON_MIN_PAD)
+    pad_y = max(int(round(h * LOCAL_BALLOON_PAD_RATIO)), LOCAL_BALLOON_MIN_PAD)
+    return (max(0, x1 - pad_x), max(0, y1 - pad_y),
+            min(im_w, x2 + pad_x), min(im_h, y2 + pad_y))
+
+
+def _dominant_color(rgb_pixels: np.ndarray, bins: int = 8):
+    """取主色（量化后出现次数最多的一档），返回 (颜色, 占比)。"""
+    quant = (rgb_pixels // bins * bins).astype(np.int16)
+    codes = (quant[:, 0].astype(np.int32) << 16) | (quant[:, 1] << 8) | quant[:, 2]
+    values, counts = np.unique(codes, return_counts=True)
+    best = values[int(np.argmax(counts))]
+    chosen = codes == best
+    return np.median(rgb_pixels[chosen], axis=0), float(counts.max()) / float(codes.size)
+
+
+def _uniform_region_around_strokes(crop: np.ndarray, msk: np.ndarray,
+                                   ring_px: int = 8, edge_px: int = 3,
+                                   color_tol: int = 16,
+                                   min_dominant_share: float = 0.2):
+    """
+    判断笔画外圈是否有明确底色，并按同色区域生长出“这个气泡的内部”。
+
+    为什么不用 BT 的 Canny 轮廓法：手写拟声词的笔画常常紧贴气泡边缘，
+    `canny & ~mask` 会把气泡轮廓切出缺口，闭合轮廓就找不到了。
+    这里改成外圈取主色 + 同色连通生长，对黑底白字、白底黑字都成立，
+    而且能顺带覆盖同一气泡里**没被检测到**的其他文字。
+
+    Args:
+        crop: 局部裁窗（RGB）
+        msk: 裁窗坐标下的笔画掩码（>0 为文字）
+    Returns:
+        (fill_mask, base_color)；外圈没有明确底色时返回 (None, None)
+    """
+    if msk is None or not np.any(msk > 0):
+        return None, None
+
+    binary = np.where(msk > 0, 255, 0).astype(np.uint8)
+    inner = cv2.dilate(binary, cv2.getStructuringElement(
+        cv2.MORPH_ELLIPSE, (2 * edge_px + 1, 2 * edge_px + 1)))
+    outer = cv2.dilate(binary, cv2.getStructuringElement(
+        cv2.MORPH_ELLIPSE, (2 * ring_px + 1, 2 * ring_px + 1)))
+    ring = cv2.bitwise_and(outer, 255 - inner)
+    ring_pixels = crop[ring > 0]
+    if ring_pixels.size == 0:
+        return None, None
+
+    base, share = _dominant_color(ring_pixels)
+    if share < min_dominant_share:
+        # 外圈颜色很杂，多半是压在画面/网点上的字，交给修复模型
+        return None, None
+
+    diff = np.abs(crop.astype(np.int16) - base.astype(np.int16)).max(axis=2)
+    # 边缘当作屏障，否则白底气泡会和画面里的白色区域连成一片，区域一路漏出去
+    gray = cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY)
+    edges = cv2.dilate(cv2.Canny(gray, 60, 160, L2gradient=True), np.ones((3, 3), np.uint8))
+    similar = np.where((diff <= color_tol) & (edges == 0), 1, 0).astype(np.uint8)
+    _, label_map = cv2.connectedComponents(similar, connectivity=8)
+    seed_labels = [int(v) for v in np.unique(label_map[ring > 0]) if v != 0]
+    if not seed_labels:
+        return None, None
+
+    region = np.isin(label_map, seed_labels)
+    # 同色区域必须明显大于笔画本身，否则说明只是零星同色像素，
+    # 填出来的色块会和周围脱节
+    if float(np.count_nonzero(region)) < 0.8 * float(np.count_nonzero(inner)):
+        return None, None
+
+    return (region | (inner > 0)), base
+
+
+def solid_fill_uniform_balloons(
+    img: np.ndarray,
+    remaining_mask: np.ndarray,
+    mask_tight: np.ndarray,
+) -> Tuple[np.ndarray, np.ndarray, int]:
+    """
+    气泡模型未命中时的兜底：按待修复蒙版的连通块逐个裁窗，判断笔画外圈是否为纯色，
+    是就直接用底色填掉（含同一气泡里漏检的文字），完全跳过修复模型。
+
+    这一路专门解决“气泡内原文擦掉后还留黑色残影”：反色气泡（黑底白字）、
+    手写拟声词这类位置，精修蒙版往往只盖住笔画中心，交给 LaMa 会把周围的黑/白
+    继续抹进洞里，于是留下鬼影。纯色填充没有这个问题，而且不花显存。
+
+    Returns:
+        (filled_img, remaining_mask, filled_region_count)
+    """
+    filled = img.copy()
+    rgb = filled[:, :, :3] if filled.ndim == 3 and filled.shape[2] == 4 else filled
+    remaining = remaining_mask.copy()
+    im_h, im_w = rgb.shape[:2]
+    tight_bin = np.where(mask_tight >= 127, 255, 0).astype(np.uint8)
+    filled_count = 0
+
+    # 按连通块处理：一个检测框可能横跨好几个气泡（手写拟声词常被并成一框）
+    num_labels, _, stats, _ = cv2.connectedComponentsWithStats(
+        np.where(remaining > 0, 1, 0).astype(np.uint8), connectivity=8)
+
+    for idx in range(1, num_labels):
+        x1, y1, w, h, area = [int(v) for v in stats[idx]]
+        if area < MIN_BALLOON_FILL_AREA or w <= 0 or h <= 0:
+            continue
+        x2, y2 = x1 + w, y1 + h
+
+        ex1, ey1, ex2, ey2 = _balloon_window(x1, y1, x2, y2, im_w, im_h)
+        if ex2 <= ex1 or ey2 <= ey1:
+            continue
+        crop = rgb[ey1:ey2, ex1:ex2]
+        msk = np.zeros(crop.shape[:2], dtype=np.uint8)
+        msk[y1 - ey1:y2 - ey1, x1 - ex1:x2 - ex1] = tight_bin[y1:y2, x1:x2]
+        if not np.any(msk > 0):
+            continue
+
+        fill_sel, base = _uniform_region_around_strokes(crop, msk)
+        if fill_sel is None:
+            logger.debug("[balloon-fill] block %s window=%s -> surroundings not uniform, leave to model",
+                         (x1, y1, x2, y2), crop.shape[:2])
+            continue
+
+        crop[fill_sel] = np.clip(np.round(base), 0, 255).astype(np.uint8)
+        rem_win = remaining[ey1:ey2, ex1:ex2]
+        rem_win[fill_sel] = 0
+        filled_count += 1
+
+    return filled, remaining, filled_count
 
 
 def solid_fill_pure_bubbles(
@@ -170,7 +317,8 @@ def _group_components_by_region(labels: np.ndarray, stats: np.ndarray,
 
 
 async def inpaint_regions_per_block(img: np.ndarray, remaining_mask: np.ndarray,
-                                    inpaint_fn, text_regions=None) -> Tuple[np.ndarray, int]:
+                                    inpaint_fn, text_regions=None,
+                                    max_canvas: int = 0) -> Tuple[np.ndarray, int]:
     """
     逐块修复：将填色后优化蒙版的每个孤立连通块，
     按自身外接框裁 2 倍窗口单独修复再贴回。
@@ -215,6 +363,8 @@ async def inpaint_regions_per_block(img: np.ndarray, remaining_mask: np.ndarray,
         if ex2 <= ex1 or ey2 <= ey1:
             continue
         canvas = _canvas_bucket(max(ex2 - ex1, ey2 - ey1))
+        if max_canvas and canvas > max_canvas:
+            canvas = max_canvas
         blocks.append((canvas, (ex1, ey1, ex2, ey2), members))
     blocks.sort(key=lambda item: item[0])
 

@@ -14,6 +14,7 @@ class InpainterType(Enum):
     """擦除算法类型枚举"""
     DEFAULT = "default"  # AOT算法
     LAMA_LARGE = "lama_large"  # Lama Large算法 
+    LAMA_LARGE_512 = "lama_large_512px"  # Lama Large 512px（同权重，画布上限512）
     LAMA_MPE = "lama_mpe"  # Lama MPE算法
     STABLE_DIFFUSION = "sd"  # Stable Diffusion算法
     FLUX2_KLEIN = "flux2-klein"  # FLUX.2 Klein算法
@@ -90,6 +91,14 @@ class EraseConfigService:
                 supports_gpu=True,
                 supports_precision=True,
                 preview_suitable=False  # 模型较大，不适合实时预览
+            ),
+            InpainterType.LAMA_LARGE_512: AlgorithmInfo(
+                name="lama_large_512px",
+                display_name="Lama Large 512px",
+                description="与 Lama Large 同一份权重，推理画布上限 512：更省显存、更快，超大气泡细节略降",
+                supports_gpu=True,
+                supports_precision=True,
+                preview_suitable=False
             ),
             InpainterType.LAMA_MPE: AlgorithmInfo(
                 name="lama_mpe",

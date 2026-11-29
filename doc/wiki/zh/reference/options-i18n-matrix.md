@@ -194,6 +194,7 @@ lastUpdated: true
 | --- | --- | --- | --- |
 | `default` | default | default | `inpainter.inpainter`，设置 Inpainting |
 | `lama_large` | lama_large | lama_large | 同上 |
+| `lama_large_512px` | lama_large_512px | lama_large_512px | 同上 |
 | `lama_mpe` | lama_mpe | lama_mpe | 同上 |
 | `sd` | sd | sd | 同上 |
 | `none` | none | none | 同上 |

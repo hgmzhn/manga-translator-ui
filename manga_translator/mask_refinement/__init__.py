@@ -17,6 +17,8 @@ logger = get_logger('mask_refinement')
 # “扩大气泡修复范围”保持原有整图短边比例；“膨胀不超过气泡蒙版”按气泡短边比例
 BUBBLE_MASK_ERODE_RATIO = 0.02
 BUBBLE_MASK_DILATION_LIMIT_ERODE_RATIO = 0.01
+# 气泡蒙版至少要覆盖连通块的这一比例，才允许按气泡边界裁剪蒙版
+BUBBLE_CLIP_MIN_COVERAGE = 0.85
 # line 最小外接矩形保护区外扩像素；0 表示只保护原始外接矩形内
 LINE_MIN_RECT_PROTECT_EXPAND_PX = 0
 
@@ -123,8 +125,16 @@ def _clip_refined_components_by_bubble_mask(
 
         dst = clipped_mask[y:y + h, x:x + w]
         if np.any(intersection):
-            dst[intersection] = 255
-            intersected_components += 1
+            # 气泡蒙版只覆盖了这个连通块的一小部分时，说明气泡模型没框准
+            # （反色气泡、手写拟声词很常见）。这时裁下去会把真正的笔画也削掉，
+            # 修复后正好留下鬼影，所以宁可整块保留。
+            coverage = float(np.count_nonzero(intersection)) / float(np.count_nonzero(region))
+            if coverage < BUBBLE_CLIP_MIN_COVERAGE:
+                dst[region] = 255
+                preserved_components += 1
+            else:
+                dst[intersection] = 255
+                intersected_components += 1
         else:
             dst[region] = 255
             preserved_components += 1

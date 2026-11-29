@@ -7,7 +7,7 @@ from ..config import Inpainter, InpainterConfig
 from .common import CommonInpainter, OfflineInpainter
 from .inpainting_aot import AotInpainter
 from .inpainting_flux import Flux2KleinInpainter
-from .inpainting_lama_mpe import LamaLargeInpainter, LamaMPEInpainter
+from .inpainting_lama_mpe import LamaLargeInpainter, LamaLarge512Inpainter, LamaMPEInpainter
 from .none import NoneInpainter
 from .original import OriginalInpainter
 from .blur import BlurInpainter
@@ -34,6 +34,7 @@ except Exception as e:
 INPAINTERS = {
     Inpainter.default: AotInpainter,
     Inpainter.lama_large: LamaLargeInpainter,
+    Inpainter.lama_large_512px: LamaLarge512Inpainter,
     Inpainter.lama_mpe: LamaMPEInpainter,
     Inpainter.flux2_klein: Flux2KleinInpainter,
     Inpainter.sd: StableDiffusionInpainter,

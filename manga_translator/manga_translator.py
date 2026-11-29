@@ -60,6 +60,7 @@ from .inpainting.ballon_fill import (
     MODEL_BUBBLE_SHRINK_RATIO,
     inpaint_regions_per_block,
     solid_fill_pure_bubbles,
+    solid_fill_uniform_balloons,
 )
 from .mask_refinement import dispatch as dispatch_mask_refinement
 from .ocr import dispatch as dispatch_ocr
@@ -3290,6 +3291,16 @@ class MangaTranslator:
                             config.ocr.model_bubble_overlap_threshold)
                         logger.info(
                             f"[Inpainting] Filled solid-color bubbles directly: {filled_count}/{len(text_regions)} text regions skipped the inpainting model")
+                        # 气泡模型漏掉或未匹配的气泡（反色气泡、手写拟声词）再用
+                        # 掩码自身推导轮廓兜底：背景均匀就直接填色，避免残影
+                        try:
+                            filled_img, remaining_mask, uniform_count = solid_fill_uniform_balloons(
+                                filled_img, remaining_mask, mask_tight)
+                            logger.info(
+                                f"[Inpainting] Filled uniform balloons without bubble model: {uniform_count} text regions")
+                        except Exception as uniform_exc:
+                            logger.warning(
+                                f"[Inpainting] Mask-derived balloon filling failed; continuing: {uniform_exc}")
 
                 if per_block:
                     if remaining_mask is ctx.mask:
@@ -3308,8 +3319,16 @@ class MangaTranslator:
                         finally:
                             block_model_time += time.perf_counter() - t0
 
+                    # 512px 变体把每块的推理画布也钉在 512
+                    try:
+                        from .inpainting import get_inpainter as _get_inpainter_for_cap
+                        canvas_cap = int(getattr(
+                            _get_inpainter_for_cap(config.inpainter.inpainter), 'canvas_limit', 0) or 0)
+                    except Exception:
+                        canvas_cap = 0
+
                     result, block_count = await inpaint_regions_per_block(
-                        filled_img, remaining_mask, _inpaint_block, text_regions)
+                        filled_img, remaining_mask, _inpaint_block, text_regions, canvas_cap)
                     logger.info(
                         f"[Inpainting] Per-block inpainting completed: {block_count} blocks, "
                         f"model time {block_model_time:.2f}s")

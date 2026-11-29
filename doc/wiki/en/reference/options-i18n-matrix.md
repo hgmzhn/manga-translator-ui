@@ -194,6 +194,7 @@ The Settings page, API-management translation tab, and editor property panel reu
 | --- | --- | --- | --- |
 | `default` | default | default | `inpainter.inpainter`, Settings Inpainting |
 | `lama_large` | lama_large | lama_large | Same as above |
+| `lama_large_512px` | lama_large_512px | lama_large_512px | Same as above |
 | `lama_mpe` | lama_mpe | lama_mpe | Same as above |
 | `sd` | sd | sd | Same as above |
 | `none` | none | none | Same as above |
