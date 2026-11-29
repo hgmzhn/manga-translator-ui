@@ -1,5 +1,5 @@
 """纯色气泡填色与逐块修复辅助。"""
-from typing import List, Tuple
+from typing import Dict, List, Tuple
 
 import cv2
 import numpy as np
@@ -87,8 +87,90 @@ def solid_fill_pure_bubbles(
     return filled_img, remaining_mask, len(filled_regions)
 
 
+# 逐块修复的固定画布尺寸桶。
+# 每个裁窗按最近的桶补成正方形，把模型输入张量尺寸收敛到常数个。
+# 原因：ROCm/MIOpen 每遇到一个新的输入尺寸都要重新 autotune 并编译卷积算子，
+# 实测每个新尺寸约 8s；不设桶时一页 12 个连通块就是 12 种尺寸，逐块修复
+# 反而比整页一次推理慢数倍。CUDA 上同样受益（cudnn plan 数量收敛）。
+INPAINT_CANVAS_BUCKETS = (256, 384, 512, 768, 1024)
+
+
+def _canvas_bucket(longest_side: int) -> int:
+    for size in INPAINT_CANVAS_BUCKETS:
+        if longest_side <= size:
+            return size
+    return INPAINT_CANVAS_BUCKETS[-1]
+
+
+def _pad_to_square(crop: np.ndarray, msk: np.ndarray, canvas: int):
+    """
+    把裁窗塞进 canvas×canvas：超出的等比缩小，剩余部分反射补齐（不做无谓放大）。
+
+    返回 (crop_sq, msk_sq, content_h, content_w)，content_* 是缩小后的有效内容尺寸，
+    贴回时用它裁掉补边。
+    """
+    ch, cw = crop.shape[:2]
+    longest = max(ch, cw)
+    if longest > canvas:
+        scale = canvas / float(longest)
+        nw = max(1, int(round(cw * scale)))
+        nh = max(1, int(round(ch * scale)))
+        crop = cv2.resize(crop, (nw, nh), interpolation=cv2.INTER_AREA)
+        msk = cv2.resize(msk, (nw, nh), interpolation=cv2.INTER_NEAREST)
+        ch, cw = nh, nw
+
+    pad_bottom, pad_right = canvas - ch, canvas - cw
+    # 掩码同步反射：镜像出来的文字没有掩码，模型会照着镜像把文字原样画回来
+    mode_y = cv2.BORDER_REFLECT_101 if pad_bottom < ch else cv2.BORDER_REPLICATE
+    mode_x = cv2.BORDER_REFLECT_101 if pad_right < cw else cv2.BORDER_REPLICATE
+    crop_sq = cv2.copyMakeBorder(crop, 0, pad_bottom, 0, 0, mode_y)
+    crop_sq = cv2.copyMakeBorder(crop_sq, 0, 0, 0, pad_right, mode_x)
+    msk_sq = cv2.copyMakeBorder(np.ascontiguousarray(msk), 0, pad_bottom, 0, 0, mode_y)
+    msk_sq = cv2.copyMakeBorder(msk_sq, 0, 0, 0, pad_right, mode_x)
+    return crop_sq, msk_sq, ch, cw
+
+
+def _group_components_by_region(labels: np.ndarray, stats: np.ndarray,
+                               text_regions, expand_ratio: float = 0.15) -> Dict[int, int]:
+    """
+    把落在同一个文本框（外扩 expand_ratio）里的连通块归到一组，等价于
+    BallonsTranslator 按 text block 分块：一个气泡里的多行文字共用一次上下文，
+    既少调用几次模型，也让模型看到同一气泡的完整背景。
+    返回 {label_idx: group_id}，未命中的连通块各自成组。
+    """
+    group_of: Dict[int, int] = {}
+    num_labels = len(stats)
+    if text_regions:
+        for region in text_regions:
+            try:
+                x1, y1, x2, y2 = [float(v) for v in region.xyxy]
+            except Exception:
+                continue
+            if x2 <= x1 or y2 <= y1:
+                continue
+            ex = (x2 - x1) * expand_ratio
+            ey = (y2 - y1) * expand_ratio
+            rx1, ry1, rx2, ry2 = x1 - ex, y1 - ey, x2 + ex, y2 + ey
+            members = []
+            for idx in range(1, num_labels):
+                sx, sy, sw, sh, area = stats[idx]
+                if area <= 0:
+                    continue
+                cx, cy = sx + sw / 2.0, sy + sh / 2.0
+                if rx1 <= cx <= rx2 and ry1 <= cy <= ry2:
+                    members.append(idx)
+            if len(members) > 1:
+                group_id = min(members)
+                for idx in members:
+                    group_of.setdefault(idx, group_id)
+                for idx in members:
+                    if group_of[idx] != group_id:
+                        group_of[idx] = group_id
+    return group_of
+
+
 async def inpaint_regions_per_block(img: np.ndarray, remaining_mask: np.ndarray,
-                                    inpaint_fn) -> Tuple[np.ndarray, int]:
+                                    inpaint_fn, text_regions=None) -> Tuple[np.ndarray, int]:
     """
     逐块修复：将填色后优化蒙版的每个孤立连通块，
     按自身外接框裁 2 倍窗口单独修复再贴回。
@@ -98,10 +180,12 @@ async def inpaint_regions_per_block(img: np.ndarray, remaining_mask: np.ndarray,
     - 每次只传入当前连通块的优化蒙版，不受文本行框和邻近蒙版影响
     - 图与掩码一起反射补成正方形：给模型足够上下文；掩码同步反射，
       否则镜像出来的文字没有掩码，模型会照着镜像把文字原样画回来
-    - 补成正方形后调用普通修复入口，长宽比为 1，不会进入长图切片流程
+    - 同一文本框内的多行连通块合为一组（BT 的按 text block 分块）
+    - 所有裁窗补到固定尺寸桶后再推理，避免逐块产生几十种张量尺寸
 
     Args:
         inpaint_fn: async (crop, mask) -> inpainted crop
+        text_regions: 可选，用于把同一气泡内的连通块合并
     Returns:
         (result_img, inpainted_block_count)。img 不被修改；
         remaining_mask 会被原地清零已修复连通块。
@@ -110,25 +194,44 @@ async def inpaint_regions_per_block(img: np.ndarray, remaining_mask: np.ndarray,
     im_h, im_w = result.shape[:2]
     mask_bin = np.where(remaining_mask > 0, 255, 0).astype(np.uint8)
     num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(mask_bin, connectivity=8)
-    count = 0
+    if num_labels <= 1:
+        return result, 0
+
+    group_of = _group_components_by_region(labels, stats, text_regions)
+    groups: Dict[int, list] = {}
     for label_idx in range(1, num_labels):
-        x1, y1, w, h, area = map(int, stats[label_idx])
-        if area <= 0:
+        if stats[label_idx][4] <= 0:
             continue
-        x2, y2 = x1 + w, y1 + h
-        ex1, ey1, ex2, ey2 = enlarge_window([x1, y1, x2, y2], im_w, im_h, ratio=2.0)
+        groups.setdefault(group_of.get(label_idx, label_idx), []).append(label_idx)
+
+    # 按画布桶排序：同尺寸的调用连在一起，MIOpen/cuDNN 计划只编译一次
+    blocks = []
+    for members in groups.values():
+        xs1 = min(int(stats[i][0]) for i in members)
+        ys1 = min(int(stats[i][1]) for i in members)
+        xs2 = max(int(stats[i][0]) + int(stats[i][2]) for i in members)
+        ys2 = max(int(stats[i][1]) + int(stats[i][3]) for i in members)
+        ex1, ey1, ex2, ey2 = enlarge_window([xs1, ys1, xs2, ys2], im_w, im_h, ratio=2.0)
         if ex2 <= ex1 or ey2 <= ey1:
             continue
-        msk = np.where(labels[ey1:ey2, ex1:ex2] == label_idx, 255, 0).astype(np.uint8)
+        canvas = _canvas_bucket(max(ex2 - ex1, ey2 - ey1))
+        blocks.append((canvas, (ex1, ey1, ex2, ey2), members))
+    blocks.sort(key=lambda item: item[0])
+
+    count = 0
+    for canvas, (ex1, ey1, ex2, ey2), members in blocks:
+        block_sel = np.isin(labels[ey1:ey2, ex1:ex2], members)
+        msk = np.where(block_sel, 255, 0).astype(np.uint8)
         crop = result[ey1:ey2, ex1:ex2].copy()
-        ch, cw = crop.shape[:2]
-        longer = max(ch, cw)
-        pad_bottom, pad_right = longer - ch, longer - cw
-        crop_sq = cv2.copyMakeBorder(crop, 0, pad_bottom, 0, pad_right, cv2.BORDER_REFLECT)
-        msk_sq = cv2.copyMakeBorder(np.ascontiguousarray(msk), 0, pad_bottom, 0, pad_right, cv2.BORDER_REFLECT)
+        crop_sq, msk_sq, ch, cw = _pad_to_square(crop, msk, canvas)
         out = await inpaint_fn(crop_sq, msk_sq)
-        result[ey1:ey2, ex1:ex2] = out[:ch, :cw]
-        remaining_view = remaining_mask[y1:y2, x1:x2]
-        remaining_view[labels[y1:y2, x1:x2] == label_idx] = 0
+        patch = out[:ch, :cw]
+        if patch.shape[:2] != crop.shape[:2]:
+            patch = cv2.resize(patch, (crop.shape[1], crop.shape[0]), interpolation=cv2.INTER_LINEAR)
+        result[ey1:ey2, ex1:ex2] = patch
+        for label_idx in members:
+            x1, y1, w, h, _ = map(int, stats[label_idx])
+            remaining_view = remaining_mask[y1:y1 + h, x1:x1 + w]
+            remaining_view[labels[y1:y1 + h, x1:x1 + w] == label_idx] = 0
         count += 1
     return result, count
