@@ -1,5 +1,6 @@
 import copy
 import hashlib
+import math
 from typing import TYPE_CHECKING, Any, Dict, Optional
 
 import numpy as np
@@ -281,16 +282,59 @@ class MaskEditCommand(QUndoCommand):
             return
 
         current_mask = self._normalize_mask(self._model.get_refined_mask())
-        if current_mask is None or current_mask.shape != self._mask_shape:
+        if current_mask is None:
             current_mask = np.zeros(self._mask_shape, dtype=np.uint8)
         else:
             current_mask = current_mask.copy()
 
         if self._bounds is not None and patch is not None:
-            y_min, y_max, x_min, x_max = self._bounds
-            current_mask[y_min:y_max, x_min:x_max] = patch
+            bounds = self._bounds
+            target_patch = patch
+            if current_mask.shape != self._mask_shape:
+                # 命令建好之后蒙版被统一过分辨率（例如区域操作把半尺寸蒙版放大到
+                # 源图尺寸）。按旧分辨率重建零图会让 patch 之外的笔画全部消失——
+                # 先撤销区域操作、再撤销画笔命令就会踩到。改为把 patch 按比例映射
+                # 到当前分辨率，其余像素原样保留。
+                bounds = self._scale_bounds(bounds, self._mask_shape, current_mask.shape)
+                target_patch = self._resize_patch(
+                    patch, (bounds[1] - bounds[0], bounds[3] - bounds[2])
+                )
+            y_min, y_max, x_min, x_max = bounds
+            current_mask[y_min:y_max, x_min:x_max] = target_patch
 
         self._model.set_refined_mask(current_mask, repair=repair)
+
+    @staticmethod
+    def _scale_bounds(
+        bounds: tuple, src_shape: tuple, dst_shape: tuple
+    ) -> tuple:
+        """把 patch 边界从源分辨率映射到目标分辨率，并夹在画布内。
+
+        用 ``ceil`` 取两端：最近邻缩放时目标行 ``r`` 对应源行
+        ``r * src / dst``，向下取整后正好落进 ``[min, max)`` 的第一行就是
+        ``ceil(min * dst / src)``，用 ``round`` 会漏掉边界上的那一列/行。
+        """
+        y_min, y_max, x_min, x_max = bounds
+        src_h, src_w = src_shape
+        dst_h, dst_w = dst_shape
+        scale_y = dst_h / max(1, src_h)
+        scale_x = dst_w / max(1, src_w)
+        new_y_min = min(dst_h - 1, max(0, math.ceil(y_min * scale_y)))
+        new_y_max = min(dst_h, max(new_y_min + 1, math.ceil(y_max * scale_y)))
+        new_x_min = min(dst_w - 1, max(0, math.ceil(x_min * scale_x)))
+        new_x_max = min(dst_w, max(new_x_min + 1, math.ceil(x_max * scale_x)))
+        return new_y_min, new_y_max, new_x_min, new_x_max
+
+    @staticmethod
+    def _resize_patch(patch: np.ndarray, shape: tuple) -> np.ndarray:
+        """最近邻缩放 patch（二值蒙版，避免插值引入灰阶）。"""
+        height, width = shape
+        if height <= 0 or width <= 0 or patch.shape[:2] == (height, width):
+            return patch
+        src_h, src_w = patch.shape[:2]
+        rows = np.minimum((np.arange(height) * src_h) // max(1, height), src_h - 1)
+        cols = np.minimum((np.arange(width) * src_w) // max(1, width), src_w - 1)
+        return patch[rows][:, cols]
 
     def redo(self):
         self._apply_mask(self._full_new_mask, self._new_patch, self._repair_mask)

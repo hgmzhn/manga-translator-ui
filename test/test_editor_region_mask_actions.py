@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "desktop_qt_ui"))
 
+from editor.commands import MaskEditCommand  # noqa: E402
 from editor.controller_inpaint_service import (  # noqa: E402
     EditorControllerInpaintService,
 )
@@ -225,3 +226,56 @@ def test_whole_box_handles_rotated_frame():
     assert mask[100, 100] == 255
     assert mask[60, 100] == 255
     assert mask[100, 160] == 0
+
+
+class _RecordingController:
+    """记录命令的控制器：execute_command 兼做 redo，便于回放撤销栈。"""
+
+    def __init__(self, model):
+        self.model = model
+        self.logger = logging.getLogger("test-region-mask")
+        self.commands = []
+
+    def execute_command(self, command):
+        command.redo()
+        self.commands.append(command)
+
+
+def test_undo_brush_keeps_strokes_outside_patch_after_mask_was_normalized():
+    """异尺寸蒙版：区域操作统一分辨率后，撤销旧画笔命令不能丢 patch 外的笔画。
+
+    已有蒙版是半尺寸 40×50，画笔命令只在局部 patch 上记录差异（_mask_shape 为
+    40×50）。随后区域操作把蒙版统一到源图尺寸 100×120，撤销时若按旧分辨率重建
+    零图，patch 之外的笔画会全部消失。
+    """
+    small = np.zeros((40, 50), dtype=np.uint8)
+    small[4:14, 4:14] = 255
+    model = _FakeModel([_region()], mask=small, rgb_shape=SHAPE)
+    controller = _RecordingController(model)
+    service = EditorControllerInpaintService(controller)
+
+    # 1) 画笔命令：在 40×50 蒙版上加一笔，与已有笔画不重叠
+    old_brush = model.get_refined_mask().copy()
+    new_brush = old_brush.copy()
+    new_brush[30:36, 38:44] = 255
+    brush = MaskEditCommand(model, old_brush, new_brush)
+    brush.redo()
+    controller.commands.append(brush)
+
+    # 2) 区域操作把蒙版统一到源图尺寸
+    assert service.mask_regions([0], whole_box=True) is True
+    region_command = controller.commands[-1]
+    assert model.get_refined_mask().shape == SHAPE
+
+    # 3) 依次撤销：区域操作 → 画笔命令
+    region_command.undo()
+    brush.undo()
+
+    mask = model.get_refined_mask()
+    assert mask.shape == SHAPE, "撤销后蒙版应保持源图尺寸"
+    assert np.any(mask[0:35, 0:35]), "画笔 patch 之外的原始笔画被丢掉了"
+    assert not np.any(mask[74:92, 90:107]), "画笔新增的那一笔没有被撤销"
+
+    # 4) 重做画笔命令：patch 需要重新映射回放大后的坐标
+    brush.redo()
+    assert np.any(model.get_refined_mask()[74:92, 90:107]), "redo 没有把新增笔画放回去"
