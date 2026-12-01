@@ -77,9 +77,14 @@ def _resolve_ocr_config(config: Optional[Any]) -> Any:
         return OcrConfig(ocr=config)
     return config
 
-def get_ocr(key: Ocr, *args, **kwargs) -> CommonOCR:
+def _normalize_ocr_key(key: Ocr | str) -> Ocr | str:
     if isinstance(key, str) and key == "hayai_ocr_v2":
-        key = Ocr.hayai_ocr
+        return Ocr.hayai_ocr
+    return key
+
+
+def get_ocr(key: Ocr, *args, **kwargs) -> CommonOCR:
+    key = _normalize_ocr_key(key)
     if key not in OCRS:
         raise ValueError(f'Could not find OCR for: "{key}". Choose from the following: %s' % ','.join(OCRS))
     # Use cache to avoid reloading models in the same translation session
@@ -124,6 +129,7 @@ async def dispatch(
     return await ocr.recognize(image, regions, ocr_config, verbose, bubble_mask=bubble_mask)
 
 async def unload(ocr_key: Ocr):
+    ocr_key = _normalize_ocr_key(ocr_key)
     ocr = ocr_cache.pop(ocr_key, None)
     if isinstance(ocr, OfflineOCR):
         await ocr.unload()

@@ -10,7 +10,8 @@ import transformers
 
 from desktop_qt_ui.core.config_models import AppSettings
 from manga_translator.config import Ocr, OcrConfig
-from manga_translator.ocr import get_ocr, ocr_cache
+from manga_translator.ocr import dispatch, get_ocr, ocr_cache, prepare, unload
+from manga_translator.ocr.common import OfflineOCR
 from manga_translator.ocr.model_hayai import ModelHayaiOCR
 from manga_translator.utils import Quadrilateral
 
@@ -82,6 +83,61 @@ def test_hayai_legacy_config_name_migrates_cleanly():
     ocr_cache.clear()
     try:
         assert get_ocr("hayai_ocr_v2") is get_ocr(Ocr.hayai_ocr)
+    finally:
+        ocr_cache.clear()
+
+
+def test_hayai_legacy_name_prepare_dispatch_and_unload(monkeypatch):
+    events = []
+
+    class FakeHayaiOCR(OfflineOCR):
+        _MODEL_MAPPING = {}
+
+        def __init__(self):
+            super().__init__()
+            self._downloaded = True
+
+        async def download(self, force=False):
+            events.append("download")
+
+        async def _load(self, device: str):
+            events.append(("load", device))
+
+        async def _unload(self):
+            events.append("unload")
+
+        async def _infer(self, image, textlines, config, verbose=False, bubble_mask=None):
+            events.append(("infer", len(textlines)))
+            return textlines
+
+    monkeypatch.setitem(
+        __import__("manga_translator.ocr", fromlist=["OCRS"]).OCRS,
+        Ocr.hayai_ocr,
+        FakeHayaiOCR,
+    )
+
+    async def scenario():
+        ocr_cache.clear()
+        await prepare("hayai_ocr_v2", device="cpu")
+        assert Ocr.hayai_ocr in ocr_cache
+        assert ocr_cache[Ocr.hayai_ocr].is_loaded()
+
+        await unload("hayai_ocr_v2")
+        assert Ocr.hayai_ocr not in ocr_cache
+        assert "unload" in events
+
+        events.clear()
+        img = np.zeros((16, 16, 3), dtype=np.uint8)
+        result = await dispatch("hayai_ocr_v2", img, [], OcrConfig(ocr="hayai_ocr_v2"), device="cpu")
+        assert result == []
+        assert Ocr.hayai_ocr in ocr_cache
+
+        await unload("hayai_ocr_v2")
+        assert Ocr.hayai_ocr not in ocr_cache
+        assert "unload" in events
+
+    try:
+        asyncio.run(scenario())
     finally:
         ocr_cache.clear()
 
