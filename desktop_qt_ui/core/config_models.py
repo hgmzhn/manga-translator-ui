@@ -1,5 +1,6 @@
 from typing import Any, Dict, List, Optional, Union
 
+from manga_translator.config import LEGACY_OCR_ALIASES
 from manga_translator.custom_api_params import migrate_legacy_custom_api_params_config
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -51,8 +52,9 @@ class OcrSettings(BaseModel):
             return data
         normalized = dict(data)
         for field_name in ("ocr", "secondary_ocr"):
-            if normalized.get(field_name) == "hayai_ocr_v2":
-                normalized[field_name] = "hayai_ocr"
+            value = normalized.get(field_name)
+            if isinstance(value, str) and value in LEGACY_OCR_ALIASES:
+                normalized[field_name] = LEGACY_OCR_ALIASES[value]
         return normalized
 
 
@@ -274,8 +276,9 @@ class AppSection(BaseModel):
             normalized["theme"] = "light"
         if normalized.get("theme_user_preference") not in _VALID_THEME_PREFERENCES:
             normalized["theme_user_preference"] = "light"
-        if normalized.get("editor_ocr") == "hayai_ocr_v2":
-            normalized["editor_ocr"] = "hayai_ocr"
+        editor_ocr = normalized.get("editor_ocr")
+        if isinstance(editor_ocr, str) and editor_ocr in LEGACY_OCR_ALIASES:
+            normalized["editor_ocr"] = LEGACY_OCR_ALIASES[editor_ocr]
         return normalized
 
 

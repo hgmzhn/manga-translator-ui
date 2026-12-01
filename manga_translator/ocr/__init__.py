@@ -2,7 +2,7 @@ from typing import Any, List, Optional
 
 import numpy as np
 
-from ..config import Ocr, OcrConfig
+from ..config import LEGACY_OCR_ALIASES, Ocr, OcrConfig
 from ..utils import Quadrilateral
 from .common import CommonOCR, OfflineOCR
 from .model_32px import Model32pxOCR
@@ -78,8 +78,10 @@ def _resolve_ocr_config(config: Optional[Any]) -> Any:
     return config
 
 def _normalize_ocr_key(key: Ocr | str) -> Ocr | str:
-    if isinstance(key, str) and key == "hayai_ocr_v2":
-        return Ocr.hayai_ocr
+    if isinstance(key, str):
+        alias = LEGACY_OCR_ALIASES.get(key)
+        if alias is not None:
+            return Ocr(alias)
     return key
 
 

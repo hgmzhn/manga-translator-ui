@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import _bootstrap  # noqa: F401
 import numpy as np
+import pytest
 from PIL import Image
 import torch
 import transformers
@@ -86,6 +87,43 @@ def test_hayai_legacy_config_name_migrates_cleanly():
         assert get_ocr("hayai_ocr_v2") is get_ocr(Ocr.hayai_ocr)
     finally:
         ocr_cache.clear()
+
+
+def test_hayai_v27_patch_legacy_name_migrates_cleanly():
+    """社区 v2.7 本地补丁用过的 ``hayai_ocr_v2_7`` 要能平滑迁移到 ``hayai_ocr``。
+
+    这些用户的 config.json 里仍留着旧值。主分支只认 ``hayai_ocr``，若不迁移，
+    读取配置时会直接抛 ValueError，表现为升级后启动即失败。
+    """
+    assert Ocr.hayai_ocr_v2_7 is Ocr.hayai_ocr
+    assert Ocr("hayai_ocr_v2_7") is Ocr.hayai_ocr
+    assert "hayai_ocr_v2_7" not in [member.value for member in Ocr]
+
+    backend_cfg = OcrConfig.model_validate(
+        {"ocr": "hayai_ocr_v2_7", "secondary_ocr": "hayai_ocr_v2_7"}
+    )
+    assert backend_cfg.ocr is Ocr.hayai_ocr
+    assert backend_cfg.secondary_ocr is Ocr.hayai_ocr
+
+    desktop_cfg = AppSettings.model_validate(
+        {
+            "ocr": {"ocr": "hayai_ocr_v2_7", "secondary_ocr": "hayai_ocr_v2_7"},
+            "app": {"editor_ocr": "hayai_ocr_v2_7"},
+        }
+    )
+    assert desktop_cfg.ocr.ocr == "hayai_ocr"
+    assert desktop_cfg.ocr.secondary_ocr == "hayai_ocr"
+    assert desktop_cfg.app.editor_ocr == "hayai_ocr"
+
+    ocr_cache.clear()
+    try:
+        assert get_ocr("hayai_ocr_v2_7") is get_ocr(Ocr.hayai_ocr)
+    finally:
+        ocr_cache.clear()
+
+    # 未知名字仍要报错，避免把拼写错误悄悄吞掉
+    with pytest.raises(ValueError):
+        Ocr("hayai_ocr_v3")
 
 
 def test_hayai_legacy_name_prepare_dispatch_and_unload(monkeypatch):

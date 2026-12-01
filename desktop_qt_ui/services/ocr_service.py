@@ -377,7 +377,8 @@ class OcrService:
 
             unsegmented_ocr_models = {
                 Ocr.mocr, Ocr.paddleocr_vl, Ocr.hayai_ocr, Ocr.openai_ocr, Ocr.gemini_ocr,
-                "mocr", "paddleocr_vl", "hayai_ocr", "hayai_ocr_v2", "openai_ocr", "gemini_ocr"
+                "mocr", "paddleocr_vl", "hayai_ocr", "openai_ocr", "gemini_ocr",
+                "hayai_ocr_v2", "hayai_ocr_v2_7",
             }
             should_try_split = len(all_polygons) == 1 and ocr_key not in unsegmented_ocr_models
 

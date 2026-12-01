@@ -111,6 +111,15 @@ class Colorizer(str, Enum):
     openai_colorizer = "openai_colorizer"
     gemini_colorizer = "gemini_colorizer"
 
+# 旧版本（含社区 v2.7 本地接入补丁）用过的 OCR 名称 → 当前枚举值。
+# 这些名字不会再出现在 list(Ocr) 里，只在读取旧配置或旧调用时做一次迁移，
+# 避免升级后因为配置里还留着旧名而直接抛 ValueError。
+LEGACY_OCR_ALIASES: dict[str, str] = {
+    "hayai_ocr_v2": "hayai_ocr",
+    "hayai_ocr_v2_7": "hayai_ocr",
+}
+
+
 class Ocr(str, Enum):
     ocr32px = "32px"
     ocr48px = "48px"
@@ -123,13 +132,16 @@ class Ocr(str, Enum):
     paddleocr_vl = "paddleocr_vl"  # PaddleOCR-VL for Manga (VLM-based OCR)
     hayai_ocr = "hayai_ocr"  # Hayai OCR v2.7 Supernova crop-level VLM
     hayai_ocr_v2 = "hayai_ocr"  # Legacy enum alias; excluded from list(Ocr)
+    hayai_ocr_v2_7 = "hayai_ocr"  # Legacy alias from the community v2.7 patch
     openai_ocr = "openai_ocr"
     gemini_ocr = "gemini_ocr"
 
     @classmethod
     def _missing_(cls, value):
-        if value == "hayai_ocr_v2":
-            return cls.hayai_ocr
+        if isinstance(value, str):
+            alias = LEGACY_OCR_ALIASES.get(value)
+            if alias is not None:
+                return cls(alias)
         raise ValueError(f"{value} is not a valid {cls.__name__}")
 
 class Translator(str, Enum):
@@ -457,8 +469,9 @@ class OcrConfig(BaseModel):
             return data
         normalized = dict(data)
         for field_name in ("ocr", "secondary_ocr"):
-            if normalized.get(field_name) == "hayai_ocr_v2":
-                normalized[field_name] = Ocr.hayai_ocr.value
+            value = normalized.get(field_name)
+            if isinstance(value, str) and value in LEGACY_OCR_ALIASES:
+                normalized[field_name] = LEGACY_OCR_ALIASES[value]
         return normalized
     min_text_length: int = 0
     """Minimum text length of a text region"""
