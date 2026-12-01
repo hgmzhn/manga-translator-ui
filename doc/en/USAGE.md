@@ -114,6 +114,11 @@ You can add input pages in three ways:
    - Drag images or folders directly into the file list
    - Multiple items are supported
 
+4. **Copy and paste**
+   - Select images or folders in Explorer/Finder and press `Ctrl+C`
+   - Focus the pending file list (or the editor file list) and press `Ctrl+V`
+   - Same as drag and drop; multiple files and folders can be pasted at once
+
 **Supported formats**: `.png`, `.jpg`, `.jpeg`, `.jfif`, `.webp`, `.avif`, `.bmp`, `.tiff`, `.tif`, `.heic`, `.heif`
 
 ### Choose a translator

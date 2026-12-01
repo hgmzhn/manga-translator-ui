@@ -26,7 +26,8 @@ The translation page input card has three buttons. The file dialog remembers the
 1. Click “Add Files” and choose one or more supported images or archives in the file dialog.
 2. Click “Add Folder” and choose one or more directories in the folder selector. Folder scanning recurses into child directories.
 3. You can also drag files or folders into the file-list area. The Qt drop handler accepts local file URLs and sends their paths through the same input coordinator used by the buttons.
-4. The same path is not added twice. Adding a parent folder supersedes separately added paths below it; adding a path already covered by a listed parent does not create another source.
+4. `Ctrl+C` / `Ctrl+V` works too: copy images or folders in Explorer/Finder, then press `Ctrl+V` with the list focused. Both the tree and the card view read local URLs from the system clipboard and emit the same `files_dropped` signal, so it is identical to dropping (the editor's left-hand file list behaves the same way).
+5. The same path is not added twice. Adding a parent folder supersedes separately added paths below it; adding a path already covered by a listed parent does not create another source.
 
 With nothing selected, “Clear List” removes all input sources and the exclusion records for items in the list. Selecting images or folders changes the button to “Clear Selected”, which removes only the selected items. Removal does not delete files from disk. While a task is running, adding, removing, and clearing are rejected and a warning is logged.
 
