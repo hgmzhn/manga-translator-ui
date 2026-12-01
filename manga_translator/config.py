@@ -121,9 +121,16 @@ class Ocr(str, Enum):
     paddleocr_latin = "paddleocr_latin"
     paddleocr_thai = "paddleocr_thai"
     paddleocr_vl = "paddleocr_vl"  # PaddleOCR-VL for Manga (VLM-based OCR)
-    hayai_ocr_v2 = "hayai_ocr_v2"  # Hayai OCR v2 crop-level VLM
+    hayai_ocr = "hayai_ocr"  # Hayai OCR v2.7 Supernova crop-level VLM
+    hayai_ocr_v2 = "hayai_ocr"  # Legacy enum alias; excluded from list(Ocr)
     openai_ocr = "openai_ocr"
     gemini_ocr = "gemini_ocr"
+
+    @classmethod
+    def _missing_(cls, value):
+        if value == "hayai_ocr_v2":
+            return cls.hayai_ocr
+        raise ValueError(f"{value} is not a valid {cls.__name__}")
 
 class Translator(str, Enum):
     openai = "openai"
@@ -442,6 +449,17 @@ class OcrConfig(BaseModel):
     """Enable hybrid OCR mode, using a secondary OCR engine if the primary one fails."""
     secondary_ocr: Ocr = Ocr.ocr48px
     """Secondary OCR to use in hybrid mode."""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _migrate_legacy_ocr_names(cls, data: Any):
+        if not isinstance(data, dict):
+            return data
+        normalized = dict(data)
+        for field_name in ("ocr", "secondary_ocr"):
+            if normalized.get(field_name) == "hayai_ocr_v2":
+                normalized[field_name] = Ocr.hayai_ocr.value
+        return normalized
     min_text_length: int = 0
     """Minimum text length of a text region"""
     ignore_bubble: float = 0.0
