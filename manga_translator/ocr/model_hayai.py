@@ -237,7 +237,7 @@ class ModelHayaiOCR(ModelPaddleOCRVL):
             try:
                 return [self._recognize_single(pil_images[0], "")], [None]
             except Exception as e:
-                return [""], [e]
+                return [""], [e.with_traceback(None)]
 
         results = [""] * count
         errors: list[Exception | None] = [None] * count
@@ -252,6 +252,7 @@ class ModelHayaiOCR(ModelPaddleOCRVL):
             ]
 
         for mp, idxs, batch_imgs in planned:
+            batch_failed = False
             try:
                 # Reuse cached b=1 CUDA graphs for single-item buckets; disable CUDA graphs
                 # for variable multi-item buckets to avoid recapture thrashing across pages.
@@ -273,12 +274,20 @@ class ModelHayaiOCR(ModelPaddleOCRVL):
                     f"Hayai batch OCR failed (batch={len(batch_imgs)}, max_patches={mp}): {batch_err}; "
                     "falling back to per-region inference"
                 )
-                for orig_idx, pil_img in zip(idxs, batch_imgs):
-                    try:
-                        results[orig_idx] = self._recognize_single(pil_img, "")
-                    except Exception as item_err:
-                        results[orig_idx] = ""
-                        errors[orig_idx] = item_err
+                batch_failed = True
+
+            if not batch_failed:
+                continue
+
+            if self.device == "cuda" and torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+            for orig_idx, pil_img in zip(idxs, batch_imgs):
+                try:
+                    results[orig_idx] = self._recognize_single(pil_img, "")
+                except Exception as item_err:
+                    results[orig_idx] = ""
+                    errors[orig_idx] = item_err.with_traceback(None)
 
         return results, errors
 
@@ -323,6 +332,28 @@ class ModelHayaiOCR(ModelPaddleOCRVL):
         textline.bg_g = min(max(int(bg()), 0), 255)
         textline.bg_b = min(max(int(bb()), 0), 255)
 
+    def _run_48px_color_batch(
+        self,
+        chunk: list[tuple[Quadrilateral, str, np.ndarray, int]],
+        text_height: int = 48,
+    ) -> list[Any] | None:
+        """Run one batched 48px color pass in its own frame so temporary tensors drop on error."""
+        widths = [entry[3] for entry in chunk]
+        canvas_w = self._get_ocr_canvas_width(widths, base_align=4)
+        batch_region = np.zeros((len(chunk), text_height, canvas_w, 3), dtype=np.uint8)
+        for i, (_q, _direction, region_resized, width) in enumerate(chunk):
+            batch_region[i, :, :width, :] = region_resized
+
+        image_tensor = (torch.from_numpy(batch_region).float() - 127.5) / 127.5
+        image_tensor = einops.rearrange(image_tensor, "N H W C -> N C H W")
+        if self.use_gpu:
+            image_tensor = image_tensor.to(self.device)
+
+        with torch.no_grad():
+            return self.color_model.infer_beam_batch_tensor(
+                image_tensor, widths, beams_k=5, max_seq_length=255
+            )
+
     def _estimate_colors_48px_batch(
         self,
         image: np.ndarray,
@@ -356,33 +387,24 @@ class ModelHayaiOCR(ModelPaddleOCRVL):
         prepared.sort(key=lambda entry: entry[3])
 
         for chunk in chunks(prepared, self.COLOR_BATCH_SIZE):
-            widths = [entry[3] for entry in chunk]
+            ret = None
+            chunk_failed = False
             try:
-                canvas_w = self._get_ocr_canvas_width(widths, base_align=4)
-                batch_region = np.zeros((len(chunk), text_height, canvas_w, 3), dtype=np.uint8)
-                for i, (_q, _direction, region_resized, width) in enumerate(chunk):
-                    batch_region[i, :, :width, :] = region_resized
-
-                image_tensor = (torch.from_numpy(batch_region).float() - 127.5) / 127.5
-                image_tensor = einops.rearrange(image_tensor, "N H W C -> N C H W")
-                if self.use_gpu:
-                    image_tensor = image_tensor.to(self.device)
-
-                with torch.no_grad():
-                    ret = self.color_model.infer_beam_batch_tensor(
-                        image_tensor, widths, beams_k=5, max_seq_length=255
-                    )
-
-                if ret and len(ret) == len(chunk):
-                    for (q, _direction, _region, _width), pred in zip(chunk, ret):
-                        self._apply_48px_color_prediction(q, pred)
-                else:
-                    for q, direction, _region, _width in chunk:
-                        self._estimate_colors_48px(image, q, direction)
+                ret = self._run_48px_color_batch(chunk, text_height=text_height)
             except Exception as e:
                 self.logger.debug(f"48px batch color prediction failed: {e}; falling back per region")
-                for q, direction, _region, _width in chunk:
-                    self._estimate_colors_48px(image, q, direction)
+                chunk_failed = True
+
+            if not chunk_failed and ret and len(ret) == len(chunk):
+                for (q, _direction, _region, _width), pred in zip(chunk, ret):
+                    self._apply_48px_color_prediction(q, pred)
+                continue
+
+            if chunk_failed and self.device == "cuda" and torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+            for q, direction, _region, _width in chunk:
+                self._estimate_colors_48px(image, q, direction)
 
     async def _infer(
         self,

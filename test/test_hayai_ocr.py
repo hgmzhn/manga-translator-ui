@@ -1,4 +1,5 @@
 import asyncio
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -285,11 +286,14 @@ def test_hayai_recognition_single_and_bucketed_batch_with_fallback():
     assert texts == ["框0", "框1", "框2"]
     assert errors == [None, None, None]
 
-    # Verify batch failure gracefully falls back to per-crop OCR.
+    # Verify batch failure runs per-crop fallback outside the except block and drops tracebacks.
+    fallback_active_exc = []
+
     class FlakyModel:
         def ocr(self, images, processor, **kwargs):
             if isinstance(images, list):
                 raise RuntimeError("boom batch")
+            fallback_active_exc.append(sys.exc_info()[1])
             if images.size == (60, 40):
                 raise ValueError("bad crop")
             return f"ok-{images.size[0]}"
@@ -297,8 +301,10 @@ def test_hayai_recognition_single_and_bucketed_batch_with_fallback():
     ocr.model = FlakyModel()
     texts_fb, errors_fb = ocr._recognize_batch(pil_crops)
     assert texts_fb == ["ok-30", "", "ok-24"]
+    assert fallback_active_exc == [None, None, None]
     assert errors_fb[0] is None
     assert isinstance(errors_fb[1], ValueError)
+    assert errors_fb[1].__traceback__ is None
     assert errors_fb[2] is None
 
 
@@ -358,3 +364,24 @@ def test_hayai_infer_batches_ocr_and_48px_color_estimation():
     for q in result:
         assert (q.fg_r, q.fg_g, q.fg_b) == (204, 25, 51)
         assert (q.bg_r, q.bg_g, q.bg_b) == (255, 255, 255)
+
+    # Verify failed 48px color batch falls back per region outside the except block.
+    fallback_color_calls = []
+
+    class FailingColorModel:
+        def infer_beam_batch_tensor(self, *args, **kwargs):
+            raise RuntimeError("cuda oom")
+
+    def fake_single_color(image_arg, q_arg, dir_arg):
+        fallback_color_calls.append((q_arg, dir_arg, sys.exc_info()[1]))
+        q_arg.fg_r = q_arg.fg_g = q_arg.fg_b = 12
+        q_arg.bg_r = q_arg.bg_g = q_arg.bg_b = 240
+
+    ocr.color_model = FailingColorModel()
+    ocr._estimate_colors_48px = fake_single_color
+    ocr._estimate_colors_48px_batch(img, [(q, "h") for q in quads])
+    assert len(fallback_color_calls) == 3
+    assert all(active_exc is None for _q, _dir, active_exc in fallback_color_calls)
+    for q in quads:
+        assert (q.fg_r, q.fg_g, q.fg_b) == (12, 12, 12)
+        assert (q.bg_r, q.bg_g, q.bg_b) == (240, 240, 240)
