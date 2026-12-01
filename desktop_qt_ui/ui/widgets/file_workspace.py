@@ -428,6 +428,9 @@ class FileWorkspace(QWidget):
     def selected_paths(self):
         return [index.data(PATH_ROLE) for index in self.view.selectionModel().selectedRows()]
 
+    def paste_paths_from_clipboard(self) -> bool:
+        return self.tree.paste_paths_from_clipboard()
+
     def _update_selection_count(self, *_args):
         self.selection_count_changed.emit(len(self.selected_paths()))
 

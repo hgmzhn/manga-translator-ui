@@ -298,7 +298,7 @@ class EditorShortcutManager(ShortcutManager):
             # 如果焦点在文本控件上，让文本控件处理粘贴
             focused_widget.paste()
         elif self._paste_file_paths(focused_widget):
-            # 焦点在文件列表（主列表或卡片视图）：粘贴系统剪贴板里的文件/文件夹
+            # 焦点在编辑器文件列表：粘贴系统剪贴板里的文件/文件夹
             return
         else:
             # 否则根据是否有选中区域决定粘贴行为

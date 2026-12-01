@@ -1196,7 +1196,8 @@ class FileListView(TreeView):
     @staticmethod
     def clipboard_local_paths() -> list[str]:
         """系统剪贴板里的本地文件/文件夹路径（去重、保持顺序）。"""
-        mime = QApplication.clipboard().mimeData()
+        clipboard = QApplication.clipboard()
+        mime = clipboard.mimeData() if clipboard is not None else None
         if mime is None or not mime.hasUrls():
             return []
         paths: list[str] = []

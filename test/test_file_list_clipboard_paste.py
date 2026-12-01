@@ -129,3 +129,74 @@ def test_file_paste_handler_walks_up_from_focused_child():
 def test_file_paste_handler_returns_false_outside_file_list():
     assert EditorShortcutManager._paste_file_paths(_Widget(handler=False)) is False
     assert EditorShortcutManager._paste_file_paths(None) is False
+
+
+def test_clipboard_none_returns_empty(monkeypatch):
+    monkeypatch.setattr(QApplication, "clipboard", staticmethod(lambda: None))
+    assert FileListView.clipboard_local_paths() == []
+
+
+def test_file_workspace_card_view_ctrl_v_pastes_files(app, tmp_path):
+    from PyQt6.QtCore import Qt
+    from PyQt6.QtGui import QKeyEvent
+
+    from ui.widgets.file_workspace import FileWorkspace
+
+    folder = tmp_path / "cards"
+    folder.mkdir()
+    _set_clipboard_paths([folder])
+
+    workspace = FileWorkspace()
+    received = []
+    workspace.files_dropped.connect(received.append)
+
+    event = QKeyEvent(
+        QKeyEvent.Type.KeyPress,
+        Qt.Key.Key_V,
+        Qt.KeyboardModifier.ControlModifier,
+    )
+    workspace.view.keyPressEvent(event)
+
+    assert [Path(path) for path in received[0]] == [folder]
+    assert event.isAccepted()
+
+
+def test_translation_page_ctrl_v_bubbles_from_button_but_not_line_edit(app, tmp_path):
+    from PyQt6.QtCore import Qt
+    from PyQt6.QtTest import QTest
+    from PyQt6.QtWidgets import QLineEdit, QPushButton, QVBoxLayout
+
+    from ui.main_page.pages.translation_page import _TranslationPage
+    from ui.widgets.file_workspace import FileWorkspace
+
+    folder = tmp_path / "bubble_volume"
+    folder.mkdir()
+    _set_clipboard_paths([folder])
+
+    page = _TranslationPage()
+    layout = QVBoxLayout(page)
+    button = QPushButton("Clear List", page)
+    line_edit = QLineEdit(page)
+    workspace = FileWorkspace(parent=page)
+    received = []
+    workspace.files_dropped.connect(received.append)
+    page.set_paste_handler(workspace.paste_paths_from_clipboard)
+    layout.addWidget(button)
+    layout.addWidget(line_edit)
+    layout.addWidget(workspace)
+    page.show()
+
+    line_edit.setFocus()
+    app.processEvents()
+    QTest.keyClick(line_edit, Qt.Key.Key_V, Qt.KeyboardModifier.ControlModifier)
+    app.processEvents()
+    assert received == []
+
+    button.setFocus()
+    app.processEvents()
+    QTest.keyClick(button, Qt.Key.Key_V, Qt.KeyboardModifier.ControlModifier)
+    app.processEvents()
+    assert len(received) == 1
+    assert [Path(path) for path in received[0]] == [folder]
+
+    page.close()
