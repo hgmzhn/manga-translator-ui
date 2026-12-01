@@ -116,7 +116,8 @@ You can add input pages in four ways:
 
 4. **Copy and paste**
    - Select images or folders in Explorer (`Ctrl+C`) or macOS Finder (`Command+C`)
-   - Return to the translation page (or focus the editor's right-hand file list) and press `Ctrl+V` (`Command+V` on macOS)
+   - Return to the translation page, click once on the file list so it takes focus, then press `Ctrl+V` (`Command+V` on macOS); in the editor, click the right-hand file list first
+   - If the cursor is still in a text box (translation prompt, search field), `Ctrl+V` only pastes text and no files are added
    - Same as drag and drop; multiple files and folders can be pasted at once
 
 **Supported formats**: `.png`, `.jpg`, `.jpeg`, `.jfif`, `.webp`, `.avif`, `.bmp`, `.tiff`, `.tif`, `.heic`, `.heif`
