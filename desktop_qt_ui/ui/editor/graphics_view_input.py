@@ -16,7 +16,7 @@ from PyQt6.QtWidgets import QGraphicsEllipseItem, QGraphicsView
 from qfluentwidgets import Action, RoundMenu
 
 from editor.image_utils import image_like_to_rgb_array
-from editor.mask_region import normalize_mask_for_shape
+from editor.mask_region import local_rect_from_quad, normalize_mask_for_shape
 from services import get_config_service
 
 from .graphics_items import RegionTextItem
@@ -1258,12 +1258,19 @@ class GraphicsViewInputMixin:
 
             xs = [p[0] for p in image_points]
             ys = [p[1] for p in image_points]
-            white_frame_rect_local = [
-                min(xs) - cx,
-                min(ys) - cy,
-                max(xs) - cx,
-                max(ys) - cy,
-            ]
+            # white_frame_rect_local 存的是「未旋转的局部矩形」：显示和整框涂抹
+            # 都会再按 angle 旋转一次。这里若写旋转后四角的外接框，90° 模板下
+            # 80×40 的框会被存成 40×80，再转一次变成 80×40，与用户刚画的框、
+            # 与下面写入 lines 的多边形都不一致。
+            local_rect = local_rect_from_quad(image_points)
+            if local_rect is None:
+                local_rect = [
+                    min(xs) - cx,
+                    min(ys) - cy,
+                    max(xs) - cx,
+                    max(ys) - cy,
+                ]
+            white_frame_rect_local = local_rect
             box_w = max(xs) - min(xs)
             box_h = max(ys) - min(ys)
             inferred_direction = "vertical" if box_h > box_w else "horizontal"

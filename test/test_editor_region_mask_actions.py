@@ -6,6 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -17,8 +18,10 @@ from editor.controller_inpaint_service import (  # noqa: E402
 )
 from editor.mask_region import (  # noqa: E402
     build_regions_mask,
+    local_rect_from_quad,
     normalize_mask_for_shape,
     region_bounds,
+    region_frame_bounds,
 )
 
 SHAPE = (100, 120)
@@ -303,6 +306,8 @@ def test_resized_patch_uses_global_sampling_position():
 
     bounds = (0, 50, 11, 14)
     dst_bounds = MaskEditCommand._scale_bounds(bounds, src_shape, dst_shape)
+    # 先单独钉住边界，避免边界算错时预期值和实际值一起漂
+    assert dst_bounds == (0, 50, 18, 23)
     patch = small[bounds[0]:bounds[1], bounds[2]:bounds[3]]
 
     out = MaskEditCommand._resize_patch(patch, bounds, dst_bounds, src_shape, dst_shape)
@@ -406,3 +411,76 @@ def test_undo_brush_leaves_no_residue_after_non_integer_normalization():
     brush.undo()
 
     assert not np.any(model.get_refined_mask()), "撤销后仍残留被缩放扩散出来的笔画"
+
+
+def test_scaled_bounds_stays_empty_when_patch_falls_between_pixels():
+    """100→50 缩小一半时，源列 [11,12) 映射出来必须是空区间。
+
+    最近邻取样只取偶数源列（目标列 c 取源列 2c），单列宽的笔画没有任何目标
+    像素取样自它。撑成 1 像素会把补丁写到取样自源列 12 的那个像素上。
+    """
+    src_shape = (100, 100)
+    dst_shape = (50, 50)
+
+    y_min, y_max, x_min, x_max = MaskEditCommand._scale_bounds(
+        (0, 100, 11, 12), src_shape, dst_shape
+    )
+
+    assert (y_min, y_max) == (0, 50)
+    assert (x_min, x_max) == (6, 6)
+
+
+def test_undo_empty_target_range_keeps_neighbour_stroke():
+    """缩小比例下空区间不能写补丁，否则会清掉取样自邻近源列的另一条笔画。"""
+    from editor.document_state import DocumentSnapshot
+    from editor.editor_model import EditorModel
+
+    model = EditorModel()
+    model.apply_document_snapshot(
+        DocumentSnapshot(
+            source_path="page.png",
+            image=np.zeros((100, 100, 3), dtype=np.uint8),
+        )
+    )
+
+    old_mask = np.zeros((100, 100), dtype=np.uint8)
+    old_mask[:, 12] = 255  # 邻居笔画：缩到 50 宽后落在目标列 6
+    model.set_refined_mask(old_mask.copy())
+
+    new_mask = old_mask.copy()
+    new_mask[:, 11] = 255  # 本次画笔新增的那一列
+    command = MaskEditCommand(model, old_mask, new_mask)
+    command.redo()
+
+    # 区域操作把蒙版缩到一半（独立最近邻实现，模拟归一化）
+    model.set_refined_mask(_nn_resize(model.get_refined_mask(), (50, 50)))
+    assert model.get_refined_mask()[6].any()
+
+    command.undo()
+
+    assert model.get_refined_mask()[6].any(), "撤销把邻居笔画的列一起清掉了"
+
+
+def test_local_rect_from_quad_keeps_unrotated_size():
+    """90° 模板下存的必须是未旋转的 80×40，不能是旋转后 40×80 的外接框。"""
+    # 用户画的 80×40 框在 angle=90 的图像坐标里是 40×80 的四边形
+    quad = [[20.0, -40.0], [20.0, 40.0], [-20.0, 40.0], [-20.0, -40.0]]
+
+    local = local_rect_from_quad(quad)
+
+    assert local == [-40.0, -20.0, 40.0, 20.0]
+
+    region = {
+        "lines": [quad],
+        "center": [0.0, 0.0],
+        "angle": 90,
+        "white_frame_rect_local": local,
+        "has_custom_white_frame": True,
+    }
+    text = region_bounds(region)
+    frame = region_frame_bounds(region)
+
+    # 白框只旋转一次，正好落在 lines 多边形上（旧写法会得到 80×40）
+    assert frame == pytest.approx(text)
+    assert round(frame[2] - frame[0]) == 40
+    assert round(frame[3] - frame[1]) == 80

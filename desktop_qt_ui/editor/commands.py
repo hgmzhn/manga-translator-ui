@@ -304,7 +304,10 @@ class MaskEditCommand(QUndoCommand):
                     patch, self._bounds, bounds, self._mask_shape, current_mask.shape
                 )
             y_min, y_max, x_min, x_max = bounds
-            current_mask[y_min:y_max, x_min:x_max] = target_patch
+            # 空区间＝缩小比例下这段 patch 整个压在两个目标像素之间，没有目标
+            # 像素取样自它；写进去会改到取样自别处的邻居笔画，直接跳过。
+            if y_max > y_min and x_max > x_min:
+                current_mask[y_min:y_max, x_min:x_max] = target_patch
 
         # repair_mask 是整张笔画蒙版，同样停留在旧分辨率。直接原样传下去会撞上
         # replace_masks() 的尺寸检查（repair mask must match the effective mask），
@@ -325,6 +328,10 @@ class MaskEditCommand(QUndoCommand):
         除法走整数（``(a * dst + src - 1) // src``）。浮点会漂：100→110 时
         ``50 * 1.1`` 是 ``55.00000000000001``，``ceil`` 得 56，补丁起点被推后
         一列，那一列的笔画撤销时清不掉。
+
+        缩小比例（100→50）下一格宽的笔画可能整个落在两个目标像素之间，此时返回
+        空区间是正确结果：没有任何目标像素取样自这段源像素，强行撑成 1 像素会把
+        补丁写到取样的源像素之外，改到邻居的笔画。调用方遇到空区间应跳过写入。
         """
         y_min, y_max, x_min, x_max = bounds
         src_h, src_w = max(1, int(src_shape[0])), max(1, int(src_shape[1]))
@@ -335,10 +342,10 @@ class MaskEditCommand(QUndoCommand):
             num = int(round(a)) * dst
             return -((-num) // src)
 
-        new_y_min = min(dst_h - 1, max(0, _ceil_div(y_min, src_h, dst_h)))
-        new_y_max = min(dst_h, max(new_y_min + 1, _ceil_div(y_max, src_h, dst_h)))
-        new_x_min = min(dst_w - 1, max(0, _ceil_div(x_min, src_w, dst_w)))
-        new_x_max = min(dst_w, max(new_x_min + 1, _ceil_div(x_max, src_w, dst_w)))
+        new_y_min = min(dst_h, max(0, _ceil_div(y_min, src_h, dst_h)))
+        new_y_max = min(dst_h, max(new_y_min, _ceil_div(y_max, src_h, dst_h)))
+        new_x_min = min(dst_w, max(0, _ceil_div(x_min, src_w, dst_w)))
+        new_x_max = min(dst_w, max(new_x_min, _ceil_div(x_max, src_w, dst_w)))
         return new_y_min, new_y_max, new_x_min, new_x_max
 
     @staticmethod

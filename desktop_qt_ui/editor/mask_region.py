@@ -120,6 +120,33 @@ def region_bounds(
     return min(xs), min(ys), max(xs), max(ys)
 
 
+def local_rect_from_quad(
+    points: list[list[float]] | list[tuple[float, float]],
+) -> list[float] | None:
+    """由图像坐标里四边形的边长还原「未旋转」的局部矩形。
+
+    ``white_frame_rect_local`` 的语义是局部坐标：显示与蒙版都会再按 ``angle``
+    旋转一次（``RegionGeometryState.local_to_world`` / ``region_frame_bounds``）。
+    因此这里只能存框自身的宽高，不能存旋转后四角的外接框——90° 时 80×40 的框
+    外接框是 40×80，再旋转一次又变回 80×40，和用户刚画的框、和 ``lines``
+    多边形都对不上。边长按四边形顺序取，与旋转角度无关。
+    """
+    if not isinstance(points, (list, tuple)) or len(points) < 4:
+        return None
+    try:
+        (x0, y0), (x1, y1), (x2, y2), (x3, y3) = (
+            (float(p[0]), float(p[1])) for p in points[:4]
+        )
+    except (TypeError, ValueError, IndexError):
+        return None
+    width = math.hypot(x1 - x0, y1 - y0)
+    height = math.hypot(x3 - x0, y3 - y0)
+    if width <= 0 or height <= 0:
+        return None
+    half_w, half_h = width / 2.0, height / 2.0
+    return [-half_w, -half_h, half_w, half_h]
+
+
 def region_frame_bounds(
     region_data: dict[str, Any],
 ) -> tuple[float, float, float, float] | None:
