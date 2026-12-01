@@ -75,21 +75,15 @@ def test_per_block_inpainting_uses_refined_mask_and_square_crop(monkeypatch):
     )
 
     refined_crop = refined_mask[2:4, 2:8]
-    expected_mask = cv2.copyMakeBorder(
-        refined_crop,
-        0,
-        4,
-        0,
-        0,
-        cv2.BORDER_REFLECT,
-    )
     raw_crop = raw_mask[2:4, 2:8]
-    raw_padded = cv2.copyMakeBorder(raw_crop, 0, 4, 0, 0, cv2.BORDER_REFLECT)
 
     assert result.shape == image.shape
-    assert captured["crop"].shape[:2] == (6, 6)
-    np.testing.assert_array_equal(captured["mask"], expected_mask)
-    assert not np.array_equal(captured["mask"], raw_padded)
+    # 裁窗不再紧贴外接框，而是补到固定画布桶，把模型输入尺寸收敛到常数个
+    assert captured["crop"].shape[:2] == (256, 256)
+    assert captured["mask"].shape == (256, 256)
+    # 有效内容仍在左上角，且用的是精修蒙版而不是原始蒙版
+    np.testing.assert_array_equal(captured["mask"][:2, :6], refined_crop)
+    assert not np.array_equal(captured["mask"][:2, :6], raw_crop)
 
 
 def test_per_block_inpainting_isolates_refined_mask_components(monkeypatch):
@@ -196,14 +190,6 @@ def test_raw_mask_is_reserved_for_solid_fill(monkeypatch):
         np.ones((5, 5), np.uint8),
         iterations=1,
     )
-    expected_refined = cv2.copyMakeBorder(
-        refined_mask[2:4, 2:8],
-        0,
-        4,
-        0,
-        0,
-        cv2.BORDER_REFLECT,
-    )
 
     # 上下文保留完整气泡蒙版；纯色填充单独使用内缩一像素后的范围。
     expected_bubble_mask = np.zeros_like(model_bubble_mask)
@@ -216,7 +202,11 @@ def test_raw_mask_is_reserved_for_solid_fill(monkeypatch):
     assert captured["build_erode_ratio"] == 0.0
     assert captured["bubble_erode_ratio"] == 0.02
     assert captured["overlap_threshold"] == 0.1
-    np.testing.assert_array_equal(captured["inpaint_mask"], expected_refined)
+    # 修复模型拿到的是精修蒙版，且已补到固定画布桶
+    assert captured["inpaint_mask"].shape == (256, 256)
+    np.testing.assert_array_equal(
+        captured["inpaint_mask"][:2, :6], refined_mask[2:4, 2:8]
+    )
 
 
 def test_solid_fill_limits_fill_to_refined_mask_and_excludes_raw_text():
@@ -284,3 +274,158 @@ def test_bubble_mask_builder_supports_component_and_image_ratios():
 
     assert component[50, 75] == 0 and component[51, 75] == 255
     assert image[53, 75] == 0 and image[54, 75] == 255
+
+
+def test_overlapping_text_boxes_merge_without_stealing_components():
+    """文本框重叠时分组不能被后一个框覆写，否则同框的两行会被拆散。"""
+    labels = np.zeros((40, 40), dtype=np.int32)
+    labels[5:10, 5:10] = 1
+    labels[5:10, 15:20] = 2
+    labels[30:35, 30:35] = 3
+    stats = np.array([
+        [0, 0, 40, 40, 0],
+        [5, 5, 5, 5, 25],
+        [15, 5, 5, 5, 25],
+        [30, 30, 5, 5, 25],
+    ], dtype=np.int64)
+    # 两个框都穿过块 2：先按 min 实现会把块 1 单独甩出去
+    regions = [
+        SimpleNamespace(xyxy=(4, 4, 21, 11)),
+        SimpleNamespace(xyxy=(14, 4, 36, 36)),
+    ]
+
+    group_of = ballon_fill._group_components_by_region(labels, stats, regions)
+
+    # 根节点的 label 自己不需要出现在映射里，调用方会回落到自身
+    root = group_of.get(1, 1)
+    assert root == group_of[2] == group_of[3]
+    assert root == 1
+
+
+def test_canvas_bucket_respects_inpainting_size_limit():
+    """逐块修复的画布不能超过用户的 inpainting_size。"""
+    assert ballon_fill._canvas_bucket(2000, 2048) == 1024
+    assert ballon_fill._canvas_bucket(2000, 768) == 768
+    assert ballon_fill._canvas_bucket(300, 512) == 384
+    # 上限比最小桶还小时，直接以上限为画布，由 _pad_to_square 等比缩小
+    assert ballon_fill._canvas_bucket(300, 200) == 200
+    assert ballon_fill._canvas_bucket(300) == 384
+
+
+def test_per_block_inpainting_passes_size_limit_to_canvas():
+    image = np.zeros((1200, 1200, 3), dtype=np.uint8)
+    mask = np.zeros((1200, 1200), dtype=np.uint8)
+    mask[400:1000, 400:1000] = 255
+    shapes = []
+
+    async def fake_inpaint(crop, crop_mask):
+        shapes.append(crop.shape[:2])
+        return crop.copy()
+
+    asyncio.run(
+        ballon_fill.inpaint_regions_per_block(
+            image, mask, fake_inpaint, size_limit=512)
+    )
+
+    assert shapes == [(512, 512)]
+
+
+def test_pad_to_square_replicates_instead_of_mirroring_tiny_crop():
+    """小裁窗不能镜像：镜像会把一条笔画重复成多条，模型会当成真实网点。"""
+    msk = np.zeros((200, 6), dtype=np.uint8)
+    msk[100, :] = 255
+    crop = np.zeros((200, 6, 3), dtype=np.uint8)
+
+    _crop_sq, msk_sq, ch, cw = ballon_fill._pad_to_square(crop, msk, 256)
+
+    # 内容区只有一条笔画，复制补边后填充区不应再出现第二条
+    assert np.count_nonzero(msk_sq[:ch, :cw]) == 6
+    assert np.count_nonzero(msk_sq[ch:, :]) == 0
+
+
+def test_pad_to_square_replicates_when_crop_touches_image_edge():
+    """贴图像边缘的裁窗同样改复制，避免把边缘笔画镜像进填充区。"""
+    msk = np.zeros((150, 150), dtype=np.uint8)
+    msk[140:150, 140:150] = 255
+    crop = np.zeros((150, 150, 3), dtype=np.uint8)
+
+    _crop_sq, msk_sq, ch, cw = ballon_fill._pad_to_square(
+        crop, msk, 256, touch_edge=True)
+
+    # 复制只会把边缘笔画原样延出去，不会在旁侧再造一条镜像笔画
+    assert msk_sq[ch:, 140:150].all()
+    assert not msk_sq[ch:, :140].any()
+    assert msk_sq[140:150, cw:].all()
+    assert not msk_sq[:140, cw:].any()
+
+
+def test_per_block_write_back_leaves_unselected_pixels_untouched():
+    """只回写本组蒙版像素：裁窗内、蒙版外的背景不能被重采样覆盖。"""
+    image = np.zeros((120, 120, 3), dtype=np.uint8)
+    image[:, :] = (30, 60, 90)
+    mask = np.zeros((120, 120), dtype=np.uint8)
+    mask[55:65, 55:65] = 255
+
+    async def fake_inpaint(crop, crop_mask):
+        # 故意返回整窗被磨平的结果，模拟模型对整块的输出
+        return np.full_like(crop, 200)
+
+    # remaining_mask 会被原地清零，先记下背景范围
+    background = mask == 0
+
+    result, count = asyncio.run(
+        ballon_fill.inpaint_regions_per_block(image, mask, fake_inpaint)
+    )
+
+    assert count == 1
+    np.testing.assert_array_equal(result[60, 60], (200, 200, 200))
+    np.testing.assert_array_equal(result[background], image[background])
+
+
+def test_touch_edge_detects_all_four_image_edges(monkeypatch):
+    """走真实 enlarge_window：四个方向贴边都要判成 touch_edge。"""
+    real_pad = ballon_fill._pad_to_square
+    seen = []
+
+    def spy(crop, msk, canvas, touch_edge=False):
+        seen.append(touch_edge)
+        return real_pad(crop, msk, canvas, touch_edge)
+
+    monkeypatch.setattr(ballon_fill, "_pad_to_square", spy)
+
+    boxes = [
+        (0, 40, 6, 46),      # 左
+        (93, 40, 99, 46),    # 右（enlarge_window 端点是 im_w-1）
+        (40, 0, 46, 6),      # 上
+        (40, 93, 46, 99),    # 下
+    ]
+    for x1, y1, x2, y2 in boxes:
+        image = np.zeros((100, 100, 3), dtype=np.uint8)
+        mask = np.zeros((100, 100), dtype=np.uint8)
+        mask[y1:y2, x1:x2] = 255
+
+        async def fake_inpaint(crop, crop_mask):
+            return crop.copy()
+
+        asyncio.run(
+            ballon_fill.inpaint_regions_per_block(image, mask, fake_inpaint)
+        )
+
+    assert seen == [True, True, True, True]
+
+
+def test_pad_to_square_keeps_single_pixel_when_downscaling():
+    """大幅缩小掩码时，单个白像素不能被 uint8 面积平均舍入成 0。
+
+    2048→64 的倍率下，一个白像素在 32×32 块里的均值约 0.25；uint8 上做
+    INTER_AREA 会直接舍入成 0，后面的 >0 判据就丢了这个笔画，但 remaining_mask
+    仍会按标签清除，于是字留下却被标记成已修复。
+    """
+    crop = np.zeros((2048, 2048, 3), dtype=np.uint8)
+    msk = np.zeros((2048, 2048), dtype=np.uint8)
+    msk[1000, 1000] = 255
+
+    _crop_sq, msk_sq, ch, cw = ballon_fill._pad_to_square(crop, msk, 64)
+
+    assert (ch, cw) == (64, 64)
+    assert np.count_nonzero(msk_sq) == 1

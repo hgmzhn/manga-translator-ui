@@ -67,7 +67,7 @@ When enabled, the bubble mask identifies text-matched bubbles with near-solid ba
 
 ### Per-Block Inpainting
 
-When enabled, the refined mask is split into isolated connected components and each is inpainted separately; smaller crops use less context and fewer resources, but complex backgrounds may get worse. When disabled, the whole page is sent to the model once. Default: `false`.
+When enabled, the refined mask is split into isolated connected components and each is inpainted separately; components inside the same text box are merged into one group, and crops are padded to fixed canvas buckets capped by "Inpainting Size". Smaller crops use less context and fewer resources, but complex backgrounds may get worse. When disabled, the whole page is sent to the model once. Default: `false`.
 
 ### Inpainting Size and Inpainting Precision {#size-and-precision}
 
