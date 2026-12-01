@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 import cv2
@@ -121,13 +122,80 @@ def region_bounds(
     return min(xs), min(ys), max(xs), max(ys)
 
 
+def region_frame_bounds(
+    region_data: dict[str, Any],
+) -> tuple[float, float, float, float] | None:
+    """Bounding box of the *visible* white frame in image coordinates.
+
+    白框被拖动/缩放后只会改写 ``white_frame_rect_local`` / ``white_frame_quad_local``，
+    ``lines`` 仍是 OCR 时的文字顶点。整框涂抹要跟随用户看到的框，所以这里单独解析
+    白框并把本地坐标按 ``center`` 与 ``angle`` 换算回图像坐标。
+    """
+    if not isinstance(region_data, dict):
+        return None
+
+    local_points: list[tuple[float, float]] | None = None
+    quad = region_data.get("white_frame_quad_local")
+    if isinstance(quad, (list, tuple)) and len(quad) >= 4:
+        try:
+            local_points = [(float(point[0]), float(point[1])) for point in quad[:4]]
+        except (TypeError, ValueError, IndexError):
+            local_points = None
+
+    if local_points is None:
+        frame = region_data.get("white_frame_rect_local")
+        if isinstance(frame, (list, tuple)) and len(frame) == 4:
+            try:
+                left, top, right, bottom = (float(value) for value in frame)
+            except (TypeError, ValueError):
+                return None
+            local_points = [
+                (left, top),
+                (right, top),
+                (right, bottom),
+                (left, bottom),
+            ]
+
+    if local_points is None:
+        return None
+
+    center = region_data.get("center")
+    try:
+        center_x, center_y = float(center[0]), float(center[1])
+    except (TypeError, ValueError, IndexError):
+        return None
+
+    try:
+        angle = float(region_data.get("angle") or 0.0)
+    except (TypeError, ValueError):
+        angle = 0.0
+    if angle:
+        radians = math.radians(angle)
+        cos_a, sin_a = math.cos(radians), math.sin(radians)
+    else:
+        cos_a, sin_a = 1.0, 0.0
+
+    xs = []
+    ys = []
+    for local_x, local_y in local_points:
+        xs.append(center_x + local_x * cos_a - local_y * sin_a)
+        ys.append(center_y + local_x * sin_a + local_y * cos_a)
+    if not xs:
+        return None
+    return min(xs), min(ys), max(xs), max(ys)
+
+
 def build_region_rect_mask(
     region_data: dict[str, Any], shape: tuple[int, int], expand_px: int = 0
 ) -> np.ndarray:
-    """Fill the whole bounding box of one region (box mode)."""
+    """Fill the whole visible box of one region (box mode).
+
+    Prefers the current white frame so dragging or resizing the box is honoured;
+    falls back to the text-line bounding box for regions without a frame.
+    """
     height, width = (int(shape[0]), int(shape[1]))
     result = np.zeros((max(0, height), max(0, width)), dtype=np.uint8)
-    bounds = region_bounds(region_data)
+    bounds = region_frame_bounds(region_data) or region_bounds(region_data)
     if result.size == 0 or bounds is None:
         return result
 

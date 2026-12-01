@@ -12,8 +12,10 @@ from editor.document_state import DocumentSnapshot
 from editor.editor_model import EditorModel
 from ui.editor import graphics_view_input
 
+_VIEWS = []
 
-@pytest.fixture(scope="module")
+
+@pytest.fixture(scope="session")
 def app():
     return QApplication.instance() or QApplication([])
 
@@ -104,6 +106,7 @@ def _make_view(monkeypatch):
     monkeypatch.setattr(graphics_view_input, "RoundMenu", _Menu)
     monkeypatch.setattr(graphics_view_input, "Action", _Action)
     _Menu.instances = []
+    _VIEWS.append(view)
     return view, controller
 
 
@@ -113,11 +116,29 @@ def _open_menu(view):
     return _Menu.instances[-1]
 
 
+@pytest.fixture(autouse=True)
+def _dispose_views():
+    """GraphicsView 是 QGraphicsView 顶层窗口，用完必须关掉并释放。
+
+    否则残留窗口会继续接收事件、影响后续用例（例如画布笔刷尺寸切换）。
+    """
+    yield
+    for view in _VIEWS:
+        try:
+            view.close()
+            view.deleteLater()
+        except RuntimeError:
+            pass
+    _VIEWS.clear()
+
+
 def test_menu_contains_erase_and_whole_box_actions(app, monkeypatch):
     view, _ = _make_view(monkeypatch)
 
     menu = _open_menu(view)
 
+    # 菜单用 getattr(editor_view, "_t", lambda key, **kw: key)：测试里的视图没有
+    # editor_view，标签恒为翻译 key，因此断言与系统界面语言无关。
     texts = [action.text for action in menu.entries if action is not None]
     assert any("Erase Text in Region" in text for text in texts)
     assert any("Mask Whole Region Box" in text for text in texts)

@@ -53,7 +53,7 @@ Brush, eraser, paint, clone stamp, and stamp eraser all show a circular cursor w
 Right-clicking a text region selects it (Ctrl keeps the existing selection) and opens the context menu. With one or more regions selected the menu offers, besides OCR/translate/copy/delete:
 
 - **Erase Text in Region** — unions the region's text-line polygons into the refined mask, so the inpainter removes the original lettering while the translation stays rendered. Regions without line polygons fall back to their bounding box.
-- **Mask Whole Region Box** — unions the region's whole bounding rectangle into the refined mask, including bubble outlines, for cases where the entire block must be repainted.
+- **Mask Whole Region Box** — unions the bounding rectangle of the region's **current white frame** into the refined mask, bubble outlines inside it included, for cases where the entire block must be repainted. The rectangle follows the frame after dragging or resizing.
 
 Both actions only add mask pixels (existing strokes are preserved), run through one `MaskEditCommand` so they are undoable, and feed the added area to the incremental inpaint request.
 

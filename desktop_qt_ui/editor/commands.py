@@ -235,6 +235,17 @@ class MaskEditCommand(QUndoCommand):
             self._full_new_mask = new_mask_np.copy()
             return
 
+        # 传入的蒙版分辨率与模型现状不同，说明这次编辑顺带统一了蒙版尺寸
+        # （例如已有蒙版是半尺寸、按源图重建）。此时 patch 路径会在 redo 时
+        # 按旧分辨率重建而丢掉其余像素，必须整块替换。
+        model_mask = self._model.get_refined_mask()
+        if model_mask is not None:
+            model_shape = np.asarray(model_mask).shape[:2]
+            if model_shape != old_mask_np.shape:
+                self._full_old_mask = old_mask_np.copy()
+                self._full_new_mask = new_mask_np.copy()
+                return
+
         self._mask_shape = old_mask_np.shape
         diff = old_mask_np != new_mask_np
         if not np.any(diff):

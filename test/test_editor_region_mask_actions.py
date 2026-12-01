@@ -125,7 +125,8 @@ def test_mask_regions_marks_text_area_and_triggers_repair():
     assert model._mask is not None
     assert model._mask.shape == SHAPE
     assert model._mask[35, 40] == 255
-    assert model.repairs and np.any(model.repairs[-1])
+    # 不传 repair：普通 delta 已覆盖新增像素，传了会把整块相连蒙版一起重修
+    assert model.repairs[-1] is None
 
 
 def test_mask_regions_whole_box_uses_rectangle():
@@ -166,24 +167,61 @@ def test_mask_regions_ignores_invalid_indices():
     assert model._mask is None
 
 
-def test_mask_regions_prefers_refined_mask_shape():
+def test_mask_is_normalized_to_source_image_shape():
+    """已有蒙版分辨率与源图不同时，统一到源图尺寸再修复。"""
     existing = np.zeros((40, 50), dtype=np.uint8)
+    existing[0:5, 0:5] = 255
     model = _FakeModel([_region(10, 10, 30, 30)], mask=existing, rgb_shape=SHAPE)
     service = _service(model)
 
     assert service.mask_regions([0], whole_box=True) is True
-    assert model._mask.shape == (40, 50)
+    assert model._mask.shape == SHAPE
+    # 旧蒙版的笔画被放大保留（左上角仍有覆盖）
+    assert model._mask[2, 2] == 255
+    assert model._mask[20, 20] == 255
 
 
-def test_mask_points_are_scaled_when_mask_differs_from_image():
-    """蒙版分辨率与源图不同（如半尺寸 mask）时，区域坐标要等比缩放。"""
+def test_mask_points_use_source_coordinates_when_mask_is_coarser():
+    """半尺寸蒙版升到源图尺寸后，区域坐标不需要再缩放。"""
     image_shape = (200, 200)
     half_mask = np.zeros((100, 100), dtype=np.uint8)
     model = _FakeModel([_region(40, 40, 120, 120)], mask=half_mask, rgb_shape=image_shape)
     service = _service(model)
 
     assert service.mask_regions([0], whole_box=True) is True
-    assert model._mask.shape == (100, 100)
-    # 图像坐标 40..120 → 蒙版坐标 20..60
-    assert model._mask[40, 40] == 255
-    assert model._mask[15, 15] == 0
+    assert model._mask.shape == (200, 200)
+    # 图像坐标 40..120 直接落在源图坐标上
+    assert model._mask[80, 80] == 255
+    assert model._mask[20, 20] == 0
+
+
+def test_whole_box_follows_the_moved_white_frame():
+    """白框被拖动后整框涂抹应跟随白框，而不是旧的文字顶点。"""
+    region = {
+        "lines": [[[10, 10], [40, 10], [40, 30], [10, 30]]],
+        "center": [25.0, 20.0],
+        # 白框已移到右侧更大范围（本地坐标，相对 center）
+        "white_frame_rect_local": [60.0, 40.0, 120.0, 90.0],
+        "has_custom_white_frame": True,
+    }
+
+    mask = build_regions_mask([region], (200, 200), whole_box=True)
+
+    assert mask[70, 120] == 255      # 新白框内
+    assert mask[20, 25] == 0         # 旧文字位置不再被涂抹
+
+
+def test_whole_box_handles_rotated_frame():
+    region = {
+        "center": [100.0, 100.0],
+        "angle": 90.0,
+        "white_frame_rect_local": [-50.0, -10.0, 50.0, 10.0],
+        "has_custom_white_frame": True,
+    }
+
+    mask = build_regions_mask([region], (200, 200), whole_box=True)
+
+    # 旋转 90° 后该框在图像上是 20 宽 × 100 高的竖条
+    assert mask[100, 100] == 255
+    assert mask[60, 100] == 255
+    assert mask[100, 160] == 0
