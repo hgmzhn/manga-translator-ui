@@ -274,6 +274,9 @@ class MaskEditCommand(QUndoCommand):
 
     def _apply_mask(self, full_mask: Optional[np.ndarray], patch: Optional[np.ndarray], repair: Optional[np.ndarray] = None) -> None:
         if full_mask is not None:
+            full_mask_np = self._normalize_mask(full_mask)
+            if full_mask_np is not None:
+                repair = self._adapt_repair_mask(repair, full_mask_np.shape)
             self._model.set_refined_mask(full_mask.copy(), repair=repair)
             return
 
@@ -297,11 +300,15 @@ class MaskEditCommand(QUndoCommand):
                 # 到当前分辨率，其余像素原样保留。
                 bounds = self._scale_bounds(bounds, self._mask_shape, current_mask.shape)
                 target_patch = self._resize_patch(
-                    patch, (bounds[1] - bounds[0], bounds[3] - bounds[2])
+                    patch, self._bounds, bounds, self._mask_shape, current_mask.shape
                 )
             y_min, y_max, x_min, x_max = bounds
             current_mask[y_min:y_max, x_min:x_max] = target_patch
 
+        # repair_mask 是整张笔画蒙版，同样停留在旧分辨率。直接原样传下去会撞上
+        # replace_masks() 的尺寸检查（repair mask must match the effective mask），
+        # 让重做直接抛异常，所以一并映射到当前分辨率。
+        repair = self._adapt_repair_mask(repair, current_mask.shape)
         self._model.set_refined_mask(current_mask, repair=repair)
 
     @staticmethod
@@ -326,15 +333,55 @@ class MaskEditCommand(QUndoCommand):
         return new_y_min, new_y_max, new_x_min, new_x_max
 
     @staticmethod
-    def _resize_patch(patch: np.ndarray, shape: tuple) -> np.ndarray:
-        """最近邻缩放 patch（二值蒙版，避免插值引入灰阶）。"""
-        height, width = shape
-        if height <= 0 or width <= 0 or patch.shape[:2] == (height, width):
+    def _resize_patch(
+        patch: np.ndarray,
+        src_bounds: tuple,
+        dst_bounds: tuple,
+        src_shape: tuple,
+        dst_shape: tuple,
+    ) -> np.ndarray:
+        """把 patch 从旧分辨率映射到当前分辨率（最近邻，二值蒙版避免插值）。
+
+        取样位置按目标像素在**整张旧蒙版**里的坐标算，不能按 patch 自身宽高
+        重算比例：非整数比例下两者会错开一格（例如宽 50→80、旧 patch 列
+        ``[11,14)`` 映射到 ``[18,23)``，目标列 21 应取旧列 13=13，而按 patch
+        局部比例算会取到旧列 12），撤销时就会漏掉或错放笔画。
+        """
+        src_h, src_w = src_shape
+        dst_h, dst_w = dst_shape
+        y_min, y_max, x_min, x_max = dst_bounds
+        src_y_min, _src_y_max, src_x_min, _src_x_max = src_bounds
+        if y_max <= y_min or x_max <= x_min:
             return patch
-        src_h, src_w = patch.shape[:2]
-        rows = np.minimum((np.arange(height) * src_h) // max(1, height), src_h - 1)
-        cols = np.minimum((np.arange(width) * src_w) // max(1, width), src_w - 1)
+
+        rows = (np.arange(y_min, y_max) * src_h // max(1, dst_h)) - src_y_min
+        cols = (np.arange(x_min, x_max) * src_w // max(1, dst_w)) - src_x_min
+        rows = np.clip(rows, 0, max(0, patch.shape[0] - 1))
+        cols = np.clip(cols, 0, max(0, patch.shape[1] - 1))
         return patch[rows][:, cols]
+
+    @classmethod
+    def _adapt_repair_mask(
+        cls, repair: Optional[np.ndarray], shape: tuple
+    ) -> Optional[np.ndarray]:
+        """把 repair_mask 缩放到当前蒙版尺寸；尺寸一致时原样返回。"""
+        if repair is None:
+            return None
+        repair_np = cls._normalize_mask(repair)
+        if repair_np is None or repair_np.shape == shape:
+            return repair
+        return cls._resize_mask(repair_np, repair_np.shape, shape)
+
+    @staticmethod
+    def _resize_mask(mask: np.ndarray, src_shape: tuple, dst_shape: tuple) -> np.ndarray:
+        """整张二值蒙版的最近邻缩放。"""
+        src_h, src_w = src_shape
+        dst_h, dst_w = dst_shape
+        if (src_h, src_w) == (dst_h, dst_w) or dst_h <= 0 or dst_w <= 0:
+            return mask
+        rows = np.minimum(np.arange(dst_h) * src_h // max(1, dst_h), src_h - 1)
+        cols = np.minimum(np.arange(dst_w) * src_w // max(1, dst_w), src_w - 1)
+        return mask[rows][:, cols]
 
     def redo(self):
         self._apply_mask(self._full_new_mask, self._new_patch, self._repair_mask)

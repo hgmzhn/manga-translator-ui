@@ -279,3 +279,71 @@ def test_undo_brush_keeps_strokes_outside_patch_after_mask_was_normalized():
     # 4) 重做画笔命令：patch 需要重新映射回放大后的坐标
     brush.redo()
     assert np.any(model.get_refined_mask()[74:92, 90:107]), "redo 没有把新增笔画放回去"
+
+
+def _nn_resize(mask, dst_shape):
+    """独立的整图最近邻缩放参照实现（不依赖被测代码）。"""
+    src_h, src_w = mask.shape[:2]
+    rows = np.minimum(np.arange(dst_shape[0]) * src_h // dst_shape[0], src_h - 1)
+    cols = np.minimum(np.arange(dst_shape[1]) * src_w // dst_shape[1], src_w - 1)
+    return mask[rows][:, cols]
+
+
+def test_resized_patch_uses_global_sampling_position():
+    """异尺寸映射时 patch 必须按整张旧图的坐标取样，不能按 patch 自身宽高重算。
+
+    宽 50→80、旧 patch 列 ``[11,14)`` 映射到 ``[18,23)`` 时，目标列 21 应取旧列
+    13。若按 patch 局部比例缩放（3→5），会取到旧列 12，撤销时漏恢复笔画。
+    """
+    rng = np.random.default_rng(7)
+    src_shape = (50, 50)
+    dst_shape = (50, 80)
+    small = ((rng.random(src_shape) > 0.55) * 255).astype(np.uint8)
+
+    bounds = (0, 50, 11, 14)
+    dst_bounds = MaskEditCommand._scale_bounds(bounds, src_shape, dst_shape)
+    patch = small[bounds[0]:bounds[1], bounds[2]:bounds[3]]
+
+    out = MaskEditCommand._resize_patch(patch, bounds, dst_bounds, src_shape, dst_shape)
+    expected = _nn_resize(small, dst_shape)[
+        dst_bounds[0]:dst_bounds[1], dst_bounds[2]:dst_bounds[3]
+    ]
+    assert np.array_equal(out, expected), "patch 取样位置与整图缩放不一致"
+
+
+def test_brush_redo_scales_repair_mask_after_region_op():
+    """异尺寸画笔命令重做时 repair_mask 也要缩放，否则 replace_masks 抛 ValueError。
+
+    真实画笔提交时 repair 是整张 stroke_mask（旧分辨率）。区域操作统一分辨率后
+    再重做，原样传下去会撞上 ``repair mask must match the effective mask``。
+    """
+    from editor.document_state import DocumentSnapshot
+    from editor.editor_model import EditorModel
+
+    model = EditorModel()
+    model.apply_document_snapshot(
+        DocumentSnapshot(
+            source_path="page.png", image=np.zeros((SHAPE[0], SHAPE[1], 3), dtype=np.uint8)
+        )
+    )
+
+    small = np.zeros((40, 50), dtype=np.uint8)
+    small[4:14, 4:14] = 255
+    model.set_refined_mask(small.copy())
+
+    old_mask = model.get_refined_mask().copy()
+    new_mask = old_mask.copy()
+    new_mask[30:36, 38:44] = 255
+    command = MaskEditCommand(model, old_mask, new_mask, new_mask.copy())
+    command.redo()
+
+    # 区域操作把蒙版统一到源图尺寸（用独立的最近邻放大模拟）
+    model.set_refined_mask(_nn_resize(model.get_refined_mask(), SHAPE))
+    assert model.get_refined_mask().shape == SHAPE
+
+    command.undo()
+    command.redo()  # 修复前这里抛 ValueError: repair mask must match the effective mask
+
+    mask = model.get_refined_mask()
+    assert mask.shape == SHAPE
+    assert np.any(mask[74:92, 90:107]), "redo 没有把新增笔画放回去"
