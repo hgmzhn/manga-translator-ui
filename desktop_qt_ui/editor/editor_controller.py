@@ -1806,6 +1806,14 @@ class EditorController(QObject):
         # 清除选择
         self.model.set_selection([])
 
+    def erase_text_in_regions(self, region_indices: list) -> bool:
+        """抹字：把选中区域的原文文字区并入蒙版，交给修复模型擦除。"""
+        return self.inpaint_service.mask_regions(region_indices, whole_box=False)
+
+    def mask_whole_regions(self, region_indices: list) -> bool:
+        """整框涂抹：把选中区域的外接矩形整块并入蒙版。"""
+        return self.inpaint_service.mask_regions(region_indices, whole_box=True)
+
     @staticmethod
     def _copy_mask(mask):
         return None if mask is None else np.array(mask, copy=True)

@@ -632,6 +632,8 @@
   "Redo last undone operation": "重做上一个撤销的操作",
   "OCR Selected Regions": "OCR识别选中项",
   "Translate Selected Regions": "翻译选中项",
+  "Erase Text in Region": "抹字（擦除原文文字）",
+  "Mask Whole Region Box": "整个框涂抹蒙版",
   "Copy Region": "复制区域",
   "Paste Style": "粘贴样式",
   "Delete Selected Regions": "删除选中的 {count} 个区域",

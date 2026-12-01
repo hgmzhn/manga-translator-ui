@@ -1068,6 +1068,16 @@ class GraphicsViewInputMixin:
             )
             menu.addSeparator()
 
+            add_item(
+                f"🧽 {translate('Erase Text in Region')}",
+                self._erase_text_in_selected_regions,
+            )
+            add_item(
+                f"🖌️ {translate('Mask Whole Region Box')}",
+                self._mask_selected_region_boxes,
+            )
+            menu.addSeparator()
+
             add_item(f"📋 {translate('Copy Region')}", self._copy_selected_region)
             if selection_count == 1:
                 add_item(f"🎨 {translate('Paste Style')}", self._paste_region_style)
@@ -1099,6 +1109,16 @@ class GraphicsViewInputMixin:
         selected_regions = self.model.get_selection()
         if selected_regions and self.controller:
             self.controller.copy_regions(selected_regions)
+
+    def _erase_text_in_selected_regions(self):
+        selected_regions = self.model.get_selection()
+        if selected_regions and self.controller:
+            self.controller.erase_text_in_regions(selected_regions)
+
+    def _mask_selected_region_boxes(self):
+        selected_regions = self.model.get_selection()
+        if selected_regions and self.controller:
+            self.controller.mask_whole_regions(selected_regions)
 
     def _paste_region_style(self):
         selected_regions = self.model.get_selection()

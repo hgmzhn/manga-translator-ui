@@ -12,6 +12,7 @@ from services import get_config_service
 
 from .document_state import normalize_binary_mask
 from .image_utils import image_like_to_rgb_array
+from .mask_region import build_regions_mask, normalize_mask_for_shape
 from .inpaint_state import (
     InpaintArtifact,
     InpaintConfigSnapshot,
@@ -406,6 +407,71 @@ class EditorControllerInpaintService:
             self.controller.execute_command(command)
         except Exception as e:
             self.logger.error(f"Clear {layer} overlay failed: {e}", exc_info=True)
+
+    def _source_image_shape(self) -> Optional[tuple[int, int]]:
+        rgb = self.model.get_source_rgb()
+        if isinstance(rgb, np.ndarray) and rgb.ndim >= 2 and rgb.size:
+            height, width = int(rgb.shape[0]), int(rgb.shape[1])
+            if height > 0 and width > 0:
+                return height, width
+        return None
+
+    def current_edit_mask_shape(self) -> Optional[tuple[int, int]]:
+        """蒙版编辑使用的画布尺寸：优先沿用现有 refined mask，其次源图。"""
+        mask = self.model.get_refined_mask()
+        if mask is not None:
+            array = np.asarray(mask)
+            if array.ndim == 3:
+                array = array[:, :, 0]
+            if array.ndim == 2 and array.size:
+                return int(array.shape[0]), int(array.shape[1])
+        return self._source_image_shape()
+
+    def mask_regions(self, region_indices: Any, *, whole_box: bool) -> bool:
+        """把选中区域的文字（或整框）并进 refined mask，返回是否产生变更。"""
+        regions = self.model.get_regions()
+        if not regions:
+            return False
+
+        indexes = sorted(
+            {
+                int(index)
+                for index in region_indices or []
+                if isinstance(index, int) and 0 <= index < len(regions)
+            }
+        )
+        if not indexes:
+            return False
+
+        shape = self.current_edit_mask_shape()
+        if shape is None:
+            self.logger.warning("Region mask edit skipped: unknown canvas size.")
+            return False
+
+        selected = [regions[index] for index in indexes]
+        current_mask = normalize_mask_for_shape(self.model.get_refined_mask(), shape)
+        region_mask = build_regions_mask(
+            selected,
+            shape,
+            whole_box=whole_box,
+            source_shape=self._source_image_shape(),
+        )
+        if not np.any(region_mask):
+            return False
+
+        # 只增不减：抹字与整框涂抹都不会擦掉用户已有的蒙版笔画
+        new_mask = np.maximum(current_mask, region_mask)
+        if np.array_equal(current_mask, new_mask):
+            return False
+
+        repair_mask = np.where(
+            (new_mask > 0) & (current_mask == 0), 255, 0
+        ).astype(np.uint8)
+        from editor.commands import MaskEditCommand
+
+        command = MaskEditCommand(self.model, current_mask, new_mask, repair_mask)
+        self.controller.execute_command(command)
+        return True
 
     def clear_all_masks(self) -> None:
         try:
