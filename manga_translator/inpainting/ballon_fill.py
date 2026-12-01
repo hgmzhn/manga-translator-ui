@@ -40,7 +40,13 @@ def _balloon_window(x1: int, y1: int, x2: int, y2: int, im_w: int, im_h: int):
 def _dominant_color(rgb_pixels: np.ndarray, bins: int = 8):
     """取主色（量化后出现次数最多的一档），返回 (颜色, 占比)。"""
     quant = (rgb_pixels // bins * bins).astype(np.int16)
-    codes = (quant[:, 0].astype(np.int32) << 16) | (quant[:, 1] << 8) | quant[:, 2]
+    # 三个通道都要先转 int32 再移位：绿色 >=128 时 128<<8 会超出 int16 范围回绕，
+    # 不同颜色可能编码成同一个值，主色判错。
+    codes = (
+        (quant[:, 0].astype(np.int32) << 16)
+        | (quant[:, 1].astype(np.int32) << 8)
+        | quant[:, 2].astype(np.int32)
+    )
     values, counts = np.unique(codes, return_counts=True)
     best = values[int(np.argmax(counts))]
     chosen = codes == best
@@ -50,7 +56,8 @@ def _dominant_color(rgb_pixels: np.ndarray, bins: int = 8):
 def _uniform_region_around_strokes(crop: np.ndarray, msk: np.ndarray,
                                    ring_px: int = 8, edge_px: int = 3,
                                    color_tol: int = 16,
-                                   min_dominant_share: float = 0.2):
+                                   min_dominant_share: float = 0.2,
+                                   min_ring_consistency: float = 0.85):
     """
     判断笔画外圈是否有明确底色，并按同色区域生长出“这个气泡的内部”。
 
@@ -81,6 +88,18 @@ def _uniform_region_around_strokes(crop: np.ndarray, msk: np.ndarray,
     base, share = _dominant_color(ring_pixels)
     if share < min_dominant_share:
         # 外圈颜色很杂，多半是压在画面/网点上的字，交给修复模型
+        return None, None
+
+    # 主色占 20% 只说明"有一块明显的颜色"，不代表底色就是它。文字压在黑白两块
+    # 背景上时白色常占多数，此时无条件把笔画周围填白会把黑色背景一起涂平，
+    # 所以还要看外圈整体是否真的接近这个颜色。
+    ring_delta = np.abs(
+        ring_pixels.astype(np.int16) - base.astype(np.int16)
+    ).max(axis=1)
+    consistency = float(np.count_nonzero(ring_delta <= color_tol)) / float(
+        ring_pixels.shape[0]
+    )
+    if consistency < min_ring_consistency:
         return None, None
 
     diff = np.abs(crop.astype(np.int16) - base.astype(np.int16)).max(axis=2)
@@ -263,7 +282,12 @@ def _pad_to_square(crop: np.ndarray, msk: np.ndarray, canvas: int):
         nw = max(1, int(round(cw * scale)))
         nh = max(1, int(round(ch * scale)))
         crop = cv2.resize(crop, (nw, nh), interpolation=cv2.INTER_AREA)
-        msk = cv2.resize(msk, (nw, nh), interpolation=cv2.INTER_NEAREST)
+        # 掩码缩小不能丢笔画：最近邻会整行整列跳过，1px 竖线可能直接消失，
+        # 而 remaining_mask 仍按原标签清除，于是字留下来却被标记成已修复。
+        # 面积平均后取 >0，任何原本是白的像素都会保留。
+        msk = np.where(
+            cv2.resize(msk, (nw, nh), interpolation=cv2.INTER_AREA) > 0, 255, 0
+        ).astype(np.uint8)
         ch, cw = nh, nw
 
     pad_bottom, pad_right = canvas - ch, canvas - cw
@@ -378,7 +402,10 @@ async def inpaint_regions_per_block(img: np.ndarray, remaining_mask: np.ndarray,
         patch = out[:ch, :cw]
         if patch.shape[:2] != crop.shape[:2]:
             patch = cv2.resize(patch, (crop.shape[1], crop.shape[0]), interpolation=cv2.INTER_LINEAR)
-        result[ey1:ey2, ex1:ex2] = patch
+        # 只回写本组选中的像素。整块贴回会把未选中背景也过一遍缩放重采样，
+        # 裁窗长边超过画布上限时线稿和网点会被磨糊。
+        target = result[ey1:ey2, ex1:ex2]
+        target[block_sel] = patch[block_sel]
         for label_idx in members:
             x1, y1, w, h, _ = map(int, stats[label_idx])
             remaining_view = remaining_mask[y1:y1 + h, x1:x1 + w]
