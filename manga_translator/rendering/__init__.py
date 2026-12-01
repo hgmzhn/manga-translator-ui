@@ -22,7 +22,10 @@ from ..utils import (
     get_logger,
     rotate_polygons,
 )
-from ..utils.translation_text import strip_trailing_period_from_value
+from ..utils.translation_text import (
+    strip_trailing_period,
+    strip_trailing_period_from_value,
+)
 from . import text_render
 from .auto_linebreak import (
     _is_chinese_lang,
@@ -127,32 +130,70 @@ def _region_render_value(region: TextBlock):
     return getattr(region, 'translation', '')
 
 
-def _omit_trailing_period_if_enabled(region: TextBlock, config: Config = None) -> None:
-    """按 ``render.omit_trailing_period`` 去掉该文本块末尾的一个句读。
+def _apply_omit_trailing_period(
+    text_regions: List[TextBlock], config: Config = None
+) -> list:
+    """按 ``render.omit_trailing_period`` 暂时去掉各文本块末尾的一个句读。
 
-    只作用于正文末尾（保留闭合引号与空白），富文本会改最后一个正文 run，
-    不破坏其余样式。
+    这里改的是 region 本身，因为布局、字号测量和绘制都直接读 ``translation``；
+    但句号只是**渲染期**显示差异，不该被写回工程。因此返回快照，渲染结束后
+    由 :func:`_restore_omit_trailing_period` 复原。只改正文末尾（保留闭合引号
+    与空白），富文本只动最后一个正文 run，不破坏其余样式。
     """
     render_cfg = getattr(config, 'render', None) if config is not None else None
     if not bool(getattr(render_cfg, 'omit_trailing_period', False)):
-        return
+        return []
 
-    value = _region_render_value(region)
-    stripped = strip_trailing_period_from_value(value)
-    if stripped is value or stripped == value:
-        return
+    snapshots = []
+    for region in text_regions:
+        value = _region_render_value(region)
+        stripped = strip_trailing_period_from_value(value)
+        if stripped is value or stripped == value:
+            continue
 
-    if isinstance(stripped, str):
-        region.translation = stripped
-        return
-    try:
-        region.set_translation_rich(stripped, sync_plain=True)
-    except (TypeError, ValueError) as exc:
-        logger.warning(
-            f'omit_trailing_period: failed to rewrite rich text for region, '
-            f'falling back to plain text: {exc}'
-        )
-        region.translation = strip_trailing_period_from_value(region.translation)
+        plain_before = getattr(region, 'translation', '')
+        try:
+            if isinstance(stripped, str):
+                region.translation = stripped
+            else:
+                region.set_translation_rich(stripped, sync_plain=True)
+        except (TypeError, ValueError) as exc:
+            logger.warning(
+                f'omit_trailing_period: failed to rewrite rich text for region, '
+                f'falling back to plain text: {exc}'
+            )
+            if isinstance(value, str):
+                region.translation = stripped
+            else:
+                continue
+        snapshots.append((region, value, plain_before))
+    return snapshots
+
+
+def _restore_omit_trailing_period(snapshots) -> None:
+    """把渲染期的去句号改动撤回，并顺带复原 translation_raw。
+
+    只有当前值确实是"我们写入的那个去句号版本"时才回滚：若布局流程又改写了
+    文本（断行优化、替换规则），保持它的结果不动，避免把正常改写也吞掉。
+    """
+    for region, value_before, plain_before in snapshots:
+        display = strip_trailing_period_from_value(value_before)
+        if _region_render_value(region) == display:
+            try:
+                if isinstance(value_before, str):
+                    region.translation = value_before
+                else:
+                    region.set_translation_rich(value_before, sync_plain=True)
+            except (TypeError, ValueError):
+                continue
+
+        raw = getattr(region, 'translation_raw', None)
+        if (
+            isinstance(raw, str)
+            and isinstance(plain_before, str)
+            and raw == strip_trailing_period(plain_before)
+        ):
+            region.translation_raw = plain_before
 
 
 def _resolve_region_stroke_width(region: TextBlock, config: Config = None) -> float:
@@ -1509,9 +1550,6 @@ def _layout_regions_to_font_size(
             logger.info(f"[RESIZE] Region {region_idx}: None; skipping")
             dst_points_list.append(None)
             continue
-        # 末尾句号省略必须在布局/字号测量之前完成，否则白框会按含句号的
-        # 宽度多算一格。
-        _omit_trailing_period_if_enabled(region, config)
         region_font_family = getattr(region, 'font_family', '') or ''
         try:
             region_bubble_mask = None
@@ -2501,7 +2539,13 @@ async def dispatch(
         )
         from .model_api_renderer import dispatch_api_rendering
 
-        result = await dispatch_api_rendering(img=img, text_regions=text_regions, config=config)
+        # API 渲染器直接拿 translation 拼提示词，开关必须在这里生效；
+        # 渲染后立即复原，避免把去掉的句号写回工程。
+        omit_snapshots = _apply_omit_trailing_period(text_regions, config)
+        try:
+            result = await dispatch_api_rendering(img=img, text_regions=text_regions, config=config)
+        finally:
+            _restore_omit_trailing_period(omit_snapshots)
         sync_translation_raw_from_layout(
             text_regions,
             config,
@@ -2514,6 +2558,9 @@ async def dispatch(
     text_render.set_font(getattr(config.render, 'font_family', None) or text_render.DEFAULT_FONT_FAMILY)
     text_regions = list(filter(lambda region: _region_render_value(region), text_regions))
 
+    # 末尾句号省略必须在布局/字号测量之前完成，否则白框会按含句号的宽度
+    # 多算一格；渲染结束后复原，避免把显示差异写回工程。
+    omit_snapshots = _apply_omit_trailing_period(text_regions, config)
     dst_points_list, anchor_modes, debug_img = _layout_regions_to_font_size(
         img,
         text_regions,
@@ -2587,7 +2634,9 @@ async def dispatch(
             render_alpha=render_alpha,
             paint_part=None,
         )
-    
+
+    _restore_omit_trailing_period(omit_snapshots)
+
     if return_debug_img and debug_img is not None:
         return img, debug_img
     return img

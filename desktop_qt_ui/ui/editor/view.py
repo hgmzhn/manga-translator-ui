@@ -991,6 +991,15 @@ class EditorView(QWidget):
         ):
             signal.connect(partial(self._persist_editor_setting, key))
         if self.config_service is not None:
+            # EditorView 是延迟创建的，启动时的 config_changed 已经发过；
+            # 这里先用当前配置打底，否则第一次切换开关时 previous 为 None，
+            # 会被当成"没有变化"而漏掉重绘。
+            try:
+                self._on_config_changed(
+                    self.config_service.get_config().model_dump()
+                )
+            except Exception:
+                self._omit_trailing_period_state = None
             self.config_service.config_changed.connect(self._on_config_changed)
 
         for signal, slot in (
