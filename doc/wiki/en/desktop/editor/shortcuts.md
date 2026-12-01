@@ -17,7 +17,7 @@ The full operations of the toolbar and menus, canvas tools, region list, propert
 
 - All editor keyboard shortcuts are registered by `desktop_qt_ui/ui/editor/shortcut_manager.py#EditorShortcutManager`; the toolbar never registers `QAction` shortcuts and only appends hint text to the “Export Image”, “Undo”, and “Redo” menu items.
 - `Undo`, `Redo`, `Copy`, `Paste`, `Select All`, and `Delete` are registered with `QKeySequence.StandardKey`; on Windows the primary bindings are `Ctrl+Z`, `Ctrl+Y`, `Ctrl+C`, `Ctrl+V`, `Ctrl+A`, and `Del`. The displayed mapping follows the Qt platform.
-- `Ctrl+S` saves project data without rendering; `Ctrl+Q` renders the current snapshot without saving project data; `Ctrl+Shift+R` toggles the floating rich-text editor and works while that tool window has focus.
+- `Ctrl+S` saves project data without rendering; `Ctrl+Q` renders the current snapshot without saving project data; `F2` saves, exports, then selects the next image; `Ctrl+Shift+R` toggles the floating rich-text editor and works while that tool window has focus.
 - `V` toggles selected text boxes between horizontal and vertical, `1`/`2`/`3` switch the Image Editing tab, `Q`/`W`/`E` choose the three tools on the current tab, and `A`/`D` navigate images. These literal shortcuts are forwarded as ordinary characters while a text widget has focus. The tab numbers are shown in hover hints rather than in the tab labels.
 
 ## Use it in the editor {#ui-operations}
@@ -35,6 +35,7 @@ The following table lists every keyboard shortcut actually registered by `_setup
 | `Ctrl+S` | Saves project data; does not render | Saves project data; does not render |
 | `Ctrl+Shift+R` | Toggles the floating rich-text editor | Toggles the floating rich-text editor |
 | `Ctrl+Q` | Still exports (flushes pending floating rich-text changes first) | Still exports |
+| `F2` | Saves project data, exports the current image, then selects the next image | Saves project data, exports the current image, then selects the next image |
 | `V` | Types the character `v` | Toggles from the last selected text box's direction and applies the resulting horizontal/vertical direction to the full selection |
 | `1` | Types the character `1` | Switches to the Mask tab |
 | `2` | Types the character `2` | Switches to the Paint tab |
@@ -57,7 +58,7 @@ The following table lists every keyboard shortcut actually registered by `_setup
 
 ### Registration and focus dispatch {#registration-and-dispatch}
 
-`EditorShortcutManager` registers every editor shortcut with focus awareness (`context_aware=True`). On trigger it reads `QApplication.focusWidget()`: if there is no focused widget, or the focused widget's top-level window is not the `EditorView` window (for example when focus is in the `Qt.Tool` floating rich-text window), every editor shortcut returns immediately, so the main window's stale focus cannot delete canvas regions by accident; otherwise it checks whether the focus is a `QTextEdit` / `QLineEdit` to decide between text-widget handling and editor semantics.
+Except for `Ctrl+Shift+R` and `F2`, `EditorShortcutManager` registers editor shortcuts with focus awareness (`context_aware=True`). On trigger it reads `QApplication.focusWidget()`: if there is no focused widget, or the focused widget's top-level window is not the `EditorView` window (for example when focus is in the `Qt.Tool` floating rich-text window), those shortcuts return immediately, so the main window's stale focus cannot delete canvas regions by accident; otherwise it checks whether the focus is a `QTextEdit` / `QLineEdit` to decide between text-widget handling and editor semantics. `Ctrl+Shift+R` and `F2` use `ApplicationShortcut`, so they also work while the floating rich-text window has focus; `F2` additionally requires the editor page to be visible and no modal dialog to be open, so it cannot save or export in the background.
 
 ```mermaid
 flowchart TD
@@ -67,12 +68,12 @@ flowchart TD
     C -->|yes| D["Undo/Redo/Copy/Paste/SelectAll<br/>call text-widget methods; V/1/2/3/Q/W/E/A/D forwarded as characters"]
     C -->|no| E["Editor semantics"]
     E --> E1["Undo/Redo → controller<br/>Copy → copy last selected region<br/>Paste → paste style or region<br/>SelectAll → select all regions<br/>Delete → delete selected regions"]
-    E --> E2["V → horizontal / vertical<br/>1/2/3 → Mask / Paint / Clone Stamp tab<br/>Q/W/E → three tools on the current tab<br/>A/D → previous / next image in file list"]
+    E --> E2["V → horizontal / vertical<br/>1/2/3 → Mask / Paint / Clone Stamp tab<br/>Q/W/E → three tools on the current tab<br/>A/D → previous / next image in file list<br/>F2 → save / export / next image"]
 ```
 
 ### Key forwarding with text focus {#text-widget-forwarding}
 
-When focus is in a text widget, the `V`/`1`/`2`/`3`/`Q`/`W`/`E`/`A`/`D` handlers forward ordinary characters to that widget. `Ctrl+S` always invokes the editor save action, `Ctrl+Q` invokes export without project writeback, and `Ctrl+Shift+R` toggles the floating rich-text editor even when focus is in its `Qt.Tool` window.
+When focus is in a text widget, the `V`/`1`/`2`/`3`/`Q`/`W`/`E`/`A`/`D` handlers forward ordinary characters to that widget. `Ctrl+S` always invokes the editor save action, `Ctrl+Q` invokes export without project writeback, `F2` saves, exports, and selects the next image (and stops on the current image if save or export is rejected), and `Ctrl+Shift+R` toggles the floating rich-text editor even when focus is in its `Qt.Tool` window.
 
 ### Wheel event filtering {#wheel-event-filter}
 

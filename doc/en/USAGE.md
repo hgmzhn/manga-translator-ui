@@ -462,7 +462,9 @@ The right panel is `Property Editor`, where you can edit:
 - `Ctrl+C`: copy selected region
 - `Ctrl+V`: paste region or style
 - `Delete`: delete selected region
-- `Ctrl+Q`: export current image
+- `Ctrl+S`: save project data without rendering
+- `Ctrl+Q`: export current image without writing project data
+- `F2`: save, export the current image, then select the next image
 
 **Mouse wheel shortcuts**
 

@@ -33,6 +33,7 @@ The right-panel file list is covered by [Layout and File List](./layout-and-file
 1. Click “Save” or press `Ctrl+S` to persist JSON, masks, overlays, and the current inpainted image. Saving does not render a final image.
 2. Click “Export Image” or press `Ctrl+Q` to flush pending drafts and queue a final-image render. Exporting does not write project data or clear the unsaved state.
 3. “Auto Save on Image Switch” and “Auto Export on Image Switch” are independent switch actions. If both are enabled, both run when switching from a dirty page.
+4. For continuous page-by-page work, press `F2` to save project data, export the current image, and select the next image in one step. If save or export is rejected, the editor stays on the current image.
 
 ### Unsaved changes and page switching {#unsaved-changes-and-switching}
 
@@ -100,7 +101,7 @@ Export is an asynchronous single-threaded queue (`ThreadPoolExecutor(max_workers
 
 ```mermaid
 flowchart LR
-    A["Menu Export Image / Ctrl+Q / auto-export on switch"] --> B["Commit view-layer drafts"]
+    A["Menu Export Image / Ctrl+Q / F2 / auto-export on switch"] --> B["Commit view-layer drafts"]
     B --> C["Snapshot image, regions, mask, paint/clone layers"]
     C --> D["Write back JSON + inpainted"]
     D --> E["Join single-thread export queue"]

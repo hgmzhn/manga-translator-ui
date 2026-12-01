@@ -17,7 +17,7 @@ lastUpdated: true
 
 - 编辑器键盘快捷键全部由 `desktop_qt_ui/ui/editor/shortcut_manager.py#EditorShortcutManager` 注册，工具栏不注册 `QAction` 快捷键，只在“导出图片”“撤销”“重做”菜单项后追加提示文字。
 - `Undo`、`Redo`、`Copy`、`Paste`、`Select All`、`Delete` 使用 `QKeySequence.StandardKey` 注册；在 Windows 上的主绑定分别为 `Ctrl+Z`、`Ctrl+Y`、`Ctrl+C`、`Ctrl+V`、`Ctrl+A`、`Del`。实际显示会随 Qt 平台映射。
-- `Ctrl+Q` 导出、`V` 切换选中文本框的横排/竖排、`1`/`2`/`3` 切换图像编辑页、`Q`/`W`/`E` 切换当前页工具、`A`/`D` 切换图片是固定字面量，不随平台变化；页签上的数字仅通过悬浮提示显示。
+- `Ctrl+S` 保存工程数据、`Ctrl+Q` 导出、`F2` 保存并导出后切到下一张、`V` 切换选中文本框的横排/竖排、`1`/`2`/`3` 切换图像编辑页、`Q`/`W`/`E` 切换当前页工具、`A`/`D` 切换图片是固定字面量，不随平台变化；页签上的数字仅通过悬浮提示显示。
 - 滚轮组合通过安装在画布 viewport 上的事件过滤器处理：`Shift+滚轮` 调整当前活动工具（画笔或橡皮擦）大小，任意含 `Ctrl` 的滚轮组合调整选中区域字号，普通滚轮交给 `GraphicsView` 缩放画布。
 - `Escape` 或画布失焦会取消进行中的框选、绘制、文本框、仿制、区域拖动或中键平移，不提交任何修改。
 - 快捷键分派优先级从高到低为：焦点在其他顶层窗口（例如浮动富文本窗口）→ 焦点在主窗口文本控件 → 焦点在画布。完整冲突规则见[运行机理](#runtime-behavior)。
@@ -40,7 +40,9 @@ lastUpdated: true
 | `Ctrl+V` | 粘贴文本 | 单选时粘贴样式；无选区时按鼠标位置或默认位置粘贴区域 |
 | `Ctrl+A` | 全选文本 | 选中全部区域 |
 | `Del` | 不删除区域 | 删除选中区域 |
+| `Ctrl+S` | 仍保存工程数据 | 保存工程数据，不渲染导出 |
 | `Ctrl+Q` | 仍导出（先冲刷浮动富文本待提交内容） | 仍导出 |
+| `F2` | 保存工程数据、导出当前图片，然后切换到下一张 | 保存工程数据、导出当前图片，然后切换到下一张 |
 | `V` | 输入字符 `v` | 以最后选中的文本框为基准，在横排与竖排之间切换；多选时统一应用到全部选区 |
 | `1` | 输入字符 `1` | 切换到“蒙版”页 |
 | `2` | 输入字符 `2` | 切换到“画笔”页 |
@@ -63,7 +65,7 @@ lastUpdated: true
 
 ### 快捷键注册与焦点分派 {#registration-and-dispatch}
 
-`EditorShortcutManager` 把所有编辑器快捷键都注册为带焦点感知（`context_aware=True`）。触发时先取 `QApplication.focusWidget()`：如果焦点控件为空，或焦点控件的顶层窗口不是 `EditorView` 所在窗口（例如焦点在 `Qt.Tool` 浮动富文本窗口），所有编辑器快捷键直接返回，防止用主窗口残留焦点误删画布区域；否则再看焦点是否为 `QTextEdit` / `QLineEdit`，决定把按键交给文本控件还是编辑器语义。
+除 `Ctrl+Shift+R` 和 `F2` 外，`EditorShortcutManager` 把编辑器快捷键注册为带焦点感知（`context_aware=True`）。触发时先取 `QApplication.focusWidget()`：如果焦点控件为空，或焦点控件的顶层窗口不是 `EditorView` 所在窗口（例如焦点在 `Qt.Tool` 浮动富文本窗口），这些快捷键直接返回，防止用主窗口残留焦点误删画布区域；否则再看焦点是否为 `QTextEdit` / `QLineEdit`，决定把按键交给文本控件还是编辑器语义。`Ctrl+Shift+R` 与 `F2` 使用 `ApplicationShortcut`，因此焦点在浮动富文本窗口时也能触发；`F2` 额外检查编辑页可见且没有模态框，避免后台保存/导出。
 
 ```mermaid
 flowchart TD
@@ -73,12 +75,12 @@ flowchart TD
     C -->|是| D["Undo/Redo/Copy/Paste/SelectAll<br/>调用文本控件方法；V/1/2/3/Q/W/E/A/D 转发字符"]
     C -->|否| E["编辑器语义"]
     E --> E1["Undo/Redo → controller<br/>Copy → 复制最后选中区域<br/>Paste → 粘贴样式或区域<br/>SelectAll → 全选区域<br/>Delete → 删除选中区域"]
-    E --> E2["V → 横排 / 竖排<br/>1/2/3 → 蒙版 / 画笔 / 印章页<br/>Q/W/E → 当前页从左到右三个工具<br/>A/D → 文件列表上一张 / 下一张"]
+    E --> E2["V → 横排 / 竖排<br/>1/2/3 → 蒙版 / 画笔 / 印章页<br/>Q/W/E → 当前页从左到右三个工具<br/>A/D → 文件列表上一张 / 下一张<br/>F2 → 保存 / 导出 / 下一张"]
 ```
 
 ### 文本焦点时的按键转发 {#text-widget-forwarding}
 
-焦点在文本控件时，`V`/`1`/`2`/`3`/`Q`/`W`/`E`/`A`/`D` 的处理会临时禁用对应快捷键，然后向文本控件合成发送 `KeyPress` 与 `KeyRelease` 事件（例如 `v`），发送完再恢复快捷键，避免递归触发。`Ctrl+Q` 导出不区分焦点：它直接调用 `EditorView.export_image()`，导出前先 `flush_pending_changes()` 冲刷浮动富文本编辑器中防抖期内的正文与注音内容。
+焦点在文本控件时，`V`/`1`/`2`/`3`/`Q`/`W`/`E`/`A`/`D` 的处理会临时禁用对应快捷键，然后向文本控件合成发送 `KeyPress` 与 `KeyRelease` 事件（例如 `v`），发送完再恢复快捷键，避免递归触发。`Ctrl+S` 保存、`Ctrl+Q` 导出和 `F2` 保存导出并切图不区分焦点：它们直接调用 `EditorView` 的保存/导出入口，导出前先 `flush_pending_changes()` 冲刷浮动富文本编辑器中防抖期内的正文与注音内容。`F2` 在保存或导出被拒绝时会停留在当前图片，不会继续切图。
 
 ### 滚轮事件过滤 {#wheel-event-filter}
 
