@@ -11,6 +11,7 @@ from PyQt6.QtCore import QObject, Qt, pyqtSignal, pyqtSlot
 from editor.commands import _NO_MASK_CHANGE, MoveRegionCommand, UpdateRegionCommand
 from editor.geometry_commit_pipeline import build_rotate_region_data
 from editor.region_geometry_state import RegionGeometryState, is_quad_like
+from manga_translator.utils.translation_text import strip_trailing_period_from_value
 from services import (
     get_async_service,
     get_config_service,
@@ -161,6 +162,8 @@ def _sync_white_frame_size_for_font_change(
                 data.get("font_size") or getattr(params, "font_size", 0) or 0
             )
             value = render_text_value_from_region(data)
+            if getattr(params, "omit_trailing_period", False):
+                value = strip_trailing_period_from_value(value)
             if font_size <= 0 or not has_renderable_text(value):
                 return None
             direction = data.get("direction") or getattr(params, "direction", "h")

@@ -10,6 +10,11 @@ from typing import Any, Dict, List, Tuple
 
 VALID_LAYOUT_MODES = {"smart_scaling", "strict", "balloon_fill"}
 
+# 只由全局设置控制、没有区域级 UI 的渲染开关。区域字典里可能带着保存时的
+# 旧值，必须在解析参数时用全局配置覆盖，否则画布/导出会与设置页不一致。
+_GLOBAL_RENDER_SWITCH_FIELDS = frozenset({"omit_trailing_period"})
+
+
 
 class Alignment(Enum):
     """对齐方式枚举"""
@@ -64,6 +69,7 @@ class RenderParameters:
     optimize_line_breaks: bool = False  # 自动优化断句
     semantic_linebreak: bool = False  # 中文语义断句
     remove_linebreak_punctuation: bool = False  # 去除换行符周围的逗号句号
+    omit_trailing_period: bool = False  # 省略译文最后一个句号/逗号
     strict_smart_scaling: bool = False  # AI断句自动扩大文字下不扩大文本框
 
     # 效果参数
@@ -243,6 +249,27 @@ class RenderParameterService:
         except ValueError:
             return None
 
+    def _apply_global_render_switches(self, resolved: RenderParameters) -> None:
+        """把只存在于全局设置里的渲染开关同步到区域参数。
+
+        这些开关没有区域级 UI，区域字典里若带着历史保存值（例如保存时的
+        ``False``），会覆盖用户刚在设置里打开的选项，导致画布和导出不一致。
+        """
+        config_service = getattr(self, "config_service", None)
+        if config_service is None:
+            # 服务可能在配置初始化之前被构造（测试、早期预览）；此时保留区域值
+            return
+        try:
+            config = config_service.get_config()
+        except Exception:
+            return
+        render_config = getattr(config, "render", None)
+        for field_name in _GLOBAL_RENDER_SWITCH_FIELDS:
+            if not hasattr(RenderParameters, field_name):
+                continue
+            if render_config is not None and hasattr(render_config, field_name):
+                setattr(resolved, field_name, bool(getattr(render_config, field_name)))
+
     def _apply_region_overrides(
         self,
         params: RenderParameters,
@@ -256,10 +283,14 @@ class RenderParameterService:
         """
         resolved = copy.deepcopy(params)
         resolved.direction = _normalize_direction(resolved.direction)
+        # 全局开关先落定；区域数据里可能残留保存时的旧值，不能让它翻回来。
+        self._apply_global_render_switches(resolved)
         if not region_data:
             return resolved
 
         for field_name in RenderParameters.__dataclass_fields__:
+            if field_name in _GLOBAL_RENDER_SWITCH_FIELDS:
+                continue
             if field_name not in region_data:
                 continue
             value = region_data[field_name]
@@ -395,6 +426,7 @@ class RenderParameterService:
             'center_text_in_bubble': params.center_text_in_bubble,
             'semantic_linebreak': params.semantic_linebreak,
             'remove_linebreak_punctuation': params.remove_linebreak_punctuation,
+            'omit_trailing_period': params.omit_trailing_period,
             # 添加元数据
             '_render_params_version': '1.0',
             '_generated_by': 'desktop-ui'

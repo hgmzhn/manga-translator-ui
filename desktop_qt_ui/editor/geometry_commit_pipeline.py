@@ -5,6 +5,7 @@ import math
 from typing import Optional
 
 from manga_translator.rendering import calc_font_from_box
+from manga_translator.utils.translation_text import strip_trailing_period_from_value
 
 from editor.region_geometry_state import is_quad_like
 from editor.render_text_value import has_renderable_text, render_text_value_from_region
@@ -111,6 +112,8 @@ def _calc_font_size(
     # 反算与正算使用同一文本源（translation_rich 优先），
     # 保证拖框得到的字号与随后按字号正算的白框尺寸一致。
     text = render_text_value_from_region(region_data)
+    if getattr(params, "omit_trailing_period", False):
+        text = strip_trailing_period_from_value(text)
     direction = region_data.get("direction") or params.direction
     is_h = direction in ("h", "horizontal", "hr")
     if not (has_renderable_text(text) and w > 0 and h > 0):

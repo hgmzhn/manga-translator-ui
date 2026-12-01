@@ -22,6 +22,7 @@ from ..utils import (
     get_logger,
     rotate_polygons,
 )
+from ..utils.translation_text import strip_trailing_period_from_value
 from . import text_render
 from .auto_linebreak import (
     _is_chinese_lang,
@@ -124,6 +125,34 @@ def _region_render_value(region: TextBlock):
     if hasattr(region, 'get_translation_for_rendering'):
         return region.get_translation_for_rendering()
     return getattr(region, 'translation', '')
+
+
+def _omit_trailing_period_if_enabled(region: TextBlock, config: Config = None) -> None:
+    """按 ``render.omit_trailing_period`` 去掉该文本块末尾的一个句读。
+
+    只作用于正文末尾（保留闭合引号与空白），富文本会改最后一个正文 run，
+    不破坏其余样式。
+    """
+    render_cfg = getattr(config, 'render', None) if config is not None else None
+    if not bool(getattr(render_cfg, 'omit_trailing_period', False)):
+        return
+
+    value = _region_render_value(region)
+    stripped = strip_trailing_period_from_value(value)
+    if stripped is value or stripped == value:
+        return
+
+    if isinstance(stripped, str):
+        region.translation = stripped
+        return
+    try:
+        region.set_translation_rich(stripped, sync_plain=True)
+    except (TypeError, ValueError) as exc:
+        logger.warning(
+            f'omit_trailing_period: failed to rewrite rich text for region, '
+            f'falling back to plain text: {exc}'
+        )
+        region.translation = strip_trailing_period_from_value(region.translation)
 
 
 def _resolve_region_stroke_width(region: TextBlock, config: Config = None) -> float:
@@ -1480,6 +1509,9 @@ def _layout_regions_to_font_size(
             logger.info(f"[RESIZE] Region {region_idx}: None; skipping")
             dst_points_list.append(None)
             continue
+        # 末尾句号省略必须在布局/字号测量之前完成，否则白框会按含句号的
+        # 宽度多算一格。
+        _omit_trailing_period_if_enabled(region, config)
         region_font_family = getattr(region, 'font_family', '') or ''
         try:
             region_bubble_mask = None

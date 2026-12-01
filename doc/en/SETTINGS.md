@@ -475,6 +475,8 @@ Older versions grouped the interface into broad settings tabs. In the current de
 
 - **`Chinese Semantic Line Break` (`semantic_linebreak`)**: use local HanLP coarse tokenization + constituency parsing models to line-break Chinese translations by semantic phrases. Currently supports Chinese target text only; if models are missing or fail to load, rendering falls back to normal wrapping.
 - **`Trim Around Line Breaks` (`remove_linebreak_punctuation`)**: remove commas and periods around line break markers. It only cleans punctuation at line-break edges and keeps enumeration commas, question marks, exclamation marks, and ellipses.
+- **`Omit Final Period` (`omit_trailing_period`)**: remove one final period or comma from each text block's translation while keeping closing quotes and brackets. Only the end of the text is touched; mid-text punctuation, question marks, exclamation marks and ellipses are kept. The editor canvas, image export and batch translation share this switch.
+- **`Omit Final Period` (`omit_trailing_period`)**: remove one final period or comma from each text block's translation while keeping closing quotes and brackets. Only the end of the text is touched; mid-text punctuation, question marks, exclamation marks and ellipses are kept. The editor canvas, image export and batch translation share this switch.
 - **`AI Line Breaking` (`disable_auto_wrap`)**: disable normal auto-wrap when AI line breaking is being used.
   - Current UI location: `Settings` -> `Typesetting` -> `AI Line Breaking`
   - Enabling this turns off the standard auto-wrap behavior

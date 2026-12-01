@@ -162,6 +162,7 @@ lastUpdated: true
 | `render.alignment` | Alignment | 对齐方式 | [页面](../desktop/settings/typesetting-and-rendering.md) |
 | `render.semantic_linebreak` | Chinese Semantic Line Break | 中文语义断句 | [页面](../desktop/settings/typesetting-and-rendering.md) |
 | `render.remove_linebreak_punctuation` | Trim Around Line Breaks | 去除换行符周围逗号句号 | [页面](../desktop/settings/typesetting-and-rendering.md) |
+| `render.omit_trailing_period` | Omit Final Period | 省略译文末尾句号 | [页面](../desktop/settings/typesetting-and-rendering.md) |
 | `render.disable_auto_wrap` | AI Line Breaking | AI断句 | [页面](../desktop/settings/typesetting-and-rendering.md) |
 | `render.optimize_line_breaks` | AI Line Break Auto Enlarge | AI断句自动扩大文字 | [页面](../desktop/settings/typesetting-and-rendering.md) |
 | `render.strict_smart_scaling` | Don't Expand Box on Auto Enlarge | AI断句自动扩大文字下不扩大文本框 | [页面](../desktop/settings/typesetting-and-rendering.md) |

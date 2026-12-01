@@ -4,6 +4,7 @@ import numpy as np
 from manga_translator.rendering import text_render
 from manga_translator.rendering.text_render import set_font
 from manga_translator.utils import TextBlock, parse_color
+from manga_translator.utils.translation_text import strip_trailing_period_from_value
 from PyQt6.QtCore import QPointF
 from PyQt6.QtGui import QImage, QPixmap, QPolygonF
 
@@ -116,6 +117,10 @@ def render_text_image_for_region(
     返回一个包含 (QImage, QPointF) 的元组，适合离屏/线程内处理。
     """
     text_to_render = render_text_value_from_text_block(text_block)
+    if render_params.get("omit_trailing_period"):
+        # 与测量路径（render_layout_pipeline）使用同一变换，保证预览、导出
+        # 和批量渲染的成品文字一致。
+        text_to_render = strip_trailing_period_from_value(text_to_render)
     if not has_renderable_text(text_to_render):
         logger.debug("[EDITOR RENDER SKIPPED] Text is empty")
         return None

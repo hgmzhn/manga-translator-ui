@@ -78,6 +78,8 @@ Enter a color in the “Font Color” field: leave it empty for automatic (uses 
 
 Seven switches — “Chinese Semantic Line Break”, “AI Line Breaking”, “AI Line Break Auto Enlarge”, “Don't Expand Box on Auto Enlarge”, “AI Line Break Check”, “Trim Around Line Breaks”, and “Disable Hyphenation” — control line breaking. Semantic breaking requires a local model and falls back to normal wrapping when absent; AI line-break options require a supported OpenAI/Gemini translator. Default: all off.
 
+“Omit Final Period” only affects the end of the rendered text: each text block loses one final period or comma while closing quotes and brackets are kept. Mid-text punctuation, question marks, exclamation marks and ellipses are untouched. The switch applies to batch translation, the editor canvas preview and image export alike. Default: off.
+
 ```mermaid
 flowchart TD
     T[Translation] --> S{Chinese semantic break?}

@@ -340,6 +340,21 @@ class EditorView(QWidget):
         for key, enabled in self._read_editor_settings(config).items():
             self._apply_editor_setting(key, enabled)
 
+        # 全局排版开关（如"省略译文末尾句号"）只影响渲染，切换后画布上的
+        # 文字仍是旧成品，必须按新配置重算一次。
+        omit_trailing_period = bool(
+            (config.get("render") or {}).get("omit_trailing_period", False)
+        )
+        previous = getattr(self, "_omit_trailing_period_state", None)
+        self._omit_trailing_period_state = omit_trailing_period
+        if previous is not None and previous != omit_trailing_period:
+            graphics_view = getattr(self, "graphics_view", None)
+            if graphics_view is not None:
+                try:
+                    graphics_view.recalculate_render_data()
+                except Exception:
+                    pass
+
     def force_save_property_panel_edits(self):
         """强制保存property panel中的文本编辑"""
         self.property_panel.force_save_text_edits()

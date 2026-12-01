@@ -178,6 +178,8 @@ class RenderConfig(BaseModel):
     """Use local HanLP semantic line breaking for Chinese translations without explicit [BR] markers."""
     remove_linebreak_punctuation: bool = False
     """Remove comma/period punctuation immediately before or after line break markers."""
+    omit_trailing_period: bool = False
+    """Drop one sentence-final period/comma from every translated text block."""
     check_br_and_retry: bool = False
     """Check if translation contains [BR] markers when AI line breaking is enabled (regions≥2). Retry if missing."""
     strict_smart_scaling: bool = False

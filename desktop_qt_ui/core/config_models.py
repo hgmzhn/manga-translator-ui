@@ -102,6 +102,7 @@ class RenderSettings(BaseModel):
     optimize_line_breaks: bool = False
     semantic_linebreak: bool = False
     remove_linebreak_punctuation: bool = False
+    omit_trailing_period: bool = False
     check_br_and_retry: bool = False
     strict_smart_scaling: bool = False
     stroke_width: float = 0.07

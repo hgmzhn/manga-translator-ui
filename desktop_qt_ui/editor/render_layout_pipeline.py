@@ -5,6 +5,7 @@ from typing import Optional
 import numpy as np
 from manga_translator.rendering import calc_box_from_font
 from manga_translator.utils import TextBlock
+from manga_translator.utils.translation_text import strip_trailing_period_from_value
 
 from editor import text_renderer_backend
 from editor.render_text_value import (
@@ -56,6 +57,8 @@ def calculate_region_dst_points(
 
     font_size = text_block.font_size if text_block.font_size > 0 else 24
     translation = render_text_value_from_text_block(text_block)
+    if getattr(params, "omit_trailing_period", False):
+        translation = strip_trailing_period_from_value(translation)
     if not has_renderable_text(translation):
         return text_block.min_rect
 
