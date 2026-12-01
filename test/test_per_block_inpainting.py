@@ -75,21 +75,15 @@ def test_per_block_inpainting_uses_refined_mask_and_square_crop(monkeypatch):
     )
 
     refined_crop = refined_mask[2:4, 2:8]
-    expected_mask = cv2.copyMakeBorder(
-        refined_crop,
-        0,
-        4,
-        0,
-        0,
-        cv2.BORDER_REFLECT,
-    )
     raw_crop = raw_mask[2:4, 2:8]
-    raw_padded = cv2.copyMakeBorder(raw_crop, 0, 4, 0, 0, cv2.BORDER_REFLECT)
 
     assert result.shape == image.shape
-    assert captured["crop"].shape[:2] == (6, 6)
-    np.testing.assert_array_equal(captured["mask"], expected_mask)
-    assert not np.array_equal(captured["mask"], raw_padded)
+    # 裁窗不再紧贴外接框，而是补到固定画布桶，把模型输入尺寸收敛到常数个
+    assert captured["crop"].shape[:2] == (256, 256)
+    assert captured["mask"].shape == (256, 256)
+    # 有效内容仍在左上角，且用的是精修蒙版而不是原始蒙版
+    np.testing.assert_array_equal(captured["mask"][:2, :6], refined_crop)
+    assert not np.array_equal(captured["mask"][:2, :6], raw_crop)
 
 
 def test_per_block_inpainting_isolates_refined_mask_components(monkeypatch):
@@ -126,7 +120,10 @@ def test_per_block_inpainting_isolates_refined_mask_components(monkeypatch):
 
 
 def test_raw_mask_is_reserved_for_solid_fill(monkeypatch):
-    image = np.zeros((8, 10, 3), dtype=np.uint8)
+    # 背景刻意做成噪声：纯色背景会被 solid_fill_uniform_balloons 直接填色，
+    # 修复杂志就不再被调用了，这里要验证的正是"模型拿的是精修蒙版"
+    image = np.random.default_rng(0).integers(
+        0, 256, size=(8, 10, 3), dtype=np.uint8)
     refined_mask = np.zeros((8, 10), dtype=np.uint8)
     refined_mask[2:4, 2:8] = 255
     raw_mask = np.zeros((8, 10), dtype=np.uint8)
@@ -196,15 +193,6 @@ def test_raw_mask_is_reserved_for_solid_fill(monkeypatch):
         np.ones((5, 5), np.uint8),
         iterations=1,
     )
-    expected_refined = cv2.copyMakeBorder(
-        refined_mask[2:4, 2:8],
-        0,
-        4,
-        0,
-        0,
-        cv2.BORDER_REFLECT,
-    )
-
     # 上下文保留完整气泡蒙版；纯色填充单独使用内缩一像素后的范围。
     expected_bubble_mask = np.zeros_like(model_bubble_mask)
     expected_bubble_mask[2:5, 2:8] = 255
@@ -216,7 +204,11 @@ def test_raw_mask_is_reserved_for_solid_fill(monkeypatch):
     assert captured["build_erode_ratio"] == 0.0
     assert captured["bubble_erode_ratio"] == 0.02
     assert captured["overlap_threshold"] == 0.1
-    np.testing.assert_array_equal(captured["inpaint_mask"], expected_refined)
+    # 修复模型拿到的是精修蒙版，且已补到固定画布桶
+    assert captured["inpaint_mask"].shape == (256, 256)
+    np.testing.assert_array_equal(
+        captured["inpaint_mask"][:2, :6], refined_mask[2:4, 2:8]
+    )
 
 
 def test_solid_fill_limits_fill_to_refined_mask_and_excludes_raw_text():
