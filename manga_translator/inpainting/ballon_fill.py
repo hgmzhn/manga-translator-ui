@@ -95,16 +95,37 @@ def solid_fill_pure_bubbles(
 INPAINT_CANVAS_BUCKETS = (256, 384, 512, 768, 1024)
 
 
-def _canvas_bucket(longest_side: int) -> int:
-    for size in INPAINT_CANVAS_BUCKETS:
+def _canvas_bucket(longest_side: int, size_limit: int = 0) -> int:
+    """
+    选不小于 longest_side 的最小桶。
+
+    size_limit 是用户的 inpainting_size，作为硬上限：逐块修复不能绕过它
+    用更大的画布，否则设置里的「修复大小」在逐块模式下失效。
+    """
+    limit = int(size_limit) if size_limit and size_limit > 0 else 0
+    buckets = [b for b in INPAINT_CANVAS_BUCKETS if not limit or b <= limit]
+    if not buckets:
+        # 上限比最小桶还小：直接把上限当画布，由 _pad_to_square 等比缩小
+        return max(1, limit)
+    for size in buckets:
         if longest_side <= size:
             return size
-    return INPAINT_CANVAS_BUCKETS[-1]
+    return buckets[-1]
 
 
-def _pad_to_square(crop: np.ndarray, msk: np.ndarray, canvas: int):
+def _pad_to_square(crop: np.ndarray, msk: np.ndarray, canvas: int,
+                   touch_edge: bool = False):
     """
-    把裁窗塞进 canvas×canvas：超出的等比缩小，剩余部分反射补齐（不做无谓放大）。
+    把裁窗塞进 canvas×canvas：超出的等比缩小，剩余部分补齐（不做无谓放大）。
+
+    补齐方式按裁窗形状选：
+    - 普通裁窗用 REFLECT_101 镜像，纹理连续、补出去的内容和边界接得上；
+    - 小裁窗（短边不足画布 1/4）或裁窗已经贴住图像边缘时改用复制边缘
+      （BORDER_REPLICATE）。这两种情况下镜像会把同一条笔画重复成多条平行
+      笔画，模型会把重复出来的笔触当成真实网点/文字画进结果；复制只是把
+      边缘背景延出去，不会凭空造出新笔画。
+    掩码必须用同一模式同步补齐：填充区里的笔画如果没有掩码，模型会把它
+    当成背景原样保留下来。
 
     返回 (crop_sq, msk_sq, content_h, content_w)，content_* 是缩小后的有效内容尺寸，
     贴回时用它裁掉补边。
@@ -116,17 +137,21 @@ def _pad_to_square(crop: np.ndarray, msk: np.ndarray, canvas: int):
         nw = max(1, int(round(cw * scale)))
         nh = max(1, int(round(ch * scale)))
         crop = cv2.resize(crop, (nw, nh), interpolation=cv2.INTER_AREA)
-        msk = cv2.resize(msk, (nw, nh), interpolation=cv2.INTER_NEAREST)
+        # 缩小掩码不能丢笔画：最近邻会整行整列跳过，1px 竖线可能直接消失，
+        # 而 remaining_mask 仍按原标签清除，于是字留下来却被标记成已修复。
+        # 面积平均后取 >0，任何原本是白色的像素都会保留。
+        msk = np.where(
+            cv2.resize(msk, (nw, nh), interpolation=cv2.INTER_AREA) > 0, 255, 0
+        ).astype(np.uint8)
         ch, cw = nh, nw
 
     pad_bottom, pad_right = canvas - ch, canvas - cw
-    # 掩码同步反射：镜像出来的文字没有掩码，模型会照着镜像把文字原样画回来
-    mode_y = cv2.BORDER_REFLECT_101 if pad_bottom < ch else cv2.BORDER_REPLICATE
-    mode_x = cv2.BORDER_REFLECT_101 if pad_right < cw else cv2.BORDER_REPLICATE
-    crop_sq = cv2.copyMakeBorder(crop, 0, pad_bottom, 0, 0, mode_y)
-    crop_sq = cv2.copyMakeBorder(crop_sq, 0, 0, 0, pad_right, mode_x)
-    msk_sq = cv2.copyMakeBorder(np.ascontiguousarray(msk), 0, pad_bottom, 0, 0, mode_y)
-    msk_sq = cv2.copyMakeBorder(msk_sq, 0, 0, 0, pad_right, mode_x)
+    small = min(ch, cw) * 4 <= canvas
+    mode = cv2.BORDER_REPLICATE if (small or touch_edge) else cv2.BORDER_REFLECT_101
+    crop_sq = cv2.copyMakeBorder(crop, 0, pad_bottom, 0, 0, mode)
+    crop_sq = cv2.copyMakeBorder(crop_sq, 0, 0, 0, pad_right, mode)
+    msk_sq = cv2.copyMakeBorder(np.ascontiguousarray(msk), 0, pad_bottom, 0, 0, mode)
+    msk_sq = cv2.copyMakeBorder(msk_sq, 0, 0, 0, pad_right, mode)
     return crop_sq, msk_sq, ch, cw
 
 
@@ -136,10 +161,35 @@ def _group_components_by_region(labels: np.ndarray, stats: np.ndarray,
     把落在同一个文本框（外扩 expand_ratio）里的连通块归到一组，等价于
     BallonsTranslator 按 text block 分块：一个气泡里的多行文字共用一次上下文，
     既少调用几次模型，也让模型看到同一气泡的完整背景。
-    返回 {label_idx: group_id}，未命中的连通块各自成组。
+
+    用并查集合并，而不是给每个连通块直接写一个组号：文本框可能互相重叠
+    （外扩 15% 后更容易重叠），直接覆盖会让后一个框把前一个框已分好的块
+    抢走——轻则分组抖动，重则两个不相干的气泡被并进同一组，裁窗暴涨、
+    只能整体缩小，正好抵消逐块修复的收益。重叠框若指向同一处文字，
+    并查集会把两组并起来，这才是正确语义。
+
+    返回 {label_idx: group_id}，只包含成组的连通块；未命中的各自成组。
+    组号取组内最小 label，保证结果与文本框遍历顺序无关。
     """
-    group_of: Dict[int, int] = {}
     num_labels = len(stats)
+    parent = list(range(num_labels))
+
+    def find(idx: int) -> int:
+        while parent[idx] != idx:
+            parent[idx] = parent[parent[idx]]
+            idx = parent[idx]
+        return idx
+
+    def union(a: int, b: int) -> None:
+        ra, rb = find(a), find(b)
+        if ra == rb:
+            return
+        # 小 label 当根，组号稳定
+        if ra < rb:
+            parent[rb] = ra
+        else:
+            parent[ra] = rb
+
     if text_regions:
         for region in text_regions:
             try:
@@ -159,18 +209,20 @@ def _group_components_by_region(labels: np.ndarray, stats: np.ndarray,
                 cx, cy = sx + sw / 2.0, sy + sh / 2.0
                 if rx1 <= cx <= rx2 and ry1 <= cy <= ry2:
                     members.append(idx)
-            if len(members) > 1:
-                group_id = min(members)
-                for idx in members:
-                    group_of.setdefault(idx, group_id)
-                for idx in members:
-                    if group_of[idx] != group_id:
-                        group_of[idx] = group_id
+            for idx in members[1:]:
+                union(members[0], idx)
+
+    group_of: Dict[int, int] = {}
+    for idx in range(1, num_labels):
+        root = find(idx)
+        if root != idx:
+            group_of[idx] = root
     return group_of
 
 
 async def inpaint_regions_per_block(img: np.ndarray, remaining_mask: np.ndarray,
-                                    inpaint_fn, text_regions=None) -> Tuple[np.ndarray, int]:
+                                    inpaint_fn, text_regions=None,
+                                    size_limit: int = 0) -> Tuple[np.ndarray, int]:
     """
     逐块修复：将填色后优化蒙版的每个孤立连通块，
     按自身外接框裁 2 倍窗口单独修复再贴回。
@@ -178,14 +230,15 @@ async def inpaint_regions_per_block(img: np.ndarray, remaining_mask: np.ndarray,
     与整页修复的差异：
     - 逐块小窗口内掩码占比大，LaMa 修复质量远好于整页长条掩码（整页会留文字鬼影）
     - 每次只传入当前连通块的优化蒙版，不受文本行框和邻近蒙版影响
-    - 图与掩码一起反射补成正方形：给模型足够上下文；掩码同步反射，
-      否则镜像出来的文字没有掩码，模型会照着镜像把文字原样画回来
+    - 图与掩码一起补齐成正方形：给模型足够上下文；掩码同步补齐，
+      否则补出来的文字没有掩码，模型会照着补边内容把文字原样画回来
     - 同一文本框内的多行连通块合为一组（BT 的按 text block 分块）
     - 所有裁窗补到固定尺寸桶后再推理，避免逐块产生几十种张量尺寸
 
     Args:
         inpaint_fn: async (crop, mask) -> inpainted crop
         text_regions: 可选，用于把同一气泡内的连通块合并
+        size_limit: 可选，用户的 inpainting_size，作为画布硬上限
     Returns:
         (result_img, inpainted_block_count)。img 不被修改；
         remaining_mask 会被原地清零已修复连通块。
@@ -214,16 +267,18 @@ async def inpaint_regions_per_block(img: np.ndarray, remaining_mask: np.ndarray,
         ex1, ey1, ex2, ey2 = enlarge_window([xs1, ys1, xs2, ys2], im_w, im_h, ratio=2.0)
         if ex2 <= ex1 or ey2 <= ey1:
             continue
-        canvas = _canvas_bucket(max(ex2 - ex1, ey2 - ey1))
-        blocks.append((canvas, (ex1, ey1, ex2, ey2), members))
+        canvas = _canvas_bucket(max(ex2 - ex1, ey2 - ey1), size_limit)
+        # 贴图像边缘的裁窗不能镜像：镜像等于把画面内的笔触再复制一遍
+        touch_edge = ex1 <= 0 or ey1 <= 0 or ex2 >= im_w or ey2 >= im_h
+        blocks.append((canvas, (ex1, ey1, ex2, ey2), members, touch_edge))
     blocks.sort(key=lambda item: item[0])
 
     count = 0
-    for canvas, (ex1, ey1, ex2, ey2), members in blocks:
+    for canvas, (ex1, ey1, ex2, ey2), members, touch_edge in blocks:
         block_sel = np.isin(labels[ey1:ey2, ex1:ex2], members)
         msk = np.where(block_sel, 255, 0).astype(np.uint8)
         crop = result[ey1:ey2, ex1:ex2].copy()
-        crop_sq, msk_sq, ch, cw = _pad_to_square(crop, msk, canvas)
+        crop_sq, msk_sq, ch, cw = _pad_to_square(crop, msk, canvas, touch_edge)
         out = await inpaint_fn(crop_sq, msk_sq)
         patch = out[:ch, :cw]
         if patch.shape[:2] != crop.shape[:2]:

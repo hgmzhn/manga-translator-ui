@@ -3309,7 +3309,8 @@ class MangaTranslator:
                             block_model_time += time.perf_counter() - t0
 
                     result, block_count = await inpaint_regions_per_block(
-                        filled_img, remaining_mask, _inpaint_block, text_regions)
+                        filled_img, remaining_mask, _inpaint_block, text_regions,
+                        config.inpainter.inpainting_size)
                     logger.info(
                         f"[Inpainting] Per-block inpainting completed: {block_count} blocks, "
                         f"model time {block_model_time:.2f}s")
