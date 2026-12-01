@@ -1,10 +1,11 @@
 import copy
 import hashlib
-import math
 from typing import TYPE_CHECKING, Any, Dict, Optional
 
 import numpy as np
 from PyQt6.QtGui import QUndoCommand
+
+from .document_state import nearest_source_indices, resize_mask_nearest
 
 if TYPE_CHECKING:
     from desktop_qt_ui.editor.editor_model import EditorModel
@@ -320,16 +321,24 @@ class MaskEditCommand(QUndoCommand):
         用 ``ceil`` 取两端：最近邻缩放时目标行 ``r`` 对应源行
         ``r * src / dst``，向下取整后正好落进 ``[min, max)`` 的第一行就是
         ``ceil(min * dst / src)``，用 ``round`` 会漏掉边界上的那一列/行。
+
+        除法走整数（``(a * dst + src - 1) // src``）。浮点会漂：100→110 时
+        ``50 * 1.1`` 是 ``55.00000000000001``，``ceil`` 得 56，补丁起点被推后
+        一列，那一列的笔画撤销时清不掉。
         """
         y_min, y_max, x_min, x_max = bounds
-        src_h, src_w = src_shape
-        dst_h, dst_w = dst_shape
-        scale_y = dst_h / max(1, src_h)
-        scale_x = dst_w / max(1, src_w)
-        new_y_min = min(dst_h - 1, max(0, math.ceil(y_min * scale_y)))
-        new_y_max = min(dst_h, max(new_y_min + 1, math.ceil(y_max * scale_y)))
-        new_x_min = min(dst_w - 1, max(0, math.ceil(x_min * scale_x)))
-        new_x_max = min(dst_w, max(new_x_min + 1, math.ceil(x_max * scale_x)))
+        src_h, src_w = max(1, int(src_shape[0])), max(1, int(src_shape[1]))
+        dst_h, dst_w = int(dst_shape[0]), int(dst_shape[1])
+
+        def _ceil_div(a: float, src: int, dst: int) -> int:
+            # ceil(a * dst / src)，a 可能为负（边界被外部夹过），统一用整数算
+            num = int(round(a)) * dst
+            return -((-num) // src)
+
+        new_y_min = min(dst_h - 1, max(0, _ceil_div(y_min, src_h, dst_h)))
+        new_y_max = min(dst_h, max(new_y_min + 1, _ceil_div(y_max, src_h, dst_h)))
+        new_x_min = min(dst_w - 1, max(0, _ceil_div(x_min, src_w, dst_w)))
+        new_x_max = min(dst_w, max(new_x_min + 1, _ceil_div(x_max, src_w, dst_w)))
         return new_y_min, new_y_max, new_x_min, new_x_max
 
     @staticmethod
@@ -354,8 +363,8 @@ class MaskEditCommand(QUndoCommand):
         if y_max <= y_min or x_max <= x_min:
             return patch
 
-        rows = (np.arange(y_min, y_max) * src_h // max(1, dst_h)) - src_y_min
-        cols = (np.arange(x_min, x_max) * src_w // max(1, dst_w)) - src_x_min
+        rows = nearest_source_indices(src_h, dst_h)[y_min:y_max] - src_y_min
+        cols = nearest_source_indices(src_w, dst_w)[x_min:x_max] - src_x_min
         rows = np.clip(rows, 0, max(0, patch.shape[0] - 1))
         cols = np.clip(cols, 0, max(0, patch.shape[1] - 1))
         return patch[rows][:, cols]
@@ -374,14 +383,8 @@ class MaskEditCommand(QUndoCommand):
 
     @staticmethod
     def _resize_mask(mask: np.ndarray, src_shape: tuple, dst_shape: tuple) -> np.ndarray:
-        """整张二值蒙版的最近邻缩放。"""
-        src_h, src_w = src_shape
-        dst_h, dst_w = dst_shape
-        if (src_h, src_w) == (dst_h, dst_w) or dst_h <= 0 or dst_w <= 0:
-            return mask
-        rows = np.minimum(np.arange(dst_h) * src_h // max(1, dst_h), src_h - 1)
-        cols = np.minimum(np.arange(dst_w) * src_w // max(1, dst_w), src_w - 1)
-        return mask[rows][:, cols]
+        """整张二值蒙版的最近邻缩放（采样规则与蒙版归一化一致）。"""
+        return resize_mask_nearest(mask, tuple(dst_shape))
 
     def redo(self):
         self._apply_mask(self._full_new_mask, self._new_patch, self._repair_mask)

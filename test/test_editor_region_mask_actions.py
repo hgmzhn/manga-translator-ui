@@ -17,6 +17,7 @@ from editor.controller_inpaint_service import (  # noqa: E402
 )
 from editor.mask_region import (  # noqa: E402
     build_regions_mask,
+    normalize_mask_for_shape,
     region_bounds,
 )
 
@@ -347,3 +348,61 @@ def test_brush_redo_scales_repair_mask_after_region_op():
     mask = model.get_refined_mask()
     assert mask.shape == SHAPE
     assert np.any(mask[74:92, 90:107]), "redo 没有把新增笔画放回去"
+
+
+def test_scaled_bounds_avoid_float_drift():
+    """100→110 时 50 应映射到 55，浮点算会得到 56，撤销漏掉第 55 列。"""
+    src_shape = (100, 100)
+    dst_shape = (110, 110)
+
+    y_min, y_max, x_min, x_max = MaskEditCommand._scale_bounds(
+        (50, 60, 50, 60), src_shape, dst_shape
+    )
+
+    assert (x_min, x_max) == (55, 66)
+    assert (y_min, y_max) == (55, 66)
+
+
+def test_normalization_and_patch_replay_sample_the_same_column():
+    """蒙版归一化与撤销补丁回放必须用同一套最近邻映射。
+
+    cv2.INTER_NEAREST 按浮点比例取整：100→130 时目标列 39 取源列 29，而整数
+    公式取源列 30。两者不一致时，撤销会漏掉目标列 39 上由源列 29 带来的笔画。
+    """
+    src_shape = (6, 100)
+    dst_shape = (8, 130)
+
+    for col in range(src_shape[1]):
+        mask = np.zeros(src_shape, dtype=np.uint8)
+        mask[:, col] = 255
+        normalized = normalize_mask_for_shape(mask, dst_shape)
+        replayed = MaskEditCommand._resize_mask(mask, src_shape, dst_shape)
+        assert np.array_equal(normalized, replayed), (
+            f"源列 {col} 的归一化结果与补丁回放不一致"
+        )
+
+
+def test_undo_brush_leaves_no_residue_after_non_integer_normalization():
+    """非整数倍率（100→130）归一化后，撤销画笔命令不能留下残余笔画。"""
+    small_shape = (60, 100)
+    source_shape = (70, 130)
+    model = _FakeModel([_region()], mask=np.zeros(small_shape, dtype=np.uint8),
+                       rgb_shape=source_shape)
+    controller = _RecordingController(model)
+    service = EditorControllerInpaintService(controller)
+
+    # 画笔在源列 29 所在的局部 patch 上画一笔；cv2 的映射会把它扩散到目标列 39
+    old_brush = model.get_refined_mask().copy()
+    new_brush = old_brush.copy()
+    new_brush[5:20, 26:30] = 255
+    brush = MaskEditCommand(model, old_brush, new_brush)
+    brush.redo()
+    controller.commands.append(brush)
+
+    assert service.mask_regions([0], whole_box=True) is True
+    assert model.get_refined_mask().shape == source_shape
+
+    controller.commands[-1].undo()
+    brush.undo()
+
+    assert not np.any(model.get_refined_mask()), "撤销后仍残留被缩放扩散出来的笔画"

@@ -8,7 +8,7 @@ from typing import Any
 import cv2
 import numpy as np
 
-from .document_state import normalize_binary_mask
+from .document_state import normalize_binary_mask, resize_mask_nearest
 
 
 def normalize_mask_for_shape(mask: Any, shape: tuple[int, int]) -> np.ndarray:
@@ -16,13 +16,11 @@ def normalize_mask_for_shape(mask: Any, shape: tuple[int, int]) -> np.ndarray:
     normalized = normalize_binary_mask(mask)
     if normalized is None:
         return np.zeros(shape, dtype=np.uint8)
-    if normalized.shape == shape:
+    if normalized.shape == tuple(shape):
         return normalized
-    resized = cv2.resize(
-        normalized,
-        (shape[1], shape[0]),
-        interpolation=cv2.INTER_NEAREST,
-    )
+    # 用统一的整数采样，不用 cv2.INTER_NEAREST：后者按浮点比例取整，非整数
+    # 倍率下会和撤销补丁的映射差一列，撤销后残留笔画。
+    resized = resize_mask_nearest(normalized, tuple(shape))
     return np.where(resized > 0, 255, 0).astype(np.uint8)
 
 
