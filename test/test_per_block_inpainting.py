@@ -357,3 +357,58 @@ def test_pad_to_square_replicates_when_crop_touches_image_edge():
     assert not msk_sq[ch:, :140].any()
     assert msk_sq[140:150, cw:].all()
     assert not msk_sq[:140, cw:].any()
+
+
+def test_per_block_write_back_leaves_unselected_pixels_untouched():
+    """只回写本组蒙版像素：裁窗内、蒙版外的背景不能被重采样覆盖。"""
+    image = np.zeros((120, 120, 3), dtype=np.uint8)
+    image[:, :] = (30, 60, 90)
+    mask = np.zeros((120, 120), dtype=np.uint8)
+    mask[55:65, 55:65] = 255
+
+    async def fake_inpaint(crop, crop_mask):
+        # 故意返回整窗被磨平的结果，模拟模型对整块的输出
+        return np.full_like(crop, 200)
+
+    # remaining_mask 会被原地清零，先记下背景范围
+    background = mask == 0
+
+    result, count = asyncio.run(
+        ballon_fill.inpaint_regions_per_block(image, mask, fake_inpaint)
+    )
+
+    assert count == 1
+    np.testing.assert_array_equal(result[60, 60], (200, 200, 200))
+    np.testing.assert_array_equal(result[background], image[background])
+
+
+def test_touch_edge_detects_all_four_image_edges(monkeypatch):
+    """走真实 enlarge_window：四个方向贴边都要判成 touch_edge。"""
+    real_pad = ballon_fill._pad_to_square
+    seen = []
+
+    def spy(crop, msk, canvas, touch_edge=False):
+        seen.append(touch_edge)
+        return real_pad(crop, msk, canvas, touch_edge)
+
+    monkeypatch.setattr(ballon_fill, "_pad_to_square", spy)
+
+    boxes = [
+        (0, 40, 6, 46),      # 左
+        (93, 40, 99, 46),    # 右（enlarge_window 端点是 im_w-1）
+        (40, 0, 46, 6),      # 上
+        (40, 93, 46, 99),    # 下
+    ]
+    for x1, y1, x2, y2 in boxes:
+        image = np.zeros((100, 100, 3), dtype=np.uint8)
+        mask = np.zeros((100, 100), dtype=np.uint8)
+        mask[y1:y2, x1:x2] = 255
+
+        async def fake_inpaint(crop, crop_mask):
+            return crop.copy()
+
+        asyncio.run(
+            ballon_fill.inpaint_regions_per_block(image, mask, fake_inpaint)
+        )
+
+    assert seen == [True, True, True, True]

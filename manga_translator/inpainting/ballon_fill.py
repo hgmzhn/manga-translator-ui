@@ -268,8 +268,8 @@ async def inpaint_regions_per_block(img: np.ndarray, remaining_mask: np.ndarray,
         if ex2 <= ex1 or ey2 <= ey1:
             continue
         canvas = _canvas_bucket(max(ex2 - ex1, ey2 - ey1), size_limit)
-        # 贴图像边缘的裁窗不能镜像：镜像等于把画面内的笔触再复制一遍
-        touch_edge = ex1 <= 0 or ey1 <= 0 or ex2 >= im_w or ey2 >= im_h
+        # enlarge_window 把端点夹在 0..im_w-1 / 0..im_h-1，右边和下边要按 -1 判断
+        touch_edge = ex1 <= 0 or ey1 <= 0 or ex2 >= im_w - 1 or ey2 >= im_h - 1
         blocks.append((canvas, (ex1, ey1, ex2, ey2), members, touch_edge))
     blocks.sort(key=lambda item: item[0])
 
@@ -283,7 +283,10 @@ async def inpaint_regions_per_block(img: np.ndarray, remaining_mask: np.ndarray,
         patch = out[:ch, :cw]
         if patch.shape[:2] != crop.shape[:2]:
             patch = cv2.resize(patch, (crop.shape[1], crop.shape[0]), interpolation=cv2.INTER_LINEAR)
-        result[ey1:ey2, ex1:ex2] = patch
+        # 只回写本组选中的像素。整块贴回会把未选中背景也过一遍缩放重采样，
+        # 裁窗超过画布桶时线稿和网点会被磨糊；重叠裁窗还会覆盖别组已修好的结果。
+        target = result[ey1:ey2, ex1:ex2]
+        target[block_sel] = patch[block_sel]
         for label_idx in members:
             x1, y1, w, h, _ = map(int, stats[label_idx])
             remaining_view = remaining_mask[y1:y1 + h, x1:x1 + w]
