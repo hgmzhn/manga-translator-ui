@@ -1,4 +1,14 @@
-from PyQt6.QtWidgets import QGridLayout, QHBoxLayout, QVBoxLayout, QWidget
+from PyQt6.QtGui import QKeySequence
+from PyQt6.QtWidgets import (
+    QApplication,
+    QGridLayout,
+    QHBoxLayout,
+    QLineEdit,
+    QPlainTextEdit,
+    QTextEdit,
+    QVBoxLayout,
+    QWidget,
+)
 from qfluentwidgets import (
     BodyLabel,
     CaptionLabel,
@@ -13,8 +23,29 @@ from qfluentwidgets import (
 from ui.widgets.file_workspace import FileWorkspace
 
 
+class _TranslationPage(QWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._paste_handler = None
+
+    def set_paste_handler(self, handler) -> None:
+        self._paste_handler = handler
+
+    def keyPressEvent(self, event):
+        focused = QApplication.focusWidget()
+        if (
+            self._paste_handler is not None
+            and event.matches(QKeySequence.StandardKey.Paste)
+            and not isinstance(focused, (QLineEdit, QTextEdit, QPlainTextEdit))
+            and self._paste_handler()
+        ):
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+
 def create_translation_page(self) -> QWidget:
-    page = QWidget()
+    page = _TranslationPage()
     page_layout = QVBoxLayout(page)
     page_layout.setContentsMargins(12, 10, 12, 8)
     page_layout.setSpacing(8)
@@ -59,6 +90,7 @@ def create_translation_page(self) -> QWidget:
         translate=self._t,
     )
     self.file_list = self.file_workspace
+    page.set_paste_handler(self.file_workspace.paste_paths_from_clipboard)
     input_layout.addWidget(self.file_workspace, 1)
     page_layout.addWidget(input_card, 1)
 

@@ -8,7 +8,7 @@ from PyQt6.QtCore import (
     QAbstractListModel, QItemSelectionModel, QModelIndex, QPoint, QRect,
     QSignalBlocker, QSize, Qt, pyqtSignal,
 )
-from PyQt6.QtGui import QColor, QFontMetrics, QPixmap
+from PyQt6.QtGui import QColor, QFontMetrics, QKeySequence, QPixmap
 from PyQt6.QtWidgets import (
     QAbstractItemView, QApplication, QFrame, QListView, QStackedWidget, QStyle,
     QStyleOptionButton, QStyleOptionViewItem, QStyledItemDelegate, QVBoxLayout, QWidget,
@@ -361,6 +361,10 @@ class _WorkspaceView(QListView):
             self._activate(index)
             event.accept()
             return
+        if event.matches(QKeySequence.StandardKey.Paste):
+            if self.tree.paste_paths_from_clipboard():
+                event.accept()
+                return
         super().keyPressEvent(event)
 
     def _schedule_thumbnails(self, *_args):
@@ -423,6 +427,9 @@ class FileWorkspace(QWidget):
 
     def selected_paths(self):
         return [index.data(PATH_ROLE) for index in self.view.selectionModel().selectedRows()]
+
+    def paste_paths_from_clipboard(self) -> bool:
+        return self.tree.paste_paths_from_clipboard()
 
     def _update_selection_count(self, *_args):
         self.selection_count_changed.emit(len(self.selected_paths()))
