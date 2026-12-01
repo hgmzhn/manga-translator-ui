@@ -412,3 +412,20 @@ def test_touch_edge_detects_all_four_image_edges(monkeypatch):
         )
 
     assert seen == [True, True, True, True]
+
+
+def test_pad_to_square_keeps_single_pixel_when_downscaling():
+    """大幅缩小掩码时，单个白像素不能被 uint8 面积平均舍入成 0。
+
+    2048→64 的倍率下，一个白像素在 32×32 块里的均值约 0.25；uint8 上做
+    INTER_AREA 会直接舍入成 0，后面的 >0 判据就丢了这个笔画，但 remaining_mask
+    仍会按标签清除，于是字留下却被标记成已修复。
+    """
+    crop = np.zeros((2048, 2048, 3), dtype=np.uint8)
+    msk = np.zeros((2048, 2048), dtype=np.uint8)
+    msk[1000, 1000] = 255
+
+    _crop_sq, msk_sq, ch, cw = ballon_fill._pad_to_square(crop, msk, 64)
+
+    assert (ch, cw) == (64, 64)
+    assert np.count_nonzero(msk_sq) == 1

@@ -139,9 +139,12 @@ def _pad_to_square(crop: np.ndarray, msk: np.ndarray, canvas: int,
         crop = cv2.resize(crop, (nw, nh), interpolation=cv2.INTER_AREA)
         # 缩小掩码不能丢笔画：最近邻会整行整列跳过，1px 竖线可能直接消失，
         # 而 remaining_mask 仍按原标签清除，于是字留下来却被标记成已修复。
-        # 面积平均后取 >0，任何原本是白色的像素都会保留。
+        # 面积平均后取 >0 保住任何非零覆盖；必须先转 float32：uint8 下 OpenCV
+        # 会对结果做整数舍入，2048→64 这种倍率里单个白像素的均值约 0.25，
+        # 直接舍入成 0，后面的 >0 就再也捞不回来。
         msk = np.where(
-            cv2.resize(msk, (nw, nh), interpolation=cv2.INTER_AREA) > 0, 255, 0
+            cv2.resize(msk.astype(np.float32), (nw, nh), interpolation=cv2.INTER_AREA) > 0,
+            255, 0,
         ).astype(np.uint8)
         ch, cw = nh, nw
 
