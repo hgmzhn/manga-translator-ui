@@ -402,3 +402,33 @@ def test_export_image_clears_pending_auto_export_on_success(monkeypatch, tmp_pat
     assert doc_service._pending_auto_export is False
     submitted[0].release_resources()
     service.shutdown()
+
+
+def test_export_image_rejects_when_output_dir_is_unusable(monkeypatch, tmp_path):
+    """输出目录不可写时必须在返回 Future 之前拒绝，否则 F2 会先切图再报错。"""
+    from editor import controller_export_service as export_module
+
+    monkeypatch.setattr(
+        export_module,
+        "get_render_parameter_service",
+        lambda: _RenderParameterService(),
+    )
+    source_path = tmp_path / "page.png"
+    source_path.touch()
+
+    blocker = tmp_path / "blocker"
+    blocker.write_text("not a directory", encoding="utf-8")
+
+    controller = _Controller(source_path)
+    service = EditorControllerExportService(controller)
+    monkeypatch.setattr(
+        service._export_service,
+        "build_output_path",
+        lambda _config, _source: str(blocker / "page.png"),
+    )
+    submitted = []
+    monkeypatch.setattr(service, "_submit_job", lambda job: submitted.append(job))
+
+    assert service.export_image(automatic=False) is None
+    assert submitted == []
+    service.shutdown()

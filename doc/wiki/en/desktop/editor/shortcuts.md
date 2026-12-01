@@ -62,18 +62,22 @@ Except for `Ctrl+Shift+R` and `F2`, `EditorShortcutManager` registers editor sho
 
 ```mermaid
 flowchart TD
-    A["QShortcut triggered<br/>EditorShortcutManager"] --> B{"focusWidget non-null and top-level window<br/>equals EditorView's window?"}
+    A["QShortcut triggered<br/>EditorShortcutManager"] --> F2Q{"F2?"}
+    F2Q -->|yes| F2G{"Editor page visible<br/>and no modal dialog?"}
+    F2G -->|no| X0["Return immediately"]
+    F2G -->|yes| F2S["Save → export → next image<br/>bypasses the focus gate"]
+    F2Q -->|no| B{"focusWidget non-null and top-level window<br/>equals EditorView's window?"}
     B -->|no| X["Return immediately<br/>no focused widget or other top-level window"]
     B -->|yes| C{"Focus is QTextEdit / QLineEdit?"}
     C -->|yes| D["Undo/Redo/Copy/Paste/SelectAll<br/>call text-widget methods; V/1/2/3/Q/W/E/A/D forwarded as characters"]
     C -->|no| E["Editor semantics"]
     E --> E1["Undo/Redo → controller<br/>Copy → copy last selected region<br/>Paste → paste style or region<br/>SelectAll → select all regions<br/>Delete → delete selected regions"]
-    E --> E2["V → horizontal / vertical<br/>1/2/3 → Mask / Paint / Clone Stamp tab<br/>Q/W/E → three tools on the current tab<br/>A/D → previous / next image in file list<br/>F2 → save / export / next image"]
+    E --> E2["V → horizontal / vertical<br/>1/2/3 → Mask / Paint / Clone Stamp tab<br/>Q/W/E → three tools on the current tab<br/>A/D → previous / next image in file list"]
 ```
 
 ### Key forwarding with text focus {#text-widget-forwarding}
 
-When focus is in a text widget, the `V`/`1`/`2`/`3`/`Q`/`W`/`E`/`A`/`D` handlers forward ordinary characters to that widget. `Ctrl+S` always invokes the editor save action, `Ctrl+Q` invokes export without project writeback, `F2` saves, exports, and selects the next image (and stops on the current image if save or export is rejected), and `Ctrl+Shift+R` toggles the floating rich-text editor even when focus is in its `Qt.Tool` window.
+When focus is in a text widget, the `V`/`1`/`2`/`3`/`Q`/`W`/`E`/`A`/`D` handlers forward ordinary characters to that widget. `Ctrl+S` and `Ctrl+Q` only run while the main window has focus: when the floating rich-text window (`Qt.Tool`) has focus the focus gate returns immediately, so neither the save nor the export entry runs and pending edits are not flushed. `F2` is registered as an `ApplicationShortcut`, so it bypasses that gate and also works from the floating window; it still requires the editor page to be visible with no modal dialog open, stops on the current image when save or export is rejected, and flushes pending edits before exporting. `Ctrl+Shift+R` toggles the floating rich-text editor even when focus is in its `Qt.Tool` window.
 
 ### Wheel event filtering {#wheel-event-filter}
 

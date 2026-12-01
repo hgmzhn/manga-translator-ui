@@ -17,7 +17,7 @@ lastUpdated: true
 
 - 编辑器键盘快捷键全部由 `desktop_qt_ui/ui/editor/shortcut_manager.py#EditorShortcutManager` 注册，工具栏不注册 `QAction` 快捷键，只在“导出图片”“撤销”“重做”菜单项后追加提示文字。
 - `Undo`、`Redo`、`Copy`、`Paste`、`Select All`、`Delete` 使用 `QKeySequence.StandardKey` 注册；在 Windows 上的主绑定分别为 `Ctrl+Z`、`Ctrl+Y`、`Ctrl+C`、`Ctrl+V`、`Ctrl+A`、`Del`。实际显示会随 Qt 平台映射。
-- `Ctrl+S` 保存工程数据、`Ctrl+Q` 导出、`F2` 保存并导出后切到下一张、`V` 切换选中文本框的横排/竖排、`1`/`2`/`3` 切换图像编辑页、`Q`/`W`/`E` 切换当前页工具、`A`/`D` 切换图片是固定字面量，不随平台变化；页签上的数字仅通过悬浮提示显示。
+- 保存用 `QKeySequence.StandardKey.Save` 注册（Windows 上显示为 `Ctrl+S`），随平台映射；`Ctrl+Q` 导出、`F2` 保存并导出后切到下一张、`V` 切换选中文本框的横排/竖排、`1`/`2`/`3` 切换图像编辑页、`Q`/`W`/`E` 切换当前页工具、`A`/`D` 切换图片是固定字面量，不随平台变化；页签上的数字仅通过悬浮提示显示。
 - 滚轮组合通过安装在画布 viewport 上的事件过滤器处理：`Shift+滚轮` 调整当前活动工具（画笔或橡皮擦）大小，任意含 `Ctrl` 的滚轮组合调整选中区域字号，普通滚轮交给 `GraphicsView` 缩放画布。
 - `Escape` 或画布失焦会取消进行中的框选、绘制、文本框、仿制、区域拖动或中键平移，不提交任何修改。
 - 快捷键分派优先级从高到低为：焦点在其他顶层窗口（例如浮动富文本窗口）→ 焦点在主窗口文本控件 → 焦点在画布。完整冲突规则见[运行机理](#runtime-behavior)。
@@ -69,18 +69,22 @@ lastUpdated: true
 
 ```mermaid
 flowchart TD
-    A["QShortcut 触发<br/>EditorShortcutManager"] --> B{"focusWidget 非空且顶层窗口<br/>等于 EditorView 所在窗口?"}
+    A["QShortcut 触发<br/>EditorShortcutManager"] --> F2Q{"F2?"}
+    F2Q -->|是| F2G{"编辑页可见且无模态框?"}
+    F2G -->|否| X0["直接返回"]
+    F2G -->|是| F2S["保存 → 导出 → 下一张<br/>绕过焦点门控"]
+    F2Q -->|否| B{"focusWidget 非空且顶层窗口<br/>等于 EditorView 所在窗口?"}
     B -->|否| X["直接返回<br/>焦点为空或其它顶层窗口"]
     B -->|是| C{"焦点是 QTextEdit / QLineEdit?"}
     C -->|是| D["Undo/Redo/Copy/Paste/SelectAll<br/>调用文本控件方法；V/1/2/3/Q/W/E/A/D 转发字符"]
     C -->|否| E["编辑器语义"]
     E --> E1["Undo/Redo → controller<br/>Copy → 复制最后选中区域<br/>Paste → 粘贴样式或区域<br/>SelectAll → 全选区域<br/>Delete → 删除选中区域"]
-    E --> E2["V → 横排 / 竖排<br/>1/2/3 → 蒙版 / 画笔 / 印章页<br/>Q/W/E → 当前页从左到右三个工具<br/>A/D → 文件列表上一张 / 下一张<br/>F2 → 保存 / 导出 / 下一张"]
+    E --> E2["V → 横排 / 竖排<br/>1/2/3 → 蒙版 / 画笔 / 印章页<br/>Q/W/E → 当前页从左到右三个工具<br/>A/D → 文件列表上一张 / 下一张"]
 ```
 
 ### 文本焦点时的按键转发 {#text-widget-forwarding}
 
-焦点在文本控件时，`V`/`1`/`2`/`3`/`Q`/`W`/`E`/`A`/`D` 的处理会临时禁用对应快捷键，然后向文本控件合成发送 `KeyPress` 与 `KeyRelease` 事件（例如 `v`），发送完再恢复快捷键，避免递归触发。`Ctrl+S` 保存、`Ctrl+Q` 导出和 `F2` 保存导出并切图不区分焦点：它们直接调用 `EditorView` 的保存/导出入口，导出前先 `flush_pending_changes()` 冲刷浮动富文本编辑器中防抖期内的正文与注音内容。`F2` 在保存或导出被拒绝时会停留在当前图片，不会继续切图。
+焦点在文本控件时，`V`/`1`/`2`/`3`/`Q`/`W`/`E`/`A`/`D` 的处理会临时禁用对应快捷键，然后向文本控件合成发送 `KeyPress` 与 `KeyRelease` 事件（例如 `v`），发送完再恢复快捷键，避免递归触发。`Ctrl+S`、`Ctrl+Q` 只在主窗口获得焦点时生效：焦点落在浮动富文本窗口（`Qt.Tool`）时焦点门控直接返回，不会调用保存/导出入口，也不会冲刷待提交内容。`F2` 用 `ApplicationShortcut` 注册，绕过这层门控，在浮动窗口里同样可用；它仍要求编辑页可见且没有模态框，并在保存或导出被拒绝时停留在当前图片。导出前会先 `flush_pending_changes()` 冲刷浮动富文本编辑器中防抖期内的正文与注音内容。
 
 ### 滚轮事件过滤 {#wheel-event-filter}
 

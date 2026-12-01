@@ -4,6 +4,7 @@ import concurrent.futures
 import copy
 import math
 import os
+import tempfile
 import threading
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
@@ -23,6 +24,34 @@ from .region_geometry_state import (
 
 if TYPE_CHECKING:
     from .editor_controller import EditorController
+
+
+def _output_dir_problem(output_path: str) -> Optional[str]:
+    """返回导出目录的不可写原因；可写时返回 None。
+
+    ``os.makedirs(exist_ok=True)`` 对已存在但只读的目录不会报错，写入错误要到
+    后台 worker 才暴露，那时 F2 已经切到下一张了。这里真的建一个探针文件，
+    能反映 Windows ACL 与只读属性，比 ``os.access`` 可靠。
+    """
+    directory = os.path.dirname(os.path.abspath(output_path))
+    try:
+        os.makedirs(directory, exist_ok=True)
+    except OSError as exc:
+        return str(exc)
+
+    probe_path = None
+    try:
+        handle, probe_path = tempfile.mkstemp(prefix=".mtui-export-probe-", dir=directory)
+        os.close(handle)
+        return None
+    except OSError as exc:
+        return str(exc)
+    finally:
+        if probe_path:
+            try:
+                os.remove(probe_path)
+            except OSError:
+                pass
 
 
 def _close_images(*images: object) -> None:
@@ -254,10 +283,15 @@ class EditorControllerExportService:
 
             # 贴片整页预合成移到导出 worker（ExportService.execute_export_job）内执行，
             # GUI 线程只负责把规范化记录快照塞进 job，避免大图卡界面
+            output_path = self._export_service.build_output_path(config, source_path)
+            problem = _output_dir_problem(output_path)
+            if problem is not None:
+                # 目录不可写时要在返回 Future 之前拒绝，否则 F2 会先切图再收到写失败
+                return self._reject_export(f"导出失败：输出目录不可写（{problem}）")
             job = ExportJob(
                 automatic=bool(automatic),
                 source_path=source_path,
-                output_path=self._export_service.build_output_path(config, source_path),
+                output_path=output_path,
                 export_base=export_base,
                 regions=self._build_enhanced_regions(self.model.get_regions() or []),
                 config=config,
