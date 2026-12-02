@@ -5,9 +5,11 @@ Prompt preview & editor components for the Prompt Management page.
 import json
 import logging
 import os
+import weakref
 from typing import Any, Callable, Dict, List, Optional
 
-from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6 import sip
+from PyQt6.QtCore import QSignalBlocker, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QFontDatabase
 from PyQt6.QtWidgets import (
     QHBoxLayout,
@@ -43,7 +45,7 @@ from qfluentwidgets import (
 from qfluentwidgets import (
     PushButton as QPushButton,
 )
-from ui.widgets.widget_cleanup import delete_widget
+from ui.widgets.widget_cleanup import clear_layout, delete_widget
 from qfluentwidgets import (
     ScrollArea as QScrollArea,
 )
@@ -51,7 +53,10 @@ from qfluentwidgets import (
     TableWidget as QTableWidget,
 )
 
+from ui.qfluentwidgets_patches import install_qfluentwidgets_safety_patches
 from ui.secondary_pages.fluent_dialog import DialogCode, FluentSecondaryDialog
+
+install_qfluentwidgets_safety_patches()
 from ui.secondary_pages.glossary_entry_model import (
     alias_rows,
     alias_summary,
@@ -155,24 +160,34 @@ def _auto_size_table_height(table: QTableWidget, rows: int, cap: int, row_h: int
 def _make_glossary_table(entries: List[Dict[str, str]]) -> QTableWidget:
     """生成一个只读的 original → translation 表。"""
     table = QTableWidget()
-    table.setBorderVisible(True)
-    table.setBorderRadius(8)
-    table.setRowCount(len(entries))
-    table.setColumnCount(2)
-    table.setHorizontalHeaderLabels([_current_t("Original"), _current_t("Translation")])
-    table.horizontalHeader().setStretchLastSection(True)
-    table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-    table.verticalHeader().setVisible(False)
-    table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-    table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
-    table.setAlternatingRowColors(True)
+    table.setUpdatesEnabled(False)
+    try:
+        blocker = QSignalBlocker(table)
+        try:
+            table.setBorderVisible(True)
+            table.setBorderRadius(8)
+            table.setRowCount(len(entries))
+            table.setColumnCount(2)
+            table.setHorizontalHeaderLabels([_current_t("Original"), _current_t("Translation")])
+            table.verticalHeader().setVisible(False)
+            table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+            table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+            table.setAlternatingRowColors(True)
 
-    for row, entry in enumerate(entries):
-        table.setItem(row, 0, QTableWidgetItem(entry.get("original", "")))
-        table.setItem(row, 1, QTableWidgetItem(entry.get("translation", "")))
+            for row, entry in enumerate(entries):
+                table.setItem(row, 0, QTableWidgetItem(entry.get("original", "")))
+                table.setItem(row, 1, QTableWidgetItem(entry.get("translation", "")))
 
-    # auto-size height: header + rows (capped at 300px)
-    _auto_size_table_height(table, max(len(entries), 1), 300)
+            header = table.horizontalHeader()
+            header.setStretchLastSection(True)
+            header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+
+            # auto-size height: header + rows (capped at 300px)
+            _auto_size_table_height(table, max(len(entries), 1), 300)
+        finally:
+            del blocker
+    finally:
+        table.setUpdatesEnabled(True)
     return table
 
 
@@ -214,33 +229,43 @@ def _make_glossary_entry_table(
     editable: bool = False,
 ) -> QTableWidget:
     table = QTableWidget()
-    table.setBorderVisible(True)
-    table.setBorderRadius(8)
-    table.setRowCount(len(entries))
-    table.setColumnCount(4)
-    table.setHorizontalHeaderLabels([
-        _current_t("Original"),
-        _current_t("Aliases"),
-        _current_t("Description"),
-        _current_t("AI Additions"),
-    ])
-    table.horizontalHeader().setStretchLastSection(True)
-    table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-    table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-    table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
-    table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
-    table.verticalHeader().setVisible(False)
-    table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-    table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
-    table.setAlternatingRowColors(True)
+    table.setUpdatesEnabled(False)
+    try:
+        blocker = QSignalBlocker(table)
+        try:
+            table.setBorderVisible(True)
+            table.setBorderRadius(8)
+            table.setRowCount(len(entries))
+            table.setColumnCount(4)
+            table.setHorizontalHeaderLabels([
+                _current_t("Original"),
+                _current_t("Aliases"),
+                _current_t("Description"),
+                _current_t("AI Additions"),
+            ])
+            table.verticalHeader().setVisible(False)
+            table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+            table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+            table.setAlternatingRowColors(True)
 
-    for row, entry in enumerate(entries):
-        _set_glossary_entry_row(table, row, entry)
+            for row, entry in enumerate(entries):
+                _set_glossary_entry_row(table, row, entry)
 
-    if editable:
-        table.verticalHeader().setDefaultSectionSize(28)
-    else:
-        _auto_size_table_height(table, max(len(entries), 1), 300)
+            header = table.horizontalHeader()
+            header.setStretchLastSection(True)
+            header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+            header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+            header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+            header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+
+            if editable:
+                table.verticalHeader().setDefaultSectionSize(28)
+            else:
+                _auto_size_table_height(table, max(len(entries), 1), 300)
+        finally:
+            del blocker
+    finally:
+        table.setUpdatesEnabled(True)
     return table
 
 def _normalize_reference_images(raw_items: Any) -> List[Dict[str, str]]:
@@ -323,6 +348,10 @@ class PromptPreviewPanel(CardWidget):
         global _current_t
         _current_t = self._t
         self._current_path: Optional[str] = None
+        self._pending_load_path: Optional[str] = None
+        self._load_timer = QTimer(self)
+        self._load_timer.setSingleShot(True)
+        self._load_timer.timeout.connect(self._flush_pending_load)
         self._setup_ui()
 
     # ─── UI 搭建 ───────────────────────────────────────
@@ -364,8 +393,9 @@ class PromptPreviewPanel(CardWidget):
 
     def apply_theme(self):
         """主题切换后重建本面板的局部样式。"""
-        if self._current_path:
-            self.load_file(self._current_path)
+        target_path = self._pending_load_path or self._current_path
+        if target_path:
+            self.load_file(target_path)
 
     def refresh_ui_texts(self):
         """语言切换后刷新固定文案，并按当前文件重绘内容。"""
@@ -373,45 +403,78 @@ class PromptPreviewPanel(CardWidget):
         _current_t = self._t
         self._title_label.setText(self._t("Prompt Preview"))
         self._edit_btn.setText(self._t("Edit"))
-        if self._current_path:
-            self.load_file(self._current_path)
+        target_path = self._pending_load_path or self._current_path
+        if target_path:
+            self.load_file(target_path)
         else:
             self.clear()
 
     # ─── 清空 ──────────────────────────────────────────
     def _clear_content(self):
-        while self._content_layout.count():
-            item = self._content_layout.takeAt(0)
-            w = item.widget()
-            if w:
-                w.deleteLater()
+        clear_layout(self._content_layout)
+
+    def _cancel_pending_load(self):
+        self._pending_load_path = None
+        if self._load_timer.isActive():
+            self._load_timer.stop()
+
+    def _flush_pending_load(self):
+        if sip.isdeleted(self):
+            return
+        path = self._pending_load_path
+        self._pending_load_path = None
+        if path:
+            self.load_file(path)
+
+    def schedule_load_file(self, file_path: str, delay_ms: int = 35):
+        """防抖加载提示词预览，合并快速连点或长按方向键时的中间切换。"""
+        if not file_path:
+            self.clear()
+            return
+        if delay_ms <= 0:
+            self.load_file(file_path)
+            return
+        self._pending_load_path = file_path
+        self._filename_label.setText(os.path.basename(file_path))
+        self._edit_btn.setEnabled(os.path.isfile(file_path))
+        self._load_timer.start(delay_ms)
 
     # ─── 外部调用：加载文件 ─────────────────────────────
     def load_file(self, file_path: str):
         """加载 prompt 文件并展示预览。"""
+        self._cancel_pending_load()
         self._current_path = file_path
-        self._clear_content()
-        self._edit_btn.setEnabled(bool(file_path))
+        self._content_widget.setUpdatesEnabled(False)
+        try:
+            self._clear_content()
+            self._edit_btn.setEnabled(bool(file_path))
 
-        if not file_path or not os.path.isfile(file_path):
-            self._edit_btn.setEnabled(False)
-            self._filename_label.setText(self._t("File not found"))
-            return
+            if not file_path or not os.path.isfile(file_path):
+                self._edit_btn.setEnabled(False)
+                self._filename_label.setText(self._t("File not found"))
+                return
 
-        self._filename_label.setText(os.path.basename(file_path))
+            self._filename_label.setText(os.path.basename(file_path))
 
-        # 尝试解析
-        data = self._try_load(file_path)
-        if data is not None and self._is_structured(data):
-            self._render_structured(data)
-        else:
-            self._render_raw(file_path)
+            # 尝试解析
+            data = self._try_load(file_path)
+            if data is not None and self._is_structured(data):
+                self._render_structured(data)
+            else:
+                self._render_raw(file_path)
+        finally:
+            self._content_widget.setUpdatesEnabled(True)
 
     def clear(self):
+        self._cancel_pending_load()
         self._current_path = None
-        self._clear_content()
-        self._edit_btn.setEnabled(False)
-        self._filename_label.setText(self._t("Select a prompt file to preview"))
+        self._content_widget.setUpdatesEnabled(False)
+        try:
+            self._clear_content()
+            self._edit_btn.setEnabled(False)
+            self._filename_label.setText(self._t("Select a prompt file to preview"))
+        finally:
+            self._content_widget.setUpdatesEnabled(True)
 
     # ─── 解析 ──────────────────────────────────────────
     @staticmethod
@@ -422,7 +485,8 @@ class PromptPreviewPanel(CardWidget):
                 if ext in (".yaml", ".yml"):
                     try:
                         import yaml
-                        return yaml.safe_load(f)
+                        loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+                        return yaml.load(f, Loader=loader)
                     except ImportError:
                         return None
                 else:
@@ -523,54 +587,62 @@ class PromptPreviewPanel(CardWidget):
                 glossary_tab_layout.addWidget(glossary_segmented)
                 glossary_tab_layout.addWidget(glossary_stack, 1)
 
+                ordered_categories: list[tuple[str, str, list]] = []
                 for cat_key in _GLOSSARY_CATEGORIES:
                     entries = glossary.get(cat_key, [])
-                    if not isinstance(entries, list) or not entries:
-                        continue
-                    tab_page = SimpleCardWidget(glossary_stack)
-                    tab_lay = QVBoxLayout(tab_page)
-                    tab_lay.setContentsMargins(4, 4, 4, 4)
-                    tab_lay.addWidget(
-                        _make_glossary_entry_table(entries)
-                    )
-                    route_key = f"glossary_{cat_key}"
-                    page_index = glossary_stack.count()
-                    glossary_stack.addWidget(tab_page)
-                    glossary_segmented.addItem(
-                        route_key,
-                        f"{self._t(cat_key)} ({len(entries)})",
-                        onClick=lambda checked=False, key=route_key, index=page_index: (
-                            glossary_stack.setCurrentIndex(index),
-                            glossary_segmented.setCurrentItem(key),
-                        ),
-                        icon=_glossary_category_icon(cat_key),
-                    )
-                    if page_index == 0:
-                        glossary_stack.setCurrentIndex(page_index)
-                        glossary_segmented.setCurrentItem(route_key)
+                    if isinstance(entries, list) and entries:
+                        ordered_categories.append((cat_key, self._t(cat_key), entries))
 
-                # 处理非标准分类
                 standard_keys = set(_GLOSSARY_CATEGORIES)
                 for cat_key, entries in glossary.items():
                     if cat_key in standard_keys:
                         continue
-                    if not isinstance(entries, list) or not entries:
-                        continue
+                    if isinstance(entries, list) and entries:
+                        ordered_categories.append((cat_key, str(cat_key), entries))
+
+                stack_ref = weakref.ref(glossary_stack)
+                seg_ref = weakref.ref(glossary_segmented)
+                lazy_builders: dict[int, tuple[weakref.ReferenceType, list]] = {}
+
+                def _ensure_tab_populated(index: int):
+                    pending = lazy_builders.pop(index, None)
+                    if pending is None:
+                        return
+                    page_ref, pending_entries = pending
+                    page = page_ref()
+                    if page is None or sip.isdeleted(page):
+                        return
+                    page_layout = page.layout()
+                    if page_layout is not None and page_layout.count() == 0:
+                        page_layout.addWidget(_make_glossary_entry_table(pending_entries))
+
+                def _activate_glossary_tab(checked=False, key="", index=0):
+                    del checked
+                    stack = stack_ref()
+                    seg = seg_ref()
+                    if stack is None or sip.isdeleted(stack):
+                        return
+                    _ensure_tab_populated(index)
+                    stack.setCurrentIndex(index)
+                    if seg is not None and not sip.isdeleted(seg):
+                        seg.setCurrentItem(key)
+
+                for cat_key, display_name, entries in ordered_categories:
                     tab_page = SimpleCardWidget(glossary_stack)
                     tab_lay = QVBoxLayout(tab_page)
                     tab_lay.setContentsMargins(4, 4, 4, 4)
-                    tab_lay.addWidget(
-                        _make_glossary_entry_table(entries)
-                    )
                     route_key = f"glossary_{cat_key}"
                     page_index = glossary_stack.count()
+                    if page_index == 0:
+                        tab_lay.addWidget(_make_glossary_entry_table(entries))
+                    else:
+                        lazy_builders[page_index] = (weakref.ref(tab_page), entries)
                     glossary_stack.addWidget(tab_page)
                     glossary_segmented.addItem(
                         route_key,
-                        f"{cat_key} ({len(entries)})",
-                        onClick=lambda checked=False, key=route_key, index=page_index: (
-                            glossary_stack.setCurrentIndex(index),
-                            glossary_segmented.setCurrentItem(key),
+                        f"{display_name} ({len(entries)})",
+                        onClick=lambda checked=False, key=route_key, index=page_index: _activate_glossary_tab(
+                            checked, key, index
                         ),
                         icon=_glossary_category_icon(cat_key),
                     )
@@ -604,8 +676,9 @@ class PromptPreviewPanel(CardWidget):
 
     # ─── 编辑按钮 ──────────────────────────────────────
     def _on_edit_clicked(self):
-        if self._current_path:
-            self.edit_requested.emit(self._current_path)
+        target_path = self._pending_load_path or self._current_path
+        if target_path:
+            self.edit_requested.emit(target_path)
 
     def _render_colorizer_structured(self, data: dict):
         layout = self._content_layout
