@@ -474,10 +474,12 @@ def _make_cache_key(
     category: str,
     anchor_sig: str = "",
     hint_sig: str = "",
+    *,
+    num_results: int,
 ) -> tuple:
     if not anchor_sig and not hint_sig:
-        return (provider_name, search_type, original, category)
-    return (provider_name, search_type, original, category, anchor_sig, hint_sig)
+        return (provider_name, search_type, original, category, num_results)
+    return (provider_name, search_type, original, category, anchor_sig, hint_sig, num_results)
 
 
 def _persistent_key_str(cache_key: tuple) -> str:
@@ -817,6 +819,7 @@ async def _lookup_single_term(
         category,
         anchor_sig=anchor_sig,
         hint_sig=search_hint,
+        num_results=num_results,
     )
 
     hit, cached = _read_cache(cache_key, use_persistent=use_persistent)
@@ -1049,10 +1052,11 @@ async def enrich_terms_with_search(
     # 筛选待查词条：按 (category, original) 识别已收录项；待阶段二消歧的短词延后查缓存
     phase1_grouped: dict[tuple[str, str, str, str], list[dict]] = {}
     phase1_keys: list[tuple[str, str, str, str]] = []
-    cached_phase1_discoveries: list[tuple[str, str]] = []
+    phase1_key_order: dict[tuple[str, str, str, str], int] = {}
+    cached_phase1_discoveries: list[tuple[int, str, str]] = []
     phase2_candidates: list[dict] = []
 
-    for term in new_terms:
+    for term_idx, term in enumerate(new_terms):
         if not isinstance(term, dict):
             continue
         original = str(term.get("original") or "").strip()
@@ -1080,13 +1084,14 @@ async def enrich_terms_with_search(
             category,
             anchor_sig=anchor_sig,
             hint_sig=search_hint,
+            num_results=num_results,
         )
         hit, cached = _read_cache(base_cache_key, use_persistent=use_persistent)
         if hit:
             if cached:
                 term["description"] = cached
                 term["description_source"] = "search"
-                cached_phase1_discoveries.append((original, cached))
+                cached_phase1_discoveries.append((term_idx, original, cached))
             if term_outcomes is not None:
                 term_outcomes[id(term)] = {
                     "status": "enriched" if cached else "no_result",
@@ -1100,6 +1105,7 @@ async def enrich_terms_with_search(
                 continue
             phase1_grouped[group_key] = []
             phase1_keys.append(group_key)
+            phase1_key_order[group_key] = term_idx
         phase1_grouped[group_key].append(term)
 
     # 若既无阶段一强词查词也无已缓存强词发现，阶段二短词退化为一轮常规查询（不浪费轮次）
@@ -1117,6 +1123,7 @@ async def enrich_terms_with_search(
                 category,
                 anchor_sig=anchor_sig,
                 hint_sig="",
+                num_results=num_results,
             )
             hit, cached = _read_cache(base_cache_key, use_persistent=use_persistent)
             if hit:
@@ -1148,7 +1155,7 @@ async def enrich_terms_with_search(
         keys: list[tuple[str, str, str, str]],
         grouped: dict[tuple[str, str, str, str], list[dict]],
         anchors_by_key: dict[tuple[str, str, str, str], list[str]],
-    ) -> list[tuple[str, str]]:
+    ) -> list[tuple[tuple[str, str, str, str], str, str]]:
         if not keys:
             return []
         accepts_outcome_out = "outcome_out" in inspect.signature(_lookup_single_term).parameters
@@ -1175,7 +1182,7 @@ async def enrich_terms_with_search(
             )
         # 始终等待同组全部协程完成后再返回或继续下一批，避免在途任务泄漏污染缓存/耗时
         raw_results = await asyncio.gather(*coros, return_exceptions=True)
-        discovered_pairs: list[tuple[str, str]] = []
+        discovered_pairs: list[tuple[tuple[str, str, str, str], str, str]] = []
         cancelled_exc: asyncio.CancelledError | None = None
         for key, raw_res, out_box in zip(keys, raw_results, outcome_boxes):
             rep = grouped[key][0]
@@ -1204,7 +1211,7 @@ async def enrich_terms_with_search(
                 for dup_term in grouped[key][1:]:
                     dup_term["description"] = summary
                     dup_term["description_source"] = "search"
-                discovered_pairs.append((rep_orig, summary))
+                discovered_pairs.append((key, rep_orig, summary))
             if term_outcomes is not None:
                 for item in grouped[key]:
                     term_outcomes[id(item)] = {
@@ -1222,9 +1229,20 @@ async def enrich_terms_with_search(
     )
 
     if phase2_candidates:
+        merged_phase1 = sorted(
+            [
+                *cached_phase1_discoveries,
+                *(
+                    (phase1_key_order.get(key, len(new_terms)), orig, summ)
+                    for key, orig, summ in phase1_results
+                    if summ
+                ),
+            ],
+            key=lambda entry: entry[0],
+        )
         phase1_discoveries = [
             (orig, summ, _extract_source_text_anchors([summ], limit=2))
-            for orig, summ in [*cached_phase1_discoveries, *phase1_results]
+            for _pos, orig, summ in merged_phase1
             if summ
         ]
         remaining_budget = max(max_terms - len(phase1_keys), 0)
@@ -1250,6 +1268,7 @@ async def enrich_terms_with_search(
                 category,
                 anchor_sig=anchor_sig,
                 hint_sig="",
+                num_results=num_results,
             )
             hit, cached = _read_cache(p2_cache_key, use_persistent=use_persistent)
             if hit:

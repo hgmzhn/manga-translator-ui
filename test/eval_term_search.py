@@ -140,6 +140,7 @@ def _apply_score(record: dict, spec: dict | None = None) -> None:
         forbidden_signals=forbidden_signals,
         context_terms=context_terms,
         expected_behavior=expected_behavior,
+        status=str(record.get("status") or ""),
     )
 
 
@@ -553,10 +554,11 @@ async def _run_batch_eval(
                         note=note,
                     )
                     records.append(record)
+                    detail = f" [{note[:60]}]" if status == "failed" and note else ""
                     print(
                         f"[{provider_name}:batch:{group_name}] {payload['original']} "
-                        f"score={record['score']['value']:>3} ({record['score']['verdict']}) "
-                        f"batch_t={batch_duration:.2f}s"
+                        f"status={status} score={record['score']['value']:>3} ({record['score']['verdict']}) "
+                        f"batch_t={batch_duration:.2f}s{detail}"
                     )
         finally:
             ts_mod._PERSISTENT_CACHE_ENABLED = prev_cache_enabled

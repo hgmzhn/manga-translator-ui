@@ -2271,8 +2271,8 @@ def test_pr_review_cache_ttl_anchors_fallback_and_phase2_fixes(tmp_path, monkeyp
     monkeypatch.setattr(term_search, "_persistent_entries", {})
     term_search._description_cache.clear()
 
-    ck_pos = term_search._make_cache_key("exa", "auto", "Excalibur", "Item", anchor_sig="Fate")
-    ck_neg = term_search._make_cache_key("exa", "auto", "Unknown", "Item", anchor_sig="Fate")
+    ck_pos = term_search._make_cache_key("exa", "auto", "Excalibur", "Item", anchor_sig="Fate", num_results=3)
+    ck_neg = term_search._make_cache_key("exa", "auto", "Unknown", "Item", anchor_sig="Fate", num_results=3)
     term_search._write_cache(ck_pos, "Fate holy sword", use_persistent=False)
     term_search._write_cache(ck_neg, "", use_persistent=False)
     assert term_search._read_cache(ck_pos, use_persistent=False) == (True, "Fate holy sword")
@@ -2315,7 +2315,7 @@ def test_pr_review_cache_ttl_anchors_fallback_and_phase2_fixes(tmp_path, monkeyp
     )
     assert len(calls) == 2
     assert "description" not in fallback_terms[0]
-    neg_key = term_search._make_cache_key("exa", "auto", "Avalon", "Location")
+    neg_key = term_search._make_cache_key("exa", "auto", "Avalon", "Location", num_results=3)
     assert term_search._read_cache(neg_key, use_persistent=False) == (False, "")
 
     # 截断丢失原词不得保存
@@ -3140,9 +3140,9 @@ def test_pr_review_round2_security_cache_isolation_and_prompt_writeback(tmp_path
 
     legacy_batch_metrics = scoring.summarize_eval_metrics(
         [
-            {"query": "[batch:g1] T1", "batch_duration_s": 10.0, "amortized_duration_s": 5.0, "status": "enriched", "score": {"value": 80, "tier": "high", "verdict": "accurate"}},
-            {"query": "[batch:g1] T2", "batch_duration_s": 10.0, "amortized_duration_s": 5.0, "status": "enriched", "score": {"value": 80, "tier": "high", "verdict": "accurate"}},
-            {"query": "[batch:g2] T3", "batch_duration_s": 2.0, "amortized_duration_s": 2.0, "status": "enriched", "score": {"value": 80, "tier": "high", "verdict": "accurate"}},
+            {"original": "T1", "query": "[batch:g1] T1", "batch_duration_s": 10.0, "amortized_duration_s": 5.0, "status": "enriched", "score": {"value": 80, "tier": "high", "verdict": "accurate"}},
+            {"original": "T2", "query": "[batch:g1] T2", "batch_duration_s": 10.0, "amortized_duration_s": 5.0, "status": "enriched", "score": {"value": 80, "tier": "high", "verdict": "accurate"}},
+            {"original": "T3", "query": "[batch:g2] T3", "batch_duration_s": 2.0, "amortized_duration_s": 2.0, "status": "enriched", "score": {"value": 80, "tier": "high", "verdict": "accurate"}},
         ]
     )
     assert legacy_batch_metrics["batch_avg_duration_s"] == 6.0
@@ -3191,7 +3191,33 @@ def test_pr_review_round2_security_cache_isolation_and_prompt_writeback(tmp_path
     )
     assert id_cred1 != id_cred2
 
-    # 8. eval_term_search 批量评测：区分超时 failed 与正常 no_result，且意外异常等待同批所有任务全部 settle 后才进下一批
+    # URL userinfo 保留大小写区分账号，协议和主机名规范化
+    apply_runtime_api_overrides(
+        cfg_cred,
+        {"EXA_API_BASE": "https://Reader:CasePass@CredProxy.Example/v1", "EXA_API_KEY": "k-user"},
+    )
+    id_upper_user = get_provider_cache_identity(
+        term_search._instantiate_runtime_search_provider("exa", runtime_config=cfg_cred)
+    )
+    apply_runtime_api_overrides(
+        cfg_cred,
+        {"EXA_API_BASE": "HTTPS://reader:CasePass@credproxy.example/v1/", "EXA_API_KEY": "k-user"},
+    )
+    id_lower_user = get_provider_cache_identity(
+        term_search._instantiate_runtime_search_provider("exa", runtime_config=cfg_cred)
+    )
+    apply_runtime_api_overrides(
+        cfg_cred,
+        {"EXA_API_BASE": "HTTPs://Reader:CasePass@credproxy.example/v1/", "EXA_API_KEY": "k-user"},
+    )
+    id_upper_same = get_provider_cache_identity(
+        term_search._instantiate_runtime_search_provider("exa", runtime_config=cfg_cred)
+    )
+    assert id_upper_user != id_lower_user
+    assert id_upper_user == id_upper_same
+    assert "Reader" not in id_upper_user and "CasePass" not in id_upper_user
+
+    # 8. eval_term_search 批量评测：区分超时 failed 与正常 no_result（verdict 也区分为 failed），且意外异常等待全批结束后再进下一批
     import eval_term_search
 
     in_flight = 0
@@ -3239,14 +3265,146 @@ def test_pr_review_round2_security_cache_isolation_and_prompt_writeback(tmp_path
     )
     by_orig = {r["original"]: r for r in batch_records}
     assert by_orig["TimeoutTerm"]["status"] == "failed"
+    assert by_orig["TimeoutTerm"]["score"]["verdict"] == "failed"
     assert by_orig["CleanMissTerm"]["status"] == "no_result"
+    assert by_orig["CleanMissTerm"]["score"]["verdict"] == "clean_reject"
     assert by_orig["CrashTerm"]["status"] == "failed"
+    assert by_orig["CrashTerm"]["score"]["verdict"] == "failed"
     assert "SlowOkTerm" in by_orig["SlowOkTerm"]["description"]
     assert by_orig["SlowOkTerm"]["status"] == "enriched"
     assert seen_overlap_on_next_batch is False
     batch_summary = scoring.summarize_eval_metrics(batch_records)
     assert batch_summary["negative_control_failed"] == 1
     assert batch_summary["negative_control_passed"] == 1
+
+    # 离线 --rescore 同样保留 failed 与 clean_reject 区分，且旧报告含 ] 原词组名不截断
+    rescore_report = tmp_path / "batch_rescore.json"
+    rescore_report.write_text(
+        json.dumps(
+            {
+                "provider": "mockbatch",
+                "records": [
+                    {
+                        "original": "[Guide] Alpha",
+                        "category": "Other",
+                        "expected_behavior": "skip_or_low",
+                        "query": "[batch:_single_[Guide] Alpha] [Guide] Alpha",
+                        "status": "failed",
+                        "description": "",
+                        "batch_duration_s": 10.0,
+                        "amortized_duration_s": 10.0,
+                    },
+                    {
+                        "original": "[Guide] Beta",
+                        "category": "Other",
+                        "expected_behavior": "skip_or_low",
+                        "query": "[batch:_single_[Guide] Beta] [Guide] Beta",
+                        "status": "no_result",
+                        "description": "",
+                        "batch_duration_s": 2.0,
+                        "amortized_duration_s": 2.0,
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert eval_term_search._rescore(rescore_report) == 0
+    rescored_batch = json.loads((tmp_path / "batch_rescore_scored.json").read_text(encoding="utf-8"))
+    assert rescored_batch["records"][0]["score"]["verdict"] == "failed"
+    assert rescored_batch["records"][1]["score"]["verdict"] == "clean_reject"
+    assert rescored_batch["metrics"]["batch_avg_duration_s"] == 6.0
+    assert rescored_batch["metrics"]["negative_control_failed"] == 1
+    assert rescored_batch["metrics"]["negative_control_passed"] == 1
+
+    # query 末尾不匹配 original 时不可恢复批次名 -> 返回 None
+    mismatched_tail = scoring.summarize_eval_metrics(
+        [
+            {"original": "[Guide] Alpha", "query": "[batch:_single_[Guide] Beta] WrongTail", "batch_duration_s": 5.0, "amortized_duration_s": 5.0, "status": "enriched", "score": {"value": 80, "tier": "high", "verdict": "accurate"}},
+        ]
+    )
+    assert mismatched_tail["batch_avg_duration_s"] is None
+
+    # 9. _make_cache_key 区分 num_results，且阶段一合并缓存命中项与现查项时按提交顺序排序
+    term_search._description_cache.clear()
+    num_calls = []
+
+    class _NumResultsProvider:
+        name = "numprov"
+
+        def is_configured(self):
+            return True
+
+        async def search(self, query, *, num_results=3, **_kwargs):
+            num_calls.append(num_results)
+            if num_results == 1:
+                return [SearchResult(title="Noise", url="", snippet="Unrelated hit without target.")]
+            return [
+                SearchResult(title="Noise", url="", snippet="Unrelated hit without target."),
+                SearchResult(title="Kaguya", url="", snippet="Kaguya is the princess from the Moon in folklore."),
+            ]
+
+    t1 = _terms("Kaguya", category="Person")
+    asyncio.run(
+        term_search.enrich_terms_with_search(
+            t1,
+            _config(term_search_provider="numprov", term_search_max_results=1),
+            provider=_NumResultsProvider(),
+        )
+    )
+    assert "description" not in t1[0]
+    t2 = _terms("Kaguya", category="Person")
+    asyncio.run(
+        term_search.enrich_terms_with_search(
+            t2,
+            _config(term_search_provider="numprov", term_search_max_results=2),
+            provider=_NumResultsProvider(),
+        )
+    )
+    assert "Kaguya is the princess" in t2[0]["description"]
+    assert num_calls == [1, 1, 2]
+    # 相同 num_results=2 再次查询应命中缓存
+    t3 = _terms("Kaguya", category="Person")
+    asyncio.run(
+        term_search.enrich_terms_with_search(
+            t3,
+            _config(term_search_provider="numprov", term_search_max_results=2),
+            provider=_NumResultsProvider(),
+        )
+    )
+    assert num_calls == [1, 1, 2] and "Kaguya is the princess" in t3[0]["description"]
+
+    # 验证阶段一顺序不受缓存命中状态影响：[AlphaWork, BetaWork, 青] 即使先缓存了 BetaWork，青 的首选锚点依然是 AlphaWork
+    term_search._description_cache.clear()
+    order_queries = []
+
+    class _OrderInvariantProvider:
+        name = "orderprov"
+
+        def is_configured(self):
+            return True
+
+        async def search(self, query, **_kwargs):
+            order_queries.append(query)
+            if "AlphaWork" in query:
+                return [SearchResult(title="AlphaWork", url="", snippet="AlphaWork story features hero 青 (Ao).")]
+            if "BetaWork" in query:
+                return [SearchResult(title="BetaWork", url="", snippet="BetaWork story features villain 青 (Ao).")]
+            return [SearchResult(title="青", url="", snippet="青 is a character in AlphaWork.")]
+
+    monkeypatch.setattr(term_search, "get_search_provider", lambda *_a, **_kw: _OrderInvariantProvider())
+    order_cfg = _config(term_search_provider="orderprov", term_search_max_terms=10)
+    # 预热 BetaWork 使其进入阶段一缓存
+    asyncio.run(term_search.enrich_terms_with_search([{"original": "BetaWork", "category": "Item"}], order_cfg))
+    order_queries.clear()
+    batch_order = [
+        {"original": "AlphaWork", "category": "Item"},
+        {"original": "BetaWork", "category": "Item"},
+        {"original": "青", "category": "Person"},
+    ]
+    asyncio.run(term_search.enrich_terms_with_search(batch_order, order_cfg))
+    ao_queries = [q for q in order_queries if q.startswith("青")]
+    assert ao_queries and "AlphaWork" in ao_queries[0] and "BetaWork" not in ao_queries[0]
 
 
 if __name__ == "__main__":

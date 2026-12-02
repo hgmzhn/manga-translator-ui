@@ -246,10 +246,27 @@ def _canonicalize_api_base(raw_base: Any) -> str:
     except ValueError:
         return raw
     if parsed.scheme and parsed.netloc:
+        try:
+            hostname = parsed.hostname
+            port = parsed.port
+        except ValueError:
+            hostname = None
+            port = None
+        if hostname:
+            host_norm = f"[{hostname.casefold()}]" if ":" in hostname else hostname.casefold()
+            if port is not None:
+                host_norm = f"{host_norm}:{port}"
+            if "@" in parsed.netloc:
+                userinfo, _, _ = parsed.netloc.rpartition("@")
+                norm_netloc = f"{userinfo}@{host_norm}"
+            else:
+                norm_netloc = host_norm
+        else:
+            norm_netloc = parsed.netloc
         return urlunsplit(
             (
                 parsed.scheme.casefold(),
-                parsed.netloc.casefold(),
+                norm_netloc,
                 (parsed.path or "").rstrip("/"),
                 parsed.query,
                 "",

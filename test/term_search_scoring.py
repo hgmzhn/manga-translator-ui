@@ -102,6 +102,7 @@ def score_description(
     context_terms: Sequence[str] = (),
     expected_behavior: str = "enrich",
     term_spec: dict[str, Any] | None = None,
+    status: str = "",
 ) -> dict[str, Any]:
     if isinstance(term_spec, dict):
         if not expected_signals:
@@ -115,7 +116,12 @@ def score_description(
 
     raw_desc = str(description or "").strip()
     if not raw_desc:
-        verdict = "clean_reject" if expected_behavior == "skip_or_low" else "empty"
+        if status == "failed":
+            verdict = "failed"
+        elif expected_behavior == "skip_or_low":
+            verdict = "clean_reject"
+        else:
+            verdict = "empty"
         return {
             "value": 0,
             "tier": "low",
@@ -255,7 +261,21 @@ def _percentile(values: list[float], pct: float) -> float:
     return round(ordered[idx], 2)
 
 
-_BATCH_QUERY_PREFIX_RE = re.compile(r"^\[batch:([^\]]+)\](?:\s|$)")
+def _extract_batch_key(rec: dict[str, Any]) -> tuple[str, str] | None:
+    b_id = rec.get("batch_id")
+    if b_id is not None and str(b_id) != "":
+        return ("id", str(b_id))
+    query = str(rec.get("query") or "")
+    original = str(rec.get("original") or "").strip()
+    if not original or not query.startswith("[batch:"):
+        return None
+    suffix = f"] {original}"
+    if not query.endswith(suffix) or len(query) <= len("[batch:") + len(suffix):
+        return None
+    group_name = query[len("[batch:") : -len(suffix)]
+    if not group_name:
+        return None
+    return ("query", group_name)
 
 
 def summarize_eval_metrics(records: list[dict[str, Any]]) -> dict[str, Any]:
@@ -298,15 +318,11 @@ def summarize_eval_metrics(records: list[dict[str, Any]]) -> dict[str, Any]:
             continue
         has_batch_durations = True
         bdur = float(raw_bdur)
-        b_id = r.get("batch_id")
-        if b_id is not None and str(b_id) != "":
-            batch_durations_by_key.setdefault(("id", str(b_id)), bdur)
+        batch_key = _extract_batch_key(r)
+        if batch_key is not None:
+            batch_durations_by_key.setdefault(batch_key, bdur)
         else:
-            m = _BATCH_QUERY_PREFIX_RE.match(str(r.get("query") or ""))
-            if m and m.group(1):
-                batch_durations_by_key.setdefault(("query", m.group(1)), bdur)
-            else:
-                has_unrecoverable_batch = True
+            has_unrecoverable_batch = True
     if not has_batch_durations:
         batch_avg_duration_s: float | None = 0.0
     elif has_unrecoverable_batch:
@@ -341,10 +357,14 @@ def summarize_eval_metrics(records: list[dict[str, Any]]) -> dict[str, Any]:
         r for r in records
         if r.get("bucket") == "negative_control" or r.get("expected_behavior") == "skip_or_low"
     ]
-    neg_failed = [r for r in neg_controls if r.get("status") == "failed"]
+    neg_failed = [
+        r for r in neg_controls
+        if r.get("status") == "failed" or (r.get("score") or {}).get("verdict") == "failed"
+    ]
     neg_passed = [
         r for r in neg_controls
         if r.get("status") != "failed"
+        and (r.get("score") or {}).get("verdict") != "failed"
         and (
             (r.get("score") or {}).get("verdict") == "clean_reject"
             or (r.get("score") or {}).get("tier") == "low"
