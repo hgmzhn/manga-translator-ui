@@ -271,12 +271,14 @@ def load_custom_prompt_with_path(path: str) -> Tuple[Optional[Dict[str, Any]], O
         return None, None
 
     if os.path.exists(path):
-        return load_prompt_file(path), path
+        loaded = load_prompt_file(path)
+        return (loaded, path) if loaded is not None else (None, None)
 
     resolved_path = resolve_custom_prompt_path(path)
     if resolved_path:
         logger.info(f"Prompt file {path} not found, using {resolved_path} instead")
-        return load_prompt_file(resolved_path), resolved_path
+        loaded = load_prompt_file(resolved_path)
+        return (loaded, resolved_path) if loaded is not None else (None, None)
 
     logger.warning(f"Custom prompt file not found: {path}")
     return None, None

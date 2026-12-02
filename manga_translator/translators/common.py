@@ -3598,11 +3598,14 @@ def merge_glossary_to_file(file_path: str, new_terms: List[Dict[str, Any]]) -> b
     with _get_glossary_file_lock(file_path):
         try:
             # 读取现有文件（统一使用 prompt_loader，自动支持 JSON/YAML）
-            data = {}
             if os.path.exists(file_path):
                 loaded = load_prompt_file(file_path)
-                if loaded is not None:
-                    data = loaded
+                if loaded is None:
+                    # 已有文件读取或解析失败时中止写回，禁止用空词典覆盖原文件
+                    return False
+                data = loaded
+            else:
+                data = {}
             
             # 确保结构完整
             if "glossary" not in data or not isinstance(data["glossary"], dict):

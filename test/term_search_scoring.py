@@ -255,6 +255,9 @@ def _percentile(values: list[float], pct: float) -> float:
     return round(ordered[idx], 2)
 
 
+_BATCH_QUERY_PREFIX_RE = re.compile(r"^\[batch:([^\]]+)\](?:\s|$)")
+
+
 def summarize_eval_metrics(records: list[dict[str, Any]]) -> dict[str, Any]:
     """统计新版评测聚合指标，涵盖精确率、消歧准确率、噪声防御与分位数耗时。"""
     total = len(records)
@@ -286,19 +289,31 @@ def summarize_eval_metrics(records: list[dict[str, Any]]) -> dict[str, Any]:
 
     values = [int((r.get("score") or {}).get("value") or 0) for r in records]
     durations = [float(r["duration_s"]) for r in records if r.get("duration_s") is not None]
-    batch_durations_by_id: dict[Any, float] = {}
-    fallback_batch_durations: list[float] = []
+    batch_durations_by_key: dict[tuple[str, str], float] = {}
+    has_batch_durations = False
+    has_unrecoverable_batch = False
     for r in records:
         raw_bdur = r.get("batch_duration_s")
         if raw_bdur is None:
             continue
+        has_batch_durations = True
         bdur = float(raw_bdur)
         b_id = r.get("batch_id")
         if b_id is not None and str(b_id) != "":
-            batch_durations_by_id.setdefault(b_id, bdur)
+            batch_durations_by_key.setdefault(("id", str(b_id)), bdur)
         else:
-            fallback_batch_durations.append(bdur)
-    batch_durations = list(batch_durations_by_id.values()) + fallback_batch_durations
+            m = _BATCH_QUERY_PREFIX_RE.match(str(r.get("query") or ""))
+            if m and m.group(1):
+                batch_durations_by_key.setdefault(("query", m.group(1)), bdur)
+            else:
+                has_unrecoverable_batch = True
+    if not has_batch_durations:
+        batch_avg_duration_s: float | None = 0.0
+    elif has_unrecoverable_batch:
+        batch_avg_duration_s = None
+    else:
+        batch_durations = list(batch_durations_by_key.values())
+        batch_avg_duration_s = round(sum(batch_durations) / len(batch_durations), 2) if batch_durations else 0.0
     amortized_durations = [float(r["amortized_duration_s"]) for r in records if r.get("amortized_duration_s") is not None]
     high = [r for r in records if (r.get("score") or {}).get("tier") == "high"]
     mid = [r for r in records if (r.get("score") or {}).get("tier") == "mid"]
@@ -384,7 +399,7 @@ def summarize_eval_metrics(records: list[dict[str, Any]]) -> dict[str, Any]:
         "negative_control_pass_rate": round(len(neg_passed) / len(neg_controls), 4) if neg_controls else 0.0,
         "p50_duration_s": _percentile(durations, 0.50),
         "p95_duration_s": _percentile(durations, 0.95),
-        "batch_avg_duration_s": round(sum(batch_durations) / len(batch_durations), 2) if batch_durations else 0.0,
+        "batch_avg_duration_s": batch_avg_duration_s,
         "amortized_avg_duration_s": round(sum(amortized_durations) / len(amortized_durations), 2) if amortized_durations else 0.0,
         "by_bucket": by_bucket,
         "by_category": by_category,

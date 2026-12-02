@@ -12,7 +12,7 @@ from . import (
     SearchProviderBase,
     SearchProviderError,
     SearchResult,
-    _canonicalize_api_base,
+    hash_api_base_for_cache,
 )
 from ._http import request_json
 
@@ -46,9 +46,9 @@ class WikipediaSearchProvider(SearchProviderBase):
         self._explicit_api_base = bool(str(explicit_source or "").strip())
 
     def cache_identity(self) -> str:
-        base = _canonicalize_api_base(self._api_base or self.default_api_base or "")
-        if self._explicit_api_base and base:
-            return f"{self.name}@explicit:{base}"
+        base_hash = hash_api_base_for_cache(self._api_base or self.default_api_base or "")
+        if self._explicit_api_base and base_hash:
+            return f"{self.name}@explicit:{base_hash}"
         return f"{self.name}@auto"
 
     async def search(

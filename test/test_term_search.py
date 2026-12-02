@@ -3067,14 +3067,8 @@ def test_pr_review_round2_security_cache_isolation_and_prompt_writeback(tmp_path
     asyncio.run(svc.translate_text_batch(["test"], translator=Translator.openai_hq, target_lang="CHS"))
     assert captured_args["ctx"].custom_prompt_path == str(yaml_file)
 
-    chmod_calls = []
-    real_chmod = os.chmod
-
-    def _spy_chmod(path, mode):
-        chmod_calls.append((path, stat.S_IMODE(mode)))
-        return real_chmod(path, mode)
-
-    monkeypatch.setattr(os, "chmod", _spy_chmod)
+    if os.name != "nt":
+        os.chmod(yaml_file, 0o644)
 
     class _WritebackTranslator(CommonTranslator):
         async def _translate(self, from_lang, to_lang, queries, ctx=None):
@@ -3089,7 +3083,7 @@ def test_pr_review_round2_security_cache_isolation_and_prompt_writeback(tmp_path
         custom_prompt_json=captured_args["ctx"].custom_prompt_json,
         custom_prompt_path=captured_args["ctx"].custom_prompt_path,
     )
-    expected_mode = stat.S_IMODE(os.stat(yaml_file).st_mode)
+    expected_mode = stat.S_IMODE(yaml_file.stat().st_mode)
     asyncio.run(
         wt._finalize_extracted_terms(
             [{"original": "Shiki", "category": "Person", "aliases": [{"original": "Shiki", "translations": [{"text": "志贵", "selected": True}]}]}],
@@ -3099,16 +3093,26 @@ def test_pr_review_round2_security_cache_isolation_and_prompt_writeback(tmp_path
     assert not json_shadow.exists()
     updated_yaml = yaml_file.read_text(encoding="utf-8")
     assert "KEEP ME RULE" in updated_yaml and "Shiki" in updated_yaml
-    assert any(mode == expected_mode for _, mode in chmod_calls)
+    assert stat.S_IMODE(yaml_file.stat().st_mode) == expected_mode
 
-    # 新文件不存在时不应用旧文件权限；若仅通过 merge_glossary_to_file 写回新路径走默认临时文件权限
+    # 新文件不存在时仍可创建合并
     new_json = writeback_dir / "brand_new.json"
-    chmod_calls.clear()
     assert merge_glossary_to_file(
         str(new_json),
         [{"original": "Arcueid", "category": "Person", "aliases": [{"original": "Arcueid", "translations": [{"text": "爱尔奎特", "selected": True}]}]}],
     )
-    assert chmod_calls == []
+    assert new_json.exists()
+
+    # 已有文件解析失败时禁止用空词典覆盖原文件
+    broken_yaml = writeback_dir / "broken.yaml"
+    broken_yaml.write_text("glossary: [unclosed\n", encoding="utf-8")
+    broken_data, broken_path = load_custom_prompt_with_path(str(writeback_dir / "broken.json"))
+    assert broken_data is None and broken_path is None
+    assert merge_glossary_to_file(
+        str(broken_yaml),
+        [{"original": "Ciel", "category": "Person", "aliases": [{"original": "Ciel", "translations": [{"text": "希耶尔", "selected": True}]}]}],
+    ) is False
+    assert broken_yaml.read_text(encoding="utf-8") == "glossary: [unclosed\n"
 
     # MangaTranslator._load_and_prepare_prompts 同样传递 resolved custom_prompt_path
     from manga_translator.manga_translator import MangaTranslator
@@ -3122,7 +3126,7 @@ def test_pr_review_round2_security_cache_isolation_and_prompt_writeback(tmp_path
     assert os.path.normpath(mt_ctx.custom_prompt_path) == str(yaml_file)
     assert mt_ctx.custom_prompt_json["system_prompt"] == "KEEP ME RULE"
 
-    # 6. term_search_scoring: batch_avg_duration_s 按 batch_id 去重计均（不因条数或相同耗时合并）
+    # 6. term_search_scoring: batch_avg_duration_s 按 batch_id / 旧 [batch:组名] 去重，不可恢复时返回 None
     batch_metrics = scoring.summarize_eval_metrics(
         [
             {"batch_id": "b1", "batch_duration_s": 10.0, "amortized_duration_s": 5.0, "status": "enriched", "score": {"value": 80, "tier": "high", "verdict": "accurate"}},
@@ -3133,6 +3137,116 @@ def test_pr_review_round2_security_cache_isolation_and_prompt_writeback(tmp_path
     )
     assert batch_metrics["batch_avg_duration_s"] == 7.33
     assert batch_metrics["amortized_avg_duration_s"] == 5.5
+
+    legacy_batch_metrics = scoring.summarize_eval_metrics(
+        [
+            {"query": "[batch:g1] T1", "batch_duration_s": 10.0, "amortized_duration_s": 5.0, "status": "enriched", "score": {"value": 80, "tier": "high", "verdict": "accurate"}},
+            {"query": "[batch:g1] T2", "batch_duration_s": 10.0, "amortized_duration_s": 5.0, "status": "enriched", "score": {"value": 80, "tier": "high", "verdict": "accurate"}},
+            {"query": "[batch:g2] T3", "batch_duration_s": 2.0, "amortized_duration_s": 2.0, "status": "enriched", "score": {"value": 80, "tier": "high", "verdict": "accurate"}},
+        ]
+    )
+    assert legacy_batch_metrics["batch_avg_duration_s"] == 6.0
+    assert legacy_batch_metrics["amortized_avg_duration_s"] == 4.0
+
+    unrecoverable_batch_metrics = scoring.summarize_eval_metrics(
+        [
+            {"query": "bare query", "batch_duration_s": 8.0, "amortized_duration_s": 4.0, "status": "enriched", "score": {"value": 80, "tier": "high", "verdict": "accurate"}},
+        ]
+    )
+    assert unrecoverable_batch_metrics["batch_avg_duration_s"] is None
+    assert unrecoverable_batch_metrics["amortized_avg_duration_s"] == 4.0
+
+    # 7. Greptile P2 Security: api_base 中的用户名/密码/query 令牌不得明文进入缓存键与磁盘缓存
+    cred_cache = tmp_path / "cred_cache.json"
+    monkeypatch.setattr(term_search, "_PERSISTENT_CACHE_PATH", str(cred_cache))
+    monkeypatch.setattr(term_search, "_PERSISTENT_CACHE_ENABLED", True)
+    monkeypatch.setattr(term_search, "_persistent_loaded", False)
+    monkeypatch.setattr(term_search, "_persistent_entries", {})
+    term_search._description_cache.clear()
+
+    async def _cred_req(*_a, **_kw):
+        return {"results": []}
+
+    monkeypatch.setattr(exa_mod, "request_json", _cred_req)
+    cfg_cred = Config(translator=TranslatorConfig(term_search_enabled=True, term_search_provider="exa"))
+    apply_runtime_api_overrides(
+        cfg_cred,
+        {"EXA_API_BASE": "https://alice:topsecret99@credproxy.example/v1?token=tok88", "EXA_API_KEY": "k-user"},
+    )
+    id_cred1 = get_provider_cache_identity(
+        term_search._instantiate_runtime_search_provider("exa", runtime_config=cfg_cred)
+    )
+    asyncio.run(term_search.enrich_terms_with_search(_terms("CredTerm"), cfg_cred.translator, runtime_config=cfg_cred))
+    cred_disk = cred_cache.read_text(encoding="utf-8")
+    for sensitive in ("alice", "topsecret99", "credproxy.example", "tok88", "k-user"):
+        assert sensitive not in id_cred1
+        assert sensitive not in cred_disk
+
+    apply_runtime_api_overrides(
+        cfg_cred,
+        {"EXA_API_BASE": "https://bob:otherpass@credproxy.example/v1?token=tok88", "EXA_API_KEY": "k-user"},
+    )
+    id_cred2 = get_provider_cache_identity(
+        term_search._instantiate_runtime_search_provider("exa", runtime_config=cfg_cred)
+    )
+    assert id_cred1 != id_cred2
+
+    # 8. eval_term_search 批量评测：区分超时 failed 与正常 no_result，且意外异常等待同批所有任务全部 settle 后才进下一批
+    import eval_term_search
+
+    in_flight = 0
+    seen_overlap_on_next_batch = False
+
+    class _MixedBatchProvider:
+        name = "mockbatch"
+
+        def is_configured(self):
+            return True
+
+        async def search(self, query, **_kwargs):
+            nonlocal in_flight, seen_overlap_on_next_batch
+            if "TimeoutTerm" in query:
+                raise TimeoutError("timed out")
+            if "CrashTerm" in query:
+                raise AttributeError("unexpected attr boom")
+            if "SlowOkTerm" in query:
+                in_flight += 1
+                try:
+                    await asyncio.sleep(0.05)
+                    return [SearchResult(title="SlowOkTerm", url="", snippet="SlowOkTerm is an original item.")]
+                finally:
+                    in_flight -= 1
+            if "NextBatchTerm" in query and in_flight > 0:
+                seen_overlap_on_next_batch = True
+            return []
+
+    monkeypatch.setattr(term_search, "get_search_provider", lambda *_a, **_kw: _MixedBatchProvider())
+    batch_items = [
+        {"id": "1", "original": "TimeoutTerm", "category": "Other", "bucket": "negative_control", "expected_behavior": "skip_or_low", "batch_group": "g1"},
+        {"id": "2", "original": "CleanMissTerm", "category": "Other", "bucket": "negative_control", "expected_behavior": "skip_or_low", "batch_group": "g1"},
+        {"id": "3", "original": "CrashTerm", "category": "Item", "batch_group": "g2"},
+        {"id": "4", "original": "SlowOkTerm", "category": "Item", "batch_group": "g2"},
+        {"id": "5", "original": "NextBatchTerm", "category": "Item", "batch_group": "g3"},
+    ]
+    batch_records = asyncio.run(
+        eval_term_search._run_batch_eval(
+            "mockbatch",
+            batch_items,
+            num_results=3,
+            timeout=5.0,
+            search_type="auto",
+        )
+    )
+    by_orig = {r["original"]: r for r in batch_records}
+    assert by_orig["TimeoutTerm"]["status"] == "failed"
+    assert by_orig["CleanMissTerm"]["status"] == "no_result"
+    assert by_orig["CrashTerm"]["status"] == "failed"
+    assert "SlowOkTerm" in by_orig["SlowOkTerm"]["description"]
+    assert by_orig["SlowOkTerm"]["status"] == "enriched"
+    assert seen_overlap_on_next_batch is False
+    batch_summary = scoring.summarize_eval_metrics(batch_records)
+    assert batch_summary["negative_control_failed"] == 1
+    assert batch_summary["negative_control_passed"] == 1
 
 
 if __name__ == "__main__":

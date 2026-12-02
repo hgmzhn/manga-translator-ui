@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import importlib
 import json
 import logging
@@ -84,10 +85,10 @@ class SearchProviderBase:
             raise SearchProviderError(f"{env_name} is not configured")
 
     def cache_identity(self) -> str:
-        """返回用于缓存分桶的端点标识，不包含任何密钥。"""
+        """返回用于缓存分桶的脱敏端点标识，不包含任何明文 URL 或密钥。"""
         p_name = str(getattr(self, "name", "") or "").strip().lower()
-        base = _canonicalize_api_base(getattr(self, "_api_base", "") or self.default_api_base or "")
-        return f"{p_name}@{base}" if base else p_name
+        base_hash = hash_api_base_for_cache(getattr(self, "_api_base", "") or self.default_api_base or "")
+        return f"{p_name}@{base_hash}" if base_hash else p_name
 
 
 @dataclass(frozen=True)
@@ -257,8 +258,16 @@ def _canonicalize_api_base(raw_base: Any) -> str:
     return raw
 
 
+def hash_api_base_for_cache(raw_base: Any) -> str:
+    """对规范化后的端点地址生成不可逆摘要，避免将 URL 中的用户名/密码/查询令牌写入持久缓存。"""
+    canonical = _canonicalize_api_base(raw_base)
+    if not canonical:
+        return ""
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:24]
+
+
 def get_provider_cache_identity(provider: Any, *, fallback_name: str = "") -> str:
-    """提取不包含任何 API 密钥的搜索配置身份，区分端点和混合成员。"""
+    """提取不包含任何凭据或明文 URL 参数的搜索配置身份，区分端点和混合成员。"""
     if provider is None:
         return (fallback_name or "").strip().lower()
     custom_fn = getattr(provider, "cache_identity", None)
@@ -273,10 +282,10 @@ def get_provider_cache_identity(provider: Any, *, fallback_name: str = "") -> st
         or getattr(provider, "base_url", None)
         or ""
     )
-    base = _canonicalize_api_base(raw_base)
-    if base and p_name:
-        return f"{p_name}@{base}"
-    return base or p_name
+    base_hash = hash_api_base_for_cache(raw_base)
+    if base_hash and p_name:
+        return f"{p_name}@{base_hash}"
+    return base_hash or p_name
 
 
 def _find_runtime_override(

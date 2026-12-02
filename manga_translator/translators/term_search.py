@@ -745,7 +745,13 @@ async def _lookup_single_term(
     semaphore: asyncio.Semaphore,
     source_texts: Sequence[str] | None = None,
     logger=None,
+    outcome_out: dict[str, str] | None = None,
 ) -> str:
+    def _set_outcome(status: str, error: str = "") -> None:
+        if outcome_out is not None:
+            outcome_out["status"] = status
+            outcome_out["error"] = error
+
     original = str(term.get("original") or "").strip()
     category = str(term.get("category") or "").strip()
     raw_hint = _normalize_key_text(term.get("search_hint") or "")
@@ -760,6 +766,7 @@ async def _lookup_single_term(
         context_anchors=term_anchors,
     )
     if not candidates:
+        _set_outcome("no_result")
         return ""
 
     primary_query, primary_hinted = candidates[0]
@@ -817,10 +824,12 @@ async def _lookup_single_term(
         if cached:
             term["description"] = cached
             term["description_source"] = "search"
+        _set_outcome("enriched" if cached else "no_result")
         return cached
 
     summary = ""
     fallback_failed = False
+    fallback_err = ""
     _search_exc_types = (
         SearchProviderError,
         httpx.HTTPError,
@@ -849,9 +858,10 @@ async def _lookup_single_term(
         except asyncio.CancelledError:
             raise
         except _search_exc_types as exc:
+            err = f"{type(exc).__name__}: {exc}" if str(exc).strip() else type(exc).__name__
             if logger:
-                err = f"{type(exc).__name__}: {exc}" if str(exc).strip() else type(exc).__name__
                 logger.warning(f"Term search failed for '{original}': {err}")
+            _set_outcome("failed", err)
             return ""
 
         if primary_hinted and (not summary or not _mentions_term(summary, original)) and fallback_query and fallback_query != primary_query:
@@ -874,9 +884,9 @@ async def _lookup_single_term(
             except _search_exc_types as exc:
                 fallback = ""
                 fallback_failed = True
+                fallback_err = f"{type(exc).__name__}: {exc}" if str(exc).strip() else type(exc).__name__
                 if logger:
-                    err = f"{type(exc).__name__}: {exc}" if str(exc).strip() else type(exc).__name__
-                    logger.warning(f"Term search fallback failed for '{original}': {err}")
+                    logger.warning(f"Term search fallback failed for '{original}': {fallback_err}")
             if fallback and _mentions_term(fallback, original):
                 summary = fallback
                 if logger:
@@ -894,6 +904,7 @@ async def _lookup_single_term(
         summary = ""
 
     if fallback_failed and not summary:
+        _set_outcome("failed", fallback_err)
         return ""
 
     # 成功与明确无效/未命中均写入缓存（传输异常失败保持可重试，不写负缓存）
@@ -903,6 +914,7 @@ async def _lookup_single_term(
         term["description_source"] = "search"
         if logger:
             logger.info(f"[TERM SEARCH] {original} -> {summary}")
+    _set_outcome("enriched" if summary else "no_result")
     return summary
 
 
@@ -974,6 +986,7 @@ async def enrich_terms_with_search(
     custom_prompt_json: dict | None = None,
     source_texts: Sequence[str] | None = None,
     runtime_config: Any = None,
+    term_outcomes: dict[int, dict[str, str]] | None = None,
 ) -> list:
     """为缺少 description 的新词条并发补充联网检索摘要。
 
@@ -1074,6 +1087,11 @@ async def enrich_terms_with_search(
                 term["description"] = cached
                 term["description_source"] = "search"
                 cached_phase1_discoveries.append((original, cached))
+            if term_outcomes is not None:
+                term_outcomes[id(term)] = {
+                    "status": "enriched" if cached else "no_result",
+                    "error": "",
+                }
             continue
 
         group_key = (norm_orig, category.casefold(), anchor_sig, search_hint.casefold())
@@ -1105,6 +1123,11 @@ async def enrich_terms_with_search(
                 if cached:
                     term["description"] = cached
                     term["description_source"] = "search"
+                if term_outcomes is not None:
+                    term_outcomes[id(term)] = {
+                        "status": "enriched" if cached else "no_result",
+                        "error": "",
+                    }
                 continue
             group_key = (norm_orig, category.casefold(), anchor_sig, "")
             if group_key not in phase1_grouped:
@@ -1128,33 +1151,68 @@ async def enrich_terms_with_search(
     ) -> list[tuple[str, str]]:
         if not keys:
             return []
-        coros = [
-            _lookup_single_term(
-                grouped[key][0],
-                provider=provider,
-                provider_name=provider_name,
-                provider_cache_id=cache_provider_id,
-                num_results=num_results,
-                timeout=timeout,
-                search_type=search_type,
-                context_anchors=anchors_by_key[key],
-                use_persistent=use_persistent,
-                semaphore=semaphore,
-                source_texts=source_texts,
-                logger=logger,
+        accepts_outcome_out = "outcome_out" in inspect.signature(_lookup_single_term).parameters
+        outcome_boxes: list[dict[str, str]] = [{} for _ in keys]
+        coros = []
+        for key, out_box in zip(keys, outcome_boxes):
+            extra_kwargs = {"outcome_out": out_box} if accepts_outcome_out else {}
+            coros.append(
+                _lookup_single_term(
+                    grouped[key][0],
+                    provider=provider,
+                    provider_name=provider_name,
+                    provider_cache_id=cache_provider_id,
+                    num_results=num_results,
+                    timeout=timeout,
+                    search_type=search_type,
+                    context_anchors=anchors_by_key[key],
+                    use_persistent=use_persistent,
+                    semaphore=semaphore,
+                    source_texts=source_texts,
+                    logger=logger,
+                    **extra_kwargs,
+                )
             )
-            for key in keys
-        ]
-        summaries = await asyncio.gather(*coros)
+        # 始终等待同组全部协程完成后再返回或继续下一批，避免在途任务泄漏污染缓存/耗时
+        raw_results = await asyncio.gather(*coros, return_exceptions=True)
         discovered_pairs: list[tuple[str, str]] = []
-        for key, summary in zip(keys, summaries):
+        cancelled_exc: asyncio.CancelledError | None = None
+        for key, raw_res, out_box in zip(keys, raw_results, outcome_boxes):
             rep = grouped[key][0]
             rep_orig = str(rep.get("original") or "").strip()
+            if isinstance(raw_res, asyncio.CancelledError):
+                if cancelled_exc is None:
+                    cancelled_exc = raw_res
+                continue
+            if isinstance(raw_res, BaseException):
+                err = (
+                    f"{type(raw_res).__name__}: {raw_res}"
+                    if str(raw_res).strip()
+                    else type(raw_res).__name__
+                )
+                if logger:
+                    logger.warning(f"Term search failed for '{rep_orig}': {err}")
+                if term_outcomes is not None:
+                    for item in grouped[key]:
+                        term_outcomes[id(item)] = {"status": "failed", "error": err}
+                continue
+
+            summary = str(raw_res or "")
+            resolved_status = out_box.get("status") or ("enriched" if summary else "no_result")
+            resolved_error = out_box.get("error", "")
             if summary:
                 for dup_term in grouped[key][1:]:
                     dup_term["description"] = summary
                     dup_term["description_source"] = "search"
                 discovered_pairs.append((rep_orig, summary))
+            if term_outcomes is not None:
+                for item in grouped[key]:
+                    term_outcomes[id(item)] = {
+                        "status": resolved_status,
+                        "error": resolved_error,
+                    }
+        if cancelled_exc is not None:
+            raise cancelled_exc
         return discovered_pairs
 
     phase1_results = await _run_group_batch(
@@ -1198,6 +1256,11 @@ async def enrich_terms_with_search(
                 if cached:
                     term["description"] = cached
                     term["description_source"] = "search"
+                if term_outcomes is not None:
+                    term_outcomes[id(term)] = {
+                        "status": "enriched" if cached else "no_result",
+                        "error": "",
+                    }
                 continue
 
             group_key = (norm_orig, category.casefold(), anchor_sig, "")

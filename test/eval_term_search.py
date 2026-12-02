@@ -170,10 +170,14 @@ def _print_summary(records: list[dict], elapsed: float | None = None) -> None:
         f"平均分: {metrics['avg_score']:.1f}  "
         f"耗时 P50/P95: {metrics['p50_duration_s']:.2f}s / {metrics['p95_duration_s']:.2f}s"
     )
-    if metrics.get("batch_avg_duration_s"):
+    batch_avg = metrics.get("batch_avg_duration_s")
+    amortized_avg = metrics.get("amortized_avg_duration_s", 0.0)
+    if batch_avg is None:
+        summary_line += f"  批次均耗: 不可用 (均摊: {amortized_avg:.2f}s/词)"
+    elif batch_avg or amortized_avg:
         summary_line += (
-            f"  批次均耗: {metrics['batch_avg_duration_s']:.2f}s "
-            f"(均摊: {metrics.get('amortized_avg_duration_s', 0.0):.2f}s/词)"
+            f"  批次均耗: {batch_avg:.2f}s "
+            f"(均摊: {amortized_avg:.2f}s/词)"
         )
     print(summary_line)
     if elapsed is not None:
@@ -513,15 +517,30 @@ async def _run_batch_eval(
                 )
                 started = time.perf_counter()
                 error = ""
+                outcomes: dict[int, dict[str, str]] = {}
                 try:
-                    await ts_mod.enrich_terms_with_search(payloads, cfg, logger)
+                    await ts_mod.enrich_terms_with_search(
+                        payloads,
+                        cfg,
+                        logger,
+                        term_outcomes=outcomes,
+                    )
                 except Exception as exc:
                     error = f"{type(exc).__name__}: {exc}"
                 batch_duration = time.perf_counter() - started
                 amortized_duration = batch_duration / max(len(group_items), 1)
                 for item, payload in zip(group_items, payloads):
                     desc = str(payload.get("description") or "").strip()
-                    status = "enriched" if desc else ("failed" if error else "no_result")
+                    outcome = outcomes.get(id(payload)) or {}
+                    outcome_status = outcome.get("status", "")
+                    outcome_error = outcome.get("error", "")
+                    if desc:
+                        status = "enriched"
+                    elif outcome_status == "failed" or error:
+                        status = "failed"
+                    else:
+                        status = "no_result"
+                    note = outcome_error or error or ("" if status == "no_result" else logger.last_warning())
                     record = _build_record(
                         item,
                         query=f"[batch:{group_name}] {payload['original']}",
@@ -531,7 +550,7 @@ async def _run_batch_eval(
                         batch_duration=batch_duration,
                         amortized_duration=amortized_duration,
                         batch_id=batch_id,
-                        note=error or logger.last_warning(),
+                        note=note,
                     )
                     records.append(record)
                     print(
