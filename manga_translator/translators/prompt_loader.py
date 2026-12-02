@@ -242,6 +242,46 @@ def load_glossary_output_format_prompt(dict_dir: str, target_lang: str) -> str:
     return load_system_prompt_hq_format(dict_dir, target_lang, extract_glossary=True)
 
 
+def resolve_custom_prompt_path(path: str) -> Optional[str]:
+    """
+    解析用户自定义提示词实际应命中的文件路径（保持 .yaml/.yml/.json 查找顺序）。
+    """
+    if not path:
+        return None
+
+    if os.path.exists(path):
+        return path
+
+    base, ext = os.path.splitext(path)
+    alt_exts = ['.yaml', '.yml', '.json']
+    for alt_ext in alt_exts:
+        if alt_ext != ext:
+            alt_path = base + alt_ext
+            if os.path.exists(alt_path):
+                return alt_path
+
+    return None
+
+
+def load_custom_prompt_with_path(path: str) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """
+    加载用户自定义提示词文件并返回实际命中的文件路径，便于写回时与加载文件保持一致。
+    """
+    if not path:
+        return None, None
+
+    if os.path.exists(path):
+        return load_prompt_file(path), path
+
+    resolved_path = resolve_custom_prompt_path(path)
+    if resolved_path:
+        logger.info(f"Prompt file {path} not found, using {resolved_path} instead")
+        return load_prompt_file(resolved_path), resolved_path
+
+    logger.warning(f"Custom prompt file not found: {path}")
+    return None, None
+
+
 def load_custom_prompt(path: str) -> Optional[Dict[str, Any]]:
     """
     加载用户自定义提示词文件（支持 .yaml/.yml/.json）
@@ -255,25 +295,8 @@ def load_custom_prompt(path: str) -> Optional[Dict[str, Any]]:
     Returns:
         解析后的字典，加载失败返回 None
     """
-    if not path:
-        return None
-
-    # 直接路径存在
-    if os.path.exists(path):
-        return load_prompt_file(path)
-
-    # 尝试替换扩展名
-    base, ext = os.path.splitext(path)
-    alt_exts = ['.yaml', '.yml', '.json']
-    for alt_ext in alt_exts:
-        if alt_ext != ext:
-            alt_path = base + alt_ext
-            if os.path.exists(alt_path):
-                logger.info(f"Prompt file {path} not found, using {alt_path} instead")
-                return load_prompt_file(alt_path)
-
-    logger.warning(f"Custom prompt file not found: {path}")
-    return None
+    data, _ = load_custom_prompt_with_path(path)
+    return data
 
 
 def list_prompt_files(dict_dir: str, exclude_system: bool = True) -> list:

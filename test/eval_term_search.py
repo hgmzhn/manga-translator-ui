@@ -241,6 +241,7 @@ def _build_record(
     duration: float | None = None,
     batch_duration: float | None = None,
     amortized_duration: float | None = None,
+    batch_id: str | None = None,
     note: str = "",
 ) -> dict:
     record = {
@@ -259,6 +260,8 @@ def _build_record(
         "duration_s": round(duration, 2) if duration is not None else None,
         "note": note,
     }
+    if batch_id:
+        record["batch_id"] = batch_id
     if batch_duration is not None:
         record["batch_duration_s"] = round(batch_duration, 2)
     if amortized_duration is not None:
@@ -491,7 +494,8 @@ async def _run_batch_eval(
         ts_mod._PERSISTENT_CACHE_ENABLED = False
         ts_mod._PERSISTENT_CACHE_PATH = os.path.join(tmp_dir, "eval_batch_cache.json")
         try:
-            for group_name, group_items in groups.items():
+            for batch_idx, (group_name, group_items) in enumerate(groups.items(), 1):
+                batch_id = f"batch_{batch_idx}:{group_name}"
                 logger = _CollectLogger()
                 payloads = [
                     {
@@ -526,6 +530,7 @@ async def _run_batch_eval(
                         duration=None,
                         batch_duration=batch_duration,
                         amortized_duration=amortized_duration,
+                        batch_id=batch_id,
                         note=error or logger.last_warning(),
                     )
                     records.append(record)

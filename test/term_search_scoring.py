@@ -286,7 +286,19 @@ def summarize_eval_metrics(records: list[dict[str, Any]]) -> dict[str, Any]:
 
     values = [int((r.get("score") or {}).get("value") or 0) for r in records]
     durations = [float(r["duration_s"]) for r in records if r.get("duration_s") is not None]
-    batch_durations = [float(r["batch_duration_s"]) for r in records if r.get("batch_duration_s") is not None]
+    batch_durations_by_id: dict[Any, float] = {}
+    fallback_batch_durations: list[float] = []
+    for r in records:
+        raw_bdur = r.get("batch_duration_s")
+        if raw_bdur is None:
+            continue
+        bdur = float(raw_bdur)
+        b_id = r.get("batch_id")
+        if b_id is not None and str(b_id) != "":
+            batch_durations_by_id.setdefault(b_id, bdur)
+        else:
+            fallback_batch_durations.append(bdur)
+    batch_durations = list(batch_durations_by_id.values()) + fallback_batch_durations
     amortized_durations = [float(r["amortized_duration_s"]) for r in records if r.get("amortized_duration_s") is not None]
     high = [r for r in records if (r.get("score") or {}).get("tier") == "high"]
     mid = [r for r in records if (r.get("score") or {}).get("tier") == "mid"]

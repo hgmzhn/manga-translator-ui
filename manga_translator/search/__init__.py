@@ -8,12 +8,16 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import json
+import logging
 import os
 import re
 import unicodedata
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Protocol, Sequence
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+logger = logging.getLogger(__name__)
 
 
 DEFAULT_SEARCH_TYPE = "auto"
@@ -59,7 +63,14 @@ class SearchProviderBase:
     requires_api_key: bool = True
 
     def __init__(self, api_key: str | None = None, api_base: str | None = None):
-        raw_key = api_key if api_key is not None else (os.getenv(self.api_key_env, "") if self.api_key_env else "")
+        explicit_base = api_base is not None and bool(str(api_base).strip())
+        if api_key is not None:
+            raw_key = api_key
+        elif self.requires_api_key and explicit_base:
+            # 仅覆盖自定义 api_base 而未显式传入 api_key 时，禁止读取环境变量密钥外发
+            raw_key = ""
+        else:
+            raw_key = os.getenv(self.api_key_env, "") if self.api_key_env else ""
         raw_base = api_base if api_base is not None else (os.getenv(self.api_base_env, "") if self.api_base_env else "")
         self._api_key = str(raw_key or "").strip()
         self._api_base = (str(raw_base or "").strip() or self.default_api_base).rstrip("/")
@@ -71,6 +82,12 @@ class SearchProviderBase:
         if self.requires_api_key and not self._api_key:
             env_name = self.api_key_env or f"{self.name.upper()}_API_KEY"
             raise SearchProviderError(f"{env_name} is not configured")
+
+    def cache_identity(self) -> str:
+        """返回用于缓存分桶的端点标识，不包含任何密钥。"""
+        p_name = str(getattr(self, "name", "") or "").strip().lower()
+        base = _canonicalize_api_base(getattr(self, "_api_base", "") or self.default_api_base or "")
+        return f"{p_name}@{base}" if base else p_name
 
 
 @dataclass(frozen=True)
@@ -219,6 +236,68 @@ def _normalize_url(url: str) -> str:
     return urlunsplit((scheme, host, path, clean_query, ""))
 
 
+def _canonicalize_api_base(raw_base: Any) -> str:
+    raw = str(raw_base or "").strip().rstrip("/")
+    if not raw:
+        return ""
+    try:
+        parsed = urlsplit(raw)
+    except ValueError:
+        return raw
+    if parsed.scheme and parsed.netloc:
+        return urlunsplit(
+            (
+                parsed.scheme.casefold(),
+                parsed.netloc.casefold(),
+                (parsed.path or "").rstrip("/"),
+                parsed.query,
+                "",
+            )
+        ).rstrip("/")
+    return raw
+
+
+def get_provider_cache_identity(provider: Any, *, fallback_name: str = "") -> str:
+    """提取不包含任何 API 密钥的搜索配置身份，区分端点和混合成员。"""
+    if provider is None:
+        return (fallback_name or "").strip().lower()
+    custom_fn = getattr(provider, "cache_identity", None)
+    if callable(custom_fn):
+        ident = str(custom_fn() or "").strip()
+        if ident:
+            return ident
+    p_name = str(getattr(provider, "name", "") or fallback_name or "").strip().lower()
+    raw_base = (
+        getattr(provider, "_api_base", None)
+        or getattr(provider, "api_base", None)
+        or getattr(provider, "base_url", None)
+        or ""
+    )
+    base = _canonicalize_api_base(raw_base)
+    if base and p_name:
+        return f"{p_name}@{base}"
+    return base or p_name
+
+
+def _find_runtime_override(
+    runtime_overrides: Mapping[str, Mapping[str, str]] | None,
+    *candidate_keys: str,
+) -> Mapping[str, str]:
+    if not isinstance(runtime_overrides, Mapping):
+        return {}
+    normalized = [str(k or "").strip().lower() for k in candidate_keys if str(k or "").strip()]
+    for key in normalized:
+        match = runtime_overrides.get(key)
+        if isinstance(match, Mapping):
+            return match
+    if normalized:
+        candidate_set = set(normalized)
+        for raw_key, match in runtime_overrides.items():
+            if str(raw_key or "").strip().lower() in candidate_set and isinstance(match, Mapping):
+                return match
+    return {}
+
+
 def _instantiate_spec_with_policy(
     spec: SearchProviderSpec,
     *,
@@ -234,33 +313,44 @@ def _instantiate_spec_with_policy(
                 allow_server_env_keys=allow_server_env_keys,
                 runtime_overrides=runtime_overrides,
             )
-        return _instantiate_spec(spec, api_key=api_key, api_base=api_base)
-
-    key_name = (registry_key or spec.name or "").strip().lower()
-    override: Mapping[str, str] = {}
-    if isinstance(runtime_overrides, Mapping):
-        override = (
-            runtime_overrides.get(key_name)
-            or runtime_overrides.get((spec.name or "").strip().lower())
-            or {}
+        module = importlib.import_module(spec.module_path)
+        cls = getattr(module, spec.class_name)
+        return cls(
+            allow_server_env_keys=allow_server_env_keys,
+            runtime_overrides=runtime_overrides,
         )
 
-    eff_key = api_key
-    if eff_key is None and spec.requires_api_key:
-        override_key = str(override.get("api_key") or "").strip() if isinstance(override, Mapping) else ""
-        if override_key:
-            eff_key = override_key
-        elif not allow_server_env_keys:
-            # 传入空串明确阻止回落读取服务器环境变量中的搜索密钥
-            eff_key = ""
+    override = _find_runtime_override(runtime_overrides, registry_key, spec.name)
+    override_key = str(override.get("api_key") or "").strip() if isinstance(override, Mapping) else ""
+    override_base = str(override.get("api_base") or "").strip() if isinstance(override, Mapping) else ""
 
     eff_base = api_base
     if eff_base is None:
-        override_base = str(override.get("api_base") or "").strip() if isinstance(override, Mapping) else ""
         if override_base:
             eff_base = override_base
         elif not allow_server_env_keys:
             eff_base = ""
+
+    # 防范服务器搜索密钥外泄：若请求仅覆盖 api_base 但未同时提供自己的 api_key，
+    # 严禁回落读取服务器环境变量里的密钥。
+    custom_base_without_key = bool(override_base and not override_key) or (
+        api_base is not None
+        and bool(str(api_base).strip())
+        and api_key is None
+    )
+
+    eff_key = api_key
+    if eff_key is None and spec.requires_api_key:
+        if override_key:
+            eff_key = override_key
+        elif not allow_server_env_keys or custom_base_without_key:
+            if custom_base_without_key:
+                logger.warning(
+                    "Refusing server API key fallback for search provider '%s' because api_base was overridden without a matching api_key.",
+                    spec.name or registry_key,
+                )
+            # 传入空串明确阻止回落读取服务器环境变量中的搜索密钥
+            eff_key = ""
 
     return _instantiate_spec(spec, api_key=eff_key, api_base=eff_base)
 
@@ -330,6 +420,28 @@ class _HybridBaseProvider:
 
     def is_configured(self) -> bool:
         return bool(self._active_backends())
+
+    def cache_identity(self) -> str:
+        """返回反映当前启用成员及各成员端点的混合搜索配置身份（不含任何密钥）。"""
+        p_name = str(getattr(self, "name", "") or "").strip().lower()
+        mode = str(getattr(self, "mode", "") or "").strip().lower()
+        backends = [
+            get_provider_cache_identity(
+                backend_prov,
+                fallback_name=str(backend_name or "").strip().lower(),
+            )
+            for backend_name, backend_prov in self._active_backends()
+        ]
+        return json.dumps(
+            {
+                "provider": p_name,
+                "mode": mode,
+                "backends": backends,
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+            sort_keys=True,
+        )
 
     async def _query_backend(
         self,

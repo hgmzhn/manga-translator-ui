@@ -60,7 +60,9 @@ def _iter_runtime_api_priority():
         if spec.api_base_env:
             field_map["api_base"] = [spec.api_base_env]
         if field_map:
-            search_providers[spec.name] = field_map
+            normalized_name = (spec.name or "").strip().lower()
+            if normalized_name:
+                search_providers[normalized_name] = field_map
     if search_providers:
         yield "search", search_providers
 

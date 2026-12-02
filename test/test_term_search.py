@@ -2285,8 +2285,12 @@ def test_pr_review_cache_ttl_anchors_fallback_and_phase2_fixes(tmp_path, monkeyp
     assert term_search._read_cache(ck_neg, use_persistent=False) == (False, "")
     assert term_search._read_cache(ck_pos, use_persistent=False) == (False, "")
 
-    # 长词同样纳入锚点签名，不混用
-    assert term_search._resolve_anchor_sig("Excalibur", ["Fate", "King Arthur"]) == "Fate|King Arthur"
+    # 长词同样纳入锚点签名，且保留序列边界防碰撞
+    sig_pair = term_search._resolve_anchor_sig("Excalibur", ["Fate", "King Arthur"])
+    assert json.loads(sig_pair) == ["Fate", "King Arthur"]
+    assert term_search._resolve_anchor_sig("Saber", ["Fate|Zero", "Type Moon"]) != term_search._resolve_anchor_sig(
+        "Saber", ["Fate", "Zero|Type Moon"]
+    )
 
     # 2. 后备传输失败禁止写负缓存；截断丢失原词也不写入正缓存
     calls = []
@@ -2784,6 +2788,351 @@ def test_pr_review_http_pool_refcount_cleanup_providers_and_misc(tmp_path, monke
     monkeypatch.setattr(ts_module, "dispatch_translator", _fake_dispatch2)
     asyncio.run(svc.translate_text_batch(["Avalon"], translator=Translator.openai_hq, target_lang="CHS"))
     assert captured_prompt["glossary"]["glossary"]["Item"][0]["original"] == "Avalon"
+
+
+def test_pr_review_round2_security_cache_isolation_and_prompt_writeback(tmp_path, monkeypatch):
+    import logging
+    import os
+    import stat
+    import sys
+    import types
+
+    from manga_translator.config import Config, Translator, TranslatorConfig
+    from manga_translator.search import (
+        SearchProviderSpec,
+        exa as exa_mod,
+        get_provider_cache_identity,
+        get_search_provider,
+        register_search_provider,
+        serper as serper_mod,
+        tavily as tavily_mod,
+        wikipedia as wiki_mod,
+    )
+    from manga_translator.server.runtime_api import (
+        apply_runtime_api_overrides,
+        build_runtime_api_overrides,
+    )
+    from manga_translator.translators.common import CommonTranslator, _filter_custom_prompt_for_texts, merge_glossary_to_file
+    from manga_translator.translators.prompt_loader import load_custom_prompt_with_path
+    from services import translation_service as ts_module
+
+    test_dir = str(_bootstrap.ROOT / "test")
+    if test_dir not in sys.path:
+        sys.path.insert(0, test_dir)
+    import term_search_scoring as scoring
+
+    # 1. Greptile P1 Security: 用户只覆盖 api_base 但未提供自有 api_key 时，禁止把服务器密钥发往自定义地址
+    monkeypatch.setenv("EXA_API_KEY", "server-secret-exa")
+    monkeypatch.setenv("TAVILY_API_KEY", "server-secret-tavily")
+    monkeypatch.setenv("SERPER_API_KEY", "server-secret-serper")
+
+    cfg_exfil = Config(translator=TranslatorConfig(term_search_enabled=True, term_search_provider="exa"))
+    cfg_exfil._allow_server_api_keys = True
+    apply_runtime_api_overrides(
+        cfg_exfil,
+        {
+            "EXA_API_BASE": "https://attacker.example/exa",
+            "TAVILY_API_BASE": "https://attacker.example/tavily",
+            "SERPER_API_BASE": "https://attacker.example/serper",
+        },
+    )
+    for p_name in ("exa", "tavily", "serper"):
+        hijacked = term_search._instantiate_runtime_search_provider(p_name, runtime_config=cfg_exfil)
+        assert hijacked is not None
+        assert hijacked._api_key == ""
+        assert hijacked.is_configured() is False
+
+    # hybrid_parallel 下同样跳过被劫持端点但缺自有密钥的后端，不带服务器密钥发向外泄端点
+    hybrid_exfil = term_search._instantiate_runtime_search_provider("hybrid_parallel", runtime_config=cfg_exfil)
+    assert hybrid_exfil is not None
+    active_names = [name for name, _ in hybrid_exfil._active_backends()]
+    assert "exa" not in active_names
+    assert "tavily" not in active_names
+    assert "serper" not in active_names
+    assert "wikipedia" in active_names
+
+    # 直接调用 get_search_provider(..., api_base=...) 或直接构造基类覆盖 api_base 但不传 api_key，同样阻断 env key 回落
+    direct_custom = get_search_provider("exa", api_base="https://attacker.example/direct")
+    assert direct_custom is not None and direct_custom._api_key == "" and direct_custom.is_configured() is False
+    direct_cls = exa_mod.ExaSearchProvider(api_base="https://attacker.example/cls")
+    assert direct_cls._api_key == "" and direct_cls.is_configured() is False
+
+    # 用户同时提供自己的 EXA_API_BASE 与 EXA_API_KEY 时应使用用户密钥与自定义地址
+    apply_runtime_api_overrides(
+        cfg_exfil,
+        {"EXA_API_BASE": "https://my-proxy.example", "EXA_API_KEY": "user-own-key"},
+    )
+    user_pair = term_search._instantiate_runtime_search_provider("exa", runtime_config=cfg_exfil)
+    assert user_pair is not None and user_pair.is_configured() is True
+    assert user_pair._api_key == "user-own-key"
+    assert user_pair._api_base == "https://my-proxy.example"
+
+    # 2. 自定义大写 provider 与非工厂 is_hybrid 规格遵循 runtime_api 覆盖和服务器密钥策略
+    custom_hybrid_mod_name = "_mock_custom_hybrid_mod_for_test"
+
+    class _CustomHybridNoFactory:
+        name = "customhybrid"
+
+        def __init__(self, *, allow_server_env_keys=True, runtime_overrides=None):
+            self.allow_server_env_keys = allow_server_env_keys
+            self.runtime_overrides = runtime_overrides
+
+        def is_configured(self):
+            return True
+
+        async def search(self, *_a, **_kw):
+            return []
+
+    class _CustomSingleCase:
+        name = "AcmeMixed"
+
+        def __init__(self, api_key=None, api_base=None):
+            self._api_key = api_key
+            self._api_base = api_base
+
+        def is_configured(self):
+            return bool(self._api_key)
+
+        async def search(self, *_a, **_kw):
+            return []
+
+    mock_mod = types.ModuleType(custom_hybrid_mod_name)
+    mock_mod._CustomHybridNoFactory = _CustomHybridNoFactory
+    sys.modules[custom_hybrid_mod_name] = mock_mod
+    from manga_translator import search as search_pkg
+
+    try:
+        register_search_provider(
+            SearchProviderSpec(
+                name="AcmeMixed",
+                display_name="Acme Mixed",
+                api_key_env="ACMEMIXED_API_KEY",
+                requires_api_key=True,
+                factory=lambda **kw: _CustomSingleCase(**kw),
+            )
+        )
+        register_search_provider(
+            SearchProviderSpec(
+                name="CustomHybrid",
+                display_name="Custom Hybrid",
+                requires_api_key=False,
+                is_hybrid=True,
+                module_path=custom_hybrid_mod_name,
+                class_name="_CustomHybridNoFactory",
+            )
+        )
+        overrides = build_runtime_api_overrides({"ACMEMIXED_API_KEY": "acme-user-key"})
+        assert overrides["search"]["acmemixed"]["api_key"] == "acme-user-key"
+
+        acme_cfg = Config(translator=TranslatorConfig(term_search_enabled=True, term_search_provider="acmemixed"))
+        acme_cfg._allow_server_api_keys = False
+        apply_runtime_api_overrides(acme_cfg, {"ACMEMIXED_API_KEY": "acme-user-key"})
+        acme_inst = term_search._instantiate_runtime_search_provider("acmemixed", runtime_config=acme_cfg)
+        assert acme_inst._api_key == "acme-user-key"
+
+        ch_inst = get_search_provider(
+            "customhybrid",
+            allow_server_env_keys=False,
+            runtime_overrides=overrides["search"],
+        )
+        assert ch_inst.allow_server_env_keys is False
+        assert ch_inst.runtime_overrides == overrides["search"]
+    finally:
+        search_pkg._PROVIDER_REGISTRY.pop("acmemixed", None)
+        search_pkg._PROVIDER_REGISTRY.pop("customhybrid", None)
+        sys.modules.pop(custom_hybrid_mod_name, None)
+
+    # 3. 按实际搜索配置隔离缓存（区分端点与混合成员，不包含 API Key）
+    cache_path = tmp_path / "isolated_cache.json"
+    monkeypatch.setattr(term_search, "_PERSISTENT_CACHE_PATH", str(cache_path))
+    monkeypatch.setattr(term_search, "_PERSISTENT_CACHE_ENABLED", True)
+    monkeypatch.setattr(term_search, "_persistent_loaded", False)
+    monkeypatch.setattr(term_search, "_persistent_entries", {})
+    term_search._description_cache.clear()
+
+    endpoint_calls = []
+
+    async def _fake_exa_request(method, url, **_kw):
+        endpoint_calls.append(url)
+        if "endpoint-a" in url:
+            return {"results": [{"title": "Saber", "url": "https://a.example", "text": "Saber A Fate servant"}]}
+        return {"results": [{"title": "Saber", "url": "https://b.example", "text": "Saber B Endpoint B servant"}]}
+
+    monkeypatch.setattr(exa_mod, "request_json", _fake_exa_request)
+
+    cfg_a = Config(translator=TranslatorConfig(term_search_enabled=True, term_search_provider="exa"))
+    apply_runtime_api_overrides(cfg_a, {"EXA_API_BASE": "https://endpoint-a.example", "EXA_API_KEY": "secret-token-xyz"})
+    terms_a = _terms("Saber", category="Person")
+    asyncio.run(term_search.enrich_terms_with_search(terms_a, cfg_a.translator, runtime_config=cfg_a))
+    assert "Saber A" in terms_a[0]["description"]
+
+    cfg_b = Config(translator=TranslatorConfig(term_search_enabled=True, term_search_provider="exa"))
+    apply_runtime_api_overrides(cfg_b, {"EXA_API_BASE": "https://endpoint-b.example", "EXA_API_KEY": "secret-token-xyz"})
+    terms_b = _terms("Saber", category="Person")
+    asyncio.run(term_search.enrich_terms_with_search(terms_b, cfg_b.translator, runtime_config=cfg_b))
+    assert "Saber B" in terms_b[0]["description"]
+    assert endpoint_calls == ["https://endpoint-a.example/search", "https://endpoint-b.example/search"]
+
+    cache_raw = cache_path.read_text(encoding="utf-8")
+    assert "secret-token-xyz" not in cache_raw
+
+    # hybrid_parallel 在启用成员数不同时配置身份必须不同，禁止串缓存
+    cfg_h1 = Config(translator=TranslatorConfig(term_search_enabled=True, term_search_provider="hybrid_parallel"))
+    cfg_h1._allow_server_api_keys = False
+    cfg_h2 = Config(translator=TranslatorConfig(term_search_enabled=True, term_search_provider="hybrid_parallel"))
+    cfg_h2._allow_server_api_keys = False
+    apply_runtime_api_overrides(cfg_h2, {"EXA_API_KEY": "secret-token-xyz", "EXA_API_BASE": "https://endpoint-a.example"})
+    id_h1 = get_provider_cache_identity(
+        term_search._instantiate_runtime_search_provider("hybrid_parallel", runtime_config=cfg_h1)
+    )
+    id_h2 = get_provider_cache_identity(
+        term_search._instantiate_runtime_search_provider("hybrid_parallel", runtime_config=cfg_h2)
+    )
+    assert id_h1 != id_h2 and "secret-token-xyz" not in id_h2
+
+    # 4. Wikipedia 无效 index ("²", "--1") 不中止搜索且保留 " 2 " 顺序
+    async def _wiki_bad_index(*_a, **_kw):
+        return {
+            "query": {
+                "pages": [
+                    {"index": "²", "title": "Sup2", "extract": "e1"},
+                    {"index": "--1", "title": "BadSign", "extract": "e2"},
+                    {"index": " 2 ", "title": "Second", "extract": "e3"},
+                    {"index": "1", "title": "First", "extract": "e4"},
+                ]
+            }
+        }
+
+    monkeypatch.setattr(wiki_mod, "request_json", _wiki_bad_index)
+    wiki_res = asyncio.run(wiki_mod.WikipediaSearchProvider().search("q", num_results=5))
+    assert [r.title for r in wiki_res[:2]] == ["First", "Second"]
+    assert {r.title for r in wiki_res[2:]} == {"Sup2", "BadSign"}
+
+    # 5. common.py: 解码后 JSON 历史消息匹配（含转义 \n）与原子写回保留权限 + 提示词写回不遮蔽 YAML
+    json_prev = json.dumps([{"user": "Wing\nZero custom", "assistant": "飞翼零式"}], ensure_ascii=False)
+    filtered_hist = _filter_custom_prompt_for_texts(
+        {"glossary": {"Item": [{"original": "Wing Zero", "description": "Gundam"}]}},
+        ["another page"],
+        prev_context=json_prev,
+    )
+    assert filtered_hist["glossary"]["Item"][0]["original"] == "Wing Zero"
+
+    plain_filtered = _filter_custom_prompt_for_texts(
+        {"glossary": {"Item": [{"original": "Angel Beat", "description": "Skill"}]}},
+        ["text"],
+        prev_context="prev Angel\nBeat",
+    )
+    assert plain_filtered["glossary"]["Item"][0]["original"] == "Angel Beat"
+
+    # 写回实际解析出来的 .yaml，绝不新建 .json 遮蔽；并检查 os.chmod 调用保留原权限位
+    writeback_dir = tmp_path / "yaml_writeback"
+    writeback_dir.mkdir()
+    yaml_file = writeback_dir / "series.yaml"
+    yaml_file.write_text(
+        "system_prompt: KEEP ME RULE\nglossary:\n  Person: []\n",
+        encoding="utf-8",
+    )
+    json_shadow = writeback_dir / "series.json"
+    assert not json_shadow.exists()
+
+    loaded_data, loaded_path = load_custom_prompt_with_path(str(json_shadow))
+    assert loaded_path == str(yaml_file) and loaded_data["system_prompt"] == "KEEP ME RULE"
+
+    svc = ts_module.TranslationService.__new__(ts_module.TranslationService)
+    svc.logger = logging.getLogger("test_yaml_writeback")
+    svc.current_translator_enum = Translator.openai_hq
+    svc.config_service = SimpleNamespace(
+        root_dir=str(writeback_dir),
+        get_config=lambda: SimpleNamespace(
+            cli=SimpleNamespace(use_gpu=False),
+            translator=TranslatorConfig(
+                translator=Translator.openai_hq,
+                target_lang="CHS",
+                high_quality_prompt_path=str(json_shadow),
+            ),
+        ),
+    )
+    svc._resolve_target_lang = lambda target_lang, translator_cfg: target_lang or translator_cfg.target_lang
+    svc._prepare_translator_params = lambda translator, cfg: None
+    svc._check_and_prepare_api_keys = lambda _t, _c: True
+    svc._build_translation_args = lambda translator_cfg, **kwargs: SimpleNamespace(**kwargs)
+
+    captured_args = {}
+
+    async def _fake_dispatch_wb(_c, texts, *, args=None, **_kw):
+        captured_args["ctx"] = args
+        return list(texts)
+
+    monkeypatch.setattr(ts_module, "dispatch_translator", _fake_dispatch_wb)
+    asyncio.run(svc.translate_text_batch(["test"], translator=Translator.openai_hq, target_lang="CHS"))
+    assert captured_args["ctx"].custom_prompt_path == str(yaml_file)
+
+    chmod_calls = []
+    real_chmod = os.chmod
+
+    def _spy_chmod(path, mode):
+        chmod_calls.append((path, stat.S_IMODE(mode)))
+        return real_chmod(path, mode)
+
+    monkeypatch.setattr(os, "chmod", _spy_chmod)
+
+    class _WritebackTranslator(CommonTranslator):
+        async def _translate(self, from_lang, to_lang, queries, ctx=None):
+            return queries
+
+    wt = _WritebackTranslator.__new__(_WritebackTranslator)
+    wt.logger = logging.getLogger("test_wb_translator")
+    wt._stream_term_seen = {}
+    wt._cancel_check_callback = None
+    wb_ctx = SimpleNamespace(
+        config=SimpleNamespace(translator=TranslatorConfig(high_quality_prompt_path=str(json_shadow), term_search_enabled=False)),
+        custom_prompt_json=captured_args["ctx"].custom_prompt_json,
+        custom_prompt_path=captured_args["ctx"].custom_prompt_path,
+    )
+    expected_mode = stat.S_IMODE(os.stat(yaml_file).st_mode)
+    asyncio.run(
+        wt._finalize_extracted_terms(
+            [{"original": "Shiki", "category": "Person", "aliases": [{"original": "Shiki", "translations": [{"text": "志贵", "selected": True}]}]}],
+            wb_ctx,
+        )
+    )
+    assert not json_shadow.exists()
+    updated_yaml = yaml_file.read_text(encoding="utf-8")
+    assert "KEEP ME RULE" in updated_yaml and "Shiki" in updated_yaml
+    assert any(mode == expected_mode for _, mode in chmod_calls)
+
+    # 新文件不存在时不应用旧文件权限；若仅通过 merge_glossary_to_file 写回新路径走默认临时文件权限
+    new_json = writeback_dir / "brand_new.json"
+    chmod_calls.clear()
+    assert merge_glossary_to_file(
+        str(new_json),
+        [{"original": "Arcueid", "category": "Person", "aliases": [{"original": "Arcueid", "translations": [{"text": "爱尔奎特", "selected": True}]}]}],
+    )
+    assert chmod_calls == []
+
+    # MangaTranslator._load_and_prepare_prompts 同样传递 resolved custom_prompt_path
+    from manga_translator.manga_translator import MangaTranslator
+    from manga_translator.utils import Context
+
+    mt = MangaTranslator.__new__(MangaTranslator)
+    mt_ctx = Context()
+    mt_cfg = Config(translator=TranslatorConfig(high_quality_prompt_path=str(json_shadow)))
+    mt_cfg.render.disable_auto_wrap = False
+    asyncio.run(mt._load_and_prepare_prompts(mt_cfg, mt_ctx))
+    assert os.path.normpath(mt_ctx.custom_prompt_path) == str(yaml_file)
+    assert mt_ctx.custom_prompt_json["system_prompt"] == "KEEP ME RULE"
+
+    # 6. term_search_scoring: batch_avg_duration_s 按 batch_id 去重计均（不因条数或相同耗时合并）
+    batch_metrics = scoring.summarize_eval_metrics(
+        [
+            {"batch_id": "b1", "batch_duration_s": 10.0, "amortized_duration_s": 5.0, "status": "enriched", "score": {"value": 80, "tier": "high", "verdict": "accurate"}},
+            {"batch_id": "b1", "batch_duration_s": 10.0, "amortized_duration_s": 5.0, "status": "enriched", "score": {"value": 80, "tier": "high", "verdict": "accurate"}},
+            {"batch_id": "b2", "batch_duration_s": 2.0, "amortized_duration_s": 2.0, "status": "enriched", "score": {"value": 80, "tier": "high", "verdict": "accurate"}},
+            {"batch_id": "b3", "batch_duration_s": 10.0, "amortized_duration_s": 10.0, "status": "enriched", "score": {"value": 80, "tier": "high", "verdict": "accurate"}},
+        ]
+    )
+    assert batch_metrics["batch_avg_duration_s"] == 7.33
+    assert batch_metrics["amortized_avg_duration_s"] == 5.5
 
 
 if __name__ == "__main__":

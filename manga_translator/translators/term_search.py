@@ -23,6 +23,7 @@ from ..search import (
     SearchProvider,
     SearchProviderError,
     adapt_query_for_provider,
+    get_provider_cache_identity,
     get_search_provider,
     get_search_provider_spec,
     mentions_term as _mentions_term,
@@ -727,7 +728,7 @@ def _resolve_anchor_sig(original: str, context_anchors: Sequence[str]) -> str:
             sigs.append(clean)
             if len(sigs) >= 4:
                 break
-    return "|".join(sigs)
+    return json.dumps(sigs, ensure_ascii=False, separators=(",", ":")) if sigs else ""
 
 
 async def _lookup_single_term(
@@ -735,6 +736,7 @@ async def _lookup_single_term(
     *,
     provider: SearchProvider,
     provider_name: str,
+    provider_cache_id: str = "",
     num_results: int,
     timeout: float,
     search_type: str,
@@ -798,8 +800,11 @@ async def _lookup_single_term(
             fallback_query = ""
 
     anchor_sig = _resolve_anchor_sig(original, term_anchors)
+    effective_cache_provider = provider_cache_id or get_provider_cache_identity(
+        provider, fallback_name=provider_name
+    )
     cache_key = _make_cache_key(
-        provider_name,
+        effective_cache_provider,
         search_type,
         original,
         category,
@@ -1026,6 +1031,7 @@ async def enrich_terms_with_search(
         exclude_terms=exclude_batch_terms,
     )
     use_persistent = not provider_was_explicit
+    cache_provider_id = get_provider_cache_identity(provider, fallback_name=provider_name)
 
     # 筛选待查词条：按 (category, original) 识别已收录项；待阶段二消歧的短词延后查缓存
     phase1_grouped: dict[tuple[str, str, str, str], list[dict]] = {}
@@ -1055,7 +1061,7 @@ async def enrich_terms_with_search(
         term_anchors = _rank_anchors_for_term(original, prompt_anchors, source_texts=source_texts)
         anchor_sig = _resolve_anchor_sig(original, term_anchors)
         base_cache_key = _make_cache_key(
-            provider_name,
+            cache_provider_id,
             search_type,
             original,
             category,
@@ -1087,7 +1093,7 @@ async def enrich_terms_with_search(
             term_anchors = _rank_anchors_for_term(original, prompt_anchors, source_texts=source_texts)
             anchor_sig = _resolve_anchor_sig(original, term_anchors)
             base_cache_key = _make_cache_key(
-                provider_name,
+                cache_provider_id,
                 search_type,
                 original,
                 category,
@@ -1127,6 +1133,7 @@ async def enrich_terms_with_search(
                 grouped[key][0],
                 provider=provider,
                 provider_name=provider_name,
+                provider_cache_id=cache_provider_id,
                 num_results=num_results,
                 timeout=timeout,
                 search_type=search_type,
@@ -1179,7 +1186,7 @@ async def enrich_terms_with_search(
             )
             anchor_sig = _resolve_anchor_sig(original, term_anchors)
             p2_cache_key = _make_cache_key(
-                provider_name,
+                cache_provider_id,
                 search_type,
                 original,
                 category,

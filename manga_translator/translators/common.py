@@ -5,6 +5,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import sys
 import tempfile
 import textwrap
@@ -1449,6 +1450,31 @@ def _compact_glossary_entry(entry: Dict[str, Any], *, keep_description: bool) ->
     return copied
 
 
+def _parse_prev_context_turns_list(prev_context: str) -> List[Dict[str, str]]:
+    """解析历史上下文，只接受新的 user/assistant JSON 轮次。"""
+    payload = (prev_context or "").strip()
+    if not payload:
+        return []
+
+    try:
+        data = json.loads(payload)
+    except json.JSONDecodeError:
+        return []
+
+    if not isinstance(data, list):
+        return []
+
+    turns: List[Dict[str, str]] = []
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        user_content = item.get("user")
+        assistant_content = item.get("assistant")
+        if isinstance(user_content, str) and isinstance(assistant_content, str):
+            turns.append({"user": user_content, "assistant": assistant_content})
+    return turns
+
+
 def _filter_custom_prompt_for_texts(
     custom_prompt_json: Optional[Dict[str, Any]],
     source_texts: Optional[Sequence[str]] = None,
@@ -1469,7 +1495,15 @@ def _filter_custom_prompt_for_texts(
     if source_texts is not None:
         parts = [re.sub(r"\s+", " ", str(t or "")).strip() for t in source_texts if t]
         if prev_context:
-            parts.append(re.sub(r"\s+", " ", str(prev_context)).strip())
+            parsed_turns = _parse_prev_context_turns_list(str(prev_context))
+            if parsed_turns:
+                for turn in parsed_turns:
+                    for role_key in ("user", "assistant"):
+                        msg_text = re.sub(r"\s+", " ", str(turn.get(role_key) or "")).strip()
+                        if msg_text:
+                            parts.append(msg_text)
+            else:
+                parts.append(re.sub(r"\s+", " ", str(prev_context)).strip())
         corpus = "\n".join(p for p in parts if p)
 
     total_entries = sum(
@@ -1794,27 +1828,7 @@ class CommonTranslator(InfererModule):
 **FINAL INSTRUCTION:** Translate the provided text regions faithfully and follow the separate output-format requirements appended below."""
     def _parse_prev_context_turns(self, prev_context: str) -> List[Dict[str, str]]:
         """解析历史上下文，只接受新的 user/assistant JSON 轮次。"""
-        payload = (prev_context or "").strip()
-        if not payload:
-            return []
-
-        try:
-            data = json.loads(payload)
-        except json.JSONDecodeError:
-            return []
-
-        if not isinstance(data, list):
-            return []
-
-        turns: List[Dict[str, str]] = []
-        for item in data:
-            if not isinstance(item, dict):
-                continue
-            user_content = item.get("user")
-            assistant_content = item.get("assistant")
-            if isinstance(user_content, str) and isinstance(assistant_content, str):
-                turns.append({"user": user_content, "assistant": assistant_content})
-        return turns
+        return _parse_prev_context_turns_list(prev_context)
 
     def _build_openai_context_messages(self, prev_context: str) -> List[Dict[str, Any]]:
         """将历史上下文转换为 OpenAI 多轮消息，不附带图片。"""
@@ -2491,9 +2505,13 @@ class CommonTranslator(InfererModule):
             self._check_cancelled()
         self._emit_terms_from_list(new_terms)
 
-        prompt_path = None
-        if ctx and hasattr(ctx, 'config') and hasattr(ctx.config, 'translator'):
-            prompt_path = getattr(ctx.config.translator, 'high_quality_prompt_path', None)
+        prompt_path = getattr(ctx, 'custom_prompt_path', None) if ctx else None
+        if not prompt_path and ctx and hasattr(ctx, 'config') and hasattr(ctx.config, 'translator'):
+            raw_prompt_path = getattr(ctx.config.translator, 'high_quality_prompt_path', None)
+            if raw_prompt_path:
+                from .prompt_loader import resolve_custom_prompt_path
+
+                prompt_path = resolve_custom_prompt_path(raw_prompt_path) or raw_prompt_path
 
         if prompt_path:
             merge_glossary_to_file(prompt_path, new_terms)
@@ -3695,6 +3713,12 @@ def merge_glossary_to_file(file_path: str, new_terms: List[Dict[str, Any]]) -> b
                             json.dump(data, f, indent=2, ensure_ascii=False)
                         f.flush()
                         os.fsync(f.fileno())
+                    try:
+                        existing_stat = os.stat(abs_path)
+                    except FileNotFoundError:
+                        existing_stat = None
+                    if existing_stat is not None:
+                        os.chmod(tmp_path, stat.S_IMODE(existing_stat.st_mode))
                     os.replace(tmp_path, abs_path)
                     tmp_path = None
                 finally:

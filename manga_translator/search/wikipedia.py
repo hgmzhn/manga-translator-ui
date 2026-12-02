@@ -7,7 +7,13 @@ import re
 
 import httpx
 
-from . import DEFAULT_SEARCH_TYPE, SearchProviderBase, SearchProviderError, SearchResult
+from . import (
+    DEFAULT_SEARCH_TYPE,
+    SearchProviderBase,
+    SearchProviderError,
+    SearchResult,
+    _canonicalize_api_base,
+)
 from ._http import request_json
 
 DEFAULT_WIKIPEDIA_API_BASE = "https://ja.wikipedia.org"
@@ -38,6 +44,12 @@ class WikipediaSearchProvider(SearchProviderBase):
             api_base if api_base is not None else os.getenv(self.api_base_env, "")
         )
         self._explicit_api_base = bool(str(explicit_source or "").strip())
+
+    def cache_identity(self) -> str:
+        base = _canonicalize_api_base(self._api_base or self.default_api_base or "")
+        if self._explicit_api_base and base:
+            return f"{self.name}@explicit:{base}"
+        return f"{self.name}@auto"
 
     async def search(
         self,
@@ -116,8 +128,13 @@ class WikipediaSearchProvider(SearchProviderBase):
             idx = item.get("index")
             if isinstance(idx, int) and not isinstance(idx, bool):
                 return (0, idx)
-            if isinstance(idx, str) and idx.strip().lstrip("-").isdigit():
-                return (0, int(idx.strip()))
+            if isinstance(idx, str):
+                text = idx.strip()
+                if re.fullmatch(r"[+-]?[0-9]+", text):
+                    try:
+                        return (0, int(text, 10))
+                    except ValueError:
+                        pass
             return (1, 9999)
 
         pages = sorted(
