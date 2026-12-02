@@ -1,4 +1,4 @@
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtWidgets import QHBoxLayout, QSplitter, QVBoxLayout, QWidget
 from qfluentwidgets import (
     BodyLabel,
@@ -82,6 +82,11 @@ def create_prompt_page(self) -> QWidget:
 
     page_layout.addWidget(prompt_splitter, 1)
 
+    self._prompt_apply_timer = QTimer(self.prompt_list_widget)
+    self._prompt_apply_timer.setSingleShot(True)
+    self._prompt_apply_timer.setInterval(0)
+    self._prompt_apply_timer.timeout.connect(self._apply_selected_prompt)
+
     self.prompt_new_button.clicked.connect(self._create_new_prompt)
     self.prompt_copy_button.clicked.connect(self._copy_selected_prompt)
     self.prompt_rename_button.clicked.connect(self._rename_selected_prompt)
@@ -89,7 +94,9 @@ def create_prompt_page(self) -> QWidget:
     self.prompt_refresh_button.clicked.connect(self._refresh_prompt_manager)
     self.prompt_open_dir_button.clicked.connect(self.controller.open_dict_directory)
     self.prompt_apply_button.clicked.connect(self._apply_selected_prompt)
-    self.prompt_list_widget.itemDoubleClicked.connect(lambda _: self._apply_selected_prompt())
+    self.prompt_list_widget.itemDoubleClicked.connect(
+        lambda _: self._prompt_apply_timer.start()
+    )
     self.prompt_list_widget.currentItemChanged.connect(self._on_prompt_selection_changed)
     self.prompt_preview_panel.edit_requested.connect(self._open_prompt_editor)
     return page
