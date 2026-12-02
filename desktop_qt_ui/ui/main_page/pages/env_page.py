@@ -76,6 +76,8 @@ def create_env_page(self) -> QWidget:
 
     self.env_render_page, self.render_container, self.render_container_layout = _create_scroll_page()
 
+    self.env_search_page, self.search_container, self.search_container_layout = _create_scroll_page()
+
     def add_env_tab(route_key: str, title_key: str, widget: ScrollArea):
         self.env_tab_routes[title_key] = route_key
         self.env_tab_title_keys[route_key] = title_key
@@ -87,6 +89,7 @@ def create_env_page(self) -> QWidget:
     add_env_tab("env_ocr", "OCR", self.env_ocr_page)
     add_env_tab("env_colorization", "Colorization", self.env_color_page)
     add_env_tab("env_render", "Render", self.env_render_page)
+    add_env_tab("env_search", "Web Search", self.env_search_page)
 
     self.env_tab_widget.setCurrentItem("env_translation")
     self.env_stack.setCurrentWidget(self.env_translation_page)

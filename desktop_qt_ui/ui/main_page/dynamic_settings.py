@@ -26,6 +26,7 @@ from ui.widgets.toggle_switch import ToggleSwitch
 from ui.widgets.wheel_filter import NoWheelComboBox as QComboBox
 from ui.widgets.widget_cleanup import clear_layout
 from utils.font_list import FontComboBox, set_system_fonts_enabled
+from manga_translator.search import get_search_provider_spec, list_search_provider_specs
 
 
 class IntRangeValidator(QIntValidator):
@@ -83,6 +84,13 @@ API_GROUP_SPECS = {
 
 SIMPLE_API_GROUP_SPECS = {
     "translator_sakura": ("SAKURA_API_BASE", "SAKURA_DICT_PATH"),
+    **{
+        f"search_{spec.name}": tuple(
+            env for env in (spec.api_key_env, spec.api_base_env) if env
+        )
+        for spec in list_search_provider_specs()
+        if spec.requires_api_key and (spec.api_key_env or spec.api_base_env)
+    },
 }
 
 def _normalize_selected_value(value) -> str:
@@ -102,6 +110,7 @@ def _selected_api_group_keys(config) -> dict[str, list[str]]:
         "ocr": [],
         "color": [],
         "render": [],
+        "search": [],
     }
 
     if translator_value in {"openai", "openai_hq"}:
@@ -128,6 +137,24 @@ def _selected_api_group_keys(config) -> dict[str, list[str]]:
         result["render"].append("render_openai")
     elif renderer_value == "gemini_renderer":
         result["render"].append("render_gemini")
+
+    term_search_enabled = getattr(config.translator, "term_search_enabled", None)
+    term_search_provider = _normalize_selected_value(
+        getattr(config.translator, "term_search_provider", "")
+    )
+    if term_search_enabled is not False:
+        for part in (p.strip().lower() for p in term_search_provider.split(",") if p.strip()):
+            spec = get_search_provider_spec(part)
+            if spec and getattr(spec, "is_hybrid", False):
+                for candidate_spec in list_search_provider_specs():
+                    if candidate_spec.requires_api_key:
+                        group_key = f"search_{candidate_spec.name}"
+                        if group_key not in result["search"]:
+                            result["search"].append(group_key)
+            elif spec and spec.requires_api_key:
+                group_key = f"search_{spec.name}"
+                if group_key not in result["search"]:
+                    result["search"].append(group_key)
 
     return result
 
@@ -268,7 +295,13 @@ def _clear_layout_widgets(layout, *, restore_stretch: bool = False):
     clear_layout(layout, restore_stretch=restore_stretch)
 
 
-def _env_group_structure_signature(active_api_groups: dict, current_env_values: dict) -> str:
+def _env_group_structure_signature(
+    active_api_groups: dict,
+    current_env_values: dict,
+    *,
+    search_enabled: bool = False,
+    search_provider: str = "",
+) -> str:
     from manga_translator.api_key_rotation import get_rotation_slot_count
 
     from ui.main_page.env_management import API_ROTATION_UI_MAX_SLOTS
@@ -285,7 +318,12 @@ def _env_group_structure_signature(active_api_groups: dict, current_env_values: 
                     maximum=API_ROTATION_UI_MAX_SLOTS,
                 )
     return json.dumps(
-        {"groups": active_api_groups, "slot_counts": slot_counts},
+        {
+            "groups": active_api_groups,
+            "slot_counts": slot_counts,
+            "search_enabled": bool(search_enabled),
+            "search_keyless": bool(search_enabled and search_provider and not active_api_groups.get("search")),
+        },
         sort_keys=True,
         ensure_ascii=False,
         default=str,
@@ -313,13 +351,27 @@ def _refresh_env_api_groups(self, *, force: bool = False):
             "ocr_container_layout",
             "color_container_layout",
             "render_container_layout",
+            "search_container_layout",
         )
     ):
         return
 
-    active_api_groups = _selected_api_group_keys(self.controller.config_service.get_config())
+    runtime_config = self.controller.config_service.get_config()
+    search_enabled_value = getattr(
+        getattr(runtime_config, "translator", None), "term_search_enabled", None
+    )
+    search_provider_value = _normalize_selected_value(
+        getattr(getattr(runtime_config, "translator", None), "term_search_provider", "")
+    )
+    is_search_active = (search_enabled_value is not False) and bool(search_provider_value)
+    active_api_groups = _selected_api_group_keys(runtime_config)
     current_env_values = self.controller.config_service.load_env_vars()
-    structure_signature = _env_group_structure_signature(active_api_groups, current_env_values)
+    structure_signature = _env_group_structure_signature(
+        active_api_groups,
+        current_env_values,
+        search_enabled=is_search_active,
+        search_provider=search_provider_value,
+    )
     value_signature = json.dumps(
         {
             "env": current_env_values,
@@ -346,6 +398,7 @@ def _refresh_env_api_groups(self, *, force: bool = False):
         self.ocr_container_layout,
         self.color_container_layout,
         self.render_container_layout,
+        self.search_container_layout,
     ]:
         _clear_layout_widgets(layout)
 
@@ -388,6 +441,21 @@ def _refresh_env_api_groups(self, *, force: bool = False):
         "No render API required",
     )
     self.render_container_layout.addStretch()
+
+    search_empty_hint = (
+        "Web search provider requires no API key"
+        if is_search_active
+        else "Web search is not enabled"
+    )
+    _add_api_section_panel(
+        self,
+        self.search_container_layout,
+        "search",
+        active_api_groups["search"],
+        current_env_values,
+        search_empty_hint,
+    )
+    self.search_container_layout.addStretch()
 
 
 def _get_setting_description(view, full_key: str) -> str:
@@ -908,7 +976,7 @@ def _finalize_settings_ui(self, build_seq: int | None = None):
             self.env_tab_widget.setItemText(route_key, self._t(title_key))
 
     # Clear containers
-    for layout in [self.env_preset_layout, self.env_group_container_layout, self.ocr_container_layout, self.color_container_layout, self.render_container_layout]:
+    for layout in [self.env_preset_layout, self.env_group_container_layout, self.ocr_container_layout, self.color_container_layout, self.render_container_layout, self.search_container_layout]:
         _clear_layout_widgets(layout)
                 
     # --- 全局 API Preset Toolbar ---
@@ -989,6 +1057,8 @@ def _on_setting_changed(self, value, full_key, display_map=None):
     self.setting_changed.emit(full_key, final_value)
     if full_key in {
         "translator.translator",
+        "translator.term_search_enabled",
+        "translator.term_search_provider",
         "ocr.ocr",
         "ocr.secondary_ocr",
         "ocr.use_hybrid_ocr",
