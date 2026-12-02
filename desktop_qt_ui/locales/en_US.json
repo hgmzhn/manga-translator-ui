@@ -1563,5 +1563,6 @@
   "api_test_error_search_key": "Please configure {env_key} first.",
   "Terms": "Terms",
   "term_search_provider_hybrid_cascade": "Hybrid: Wiki First Cascade",
-  "term_search_provider_hybrid_parallel": "Hybrid: Parallel RRF Fusion"
+  "term_search_provider_hybrid_parallel": "Hybrid: Parallel RRF Fusion",
+  "api_test_success_search": "Connection successful; search endpoint is available ({count} results returned)"
 }

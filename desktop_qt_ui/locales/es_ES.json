@@ -1552,5 +1552,6 @@
   "api_test_error_search_key": "Configura {env_key} primero.",
   "Terms": "Términos",
   "term_search_provider_hybrid_cascade": "Híbrido: Cascada Wiki primero",
-  "term_search_provider_hybrid_parallel": "Híbrido: Fusión paralela RRF"
+  "term_search_provider_hybrid_parallel": "Híbrido: Fusión paralela RRF",
+  "api_test_success_search": "Conexión exitosa; el servicio de búsqueda está disponible ({count} resultados)"
 }

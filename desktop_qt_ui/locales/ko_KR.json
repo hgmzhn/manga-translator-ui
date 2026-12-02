@@ -1552,5 +1552,6 @@
   "api_test_error_search_key": "{env_key}를 먼저 설정하세요.",
   "Terms": "용어",
   "term_search_provider_hybrid_cascade": "하이브리드: 위키 우선 캐스케이드",
-  "term_search_provider_hybrid_parallel": "하이브리드: 다중 소스 병렬 RRF 융합"
+  "term_search_provider_hybrid_parallel": "하이브리드: 다중 소스 병렬 RRF 융합",
+  "api_test_success_search": "연결 성공: 검색 인터페이스를 사용할 수 있습니다(결과 {count}건 반환)"
 }

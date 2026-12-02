@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import httpx
 
-from . import DEFAULT_SEARCH_TYPE, SearchProviderBase, SearchResult
+from . import DEFAULT_SEARCH_TYPE, SearchProviderBase, SearchProviderError, SearchResult
 from ._http import request_json
 
 DEFAULT_TAVILY_API_BASE = "https://api.tavily.com"
@@ -66,8 +66,14 @@ class TavilySearchProvider(SearchProviderBase):
             httpx_module=httpx,
         )
 
+        raw_results = data.get("results")
+        if raw_results is None:
+            raw_results = []
+        elif not isinstance(raw_results, list):
+            raise SearchProviderError("Tavily returned invalid results format")
+
         results: list[SearchResult] = []
-        for item in data.get("results") or []:
+        for item in raw_results:
             if not isinstance(item, dict):
                 continue
             title = str(item.get("title") or "").strip()

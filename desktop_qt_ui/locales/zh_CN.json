@@ -1562,5 +1562,6 @@
   "api_test_error_search_key": "请先配置 {env_key}。",
   "Terms": "术语",
   "term_search_provider_hybrid_cascade": "混合：百科优先级联",
-  "term_search_provider_hybrid_parallel": "混合：多源并行融合"
+  "term_search_provider_hybrid_parallel": "混合：多源并行融合",
+  "api_test_success_search": "连接成功，搜索接口可用（返回 {count} 条结果）"
 }

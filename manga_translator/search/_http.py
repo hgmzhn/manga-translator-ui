@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
 import ssl
 import threading
 import time
@@ -16,9 +17,18 @@ from ..utils.system_proxy import is_system_proxy_enabled, resolve_system_proxy_u
 from . import SearchProviderError
 
 _RETRYABLE_STATUS_CODES = frozenset({429, 502, 503, 504})
+
+
+@dataclass
+class _PooledClientEntry:
+    client: Any
+    in_flight: int = 0
+    retired: bool = False
+
+
 # 按事件循环复用真实 httpx.AsyncClient 连接池，避免跨 loop 复用已关闭连接。
 _LOOP_CLIENTS: weakref.WeakKeyDictionary[
-    asyncio.AbstractEventLoop, dict[tuple[str, str], Any]
+    asyncio.AbstractEventLoop, dict[tuple[str, str], _PooledClientEntry]
 ] = weakref.WeakKeyDictionary()
 _PROXY_CACHE_LOCK = threading.Lock()
 _PROXY_CACHE: dict[tuple[str, str, bool], tuple[float, str | None]] = {}
@@ -94,38 +104,81 @@ def _build_request_timeout(httpx_mod: Any, timeout: float) -> Any:
     return timeout
 
 
-def _get_pooled_client(
+def _acquire_pooled_entry(
     httpx_mod: Any,
     loop: asyncio.AbstractEventLoop,
     pool_key_base: str,
     proxy_url: str | None,
     timeout: Any,
     ssl_ctx: Any = None,
-) -> Any:
+) -> _PooledClientEntry:
     pool = _LOOP_CLIENTS.setdefault(loop, {})
     key = (pool_key_base, proxy_url or "")
-    client = pool.get(key)
-    if client is not None and not getattr(client, "is_closed", False):
-        return client
+    entry = pool.get(key)
+    if (
+        entry is not None
+        and not entry.retired
+        and not getattr(entry.client, "is_closed", False)
+    ):
+        entry.in_flight += 1
+        return entry
     client_kwargs: dict[str, Any] = {"timeout": timeout, "trust_env": False}
     if proxy_url:
         client_kwargs["proxy"] = proxy_url
     if ssl_ctx is not None:
         client_kwargs["verify"] = ssl_ctx
     client = httpx_mod.AsyncClient(**client_kwargs)
-    pool[key] = client
-    return client
+    entry = _PooledClientEntry(client=client, in_flight=1, retired=False)
+    pool[key] = entry
+    return entry
 
 
-def _drop_pooled_client(
+def _retire_pooled_entry(
     loop: asyncio.AbstractEventLoop,
     pool_key_base: str,
     proxy_url: str | None,
-) -> Any | None:
+    expected_entry: _PooledClientEntry | None,
+) -> None:
+    if expected_entry is None:
+        return
+    expected_entry.retired = True
     pool = _LOOP_CLIENTS.get(loop)
     if not pool:
-        return None
-    return pool.pop((pool_key_base, proxy_url or ""), None)
+        return
+    key = (pool_key_base, proxy_url or "")
+    if pool.get(key) is expected_entry:
+        pool.pop(key, None)
+
+
+async def _release_pooled_entry(entry: _PooledClientEntry | None) -> None:
+    if entry is None:
+        return
+    entry.in_flight = max(0, entry.in_flight - 1)
+    if entry.retired and entry.in_flight == 0 and not getattr(entry.client, "is_closed", False):
+        try:
+            await entry.client.aclose()
+        except Exception:
+            pass
+
+
+async def aclose_loop_clients(loop: asyncio.AbstractEventLoop | None = None) -> None:
+    """关闭并清理指定事件循环关联的所有缓存 AsyncClient 连接池。"""
+    target_loop = loop
+    if target_loop is None:
+        try:
+            target_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+    pool = _LOOP_CLIENTS.pop(target_loop, None)
+    if not pool:
+        return
+    for entry in list(pool.values()):
+        entry.retired = True
+        if entry.in_flight == 0 and not getattr(entry.client, "is_closed", False):
+            try:
+                await entry.client.aclose()
+            except Exception:
+                pass
 
 
 async def _send_once(
@@ -157,12 +210,19 @@ async def _send_once(
     if _is_real_httpx_client_cls(httpx_mod.AsyncClient):
         loop = asyncio.get_running_loop()
         ssl_ctx = await _get_ssl_context_async()
-        client = _get_pooled_client(
+        entry = _acquire_pooled_entry(
             httpx_mod, loop, pool_key_base, proxy_url, req_timeout, ssl_ctx=ssl_ctx
         )
-        if method_upper == "GET":
-            return await client.get(url, timeout=req_timeout, **req_kwargs)
-        return await client.post(url, timeout=req_timeout, **req_kwargs)
+        try:
+            if method_upper == "GET":
+                return await entry.client.get(url, timeout=req_timeout, **req_kwargs)
+            return await entry.client.post(url, timeout=req_timeout, **req_kwargs)
+        except (httpx_mod.ConnectError, httpx_mod.RemoteProtocolError):
+            # 仅按身份淘汰失败连接对应的条目；仍在使用的请求退出时由 _release_pooled_entry 安全关闭
+            _retire_pooled_entry(loop, pool_key_base, proxy_url, entry)
+            raise
+        finally:
+            await _release_pooled_entry(entry)
 
     async with httpx_mod.AsyncClient(**client_kwargs) as client:
         if method_upper == "GET":
@@ -203,15 +263,6 @@ async def request_json(
                 proxy_url=proxy_url,
             )
         except (httpx_mod.ConnectError, httpx_mod.RemoteProtocolError) as exc:
-            if _is_real_httpx_client_cls(httpx_mod.AsyncClient):
-                stale = _drop_pooled_client(
-                    asyncio.get_running_loop(), base_key, proxy_url
-                )
-                if stale is not None:
-                    try:
-                        await stale.aclose()
-                    except Exception:
-                        pass
             if attempt == 0:
                 await asyncio.sleep(0.25)
                 continue

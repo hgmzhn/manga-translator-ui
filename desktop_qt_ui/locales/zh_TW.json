@@ -1554,5 +1554,6 @@
   "api_test_error_search_key": "請先設定 {env_key}。",
   "Terms": "術語",
   "term_search_provider_hybrid_cascade": "混合：百科優先級聯",
-  "term_search_provider_hybrid_parallel": "混合：多源並行融合"
+  "term_search_provider_hybrid_parallel": "混合：多源並行融合",
+  "api_test_success_search": "連線成功，搜尋介面可用（回傳 {count} 筆結果）"
 }

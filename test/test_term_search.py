@@ -47,6 +47,7 @@ TERM_SEARCH_I18N_KEYS = {
     "label_SERPER_API_BASE",
     "placeholder_serper_api_base",
     "api_test_error_search_key",
+    "api_test_success_search",
     "Web search provider requires no API key",
     "term_search_provider_hybrid_cascade",
     "term_search_provider_hybrid_parallel",
@@ -1243,6 +1244,7 @@ def test_wikipedia_search_is_keyless_and_parses_mediawiki_extracts(monkeypatch):
             }
         },
     )
+    monkeypatch.delenv("WIKIPEDIA_API_BASE", raising=False)
     monkeypatch.setattr(wiki_module.httpx, "AsyncClient", _FakeAsyncClient)
 
     provider = wiki_module.WikipediaSearchProvider()
@@ -2146,10 +2148,15 @@ def test_http_proxy_async_resolution_uses_short_ttl_cache(monkeypatch):
     assert len(calls) == 1
 
 
-def test_term_search_defaults_off_and_uses_hybrid_parallel(monkeypatch):
+def test_term_search_defaults_off_and_uses_hybrid_parallel(monkeypatch, tmp_path):
     from core.config_models import TranslatorSettings
     from manga_translator.config import TranslatorConfig
     from manga_translator.search import DEFAULT_SEARCH_PROVIDER
+
+    monkeypatch.setattr(term_search, "_PERSISTENT_CACHE_PATH", str(tmp_path / "term_search_cache.json"))
+    monkeypatch.setattr(term_search, "_persistent_loaded", False)
+    monkeypatch.setattr(term_search, "_persistent_entries", {})
+    term_search._description_cache.clear()
 
     assert DEFAULT_SEARCH_PROVIDER == "hybrid_parallel"
 
@@ -2256,24 +2263,528 @@ def test_term_search_legacy_config_migration_and_ui_toggle():
     )
 
 
+def test_pr_review_cache_ttl_anchors_fallback_and_phase2_fixes(tmp_path, monkeypatch):
+    # 1. 内存缓存到期检查与长词跨作品锚点隔离
+    cache_path = tmp_path / "cache.json"
+    monkeypatch.setattr(term_search, "_PERSISTENT_CACHE_PATH", str(cache_path))
+    monkeypatch.setattr(term_search, "_persistent_loaded", False)
+    monkeypatch.setattr(term_search, "_persistent_entries", {})
+    term_search._description_cache.clear()
+
+    ck_pos = term_search._make_cache_key("exa", "auto", "Excalibur", "Item", anchor_sig="Fate")
+    ck_neg = term_search._make_cache_key("exa", "auto", "Unknown", "Item", anchor_sig="Fate")
+    term_search._write_cache(ck_pos, "Fate holy sword", use_persistent=False)
+    term_search._write_cache(ck_neg, "", use_persistent=False)
+    assert term_search._read_cache(ck_pos, use_persistent=False) == (True, "Fate holy sword")
+    assert term_search._read_cache(ck_neg, use_persistent=False) == (True, "")
+
+    # 过期正缓存/负缓存从内存失效
+    now = term_search.time.time()
+    term_search._description_cache[ck_neg] = (now - term_search._NEGATIVE_CACHE_TTL_S - 5, "")
+    term_search._description_cache[ck_pos] = (now - term_search._POSITIVE_CACHE_TTL_S - 5, "Fate holy sword")
+    assert term_search._read_cache(ck_neg, use_persistent=False) == (False, "")
+    assert term_search._read_cache(ck_pos, use_persistent=False) == (False, "")
+
+    # 长词同样纳入锚点签名，不混用
+    assert term_search._resolve_anchor_sig("Excalibur", ["Fate", "King Arthur"]) == "Fate|King Arthur"
+
+    # 2. 后备传输失败禁止写负缓存；截断丢失原词也不写入正缓存
+    calls = []
+
+    class _FallbackFailsOnce:
+        name = "exa"
+
+        def is_configured(self):
+            return True
+
+        async def search(self, query, **_kwargs):
+            calls.append(query)
+            if len(calls) == 1:
+                return []  # primary hinted 空
+            raise SearchProviderError("temporary timeout")
+
+    fallback_terms = _terms("Avalon", category="Location")
+    asyncio.run(
+        term_search.enrich_terms_with_search(
+            fallback_terms, _config(term_search_provider="exa"), provider=_FallbackFailsOnce()
+        )
+    )
+    assert len(calls) == 2
+    assert "description" not in fallback_terms[0]
+    neg_key = term_search._make_cache_key("exa", "auto", "Avalon", "Location")
+    assert term_search._read_cache(neg_key, use_persistent=False) == (False, "")
+
+    # 截断丢失原词不得保存
+    monkeypatch.setattr(
+        term_search,
+        "summarize_term_search_results",
+        lambda *_a, **_kw: "completely unrelated summary without keyword",
+    )
+    bad_trunc_terms = _terms("Kusanagi", category="Other")
+    asyncio.run(
+        term_search.enrich_terms_with_search(
+            bad_trunc_terms,
+            _config(term_search_provider="exa"),
+            provider=_FakeProvider(results=[SearchResult(title="Kusanagi", url="", snippet="Kusanagi info")]),
+        )
+    )
+    assert "description" not in bad_trunc_terms[0]
+
+
+def test_pr_review_phase2_cached_discovery_per_term_anchors_and_hint_grouping(tmp_path, monkeypatch):
+    cache_path = tmp_path / "phase2_cache.json"
+    monkeypatch.setattr(term_search, "_PERSISTENT_CACHE_PATH", str(cache_path))
+    monkeypatch.setattr(term_search, "_persistent_loaded", False)
+    monkeypatch.setattr(term_search, "_persistent_entries", {})
+    term_search._description_cache.clear()
+
+    seen_queries = []
+
+    class _PhaseProvider:
+        name = "exa"
+
+        def is_configured(self):
+            return True
+
+        async def search(self, query, **_kwargs):
+            seen_queries.append(query)
+            if "AlphaWork" in query and "青" not in query and "赤" not in query:
+                return [SearchResult(title="AlphaWork", url="https://a", snippet="AlphaWork centers on 青.")]
+            if "BetaWork" in query and "赤" not in query and "青" not in query:
+                return [SearchResult(title="BetaWork", url="https://b", snippet="BetaWork centers on 赤.")]
+            if "青" in query:
+                return [SearchResult(title="青", url="https://q", snippet="青 is protagonist of AlphaWork.")]
+            if "赤" in query:
+                return [SearchResult(title="赤", url="https://r", snippet="赤 is rival of BetaWork.")]
+            if "Fate" in query:
+                return [SearchResult(title="Saber", url="https://f", snippet="Saber from Fate.")]
+            if "Fire Emblem" in query:
+                return [SearchResult(title="Saber", url="https://fe", snippet="Saber from Fire Emblem.")]
+            return []
+
+    provider = _PhaseProvider()
+    monkeypatch.setattr(term_search, "get_search_provider", lambda *_a, **_kw: provider)
+
+    # 第一次：AlphaWork/BetaWork 各自命中并只反哺各自提及的短词，不互抢首位锚点；同名同类别不同 search_hint 不混组
+    first_batch = [
+        {"original": "AlphaWork", "category": "Item"},
+        {"original": "BetaWork", "category": "Item"},
+        {"original": "赤", "category": "Person"},
+        {"original": "青", "category": "Person"},
+        {"original": "Saber", "category": "Person", "search_hint": "Fate"},
+        {"original": "Saber", "category": "Person", "search_hint": "Fire Emblem"},
+    ]
+    asyncio.run(term_search.enrich_terms_with_search(first_batch, _config(term_search_provider="exa", term_search_max_terms=10)))
+    assert "AlphaWork" in first_batch[3]["description"]
+    assert "BetaWork" in first_batch[2]["description"]
+    assert "Fate" in first_batch[4]["description"]
+    assert "Fire Emblem" in first_batch[5]["description"]
+    # 验证 青 的 query 带有 AlphaWork 且不包含无关的 BetaWork 在首选，赤 带 BetaWork
+    qing_q = [q for q in seen_queries if q.startswith("青")]
+    chi_q = [q for q in seen_queries if q.startswith("赤")]
+    assert qing_q and "AlphaWork" in qing_q[0] and "BetaWork" not in qing_q[0]
+    assert chi_q and "BetaWork" in chi_q[0] and "AlphaWork" not in chi_q[0]
+
+    # 第二次相同输入：阶段一长词走缓存并继续把发现提供给阶段二，短词直接命中阶段二有锚点缓存，零多余网络请求
+    before_count = len(seen_queries)
+    second_batch = [
+        {"original": "AlphaWork", "category": "Item"},
+        {"original": "BetaWork", "category": "Item"},
+        {"original": "赤", "category": "Person"},
+        {"original": "青", "category": "Person"},
+    ]
+    asyncio.run(term_search.enrich_terms_with_search(second_batch, _config(term_search_provider="exa", term_search_max_terms=10)))
+    assert len(seen_queries) == before_count
+    assert "AlphaWork" in second_batch[3]["description"]
+    assert "BetaWork" in second_batch[2]["description"]
+
+    # (category, original) 识别已收录：Item/Atlas 已在词典时不阻断 Person/Atlas
+    atlas_batch = [{"original": "Atlas", "category": "Person"}]
+    prompt_with_item_atlas = {"glossary": {"Item": [{"original": "Atlas"}]}}
+    monkeypatch.setattr(
+        provider,
+        "search",
+        lambda q, **_kw: asyncio.sleep(0, result=[SearchResult(title="Atlas", url="", snippet="Atlas is a character.")]),
+    )
+    asyncio.run(
+        term_search.enrich_terms_with_search(
+            atlas_batch,
+            _config(term_search_provider="exa"),
+            custom_prompt_json=prompt_with_item_atlas,
+        )
+    )
+    assert "Atlas" in atlas_batch[0]["description"]
+
+
+def test_pr_review_server_key_policy_and_fused_summary_order(monkeypatch):
+    from manga_translator.config import Config, TranslatorConfig
+    from manga_translator.search import (
+        HybridParallelSearchProvider,
+        get_search_provider,
+    )
+    from manga_translator.server.runtime_api import apply_runtime_api_overrides
+
+    monkeypatch.setenv("EXA_API_KEY", "server-secret-exa-key")
+    monkeypatch.setenv("WIKIPEDIA_API_BASE", "https://private-wiki.example")
+
+    cfg_denied = Config(translator=TranslatorConfig(term_search_enabled=True, term_search_provider="exa"))
+    cfg_denied._allow_server_api_keys = False
+    prov_denied = term_search._instantiate_runtime_search_provider("exa", runtime_config=cfg_denied)
+    assert prov_denied is not None and not prov_denied.is_configured()
+
+    # 用户提供自有请求级 EXA_API_KEY 时，即使禁用服务器默认密钥也应可用
+    apply_runtime_api_overrides(cfg_denied, {"EXA_API_KEY": "user-own-key"})
+    prov_user = term_search._instantiate_runtime_search_provider("exa", runtime_config=cfg_denied)
+    assert prov_user is not None and prov_user.is_configured() and prov_user._api_key == "user-own-key"
+
+    # allow_server_env_keys=False 下 Wikipedia 不沿用服务器 WIKIPEDIA_API_BASE
+    wiki_denied = get_search_provider("wikipedia", allow_server_env_keys=False)
+    assert wiki_denied._explicit_api_base is False
+
+    # RRF 同源不重复加分 + 融合排序完整保留至摘要阶段
+    res_a = SearchResult(
+        title="Saber",
+        url="https://example.org/saber-a",
+        snippet="Saber is a heroic spirit class and major servant.",
+    )
+    res_b = SearchResult(
+        title="Saber",
+        url="https://dic.pixiv.net/a/SaberB",
+        snippet="Saber B wikipedia pixiv encyclopedia character.",
+    )
+
+    class _MockBackend:
+        def __init__(self, name, batch):
+            self.name = name
+            self._batch = batch
+
+        def is_configured(self):
+            return True
+
+        async def search(self, *_a, **_kw):
+            return self._batch
+
+    # 源1(serper) 与 源2(tavily) 把 A 放第一名（甚至 serper 返回两次不同 utm_source），源3(exa) 只把 B 放后位但因域权重 B 单条分更高
+    res_a_dup = SearchResult(
+        title="Saber",
+        url="https://example.org/saber-a?utm_source=test",
+        snippet="Saber is a heroic spirit class and major servant.",
+    )
+    hybrid = HybridParallelSearchProvider(
+        [
+            ("serper", _MockBackend("serper", [res_a, res_a_dup])),
+            ("tavily", _MockBackend("tavily", [res_a])),
+            ("exa", _MockBackend("exa", [res_b])),
+        ]
+    )
+    summary = asyncio.run(
+        term_search._search_summary(
+            hybrid,
+            "Saber",
+            num_results=3,
+            timeout=5.0,
+            search_type="auto",
+            objective="test",
+            original="Saber",
+            category="Person",
+        )
+    )
+    assert summary.startswith("Saber is a heroic spirit class")
+
+
+def test_pr_review_http_pool_refcount_cleanup_providers_and_misc(tmp_path, monkeypatch):
+    from manga_translator.search import (
+        CompositeSearchProvider,
+        SearchProviderSpec,
+        _http,
+        exa as exa_mod,
+        get_search_provider,
+        mentions_term,
+        register_search_provider,
+        serper as serper_mod,
+        tavily as tavily_mod,
+        wikipedia as wiki_mod,
+    )
+    from manga_translator.translators.common import _filter_custom_prompt_for_texts, CommonTranslator
+    from ui.main_page import dynamic_settings
+
+    # 1. 连接池在途借用保护与按 loop 关闭
+    closed_ids = []
+
+    class _FakeHttpClient:
+        _next_id = 0
+
+        def __init__(self, **_kw):
+            type(self)._next_id += 1
+            self.cid = type(self)._next_id
+            self.is_closed = False
+
+        async def aclose(self):
+            self.is_closed = True
+            closed_ids.append(self.cid)
+
+    loop = asyncio.new_event_loop()
+    try:
+        async def _verify_pool():
+            running = asyncio.get_running_loop()
+            fake_httpx = SimpleNamespace(AsyncClient=_FakeHttpClient)
+            e1 = _http._acquire_pooled_entry(fake_httpx, running, "https://api.exa.ai", None, 5.0)
+            e2 = _http._acquire_pooled_entry(fake_httpx, running, "https://api.exa.ai", None, 5.0)
+            assert e1 is e2 and e1.in_flight == 2
+            # 协程 A 失败淘汰 e1；此时新请求 C 获取新客户端 e3
+            _http._retire_pooled_entry(running, "https://api.exa.ai", None, e1)
+            await _http._release_pooled_entry(e1)
+            assert e1.client.is_closed is False  # e2 仍在途，不可关闭池
+            e3 = _http._acquire_pooled_entry(fake_httpx, running, "https://api.exa.ai", None, 5.0)
+            assert e3 is not e1
+            # 迟到错误尝试再淘汰旧 e1 不得误删已归位的新 e3
+            _http._retire_pooled_entry(running, "https://api.exa.ai", None, e1)
+            assert _http._LOOP_CLIENTS[running][("https://api.exa.ai", "")] is e3
+            await _http._release_pooled_entry(e2)
+            assert e1.client.is_closed is True  # 最后持有者退出后才安全关闭
+            await _http._release_pooled_entry(e3)
+            await _http.aclose_loop_clients(running)
+            assert e3.client.is_closed is True
+
+        loop.run_until_complete(_verify_pool())
+    finally:
+        loop.close()
+
+    # 2. 短片假名空格保留 + 逗号单源留参 + 大小写自定义注册发现 + dynamic_settings 实时读取
+    assert mentions_term("オー ヒトリ", "オー") is True
+    assert mentions_term("セブンオークス", "オー") is False
+    monkeypatch.delenv("EXA_API_KEY", raising=False)
+    comma_single = get_search_provider("exa,", api_key="explicit-key", api_base="https://p.example")
+    assert comma_single._api_key == "explicit-key"
+
+    class _AcmeProv:
+        name = "Acme"
+
+        def __init__(self, api_key=None, api_base=None):
+            self._key = api_key
+
+        def is_configured(self):
+            return True
+
+        async def search(self, query, **_kw):
+            return []
+
+    try:
+        register_search_provider(
+            SearchProviderSpec(
+                name="Acme",
+                display_name="Acme",
+                api_key_env="ACME_API_KEY",
+                requires_api_key=True,
+                factory=lambda **kw: _AcmeProv(**kw),
+            )
+        )
+        assert dynamic_settings._resolve_simple_api_group_env_keys("search_Acme".lower()) == ["ACME_API_KEY"]
+        from manga_translator.search import _resolve_hybrid_backends
+        assert any(name == "acme" for name, _ in _resolve_hybrid_backends())
+    finally:
+        from manga_translator import search as search_pkg
+
+        search_pkg._PROVIDER_REGISTRY.pop("acme", None)
+
+    # 3. 四个单源对异常 payload 与字段回归
+    def _mock_request_json(payload):
+        async def _fake(*_a, **_kw):
+            return payload
+        return _fake
+
+    monkeypatch.setattr(exa_mod, "request_json", _mock_request_json({"results": 1}))
+    with pytest.raises(SearchProviderError):
+        asyncio.run(exa_mod.ExaSearchProvider(api_key="k").search("q"))
+
+    monkeypatch.setattr(tavily_mod, "request_json", _mock_request_json({"results": "bad"}))
+    with pytest.raises(SearchProviderError):
+        asyncio.run(tavily_mod.TavilySearchProvider(api_key="k").search("q"))
+
+    monkeypatch.setattr(serper_mod, "request_json", _mock_request_json({"organic": 123}))
+    with pytest.raises(SearchProviderError):
+        asyncio.run(serper_mod.SerperSearchProvider(api_key="k").search("q"))
+
+    monkeypatch.setattr(
+        serper_mod,
+        "request_json",
+        _mock_request_json({"knowledgeGraph": {"description": "Some random text"}, "organic": []}),
+    )
+    kg_res = asyncio.run(serper_mod.SerperSearchProvider(api_key="k").search("Excalibur"))
+    assert kg_res[0].title == ""
+
+    monkeypatch.setattr(wiki_mod, "request_json", _mock_request_json({"error": {"info": "bad query"}}))
+    with pytest.raises(SearchProviderError):
+        asyncio.run(wiki_mod.WikipediaSearchProvider().search("q"))
+
+    monkeypatch.setattr(wiki_mod, "request_json", _mock_request_json({"query": 1}))
+    with pytest.raises(SearchProviderError):
+        asyncio.run(wiki_mod.WikipediaSearchProvider().search("q"))
+
+    monkeypatch.setattr(
+        wiki_mod,
+        "request_json",
+        _mock_request_json(
+            {
+                "query": {
+                    "pages": [
+                        {"index": None, "title": "Second", "extract": "ext2"},
+                        {"index": 1, "title": "First", "extract": "ext1"},
+                    ]
+                }
+            }
+        ),
+    )
+    wiki_sorted = asyncio.run(wiki_mod.WikipediaSearchProvider().search("q"))
+    assert [r.title for r in wiki_sorted] == ["First", "Second"]
+
+    monkeypatch.setenv("WIKIPEDIA_API_BASE", "https://env-wiki.example")
+    wiki_empty_base = wiki_mod.WikipediaSearchProvider(api_base="")
+    assert wiki_empty_base._explicit_api_base is False
+
+    # 4. common.py 跨换行文本匹配 + 取消检查；scoring + eval 修复检查
+    prompt_out = _filter_custom_prompt_for_texts(
+        {"glossary": {"Person": [{"original": "Artoria Pendragon", "translation": "阿尔托莉雅"}]}},
+        ["Artoria\nPendragon is here."],
+    )
+    assert prompt_out["glossary"]["Person"][0]["original"] == "Artoria Pendragon"
+
+    # scoring: 排除原词自证 + 日语紧接日期惩罚 + 负样本失败单列 + 消歧互斥
+    import sys
+
+    test_dir = str(_bootstrap.ROOT / "test")
+    if test_dir not in sys.path:
+        sys.path.insert(0, test_dir)
+    import eval_term_search
+    import term_search_scoring as scoring
+
+    self_echo = scoring.score_description(
+        "麒麟麒醐",
+        [],
+        "Person",
+        "麒麟麒醐只是一个普通示例说明文本长度大于三十个字啊对对对。",
+        expected_signals=["麒麟麒醐"],
+    )
+    assert self_echo["matched_expected"] == []
+    assert self_echo["signals"].get("ground_truth") is None
+
+    sched_score = scoring.score_description(
+        "アイゼン",
+        [],
+        "Org",
+        "公演2026年12月1日、再演2026年12月2日、チケット发售开始！",
+    )
+    assert "schedule_noise" in sched_score["penalties"]
+
+    metrics = scoring.summarize_eval_metrics(
+        [
+            {"bucket": "negative_control", "expected_behavior": "skip_or_low", "status": "failed", "score": {"value": 0, "tier": "low", "verdict": "clean_reject"}},
+            {"bucket": "negative_control", "expected_behavior": "skip_or_low", "status": "no_result", "score": {"value": 0, "tier": "low", "verdict": "clean_reject"}},
+            {"bucket": "ambiguous_disambiguation", "expected": "wrong", "expected_behavior": "enrich", "status": "enriched", "score": {"value": 70, "tier": "high", "verdict": "accurate", "matched_expected": []}},
+        ]
+    )
+    assert metrics["negative_control_failed"] == 1
+    assert metrics["negative_control_passed"] == 1
+    assert metrics["disambiguation_accurate"] == 0
+
+    compare_report = tmp_path / "compare.json"
+    compare_report.write_text(
+        json.dumps(
+            {
+                "provider": "hybrid_parallel",
+                "bare": {"records": [{"original": "Saber", "category": "Person", "description": ""}]},
+                "category": {"records": [{"original": "Saber", "category": "Person", "description": ""}]},
+                "context_prod": {"records": [{"original": "Saber", "category": "Person", "description": "Fate servant"}]},
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert eval_term_search._rescore(compare_report) == 0
+    rescored_data = json.loads((tmp_path / "compare_scored.json").read_text(encoding="utf-8"))
+    assert rescored_data["scoring_version"] == 2
+    assert rescored_data["summary"]["context"]["total"] == 1
+
+    # 同秒报告不互相覆盖 + 冲突参数与非法模板拦截
+    monkeypatch.setattr(eval_term_search, "REPORT_DIR", tmp_path)
+    p1 = eval_term_search._write_report({"k": 1}, "dup")
+    p2 = eval_term_search._write_report({"k": 2}, "dup")
+    assert p1 != p2 and p1.exists() and p2.exists()
+    with pytest.raises(SystemExit):
+        eval_term_search.main(["--mode", "batch", "--query-template", "{original}"])
+    with pytest.raises(SystemExit):
+        eval_term_search.main(["--query-template", "{original"])
+
+    # common.py: 取消检查阻断检索后的词典落盘
+    import logging
+    from services import translation_service as ts_module
+    from manga_translator.config import Translator, TranslatorConfig
+
+    cancel_prompt = tmp_path / "cancel_glossary.json"
+    cancel_prompt.write_text(json.dumps({"glossary": {}}), encoding="utf-8")
+
+    class _CancelDummyTranslator(CommonTranslator):
+        async def _translate(self, from_lang, to_lang, queries, ctx=None):
+            return queries
+
+    dt = _CancelDummyTranslator.__new__(_CancelDummyTranslator)
+    dt.logger = logging.getLogger("test_cancel_glossary")
+    cancelled = False
+    dt._cancel_check_callback = lambda: cancelled
+
+    async def _slow_search(*_a, **_kw):
+        nonlocal cancelled
+        cancelled = True
+        return [{"original": "Avalon", "category": "Location", "description": "Island"}]
+
+    monkeypatch.setattr(term_search, "enrich_terms_with_search", _slow_search)
+    cancel_ctx = SimpleNamespace(
+        config=SimpleNamespace(translator=TranslatorConfig(high_quality_prompt_path=str(cancel_prompt), term_search_enabled=True)),
+        custom_prompt_json={"glossary": {}},
+    )
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(
+            dt._finalize_extracted_terms(
+                [{"original": "Avalon", "category": "Location", "aliases": [{"original": "Avalon", "translations": [{"text": "阿瓦隆", "selected": True}]}]}],
+                cancel_ctx,
+            )
+        )
+    assert json.loads(cancel_prompt.read_text(encoding="utf-8"))["glossary"] == {}
+
+    # translation_service: .json 路径回退加载同名 .yaml 词典
+    fallback_dir = tmp_path / "prompt_fallback"
+    fallback_dir.mkdir()
+    (fallback_dir / "custom.yaml").write_text(
+        "glossary:\n  Item:\n    - original: Avalon\n      translation: 阿瓦隆\n",
+        encoding="utf-8",
+    )
+    svc = ts_module.TranslationService.__new__(ts_module.TranslationService)
+    svc.logger = logging.getLogger("test_prompt_fallback")
+    svc.current_translator_enum = Translator.openai_hq
+    svc.config_service = SimpleNamespace(
+        root_dir=str(fallback_dir),
+        get_config=lambda: SimpleNamespace(
+            cli=SimpleNamespace(use_gpu=False),
+            translator=TranslatorConfig(
+                translator=Translator.openai_hq,
+                target_lang="CHS",
+                high_quality_prompt_path=str(fallback_dir / "custom.json"),
+            ),
+        ),
+    )
+    svc._resolve_target_lang = lambda target_lang, translator_cfg: target_lang or translator_cfg.target_lang
+    svc._prepare_translator_params = lambda translator, cfg: None
+    svc._check_and_prepare_api_keys = lambda _t, _c: True
+    svc._build_translation_args = lambda translator_cfg, **kwargs: SimpleNamespace(**kwargs)
+    captured_prompt = {}
+
+    async def _fake_dispatch2(_c, texts, *, args=None, **_kw):
+        captured_prompt["glossary"] = args.custom_prompt_json
+        return list(texts)
+
+    monkeypatch.setattr(ts_module, "dispatch_translator", _fake_dispatch2)
+    asyncio.run(svc.translate_text_batch(["Avalon"], translator=Translator.openai_hq, target_lang="CHS"))
+    assert captured_prompt["glossary"]["glossary"]["Item"][0]["original"] == "Avalon"
+
+
 if __name__ == "__main__":
-    test_enrich_fills_missing_description_and_caps_requests()
-    test_enrich_skips_terms_with_existing_description()
-    test_enrich_uses_cache_across_calls()
-    test_enrich_tolerates_provider_failure()
-    test_enrich_disabled_without_provider_configured()
-    test_enrich_skipped_when_provider_setting_empty()
-    test_enrich_defaults_when_config_values_missing()
-    test_enrich_passes_search_type_and_normalizes_unknown()
-    test_enrich_uses_bare_query_without_category_hint()
-    test_enrich_falls_back_to_bare_when_hinted_summary_misses_term()
-    test_enrich_skips_description_when_all_queries_miss_term()
-    test_enrich_accepts_spaced_term_in_summary_without_fallback()
-    test_enrich_falls_back_when_hinted_summary_only_matches_substring()
-    test_query_helpers()
-    test_get_search_provider_registry()
-    test_summarize_search_results_joins_and_truncates()
-    test_exa_env_key_helpers()
-    test_term_search_i18n_keys_exist_in_all_locales()
-    test_settings_layout_exposes_term_search_keys()
-    print("term search tests passed")
+    raise SystemExit(pytest.main([__file__, "-q"]))

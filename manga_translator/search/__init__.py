@@ -12,7 +12,7 @@ import os
 import re
 import unicodedata
 from dataclasses import dataclass
-from typing import Any, Callable, Protocol, Sequence
+from typing import Any, Callable, Mapping, Protocol, Sequence
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 
@@ -219,31 +219,86 @@ def _normalize_url(url: str) -> str:
     return urlunsplit((scheme, host, path, clean_query, ""))
 
 
-def _resolve_hybrid_backends() -> list[tuple[str, SearchProvider]]:
+def _instantiate_spec_with_policy(
+    spec: SearchProviderSpec,
+    *,
+    registry_key: str = "",
+    api_key: str | None = None,
+    api_base: str | None = None,
+    allow_server_env_keys: bool = True,
+    runtime_overrides: Mapping[str, Mapping[str, str]] | None = None,
+) -> SearchProvider:
+    if spec.is_hybrid:
+        if spec.factory is not None:
+            return spec.factory(
+                allow_server_env_keys=allow_server_env_keys,
+                runtime_overrides=runtime_overrides,
+            )
+        return _instantiate_spec(spec, api_key=api_key, api_base=api_base)
+
+    key_name = (registry_key or spec.name or "").strip().lower()
+    override: Mapping[str, str] = {}
+    if isinstance(runtime_overrides, Mapping):
+        override = (
+            runtime_overrides.get(key_name)
+            or runtime_overrides.get((spec.name or "").strip().lower())
+            or {}
+        )
+
+    eff_key = api_key
+    if eff_key is None and spec.requires_api_key:
+        override_key = str(override.get("api_key") or "").strip() if isinstance(override, Mapping) else ""
+        if override_key:
+            eff_key = override_key
+        elif not allow_server_env_keys:
+            # 传入空串明确阻止回落读取服务器环境变量中的搜索密钥
+            eff_key = ""
+
+    eff_base = api_base
+    if eff_base is None:
+        override_base = str(override.get("api_base") or "").strip() if isinstance(override, Mapping) else ""
+        if override_base:
+            eff_base = override_base
+        elif not allow_server_env_keys:
+            eff_base = ""
+
+    return _instantiate_spec(spec, api_key=eff_key, api_base=eff_base)
+
+
+def _resolve_hybrid_backends(
+    *,
+    allow_server_env_keys: bool = True,
+    runtime_overrides: Mapping[str, Mapping[str, str]] | None = None,
+) -> list[tuple[str, SearchProvider]]:
     _ensure_builtin_providers()
     backends: list[tuple[str, SearchProvider]] = []
-    seen: set[str] = set()
-    ordered_names = [
-        *_HYBRID_BACKEND_ORDER,
-        *[
-            spec.name
-            for spec in _PROVIDER_REGISTRY.values()
-            if not spec.is_hybrid and spec.name not in _HYBRID_BACKEND_ORDER
-        ],
-    ]
-    for backend_name in ordered_names:
-        if backend_name in seen:
-            continue
-        seen.add(backend_name)
+    seen_keys: set[str] = set()
+    ordered_entries: list[tuple[str, SearchProviderSpec]] = []
+
+    for backend_name in _HYBRID_BACKEND_ORDER:
         spec = _PROVIDER_REGISTRY.get(backend_name)
-        if spec is None or spec.is_hybrid:
+        if spec is not None and not spec.is_hybrid and backend_name not in seen_keys:
+            seen_keys.add(backend_name)
+            ordered_entries.append((backend_name, spec))
+
+    for reg_key, spec in _PROVIDER_REGISTRY.items():
+        if spec.is_hybrid or reg_key in seen_keys:
             continue
+        seen_keys.add(reg_key)
+        ordered_entries.append((reg_key, spec))
+
+    for reg_key, spec in ordered_entries:
         try:
-            instance = _instantiate_spec(spec)
+            instance = _instantiate_spec_with_policy(
+                spec,
+                registry_key=reg_key,
+                allow_server_env_keys=allow_server_env_keys,
+                runtime_overrides=runtime_overrides,
+            )
         except Exception:
             continue
         if instance.is_configured():
-            backends.append((backend_name, instance))
+            backends.append((reg_key, instance))
     return backends
 
 
@@ -254,13 +309,24 @@ class _HybridBaseProvider:
     mode: str = "cascade"
     cascade_accept_score: int = 60
 
-    def __init__(self, providers: Sequence[tuple[str, SearchProvider]] | None = None):
+    def __init__(
+        self,
+        providers: Sequence[tuple[str, SearchProvider]] | None = None,
+        *,
+        allow_server_env_keys: bool = True,
+        runtime_overrides: Mapping[str, Mapping[str, str]] | None = None,
+    ):
         self._explicit_providers = list(providers) if providers is not None else None
+        self._allow_server_env_keys = bool(allow_server_env_keys)
+        self._runtime_overrides = runtime_overrides
 
     def _active_backends(self) -> list[tuple[str, SearchProvider]]:
         if self._explicit_providers is not None:
             return [(name, p) for name, p in self._explicit_providers if p is not None and p.is_configured()]
-        return _resolve_hybrid_backends()
+        return _resolve_hybrid_backends(
+            allow_server_env_keys=self._allow_server_env_keys,
+            runtime_overrides=self._runtime_overrides,
+        )
 
     def is_configured(self) -> bool:
         return bool(self._active_backends())
@@ -303,7 +369,7 @@ class _HybridBaseProvider:
             timeout=timeout + 2,
         )
 
-    async def search_hybrid(
+    async def search_hybrid_ranked(
         self,
         query: str,
         *,
@@ -316,7 +382,7 @@ class _HybridBaseProvider:
         search_type: str = DEFAULT_SEARCH_TYPE,
         objective: str | None = None,
         allow_context_injection: bool = True,
-    ) -> list[SearchResult]:
+    ) -> list[tuple[int, SearchResult, str]]:
         backends = self._active_backends()
         if not backends:
             return []
@@ -362,7 +428,15 @@ class _HybridBaseProvider:
                 context_terms=context_terms,
                 search_hint=search_hint,
             )
-            return [res for _score, res, _text in fused] if fused else collected[0][1]
+            if fused:
+                return fused
+            return rank_term_search_results(
+                collected[0][1],
+                term=term,
+                category=category,
+                context_terms=context_terms,
+                search_hint=search_hint,
+            )
 
         # 质量门控级联：低成本百科源先行探测，未达置信门槛（或只返回噪声）再递进商业源并入 RRF 融合池
         collected = []
@@ -431,7 +505,43 @@ class _HybridBaseProvider:
             context_terms=context_terms,
             search_hint=search_hint,
         )
-        return [res for _score, res, _text in fused] if fused else collected[0][1]
+        if fused:
+            return fused
+        return rank_term_search_results(
+            collected[0][1],
+            term=term,
+            category=category,
+            context_terms=context_terms,
+            search_hint=search_hint,
+        )
+
+    async def search_hybrid(
+        self,
+        query: str,
+        *,
+        original: str = "",
+        category: str = "",
+        context_terms: Sequence[str] = (),
+        search_hint: str = "",
+        num_results: int = 3,
+        timeout: float = 15.0,
+        search_type: str = DEFAULT_SEARCH_TYPE,
+        objective: str | None = None,
+        allow_context_injection: bool = True,
+    ) -> list[SearchResult]:
+        ranked = await self.search_hybrid_ranked(
+            query,
+            original=original,
+            category=category,
+            context_terms=context_terms,
+            search_hint=search_hint,
+            num_results=num_results,
+            timeout=timeout,
+            search_type=search_type,
+            objective=objective,
+            allow_context_injection=allow_context_injection,
+        )
+        return [res for _score, res, _text in ranked]
 
     async def search(
         self,
@@ -526,7 +636,7 @@ def _ensure_builtin_providers() -> None:
             supports_objective=True,
             query_style="semantic",
             is_hybrid=True,
-            factory=lambda **_kw: HybridParallelSearchProvider(),
+            factory=lambda **kw: HybridParallelSearchProvider(**kw),
         ),
         SearchProviderSpec(
             name="hybrid_cascade",
@@ -536,7 +646,7 @@ def _ensure_builtin_providers() -> None:
             supports_objective=True,
             query_style="semantic",
             is_hybrid=True,
-            factory=lambda **_kw: HybridCascadeSearchProvider(),
+            factory=lambda **kw: HybridCascadeSearchProvider(**kw),
         ),
         SearchProviderSpec(
             name="wikipedia",
@@ -687,6 +797,8 @@ def get_search_provider(
     *,
     api_key: str | None = None,
     api_base: str | None = None,
+    allow_server_env_keys: bool = True,
+    runtime_overrides: Mapping[str, Mapping[str, str]] | None = None,
 ) -> SearchProvider | None:
     _ensure_builtin_providers()
     raw = (name or "").strip().lower()
@@ -694,19 +806,45 @@ def get_search_provider(
         return None
     if "," in raw:
         parts = [part.strip() for part in raw.split(",") if part.strip()]
-        providers = []
+        matched_entries: list[tuple[str, SearchProviderSpec]] = []
         for part in parts:
             spec = _PROVIDER_REGISTRY.get(part)
             if spec is not None:
-                providers.append(_instantiate_spec(spec))
-        if not providers:
+                matched_entries.append((part, spec))
+        if not matched_entries:
             return None
-        return providers[0] if len(providers) == 1 else CompositeSearchProvider(providers)
+        if len(matched_entries) == 1:
+            part, spec = matched_entries[0]
+            return _instantiate_spec_with_policy(
+                spec,
+                registry_key=part,
+                api_key=api_key,
+                api_base=api_base,
+                allow_server_env_keys=allow_server_env_keys,
+                runtime_overrides=runtime_overrides,
+            )
+        providers = [
+            _instantiate_spec_with_policy(
+                spec,
+                registry_key=part,
+                allow_server_env_keys=allow_server_env_keys,
+                runtime_overrides=runtime_overrides,
+            )
+            for part, spec in matched_entries
+        ]
+        return CompositeSearchProvider(providers)
 
     spec = _PROVIDER_REGISTRY.get(raw)
     if spec is None:
         return None
-    return _instantiate_spec(spec, api_key=api_key, api_base=api_base)
+    return _instantiate_spec_with_policy(
+        spec,
+        registry_key=raw,
+        api_key=api_key,
+        api_base=api_base,
+        allow_server_env_keys=allow_server_env_keys,
+        runtime_overrides=runtime_overrides,
+    )
 
 
 def list_search_providers() -> list[str]:
@@ -897,8 +1035,10 @@ def mentions_term(text: str, term: str) -> bool:
     if _CJK_RE.search(target):
         norm_compact = normalized.replace(" ", "")
         target_compact = target.replace(" ", "")
-        # 2-3 字纯片假名（如 オー、ライラ）必须以独立片假名词边界命中；仅允许额外匹配原文本中的纯平假名表記（防止把 セブンオークス 转平假名后仍中缀撞车）
+        # 2-3 字纯片假名（如 オー、ライラ）先在保留空格文本中检查词边界（支持「オー ヒトリ」），再检查紧凑文本防中缀误匹配
         if len(target_compact) <= 3 and _SHORT_KATAKANA_RE.match(target_compact):
+            if _contains_isolated_kana_term(normalized, target):
+                return True
             if _contains_isolated_kana_term(norm_compact, target_compact):
                 return True
             hiragana_target = _to_hiragana(target_compact)
@@ -1237,6 +1377,7 @@ def fuse_and_rank_search_results(
             if entry is None:
                 entry = {
                     "sources": {provider_name},
+                    "provider_best_rrf": {provider_name: rrf_delta},
                     "rrf": rrf_delta,
                     "best_result": result,
                     "best_rank_score": None,
@@ -1247,7 +1388,10 @@ def fuse_and_rank_search_results(
                 ordered_keys.append(dedup_key)
             else:
                 entry["sources"].add(provider_name)
-                entry["rrf"] += rrf_delta
+                prev_best_rrf = entry["provider_best_rrf"].get(provider_name, 0.0)
+                if rrf_delta > prev_best_rrf:
+                    entry["rrf"] += rrf_delta - prev_best_rrf
+                    entry["provider_best_rrf"][provider_name] = rrf_delta
                 entry["anchor_hit"] = entry["anchor_hit"] or anchor_hit
 
             single_ranked = rank_term_search_results(
@@ -1296,24 +1440,16 @@ def fuse_and_rank_search_results(
     return fused_ranked
 
 
-def summarize_term_search_results(
-    results: list[SearchResult],
+def summarize_ranked_search_results(
+    ranked: Sequence[tuple[int, SearchResult, str]],
     *,
     term: str,
-    category: str = "",
     context_terms: Sequence[str] = (),
     search_hint: str = "",
     max_chars: int = 260,
     min_score: int = 10,
 ) -> str:
-    """对候选搜索结果筛选、重排并提炼成适合写入词典的高密度短摘要。"""
-    ranked = rank_term_search_results(
-        results,
-        term=term,
-        category=category,
-        context_terms=context_terms,
-        search_hint=search_hint,
-    )
+    """消费已排序结果列表（保留混合融合或单源重排分）提炼高密度短摘要。"""
     hint_tokens = [
         tok for tok in re.split(r"[\s,;/、，]+", str(search_hint or "").strip()) if len(tok) >= 2
     ]
@@ -1353,6 +1489,34 @@ def summarize_term_search_results(
 
     joined = " / ".join(selected)
     return _truncate_at_sentence(joined, max_chars)
+
+
+def summarize_term_search_results(
+    results: list[SearchResult],
+    *,
+    term: str,
+    category: str = "",
+    context_terms: Sequence[str] = (),
+    search_hint: str = "",
+    max_chars: int = 260,
+    min_score: int = 10,
+) -> str:
+    """对候选搜索结果筛选、重排并提炼成适合写入词典的高密度短摘要。"""
+    ranked = rank_term_search_results(
+        results,
+        term=term,
+        category=category,
+        context_terms=context_terms,
+        search_hint=search_hint,
+    )
+    return summarize_ranked_search_results(
+        ranked,
+        term=term,
+        context_terms=context_terms,
+        search_hint=search_hint,
+        max_chars=max_chars,
+        min_score=min_score,
+    )
 
 
 def summarize_search_results(

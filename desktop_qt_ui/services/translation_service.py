@@ -201,12 +201,11 @@ class TranslationService:
                         # Assuming root_dir is accessible or using a known base path
                         prompt_path = os.path.join(self.config_service.root_dir, prompt_path)
                     
-                    if os.path.exists(prompt_path):
-                        from manga_translator.translators.prompt_loader import load_custom_prompt
-                        translator_args.custom_prompt_json = load_custom_prompt(prompt_path)
+                    from manga_translator.translators.prompt_loader import load_custom_prompt
+
+                    translator_args.custom_prompt_json = load_custom_prompt(prompt_path)
+                    if translator_args.custom_prompt_json is not None:
                         self.logger.info(f"Successfully loaded custom HQ prompt from: {prompt_path}")
-                    else:
-                        self.logger.warning(f"Custom HQ prompt file not found at: {prompt_path}")
                 except Exception as e:
                     self.logger.error(f"Error loading custom HQ prompt: {e}")
 

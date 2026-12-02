@@ -7,7 +7,7 @@ import re
 
 import httpx
 
-from . import DEFAULT_SEARCH_TYPE, SearchProviderBase, SearchResult
+from . import DEFAULT_SEARCH_TYPE, SearchProviderBase, SearchProviderError, SearchResult
 from ._http import request_json
 
 DEFAULT_WIKIPEDIA_API_BASE = "https://ja.wikipedia.org"
@@ -34,9 +34,10 @@ class WikipediaSearchProvider(SearchProviderBase):
 
     def __init__(self, api_key: str | None = None, api_base: str | None = None):
         super().__init__(api_key=api_key, api_base=api_base)
-        self._explicit_api_base = bool(
-            (api_base or "").strip() or os.getenv(self.api_base_env, "").strip()
+        explicit_source = (
+            api_base if api_base is not None else os.getenv(self.api_base_env, "")
         )
+        self._explicit_api_base = bool(str(explicit_source or "").strip())
 
     async def search(
         self,
@@ -85,16 +86,44 @@ class WikipediaSearchProvider(SearchProviderBase):
             httpx_module=httpx,
         )
 
-        pages = (data.get("query") or {}).get("pages") or []
-        if isinstance(pages, dict):
-            pages = list(pages.values())
-        if isinstance(pages, list):
-            pages = sorted(
-                (p for p in pages if isinstance(p, dict)),
-                key=lambda item: item.get("index", 9999),
+        api_error = data.get("error")
+        if api_error:
+            detail = (
+                api_error.get("info") or api_error.get("code") or str(api_error)
+                if isinstance(api_error, dict)
+                else str(api_error)
             )
+            raise SearchProviderError(f"Wikipedia API error: {detail}")
+
+        query_obj = data.get("query")
+        if query_obj is None:
+            raw_pages = []
+        elif not isinstance(query_obj, dict):
+            raise SearchProviderError("Wikipedia returned invalid query payload")
         else:
+            raw_pages = query_obj.get("pages")
+
+        if raw_pages is None:
             pages = []
+        elif isinstance(raw_pages, dict):
+            pages = list(raw_pages.values())
+        elif isinstance(raw_pages, list):
+            pages = raw_pages
+        else:
+            raise SearchProviderError("Wikipedia returned invalid pages payload")
+
+        def _page_sort_key(item: dict) -> tuple[int, int]:
+            idx = item.get("index")
+            if isinstance(idx, int) and not isinstance(idx, bool):
+                return (0, idx)
+            if isinstance(idx, str) and idx.strip().lstrip("-").isdigit():
+                return (0, int(idx.strip()))
+            return (1, 9999)
+
+        pages = sorted(
+            (p for p in pages if isinstance(p, dict)),
+            key=_page_sort_key,
+        )
 
         results: list[SearchResult] = []
         for page in pages[:limit]:

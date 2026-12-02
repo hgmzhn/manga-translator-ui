@@ -36,6 +36,7 @@ from manga_translator.search import (
     get_search_provider_spec,
     list_search_provider_specs,
     list_search_providers,
+    normalize_term_search_app_data,
 )
 from manga_translator.utils.curl_cffi_transport import (
     GEMINI_CURL_HEADERS,
@@ -783,7 +784,7 @@ class MainAppLogic(QObject):
             results = await provider.search("manga", num_results=1, timeout=30.0)
         except Exception as exc:
             return False, self._t("api_test_error_connection_failed", error=str(exc))
-        return True, f"连接成功，搜索接口可用（返回 {len(results)} 条结果）"
+        return True, self._t("api_test_success_search", count=len(results))
 
     async def _test_exa_search_api(self, api_key: str, api_base: str | None) -> tuple[bool, str]:
         return await self._test_search_provider_api("exa", api_key, api_base)
@@ -1581,6 +1582,10 @@ class MainAppLogic(QObject):
                     else:
                         target[key] = value
             
+            # 先对导入配置执行旧版搜索字段向后兼容归一化，再合并当前配置
+            if isinstance(imported_config, dict):
+                imported_config = normalize_term_search_app_data(imported_config)
+
             # 合并导入的配置到当前配置
             deep_update(current_dict, imported_config)
             

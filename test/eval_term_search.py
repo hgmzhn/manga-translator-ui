@@ -165,11 +165,17 @@ def _print_summary(records: list[dict], elapsed: float | None = None) -> None:
         tiers[record["score"]["tier"]].append(record)
 
     print("\n=== 评测汇总 ===")
-    print(
+    summary_line = (
         f"词条: {metrics['total']}  有结果: {metrics['enriched_count']}  "
         f"平均分: {metrics['avg_score']:.1f}  "
         f"耗时 P50/P95: {metrics['p50_duration_s']:.2f}s / {metrics['p95_duration_s']:.2f}s"
     )
+    if metrics.get("batch_avg_duration_s"):
+        summary_line += (
+            f"  批次均耗: {metrics['batch_avg_duration_s']:.2f}s "
+            f"(均摊: {metrics.get('amortized_avg_duration_s', 0.0):.2f}s/词)"
+        )
+    print(summary_line)
     if elapsed is not None:
         print(f"总耗时: {elapsed:.1f}s")
 
@@ -211,11 +217,18 @@ def _print_summary(records: list[dict], elapsed: float | None = None) -> None:
 
 def _write_report(report: dict, prefix: str) -> Path:
     REPORT_DIR.mkdir(parents=True, exist_ok=True)
-    path = REPORT_DIR / f"{prefix}_{datetime.now():%Y%m%d_%H%M%S}.json"
-    path.write_text(
-        json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
-    return path
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    payload = json.dumps(report, ensure_ascii=False, indent=2) + "\n"
+    for suffix_idx in range(1000):
+        suffix = "" if suffix_idx == 0 else f"_{suffix_idx:02d}"
+        candidate = REPORT_DIR / f"{prefix}_{stamp}{suffix}.json"
+        try:
+            with candidate.open("x", encoding="utf-8") as fh:
+                fh.write(payload)
+            return candidate
+        except FileExistsError:
+            continue
+    raise RuntimeError(f"Unable to allocate unique report path for prefix {prefix!r}")
 
 
 def _build_record(
@@ -225,7 +238,9 @@ def _build_record(
     objective: str = "",
     status: str,
     description: str,
-    duration: float,
+    duration: float | None = None,
+    batch_duration: float | None = None,
+    amortized_duration: float | None = None,
     note: str = "",
 ) -> dict:
     record = {
@@ -241,9 +256,13 @@ def _build_record(
         "objective": objective,
         "status": status,
         "description": description,
-        "duration_s": round(duration, 2),
+        "duration_s": round(duration, 2) if duration is not None else None,
         "note": note,
     }
+    if batch_duration is not None:
+        record["batch_duration_s"] = round(batch_duration, 2)
+    if amortized_duration is not None:
+        record["amortized_duration_s"] = round(amortized_duration, 2)
     _apply_score(record, item)
     return record
 
@@ -495,7 +514,7 @@ async def _run_batch_eval(
                 except Exception as exc:
                     error = f"{type(exc).__name__}: {exc}"
                 batch_duration = time.perf_counter() - started
-                per_item_duration = batch_duration / max(len(group_items), 1)
+                amortized_duration = batch_duration / max(len(group_items), 1)
                 for item, payload in zip(group_items, payloads):
                     desc = str(payload.get("description") or "").strip()
                     status = "enriched" if desc else ("failed" if error else "no_result")
@@ -504,7 +523,9 @@ async def _run_batch_eval(
                         query=f"[batch:{group_name}] {payload['original']}",
                         status=status,
                         description=desc,
-                        duration=per_item_duration,
+                        duration=None,
+                        batch_duration=batch_duration,
+                        amortized_duration=amortized_duration,
                         note=error or logger.last_warning(),
                     )
                     records.append(record)
@@ -555,20 +576,55 @@ def _compare_providers_summary(provider_reports: dict[str, dict]) -> None:
         )
 
 
-def _rescore(report_path: Path) -> int:
-    report = json.loads(report_path.read_text(encoding="utf-8"))
-    dataset_by_original = _dataset_index(_load_dataset())
-    records = report.get("records") or []
+def _rescore_records(records: list[dict], dataset_by_original: dict[str, dict]) -> None:
     for record in records:
         spec = dataset_by_original.get(str(record.get("original") or ""), {})
         if not record.get("expected") and spec.get("expected"):
             record["expected"] = spec["expected"]
         _apply_score(record, spec)
 
+
+def _rescore(report_path: Path) -> int:
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    if not isinstance(report, dict):
+        print(f"不支持的报告格式: {report_path}")
+        return 1
+    dataset_by_original = _dataset_index(_load_dataset())
+    out_path = report_path.with_name(f"{report_path.stem}_scored{report_path.suffix}")
+
+    is_compare_report = (
+        isinstance(report.get("bare"), dict)
+        and isinstance(report.get("category"), dict)
+        and isinstance(report.get("context_prod"), dict)
+    )
+    if is_compare_report:
+        bare_records = list(report["bare"].get("records") or [])
+        cat_records = list(report["category"].get("records") or [])
+        ctx_records = list(report["context_prod"].get("records") or [])
+        for subset in (bare_records, cat_records, ctx_records):
+            _rescore_records(subset, dataset_by_original)
+        report["bare"]["records"] = bare_records
+        report["category"]["records"] = cat_records
+        report["context_prod"]["records"] = ctx_records
+        report["summary"] = _compare_strategies(bare_records, cat_records, ctx_records)
+        report["scored_at"] = datetime.now().isoformat(timespec="seconds")
+        report["scoring_version"] = 2
+        out_path.write_text(
+            json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+        print(f"评分报告: {out_path}")
+        return 0
+
+    if not isinstance(report.get("records"), list):
+        print(f"报告缺少可重评分的 records / compare 结构: {report_path}")
+        return 1
+
+    records = list(report.get("records") or [])
+    _rescore_records(records, dataset_by_original)
+    report["records"] = records
     report["scored_at"] = datetime.now().isoformat(timespec="seconds")
     report["scoring_version"] = 2
     report["metrics"] = summarize_eval_metrics(records)
-    out_path = report_path.with_name(f"{report_path.stem}_scored{report_path.suffix}")
     out_path.write_text(
         json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
@@ -663,6 +719,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--rescore", type=Path, help="只对已有报告按 v2 规则离线评分")
     args = parser.parse_args(argv)
 
+    if args.query_template:
+        if args.mode == "batch":
+            parser.error("--query-template 不能与 --mode batch 混用；自定义模板走 raw 单条查询模式。")
+        try:
+            args.query_template.format(
+                original="test",
+                category="Item",
+                translation="测试",
+                context="context",
+            )
+        except (ValueError, KeyError, IndexError) as exc:
+            parser.error(
+                f"--query-template 模板格式无效（{exc}）；仅支持 {{original}}、{{category}}、{{translation}}、{{context}}。"
+            )
+
     if args.rescore:
         return _rescore(args.rescore)
 
@@ -737,14 +808,15 @@ def main(argv: list[str] | None = None) -> int:
             continue
 
         started_all = time.perf_counter()
-        if args.query_template or args.mode == "raw":
+        effective_mode = "raw" if args.query_template else args.mode
+        if effective_mode == "raw":
             tpl = args.query_template or "{original}"
             records = asyncio.run(
                 _run_raw_strategy(
                     provider, terms, lambda _t, _tpl=tpl: _tpl, args.num_results, args.timeout, args.search_type, provider_name
                 )
             )
-        elif args.mode == "batch":
+        elif effective_mode == "batch":
             records = asyncio.run(
                 _run_batch_eval(
                     provider_name,
@@ -772,7 +844,7 @@ def main(argv: list[str] | None = None) -> int:
         metrics = summarize_eval_metrics(records)
         report = {
             "provider": provider_name,
-            "mode": args.mode,
+            "mode": effective_mode,
             "with_context": args.with_context,
             "dataset": str(DATASET_PATH.relative_to(ROOT)),
             "search_type": args.search_type,

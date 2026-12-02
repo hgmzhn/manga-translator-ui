@@ -1552,5 +1552,6 @@
   "api_test_error_search_key": "{env_key} を先に設定してください。",
   "Terms": "用語",
   "term_search_provider_hybrid_cascade": "ハイブリッド：Wikipedia優先カスケード",
-  "term_search_provider_hybrid_parallel": "ハイブリッド：マルチソース並列RRF融合"
+  "term_search_provider_hybrid_parallel": "ハイブリッド：マルチソース並列RRF融合",
+  "api_test_success_search": "接続成功：検索エンドポイントが利用可能です（{count} 件の結果を取得）"
 }

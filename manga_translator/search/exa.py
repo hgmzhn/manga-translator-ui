@@ -8,6 +8,7 @@ from . import (
     DEFAULT_SEARCH_TYPE,
     SEARCH_TYPES,
     SearchProviderBase,
+    SearchProviderError,
     SearchResult,
 )
 from ._http import request_json
@@ -69,8 +70,14 @@ class ExaSearchProvider(SearchProviderBase):
             httpx_module=httpx,
         )
 
+        raw_results = data.get("results")
+        if raw_results is None:
+            raw_results = []
+        elif not isinstance(raw_results, list):
+            raise SearchProviderError("Exa returned invalid results format")
+
         results: list[SearchResult] = []
-        for item in data.get("results") or []:
+        for item in raw_results:
             if not isinstance(item, dict):
                 continue
             title = str(item.get("title") or "").strip()

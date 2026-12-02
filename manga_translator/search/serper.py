@@ -6,7 +6,7 @@ import re
 
 import httpx
 
-from . import DEFAULT_SEARCH_TYPE, SearchProviderBase, SearchResult
+from . import DEFAULT_SEARCH_TYPE, SearchProviderBase, SearchProviderError, SearchResult
 from ._http import request_json
 
 DEFAULT_SERPER_API_BASE = "https://google.serper.dev"
@@ -75,10 +75,16 @@ class SerperSearchProvider(SearchProviderBase):
             kg_snippet = " ".join(parts)[:_SNIPPET_MAX_CHARS].strip()
             if kg_snippet:
                 results.append(
-                    SearchResult(title=kg_title or query, url=kg_url, snippet=kg_snippet)
+                    SearchResult(title=kg_title, url=kg_url, snippet=kg_snippet)
                 )
 
-        for item in data.get("organic") or []:
+        raw_organic = data.get("organic")
+        if raw_organic is None:
+            raw_organic = []
+        elif not isinstance(raw_organic, list):
+            raise SearchProviderError("Serper returned invalid organic format")
+
+        for item in raw_organic:
             if len(results) >= max_items:
                 break
             if not isinstance(item, dict):

@@ -67,7 +67,7 @@ ENTITY_PAGE_SIGNALS = (
     "アニメーション", "キャラクター", "ソフトウェア", "株式会社",
 )
 
-_SCHEDULE_DATE_RE = re.compile(r"\b20\d{2}[./年-]\d{1,2}(?:[./月-]\d{1,2})?")
+_SCHEDULE_DATE_RE = re.compile(r"(?<!\d)20\d{2}[./年-]\d{1,2}(?:[./月-]\d{1,2})?")
 _SCHEDULE_NOISE_WORDS = ("チケット", "プレイガイド", "発売決定", "先行スタート", "live tour")
 _MARKUP_NOISE_RE = re.compile(r"(?:!\[[^\]]*\]\(|https?://\S+|\|\s*:?-{2,}:?\s*\||(?:^|\s)#+\s+)")
 _DEF_SIGNAL_RE = re.compile(r"(?:とは|である|です|ます|is a |is an |は、|として知られる|制作会社|イラストレーター|ソフトウェア)")
@@ -146,7 +146,7 @@ def score_description(
     if expected_signals:
         expected_only_hits = [
             sig for sig in expected_signals
-            if _normalize(sig) and _contains(text, sig)
+            if _normalize(sig) and _normalize(sig) != original_norm and _contains(text, sig)
         ]
         if expected_only_hits:
             bonus = 35 if len(expected_only_hits) >= 2 else 30
@@ -274,15 +274,20 @@ def summarize_eval_metrics(records: list[dict[str, Any]]) -> dict[str, Any]:
             "disambiguation_accuracy": 0.0,
             "negative_control_total": 0,
             "negative_control_passed": 0,
+            "negative_control_failed": 0,
             "negative_control_pass_rate": 0.0,
             "p50_duration_s": 0.0,
             "p95_duration_s": 0.0,
+            "batch_avg_duration_s": 0.0,
+            "amortized_avg_duration_s": 0.0,
             "by_bucket": {},
             "by_category": {},
         }
 
     values = [int((r.get("score") or {}).get("value") or 0) for r in records]
-    durations = [float(r.get("duration_s") or 0.0) for r in records]
+    durations = [float(r["duration_s"]) for r in records if r.get("duration_s") is not None]
+    batch_durations = [float(r["batch_duration_s"]) for r in records if r.get("batch_duration_s") is not None]
+    amortized_durations = [float(r["amortized_duration_s"]) for r in records if r.get("amortized_duration_s") is not None]
     high = [r for r in records if (r.get("score") or {}).get("tier") == "high"]
     mid = [r for r in records if (r.get("score") or {}).get("tier") == "mid"]
     low = [r for r in records if (r.get("score") or {}).get("tier") == "low"]
@@ -302,16 +307,21 @@ def summarize_eval_metrics(records: list[dict[str, Any]]) -> dict[str, Any]:
         r for r in disambig
         if (r.get("score") or {}).get("tier") == "high"
         and (r.get("score") or {}).get("verdict") == "accurate"
+        and not _is_wrong(r)
     ]
 
     neg_controls = [
         r for r in records
         if r.get("bucket") == "negative_control" or r.get("expected_behavior") == "skip_or_low"
     ]
+    neg_failed = [r for r in neg_controls if r.get("status") == "failed"]
     neg_passed = [
         r for r in neg_controls
-        if (r.get("score") or {}).get("verdict") == "clean_reject"
-        or (r.get("score") or {}).get("tier") == "low"
+        if r.get("status") != "failed"
+        and (
+            (r.get("score") or {}).get("verdict") == "clean_reject"
+            or (r.get("score") or {}).get("tier") == "low"
+        )
     ]
 
     by_bucket: dict[str, dict[str, Any]] = {}
@@ -358,9 +368,12 @@ def summarize_eval_metrics(records: list[dict[str, Any]]) -> dict[str, Any]:
         "disambiguation_accuracy": round(len(disambig_ok) / len(disambig), 4) if disambig else 0.0,
         "negative_control_total": len(neg_controls),
         "negative_control_passed": len(neg_passed),
+        "negative_control_failed": len(neg_failed),
         "negative_control_pass_rate": round(len(neg_passed) / len(neg_controls), 4) if neg_controls else 0.0,
         "p50_duration_s": _percentile(durations, 0.50),
         "p95_duration_s": _percentile(durations, 0.95),
+        "batch_avg_duration_s": round(sum(batch_durations) / len(batch_durations), 2) if batch_durations else 0.0,
+        "amortized_avg_duration_s": round(sum(amortized_durations) / len(amortized_durations), 2) if amortized_durations else 0.0,
         "by_bucket": by_bucket,
         "by_category": by_category,
     }

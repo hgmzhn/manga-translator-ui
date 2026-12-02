@@ -1421,14 +1421,14 @@ def _glossary_entry_matches_corpus(entry: Dict[str, Any], corpus: str) -> bool:
     from ..search import mentions_term
 
     candidates: List[str] = []
-    orig = str(entry.get("original") or "").strip()
+    orig = re.sub(r"\s+", " ", str(entry.get("original") or "")).strip()
     if orig:
         candidates.append(orig)
     aliases = entry.get("aliases")
     if isinstance(aliases, list):
         for alias in aliases:
             if isinstance(alias, dict):
-                alias_orig = str(alias.get("original") or "").strip()
+                alias_orig = re.sub(r"\s+", " ", str(alias.get("original") or "")).strip()
                 if alias_orig:
                     candidates.append(alias_orig)
     return any(mentions_term(corpus, cand) for cand in candidates)
@@ -1467,10 +1467,10 @@ def _filter_custom_prompt_for_texts(
     filtered_prompt = dict(custom_prompt_json)
     corpus = ""
     if source_texts is not None:
-        parts = [str(t or "") for t in source_texts if t]
+        parts = [re.sub(r"\s+", " ", str(t or "")).strip() for t in source_texts if t]
         if prev_context:
-            parts.append(str(prev_context))
-        corpus = "\n".join(parts)
+            parts.append(re.sub(r"\s+", " ", str(prev_context)).strip())
+        corpus = "\n".join(p for p in parts if p)
 
     total_entries = sum(
         1
@@ -2452,18 +2452,23 @@ class CommonTranslator(InfererModule):
             return new_terms
         from .term_search import enrich_terms_with_search
 
-        translator_config = getattr(getattr(ctx, 'config', None), 'translator', None)
+        runtime_config = getattr(ctx, 'config', None) if ctx else None
+        translator_config = getattr(runtime_config, 'translator', None)
         if translator_config is None:
             return new_terms
         custom_prompt_json = getattr(ctx, 'custom_prompt_json', None) if ctx else None
         try:
-            return await enrich_terms_with_search(
+            coro = enrich_terms_with_search(
                 new_terms,
                 translator_config,
                 self.logger,
                 custom_prompt_json=custom_prompt_json,
                 source_texts=source_texts,
+                runtime_config=runtime_config,
             )
+            if callable(getattr(self, '_await_with_cancel_polling', None)):
+                return await self._await_with_cancel_polling(coro)
+            return await coro
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -2482,6 +2487,8 @@ class CommonTranslator(InfererModule):
             return new_terms
 
         new_terms = await self._enrich_new_terms(new_terms, ctx, source_texts=source_texts)
+        if callable(getattr(self, '_check_cancelled', None)):
+            self._check_cancelled()
         self._emit_terms_from_list(new_terms)
 
         prompt_path = None

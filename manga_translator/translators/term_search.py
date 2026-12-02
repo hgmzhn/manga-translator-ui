@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import os
 import re
@@ -12,20 +13,24 @@ import time
 import unicodedata
 from typing import Any, Sequence
 
+import httpx
+
 from ..runtime_paths import get_config_path
 from ..search import (
     DEFAULT_SEARCH_PROVIDER,
     DEFAULT_SEARCH_TYPE,
     SEARCH_TYPES,
     SearchProvider,
+    SearchProviderError,
     adapt_query_for_provider,
     get_search_provider,
     get_search_provider_spec,
     mentions_term as _mentions_term,
+    summarize_ranked_search_results,
     summarize_term_search_results,
 )
 
-_description_cache: dict[tuple, str] = {}
+_description_cache: dict[tuple, tuple[float, str]] = {}
 _warned_unconfigured_providers: set[str] = set()
 _cache_lock = threading.RLock()
 _persistent_loaded = False
@@ -227,13 +232,13 @@ def _extract_prompt_context(
     source_texts: Sequence[str] | None = None,
     *,
     exclude_terms: set[str] | None = None,
-) -> tuple[list[str], set[str], int]:
+) -> tuple[list[str], set[tuple[str, str]], int]:
     """抽取作品上下文锚点及已收录词条；若给出当页文本则优先选用本页实际出现的锚点。"""
     project_anchors: list[str] = []
     matched_glossary_anchors: list[str] = []
     matched_weak_page_anchors: list[str] = []
     fallback_glossary_anchors: list[str] = []
-    existing_originals: set[str] = set()
+    existing_originals: set[tuple[str, str]] = set()
     page_corpus = "\n".join(str(t or "") for t in source_texts if t) if source_texts else ""
     page_has_jp = bool(page_corpus and _JP_KANA_RE.search(page_corpus))
 
@@ -270,7 +275,7 @@ def _extract_prompt_context(
                     orig = _normalize_key_text(entry.get("original"))
                     if not orig:
                         continue
-                    existing_originals.add(_normalize_match_text(orig))
+                    existing_originals.add((cat.casefold(), _normalize_match_text(orig)))
                     desc = _normalize_key_text(entry.get("description"))
                     is_strong_anchor = bool(desc or (cat in ("Item", "Org", "Person") and not _is_ambiguous_short_term(orig)))
                     entry_forms = [orig]
@@ -479,34 +484,45 @@ def _persistent_key_str(cache_key: tuple) -> str:
 
 
 def _read_cache(cache_key: tuple, *, use_persistent: bool) -> tuple[bool, str]:
+    now = time.time()
     with _cache_lock:
-        if cache_key in _description_cache:
-            return True, _description_cache[cache_key]
+        mem_entry = _description_cache.get(cache_key)
+        if mem_entry is not None:
+            if isinstance(mem_entry, tuple) and len(mem_entry) == 2:
+                ts, summary = mem_entry
+                ttl = _POSITIVE_CACHE_TTL_S if summary else _NEGATIVE_CACHE_TTL_S
+                if float(ts or 0.0) > 0 and now - float(ts or 0.0) <= ttl:
+                    return True, summary
+                _description_cache.pop(cache_key, None)
+            else:
+                _description_cache.pop(cache_key, None)
         if use_persistent:
             _load_persistent_cache_locked()
             p_key = _persistent_key_str(cache_key)
             entry = _persistent_entries.get(p_key)
             if isinstance(entry, dict):
-                now = time.time()
                 summary = str(entry.get("summary") or "")
+                ts = float(entry.get("ts") or 0.0)
                 ttl = _POSITIVE_CACHE_TTL_S if summary else _NEGATIVE_CACHE_TTL_S
-                if now - float(entry.get("ts") or 0.0) <= ttl:
-                    _description_cache[cache_key] = summary
+                if ts > 0 and now - ts <= ttl:
+                    _description_cache[cache_key] = (ts, summary)
                     return True, summary
+                _persistent_entries.pop(p_key, None)
     return False, ""
 
 
 def _write_cache(cache_key: tuple, summary: str, *, use_persistent: bool) -> None:
+    now = time.time()
     with _cache_lock:
         if cache_key not in _description_cache and len(_description_cache) >= _MAX_MEMORY_CACHE_ENTRIES:
             oldest_key = next(iter(_description_cache))
             _description_cache.pop(oldest_key, None)
-        _description_cache[cache_key] = summary
+        _description_cache[cache_key] = (now, summary)
         if use_persistent:
             _load_persistent_cache_locked()
             _persistent_entries[_persistent_key_str(cache_key)] = {
                 "summary": summary,
-                "ts": time.time(),
+                "ts": now,
             }
             _save_persistent_cache_locked()
 
@@ -525,11 +541,45 @@ async def _search_summary(
     search_hint: str = "",
     allow_query_context_injection: bool = True,
 ) -> str:
-    if hasattr(provider, "search_hybrid"):
+    if hasattr(provider, "search_hybrid_ranked"):
         hybrid_kwargs: dict[str, Any] = {}
         if not allow_query_context_injection:
-            import inspect
+            if "allow_context_injection" in inspect.signature(provider.search_hybrid_ranked).parameters:
+                hybrid_kwargs["allow_context_injection"] = False
+        hybrid_timeout = (
+            max(timeout * 3 + 5, timeout + 25)
+            if str(getattr(provider, "mode", "") or "").lower() == "cascade"
+            else timeout + 12
+        )
+        ranked = await asyncio.wait_for(
+            provider.search_hybrid_ranked(
+                query,
+                original=original,
+                category=category,
+                context_terms=context_terms,
+                search_hint=search_hint,
+                num_results=num_results,
+                timeout=timeout,
+                search_type=search_type,
+                objective=objective,
+                **hybrid_kwargs,
+            ),
+            timeout=hybrid_timeout,
+        )
+        if original:
+            return summarize_ranked_search_results(
+                ranked,
+                term=original,
+                context_terms=context_terms,
+                search_hint=search_hint,
+            )
+        from ..search import summarize_search_results
 
+        return summarize_search_results([res for _score, res, _text in ranked])
+
+    if hasattr(provider, "search_hybrid"):
+        hybrid_kwargs = {}
+        if not allow_query_context_injection:
             if "allow_context_injection" in inspect.signature(provider.search_hybrid).parameters:
                 hybrid_kwargs["allow_context_injection"] = False
         hybrid_timeout = (
@@ -665,14 +715,19 @@ def _rank_anchors_for_term(
 
 
 def _resolve_anchor_sig(original: str, context_anchors: Sequence[str]) -> str:
-    if not _is_ambiguous_short_term(original):
-        return ""
+    """将影响查询与摘要评分的规范化锚点序列编码进缓存身份，防止同名长词/短词跨作品混用。"""
     orig_match = _normalize_match_text(original)
+    sigs: list[str] = []
+    seen: set[str] = set()
     for anchor in context_anchors:
         clean = _normalize_key_text(anchor)
-        if clean and _normalize_match_text(clean) != orig_match:
-            return clean
-    return ""
+        match = _normalize_match_text(clean)
+        if clean and match != orig_match and match not in seen:
+            seen.add(match)
+            sigs.append(clean)
+            if len(sigs) >= 4:
+                break
+    return "|".join(sigs)
 
 
 async def _lookup_single_term(
@@ -760,6 +815,18 @@ async def _lookup_single_term(
         return cached
 
     summary = ""
+    fallback_failed = False
+    _search_exc_types = (
+        SearchProviderError,
+        httpx.HTTPError,
+        TimeoutError,
+        asyncio.TimeoutError,
+        OSError,
+        RuntimeError,
+        ValueError,
+        TypeError,
+        LookupError,
+    )
     async with semaphore:
         try:
             summary = await _search_summary(
@@ -776,7 +843,7 @@ async def _lookup_single_term(
             )
         except asyncio.CancelledError:
             raise
-        except Exception as exc:
+        except _search_exc_types as exc:
             if logger:
                 err = f"{type(exc).__name__}: {exc}" if str(exc).strip() else type(exc).__name__
                 logger.warning(f"Term search failed for '{original}': {err}")
@@ -799,8 +866,9 @@ async def _lookup_single_term(
                 )
             except asyncio.CancelledError:
                 raise
-            except Exception as exc:
+            except _search_exc_types as exc:
                 fallback = ""
+                fallback_failed = True
                 if logger:
                     err = f"{type(exc).__name__}: {exc}" if str(exc).strip() else type(exc).__name__
                     logger.warning(f"Term search fallback failed for '{original}': {err}")
@@ -812,14 +880,18 @@ async def _lookup_single_term(
                     )
             else:
                 summary = ""
-                if logger:
+                if not fallback_failed and logger:
                     logger.info(
                         f"[TERM SEARCH] {original}: no query summary mentions the term, skipped"
                     )
-        elif not primary_hinted and summary and not _mentions_term(summary, original):
-            summary = ""
 
-    # 成功与明确无效/未命中均写入缓存（负缓存防止同词跨页重复消耗配额）
+    if summary and not _mentions_term(summary, original):
+        summary = ""
+
+    if fallback_failed and not summary:
+        return ""
+
+    # 成功与明确无效/未命中均写入缓存（传输异常失败保持可重试，不写负缓存）
     _write_cache(cache_key, summary, use_persistent=use_persistent)
     if summary:
         term["description"] = summary
@@ -827,6 +899,65 @@ async def _lookup_single_term(
         if logger:
             logger.info(f"[TERM SEARCH] {original} -> {summary}")
     return summary
+
+
+def _instantiate_runtime_search_provider(
+    provider_name: str,
+    *,
+    runtime_config: Any = None,
+) -> SearchProvider | None:
+    allow_server_keys = bool(getattr(runtime_config, "_allow_server_api_keys", True))
+    overrides = getattr(runtime_config, "_runtime_api_overrides", None)
+    search_overrides = overrides.get("search") if isinstance(overrides, dict) else None
+    params = inspect.signature(get_search_provider).parameters
+    kwargs: dict[str, Any] = {}
+    if "allow_server_env_keys" in params:
+        kwargs["allow_server_env_keys"] = allow_server_keys
+    if "runtime_overrides" in params:
+        kwargs["runtime_overrides"] = search_overrides
+    return get_search_provider(provider_name, **kwargs)
+
+
+def _build_phase2_anchors_for_term(
+    original: str,
+    *,
+    prompt_anchors: Sequence[str],
+    phase1_discoveries: Sequence[tuple[str, str, list[str]]],
+    source_texts: Sequence[str] | None,
+) -> list[str]:
+    """为单个阶段二短词构造专属消歧锚点：优先使用直接提及该词的阶段一发现，不混用无关短词的发现。"""
+    orig_match = _normalize_match_text(original)
+    direct_anchors: list[str] = []
+    fallback_anchors: list[str] = []
+    seen_direct: set[str] = set()
+    seen_fallback: set[str] = set()
+
+    def _push_unique(bucket: list[str], seen: set[str], value: str) -> None:
+        clean = _normalize_key_text(value)
+        match = _normalize_match_text(clean)
+        if clean and match != orig_match and match not in seen:
+            seen.add(match)
+            bucket.append(clean)
+
+    for rep_orig, rep_summary, summary_anchors in phase1_discoveries:
+        if _mentions_term(rep_summary, original):
+            _push_unique(direct_anchors, seen_direct, rep_orig)
+            for s_anchor in summary_anchors:
+                _push_unique(direct_anchors, seen_direct, s_anchor)
+        else:
+            _push_unique(fallback_anchors, seen_fallback, rep_orig)
+
+    combined: list[str] = list(direct_anchors)
+    seen_all = {_normalize_match_text(a) for a in combined}
+    for item in prompt_anchors:
+        _push_unique(combined, seen_all, item)
+    if not direct_anchors:
+        for item in fallback_anchors:
+            if len(combined) >= 3:
+                break
+            _push_unique(combined, seen_all, item)
+
+    return _rank_anchors_for_term(original, combined, source_texts=source_texts)[:3]
 
 
 async def enrich_terms_with_search(
@@ -837,6 +968,7 @@ async def enrich_terms_with_search(
     provider: SearchProvider | None = None,
     custom_prompt_json: dict | None = None,
     source_texts: Sequence[str] | None = None,
+    runtime_config: Any = None,
 ) -> list:
     """为缺少 description 的新词条并发补充联网检索摘要。
 
@@ -859,7 +991,9 @@ async def enrich_terms_with_search(
 
     provider_was_explicit = provider is not None
     if provider is None:
-        provider = get_search_provider(provider_name)
+        provider = _instantiate_runtime_search_provider(
+            provider_name, runtime_config=runtime_config
+        )
     if provider is None:
         if logger:
             logger.warning(f"Unknown term search provider: {provider_name}")
@@ -893,9 +1027,12 @@ async def enrich_terms_with_search(
     )
     use_persistent = not provider_was_explicit
 
-    # 筛选待查词条：跳过已有 description、已有词典中收录的已知词条、以及批内重复项
-    grouped_pending: dict[tuple[str, str], list[dict]] = {}
-    ordered_keys: list[tuple[str, str]] = []
+    # 筛选待查词条：按 (category, original) 识别已收录项；待阶段二消歧的短词延后查缓存
+    phase1_grouped: dict[tuple[str, str, str, str], list[dict]] = {}
+    phase1_keys: list[tuple[str, str, str, str]] = []
+    cached_phase1_discoveries: list[tuple[str, str]] = []
+    phase2_candidates: list[dict] = []
+
     for term in new_terms:
         if not isinstance(term, dict):
             continue
@@ -903,14 +1040,18 @@ async def enrich_terms_with_search(
         if not original or str(term.get("description") or "").strip():
             continue
         norm_orig = _normalize_match_text(original)
-        if existing_originals and norm_orig in existing_originals:
-            continue
         category = str(term.get("category") or "").strip()
+        if existing_originals and (category.casefold(), norm_orig) in existing_originals:
+            continue
         search_hint = _sanitize_search_hint(
             original,
             _normalize_key_text(term.get("search_hint") or ""),
             source_texts=source_texts,
         )
+        if _is_ambiguous_short_term(original) and page_local_count == 0 and not search_hint:
+            phase2_candidates.append(term)
+            continue
+
         term_anchors = _rank_anchors_for_term(original, prompt_anchors, source_texts=source_texts)
         anchor_sig = _resolve_anchor_sig(original, term_anchors)
         base_cache_key = _make_cache_key(
@@ -926,52 +1067,70 @@ async def enrich_terms_with_search(
             if cached:
                 term["description"] = cached
                 term["description_source"] = "search"
+                cached_phase1_discoveries.append((original, cached))
             continue
 
-        group_key = (norm_orig, category)
-        if group_key not in grouped_pending:
-            if len(ordered_keys) >= max_terms:
+        group_key = (norm_orig, category.casefold(), anchor_sig, search_hint.casefold())
+        if group_key not in phase1_grouped:
+            if len(phase1_keys) >= max_terms:
                 continue
-            grouped_pending[group_key] = []
-            ordered_keys.append(group_key)
-        grouped_pending[group_key].append(term)
+            phase1_grouped[group_key] = []
+            phase1_keys.append(group_key)
+        phase1_grouped[group_key].append(term)
 
-    if not ordered_keys:
+    # 若既无阶段一强词查词也无已缓存强词发现，阶段二短词退化为一轮常规查询（不浪费轮次）
+    if not phase1_keys and not cached_phase1_discoveries and phase2_candidates:
+        for term in phase2_candidates:
+            original = str(term.get("original") or "").strip()
+            category = str(term.get("category") or "").strip()
+            norm_orig = _normalize_match_text(original)
+            term_anchors = _rank_anchors_for_term(original, prompt_anchors, source_texts=source_texts)
+            anchor_sig = _resolve_anchor_sig(original, term_anchors)
+            base_cache_key = _make_cache_key(
+                provider_name,
+                search_type,
+                original,
+                category,
+                anchor_sig=anchor_sig,
+                hint_sig="",
+            )
+            hit, cached = _read_cache(base_cache_key, use_persistent=use_persistent)
+            if hit:
+                if cached:
+                    term["description"] = cached
+                    term["description_source"] = "search"
+                continue
+            group_key = (norm_orig, category.casefold(), anchor_sig, "")
+            if group_key not in phase1_grouped:
+                if len(phase1_keys) >= max_terms:
+                    continue
+                phase1_grouped[group_key] = []
+                phase1_keys.append(group_key)
+            phase1_grouped[group_key].append(term)
+        phase2_candidates = []
+
+    if not phase1_keys and not phase2_candidates:
         return new_terms
 
-    # 将高区分度实体放进第一波并发检索，再把高置信共现锚点与发现作品实体反哺第二波易歧义短词
-    phase1_keys: list[tuple[str, str]] = []
-    phase2_keys: list[tuple[str, str]] = []
-    for key in ordered_keys:
-        rep = grouped_pending[key][0]
-        orig = str(rep.get("original") or "").strip()
-        sanitized_hint = _sanitize_search_hint(
-            orig,
-            _normalize_key_text(rep.get("search_hint") or ""),
-            source_texts=source_texts,
-        )
-        if _is_ambiguous_short_term(orig) and page_local_count == 0 and not sanitized_hint:
-            phase2_keys.append(key)
-        else:
-            phase1_keys.append(key)
+    total_budget = max(len(phase1_keys), len(phase2_candidates), 1)
+    semaphore = asyncio.Semaphore(min(_SEARCH_CONCURRENCY_LIMIT, total_budget))
 
-    # 若全部是短词或全部是强词，直接一轮并发查完，不引入多余轮次
-    if not phase1_keys or not phase2_keys:
-        phase1_keys = ordered_keys
-        phase2_keys = []
-
-    semaphore = asyncio.Semaphore(min(_SEARCH_CONCURRENCY_LIMIT, max(1, len(ordered_keys))))
-
-    async def _run_batch(keys: list[tuple[str, str]], anchors: list[str]) -> list[tuple[str, str]]:
+    async def _run_group_batch(
+        keys: list[tuple[str, str, str, str]],
+        grouped: dict[tuple[str, str, str, str], list[dict]],
+        anchors_by_key: dict[tuple[str, str, str, str], list[str]],
+    ) -> list[tuple[str, str]]:
+        if not keys:
+            return []
         coros = [
             _lookup_single_term(
-                grouped_pending[key][0],
+                grouped[key][0],
                 provider=provider,
                 provider_name=provider_name,
                 num_results=num_results,
                 timeout=timeout,
                 search_type=search_type,
-                context_anchors=anchors,
+                context_anchors=anchors_by_key[key],
                 use_persistent=use_persistent,
                 semaphore=semaphore,
                 source_texts=source_texts,
@@ -982,33 +1141,67 @@ async def enrich_terms_with_search(
         summaries = await asyncio.gather(*coros)
         discovered_pairs: list[tuple[str, str]] = []
         for key, summary in zip(keys, summaries):
-            rep = grouped_pending[key][0]
+            rep = grouped[key][0]
             rep_orig = str(rep.get("original") or "").strip()
             if summary:
-                for dup_term in grouped_pending[key][1:]:
+                for dup_term in grouped[key][1:]:
                     dup_term["description"] = summary
                     dup_term["description_source"] = "search"
                 discovered_pairs.append((rep_orig, summary))
         return discovered_pairs
 
-    phase1_results = await _run_batch(phase1_keys, prompt_anchors)
+    phase1_results = await _run_group_batch(
+        phase1_keys,
+        phase1_grouped,
+        {k: prompt_anchors for k in phase1_keys},
+    )
 
-    if phase2_keys:
-        # 优先选择第一波摘要里直接提到第二波短词的强实体或摘要引出的核心作品名作专属锚点
-        phase2_anchors = list(prompt_anchors)
-        for rep_orig, rep_summary in phase1_results:
-            mentions_any_phase2 = any(
-                _mentions_term(rep_summary, str(grouped_pending[k][0].get("original") or ""))
-                for k in phase2_keys
+    if phase2_candidates:
+        phase1_discoveries = [
+            (orig, summ, _extract_source_text_anchors([summ], limit=2))
+            for orig, summ in [*cached_phase1_discoveries, *phase1_results]
+            if summ
+        ]
+        remaining_budget = max(max_terms - len(phase1_keys), 0)
+        phase2_grouped: dict[tuple[str, str, str, str], list[dict]] = {}
+        phase2_keys: list[tuple[str, str, str, str]] = []
+        phase2_anchors_by_key: dict[tuple[str, str, str, str], list[str]] = {}
+
+        for term in phase2_candidates:
+            original = str(term.get("original") or "").strip()
+            category = str(term.get("category") or "").strip()
+            norm_orig = _normalize_match_text(original)
+            term_anchors = _build_phase2_anchors_for_term(
+                original,
+                prompt_anchors=prompt_anchors,
+                phase1_discoveries=phase1_discoveries,
+                source_texts=source_texts,
             )
-            if mentions_any_phase2:
-                if rep_orig not in phase2_anchors:
-                    phase2_anchors.insert(0, rep_orig)
-                for q_anchor in _extract_source_text_anchors([rep_summary], limit=2):
-                    if q_anchor not in phase2_anchors and len(phase2_anchors) < 4:
-                        phase2_anchors.append(q_anchor)
-            elif len(phase2_anchors) < 3 and rep_orig not in phase2_anchors:
-                phase2_anchors.append(rep_orig)
-        await _run_batch(phase2_keys, phase2_anchors[:3])
+            anchor_sig = _resolve_anchor_sig(original, term_anchors)
+            p2_cache_key = _make_cache_key(
+                provider_name,
+                search_type,
+                original,
+                category,
+                anchor_sig=anchor_sig,
+                hint_sig="",
+            )
+            hit, cached = _read_cache(p2_cache_key, use_persistent=use_persistent)
+            if hit:
+                if cached:
+                    term["description"] = cached
+                    term["description_source"] = "search"
+                continue
+
+            group_key = (norm_orig, category.casefold(), anchor_sig, "")
+            if group_key not in phase2_grouped:
+                if len(phase2_keys) >= remaining_budget:
+                    continue
+                phase2_grouped[group_key] = []
+                phase2_keys.append(group_key)
+                phase2_anchors_by_key[group_key] = term_anchors
+            phase2_grouped[group_key].append(term)
+
+        await _run_group_batch(phase2_keys, phase2_grouped, phase2_anchors_by_key)
 
     return new_terms

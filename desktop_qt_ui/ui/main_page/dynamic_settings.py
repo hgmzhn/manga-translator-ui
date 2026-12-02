@@ -84,14 +84,20 @@ API_GROUP_SPECS = {
 
 SIMPLE_API_GROUP_SPECS = {
     "translator_sakura": ("SAKURA_API_BASE", "SAKURA_DICT_PATH"),
-    **{
-        f"search_{spec.name}": tuple(
-            env for env in (spec.api_key_env, spec.api_base_env) if env
-        )
-        for spec in list_search_provider_specs()
-        if spec.requires_api_key and (spec.api_key_env or spec.api_base_env)
-    },
 }
+
+
+def _resolve_simple_api_group_env_keys(group_key: str) -> list[str] | None:
+    if group_key in SIMPLE_API_GROUP_SPECS:
+        return list(SIMPLE_API_GROUP_SPECS[group_key])
+    if group_key.startswith("search_"):
+        provider_name = group_key[len("search_") :]
+        spec = get_search_provider_spec(provider_name)
+        if spec and spec.requires_api_key:
+            envs = [env for env in (spec.api_key_env, spec.api_base_env) if env]
+            if envs:
+                return envs
+    return None
 
 def _normalize_selected_value(value) -> str:
     raw = getattr(value, "value", value)
@@ -217,9 +223,9 @@ def _add_api_section_panel(
                     api_base_env=api_base_env,
                     current_values=current_env_values,
                 )
-            elif group_key in SIMPLE_API_GROUP_SPECS:
+            elif (simple_envs := _resolve_simple_api_group_env_keys(group_key)) is not None:
                 self._create_env_widgets(
-                    list(SIMPLE_API_GROUP_SPECS[group_key]),
+                    simple_envs,
                     current_env_values,
                 )
     else:
