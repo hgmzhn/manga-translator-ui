@@ -596,6 +596,9 @@ async def dispatch(
                 config,
             )
             if region is not None:
+                detected_dir = getattr(txtln, 'detected_direction', None)
+                if detected_dir in ('h', 'v'):
+                    region.detected_direction = detected_dir
                 text_regions.append(region)
             continue
         remaining_textlines.append(txtln)

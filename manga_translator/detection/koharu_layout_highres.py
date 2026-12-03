@@ -1477,29 +1477,32 @@ class KoharuLayoutHighresDetector(OfflineDetector):
         inside = int(np.count_nonzero(sub_glyph & sub_bubble))
         return float(inside) / float(total)
 
-    @staticmethod
-    def _estimate_single_char_font_size(item: _DetItem) -> float:
-        """基于字形投影估算单字字号与排列方向：
-        通过字形掩码的跨行投影轮廓拆出每一列/每一行，取不小于中位宽度行的加权中位数作为真实单字字号，
-        避免整块多行框的 min(w, h) 导致字号虚高 2–4 倍（从而影响 mask 膨胀与排版字号）。
+    @classmethod
+    def _estimate_typography_metrics(cls, item: _DetItem) -> Tuple[float, str]:
+        """基于字形掩码的跨行投影轮廓同时估算：
+        1. 真实单字字号（取不小于中位宽度行的加权中位数，避免整块多行框字号虚高）；
+        2. 文本排版方向（'v' / 'h'），可准确识别“宽大于高的多列短竖排气泡”与“高大于宽的多行横排框”。
         """
         bw = max(1.0, float(item.bbox[2] - item.bbox[0]))
         bh = max(1.0, float(item.bbox[3] - item.bbox[1]))
         fallback = min(bw, bh)
+        default_dir = "v" if bh >= bw else "h"
         if item.mask.size == 0:
-            return fallback
+            return fallback, default_dir
 
         mask_bin = (item.mask > 0).astype(np.uint32)
         mh, mw = mask_bin.shape[:2]
         if mh < 4 or mw < 4:
-            return fallback
+            return fallback, default_dir
 
-        def _extract_runs(profile: np.ndarray) -> List[Tuple[int, int, int]]:
+        def _extract_runs(axis_is_col: bool) -> List[Tuple[int, int, float, int]]:
+            """返回 [(start, breadth, length_along, ink_count), ...]。"""
+            profile = mask_bin.sum(axis=0) if axis_is_col else mask_bin.sum(axis=1)
             peak = int(profile.max()) if profile.size else 0
             if peak <= 0:
                 return []
             gap = peak // 8
-            runs: List[Tuple[int, int, int]] = []
+            runs: List[Tuple[int, int, float, int]] = []
             start: Optional[int] = None
             for i, val in enumerate(profile.tolist() + [0]):
                 if val > gap and start is None:
@@ -1507,52 +1510,80 @@ class KoharuLayoutHighresDetector(OfflineDetector):
                 elif val <= gap and start is not None:
                     breadth = i - start
                     ink = int(profile[start:i].sum())
-                    runs.append((start, breadth, ink))
+                    slice_any = mask_bin[:, start:i].any(axis=1) if axis_is_col else mask_bin[start:i, :].any(axis=0)
+                    nz = np.flatnonzero(slice_any)
+                    length_along = float(int(nz[-1]) - int(nz[0]) + 1) if nz.size > 0 else 0.0
+                    runs.append((start, breadth, length_along, ink))
                     start = None
             return runs
 
-        def _weighted_median_breadth(runs: List[Tuple[int, int, int]]) -> Optional[int]:
+        def _weighted_median_run(runs: List[Tuple[int, int, float, int]]) -> Optional[Tuple[int, int, float, int]]:
             if not runs:
                 return None
-            ordered = sorted(runs, key=lambda r: (r[1], r[2]))
-            total = sum(r[2] for r in ordered)
+            ordered = sorted(runs, key=lambda r: (r[1], r[3]))
+            total = sum(r[3] for r in ordered)
             seen = 0
-            for _, breadth, ink in ordered:
-                seen += ink
+            for run in ordered:
+                seen += run[3]
                 if 2 * seen >= total:
-                    return breadth
-            return ordered[-1][1]
+                    return run
+            return ordered[-1]
 
-        def _median_gap(runs: List[Tuple[int, int, int]]) -> float:
+        def _median_gap(runs: List[Tuple[int, int, float, int]]) -> float:
             if len(runs) < 2:
                 return 0.0
             gaps = sorted(float(runs[i + 1][0] - (runs[i][0] + runs[i][1])) for i in range(len(runs) - 1))
             n = len(gaps)
             return gaps[n // 2] if n % 2 == 1 else 0.5 * (gaps[n // 2 - 1] + gaps[n // 2])
 
-        col_runs = _extract_runs(mask_bin.sum(axis=0))
-        row_runs = _extract_runs(mask_bin.sum(axis=1))
+        col_runs = _extract_runs(axis_is_col=True)
+        row_runs = _extract_runs(axis_is_col=False)
 
-        # 判断是否竖排（包含“宽大于高的多列短竖排气泡”检测）
+        mid_col_run = _weighted_median_run(col_runs)
+        mid_row_run = _weighted_median_run(row_runs)
+        broad_cols = [r for r in col_runs if mid_col_run is not None and 2 * r[1] > mid_col_run[1]]
+        broad_rows = [r for r in row_runs if mid_row_run is not None and 2 * r[1] > mid_row_run[1]]
+        col_gap = _median_gap(broad_cols)
+        row_gap = _median_gap(broad_rows)
+        med_broad_col = _weighted_median_run(broad_cols)
+        med_broad_row = _weighted_median_run(broad_rows)
+
+        # 方向判定：默认按高宽比，但利用列/行投影长度（>= 3 字）与行间距（>= 1.5x）纠正方形/多列气泡
         vertical = bh >= bw
-        if not vertical and len(col_runs) >= 2:
-            mid_col = _weighted_median_breadth(col_runs) or 0
-            broad_cols = [r for r in col_runs if 2 * r[1] > mid_col]
-            mid_row = _weighted_median_breadth(row_runs) or 0
-            broad_rows = [r for r in row_runs if 2 * r[1] > mid_row]
-            if len(broad_cols) >= 2 and _median_gap(broad_cols) > 1.5 * _median_gap(broad_rows):
-                vertical = True
+        if (
+            not vertical
+            and med_broad_col is not None
+            and len(broad_cols) >= 2
+            and med_broad_col[2] >= 3.0 * float(med_broad_col[1])
+            and col_gap > row_gap
+            and col_gap >= 1.5 * row_gap
+        ):
+            vertical = True
+        elif (
+            vertical
+            and med_broad_row is not None
+            and len(broad_rows) >= 2
+            and med_broad_row[2] >= 3.0 * float(med_broad_row[1])
+            and row_gap > col_gap
+            and row_gap >= 1.5 * col_gap
+        ):
+            vertical = False
 
+        direction = "v" if vertical else "h"
         active_runs = col_runs if vertical else row_runs
-        mid = _weighted_median_breadth(active_runs)
-        if not mid or mid <= 0:
-            return fallback
-        broad = [r for r in active_runs if r[1] >= mid]
-        est = _weighted_median_breadth(broad) or mid
+        mid_run = _weighted_median_run(active_runs)
+        if mid_run is None or mid_run[1] <= 0:
+            return fallback, direction
+        broad = [r for r in active_runs if r[1] >= mid_run[1]]
+        est_run = _weighted_median_run(broad) or mid_run
 
-        # 轻量膨胀给每条线两边各加了约 1–2px，稍微收回到单字净尺寸并夹紧到合理范围
-        est_f = float(est)
-        return float(np.clip(est_f, min(10.0, fallback), fallback))
+        est_f = float(est_run[1])
+        return float(np.clip(est_f, min(10.0, fallback), fallback)), direction
+
+    @classmethod
+    def _estimate_single_char_font_size(cls, item: _DetItem) -> float:
+        est_fs, _ = cls._estimate_typography_metrics(item)
+        return est_fs
 
     # ------------------------------------------------------------------
     # 长图重排切片支持
@@ -1904,9 +1935,12 @@ class KoharuLayoutHighresDetector(OfflineDetector):
             if cv2.contourArea(pts) <= 1.0:
                 continue
             quad = Quadrilateral(pts, "", float(it.score))
-            est_fs = self._estimate_single_char_font_size(it)
+            est_fs, est_dir = self._estimate_typography_metrics(it)
             quad.font_size = float(est_fs)
             quad.estimated_font_size = float(est_fs)
+            quad.direction = est_dir
+            quad.assigned_direction = est_dir
+            quad.detected_direction = est_dir
             quad.det_label = it.label
             quad.is_block_box = True
             textlines.append(quad)

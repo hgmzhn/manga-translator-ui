@@ -609,6 +609,11 @@ class TextBlock(object):
         if preset in ('h', 'v'):
             return preset
 
+        # 若整块检测器（如 koharu_layout_highres）基于字形投影给出了方向提示，自动模式下优先采用。
+        detected_direction = _normalize_direction_token(getattr(self, 'detected_direction', None))
+        if detected_direction in ('h', 'v'):
+            return detected_direction
+
         # 根据 region 中面积最大的文本框的宽高比判断自动排版方向。
         if len(self.lines) > 0:
             max_area = 0
