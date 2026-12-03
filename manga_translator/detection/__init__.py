@@ -41,6 +41,16 @@ def get_detector(key: Detector, *args, **kwargs) -> CommonDetector:
         detector_cache[key] = detector(*args, **kwargs)
     return detector_cache[key]
 
+def detector_supports_native_bubble_mask(key: Detector) -> bool:
+    detector_cls = DETECTORS.get(key)
+    return bool(detector_cls is not None and getattr(detector_cls, 'supports_native_bubble_mask', False))
+
+def take_detector_bubble_mask(key: Detector) -> Optional[np.ndarray]:
+    detector = detector_cache.get(key)
+    if detector is not None and hasattr(detector, 'take_last_bubble_mask'):
+        return detector.take_last_bubble_mask()
+    return None
+
 async def prepare(detector_key: Detector):
     detector = get_detector(detector_key)
     if isinstance(detector, OfflineDetector):
@@ -51,7 +61,8 @@ async def dispatch(detector_key: Detector, image: np.ndarray, detect_size: int, 
                    use_yolo_obb: bool = False, yolo_obb_conf: float = 0.4, yolo_obb_overlap_threshold: float = 0.1, min_box_area_ratio: float = 0.0009,
                    result_path_fn=None, det_rearrange_min_effective_short_side: float = 341.0,
                    use_sfx_filter: bool = False, sfx_filter_include_bubble_text: bool = False,
-                   bubble_mask: Optional[np.ndarray] = None):
+                   bubble_mask: Optional[np.ndarray] = None,
+                   want_bubble_mask: bool = False):
     """
     检测调度函数，支持混合检测模式
     
@@ -63,13 +74,22 @@ async def dispatch(detector_key: Detector, image: np.ndarray, detect_size: int, 
         min_box_area_ratio: 最小检测框面积占比（相对图片总像素）
         result_path_fn: 结果路径生成函数（用于保存调试图）
         det_rearrange_min_effective_short_side: 长图检测重排后的最低有效短边分辨率
+        want_bubble_mask: 是否请求支持原生气泡掩码的主检测器一并产出 bubble_mask 供下游复用
     """
     # 主检测器检测
     detector = get_detector(detector_key)
     if isinstance(detector, OfflineDetector):
         await detector.load(device)
     native_sfx_filter = bool(getattr(detector, 'supports_native_sfx_filter', False))
-    if native_sfx_filter:
+    native_bubble_mask = bool(getattr(detector, 'supports_native_bubble_mask', False))
+    if native_sfx_filter or native_bubble_mask:
+        detect_kwargs = {}
+        if native_sfx_filter:
+            detect_kwargs['use_sfx_filter'] = use_sfx_filter
+            detect_kwargs['sfx_filter_include_bubble_text'] = sfx_filter_include_bubble_text
+            detect_kwargs['bubble_mask'] = bubble_mask
+        if native_bubble_mask:
+            detect_kwargs['want_bubble_mask'] = want_bubble_mask
         main_textlines, mask, raw_image = await detector.detect(
             image,
             detect_size,
@@ -80,9 +100,7 @@ async def dispatch(detector_key: Detector, image: np.ndarray, detect_size: int, 
             min_box_area_ratio,
             result_path_fn,
             det_rearrange_min_effective_short_side,
-            use_sfx_filter=use_sfx_filter,
-            sfx_filter_include_bubble_text=sfx_filter_include_bubble_text,
-            bubble_mask=bubble_mask,
+            **detect_kwargs,
         )
     else:
         main_textlines, mask, raw_image = await detector.detect(
@@ -115,6 +133,7 @@ async def dispatch(detector_key: Detector, image: np.ndarray, detect_size: int, 
         
         # 智能合并：YOLO框可以替换过小的主检测器框，或添加新框
         # 若主检测器已原生完成拟声词过滤，则合并阶段不再重复套用基于 YOLO 重叠的拟声词过滤。
+        effective_bubble_mask = bubble_mask if bubble_mask is not None else getattr(detector, '_last_bubble_mask', None)
         combined_textlines = merge_detection_boxes(
             yolo_textlines,
             main_textlines,
@@ -122,7 +141,7 @@ async def dispatch(detector_key: Detector, image: np.ndarray, detect_size: int, 
             use_sfx_filter=(use_sfx_filter and not native_sfx_filter),
             sfx_filter_include_bubble_text=sfx_filter_include_bubble_text,
             image=image,
-            bubble_mask=bubble_mask,
+            bubble_mask=effective_bubble_mask,
         )
         
         replaced_count = len(main_textlines) + len(yolo_textlines) - len(combined_textlines)

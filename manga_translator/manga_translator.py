@@ -46,6 +46,10 @@ matplotlib.use('Agg')  # 使用非GUI后端
 from .colorization import dispatch as dispatch_colorization
 from .colorization import prepare as prepare_colorization
 from .colorization import unload as unload_colorization
+from .detection import (
+    detector_supports_native_bubble_mask,
+    take_detector_bubble_mask,
+)
 from .detection import dispatch as dispatch_detection
 from .detection import prepare as prepare_detection
 from .detection import unload as unload_detection
@@ -1905,7 +1909,6 @@ class MangaTranslator:
         # ✅ 检查停止标志
         await asyncio.sleep(0)
         self._check_cancelled()
-        self._prime_bubble_detection_cache(config, ctx)
         
         current_time = time.time()
         self._model_usage_timestamps[("detection", config.detector.detector)] = current_time
@@ -1937,6 +1940,20 @@ class MangaTranslator:
             self.save_text
         )
 
+        # 若当前检测器原生提供高质量气泡掩码（如 koharu_layout_highres），
+        # 跳过检测前的 MangaLens 预热，直接在单次检测推理中同步复用气泡掩码。
+        detector_provides_bubble_mask = (
+            not should_use_imported_labels_only
+            and detector_supports_native_bubble_mask(config.detector.detector)
+        )
+        want_native_bubble_mask = (
+            detector_provides_bubble_mask
+            and ctx.bubble_mask is None
+            and self._should_prime_bubble_cache(config)
+        )
+        if not detector_provides_bubble_mask:
+            self._prime_bubble_detection_cache(config, ctx)
+
         if should_use_imported_labels_only:
             logger.info(
                 "Import YOLO labels enabled in template mode: skip detector boxes and use imported labels directly"
@@ -1965,7 +1982,23 @@ class MangaTranslator:
                 use_sfx_filter=bool(getattr(config.detector, 'use_sfx_filter', False)),
                 sfx_filter_include_bubble_text=bool(getattr(config.detector, 'sfx_filter_include_bubble_text', False)),
                 bubble_mask=ctx.bubble_mask,
+                want_bubble_mask=want_native_bubble_mask,
             )
+
+            if want_native_bubble_mask and ctx.bubble_mask is None:
+                native_bubble_mask = take_detector_bubble_mask(config.detector.detector)
+                if (
+                    native_bubble_mask is not None
+                    and getattr(ctx, 'img_rgb', None) is not None
+                    and native_bubble_mask.shape[:2] == ctx.img_rgb.shape[:2]
+                ):
+                    ctx.bubble_mask = native_bubble_mask
+                    logger.info(
+                        f"Bubble mask reused from detector '{config.detector.detector.value}' "
+                        f"(skipped MangaLens, nonzero={int(np.count_nonzero(native_bubble_mask))})"
+                    )
+                else:
+                    self._prime_bubble_detection_cache(config, ctx)
         
             # 处理bbox调试图（如果检测器返回了）
             if self.verbose and result and len(result) == 3 and result[2] is not None:

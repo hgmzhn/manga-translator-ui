@@ -51,6 +51,7 @@ class KoharuLayoutHighresDetector(OfflineDetector):
 
     supports_detection_rearrange = True
     supports_native_sfx_filter = True
+    supports_native_bubble_mask = True
 
     _SUBDIR = "koharu_layout_highres"
     _MODEL_FILENAME = "koharu_layout_highres/model.safetensors"
@@ -105,6 +106,15 @@ class KoharuLayoutHighresDetector(OfflineDetector):
         self.infer_dtype: torch.dtype = torch.float32
         self.model: Optional[Any] = None
         self._forward_model: Optional[Any] = None
+        self._mean_tensor: Optional[torch.Tensor] = None
+        self._std_tensor: Optional[torch.Tensor] = None
+        self._last_bubble_mask: Optional[np.ndarray] = None
+
+    def take_last_bubble_mask(self) -> Optional[np.ndarray]:
+        """取出最近一次检测产出的气泡掩码（与原图同尺寸 uint8 0/255）并清空缓存。"""
+        mask = self._last_bubble_mask
+        self._last_bubble_mask = None
+        return mask
 
     def _resolve_device(self, device: str) -> torch.device:
         requested = (device or "cpu").lower()
@@ -186,6 +196,13 @@ class KoharuLayoutHighresDetector(OfflineDetector):
         else:
             self._forward_model.to(self.torch_device).eval()
 
+        self._mean_tensor = torch.tensor(
+            [0.485, 0.456, 0.406], device=self.torch_device, dtype=torch.float32
+        ).view(1, 3, 1, 1)
+        self._std_tensor = torch.tensor(
+            [0.229, 0.224, 0.225], device=self.torch_device, dtype=torch.float32
+        ).view(1, 3, 1, 1)
+
         self.logger.info(
             f"Koharu Layout HighRes: loaded in {self.torch_device.type.upper()} mode "
             f"(resolution={self.input_size}, dtype={self.infer_dtype})"
@@ -194,6 +211,9 @@ class KoharuLayoutHighresDetector(OfflineDetector):
     async def _unload(self):
         self.model = None
         self._forward_model = None
+        self._mean_tensor = None
+        self._std_tensor = None
+        self._last_bubble_mask = None
         if torch.cuda.is_available():
             try:
                 torch.cuda.empty_cache()
@@ -225,10 +245,16 @@ class KoharuLayoutHighresDetector(OfflineDetector):
         canvas = np.full((res, res, 3), 255, dtype=np.uint8)
         canvas[:new_h, :new_w] = resized
 
-        chw = canvas.transpose(2, 0, 1).astype(np.float32) / 255.0
-        chw = (chw - self._IMAGENET_MEAN) / self._IMAGENET_STD
-        tensor = torch.from_numpy(np.ascontiguousarray(chw)).unsqueeze(0)
-        return tensor.to(device=self.torch_device, dtype=self.infer_dtype)
+        # 只传 uint8 (11MB) 上设备并在设备端归一化，避免 CPU 端 44MB float32 拷贝
+        tensor = torch.from_numpy(canvas).to(device=self.torch_device, non_blocking=True)
+        tensor = tensor.permute(2, 0, 1).unsqueeze(0).to(dtype=torch.float32).div_(255.0)
+        if self._mean_tensor is not None and self._std_tensor is not None:
+            tensor.sub_(self._mean_tensor).div_(self._std_tensor)
+        else:
+            mean = torch.from_numpy(self._IMAGENET_MEAN).to(device=self.torch_device).unsqueeze(0)
+            std = torch.from_numpy(self._IMAGENET_STD).to(device=self.torch_device).unsqueeze(0)
+            tensor.sub_(mean).div_(std)
+        return tensor.to(dtype=self.infer_dtype)
 
     @staticmethod
     def _unpack_forward_output(output: Any) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -330,18 +356,14 @@ class KoharuLayoutHighresDetector(OfflineDetector):
                 return []
 
             items: List[_DetItem] = []
-            # 逐个将 480x480 掩码双线性上采样到 (square, square) 再裁左上角 (img_h, img_w)，
-            # 既保证零亚像素偏移，又避免一次性分配 N*square*square 的大张量。
+            # 在 GPU 上完成 480x480 -> (square, square) 插值、二值化与
+            # 非零包围盒裁切，仅将紧凑的实例小块拷贝回 CPU，大幅降低高分图 PCIe 传输与 CPU 扫描开销。
+            mask_interp_dtype = self.infer_dtype if self.torch_device.type == "cuda" else torch.float32
             for idx in kept_indices:
                 lbl_id = int(labels_np[idx])
                 label_name = self.class_id_to_label.get(lbl_id)
                 if label_name not in ("text", "onomatopoeia", "bubble"):
                     continue
-
-                q_idx = int(queries_np[idx])
-                raw_m = pred_masks[0, q_idx : q_idx + 1].unsqueeze(0).float()
-                up_m = F.interpolate(raw_m, size=(square, square), mode="bilinear", align_corners=False)[0, 0, :img_h, :img_w]
-                bin_m = (up_m > 0.0).detach().cpu().numpy()
 
                 bbox = boxes_np[idx].copy()
                 bbox[0] = np.clip(bbox[0], 0.0, float(img_w))
@@ -351,15 +373,32 @@ class KoharuLayoutHighresDetector(OfflineDetector):
                 if bbox[2] - bbox[0] < 1.0 or bbox[3] - bbox[1] < 1.0:
                     continue
 
-                ys, xs = np.nonzero(bin_m)
-                if ys.size == 0:
+                q_idx = int(queries_np[idx])
+                raw_m = pred_masks[0, q_idx : q_idx + 1].unsqueeze(0).to(dtype=mask_interp_dtype)
+                up_m = F.interpolate(raw_m, size=(square, square), mode="bilinear", align_corners=False)[
+                    0, 0, :img_h, :img_w
+                ]
+                mask_bin = up_m > 0.0
+                row_any = mask_bin.any(dim=1)
+                if not bool(row_any.any()):
                     x0, y0 = int(np.floor(bbox[0])), int(np.floor(bbox[1]))
-                    x1, y1 = max(x0 + 1, int(np.ceil(bbox[2]))), max(y0 + 1, int(np.ceil(bbox[3])))
+                    x1 = min(img_w, max(x0 + 1, int(np.ceil(bbox[2]))))
+                    y1 = min(img_h, max(y0 + 1, int(np.ceil(bbox[3]))))
                     cropped = np.full((y1 - y0, x1 - x0), 255, dtype=np.uint8)
                 else:
-                    x0, x1 = int(xs.min()), int(xs.max()) + 1
-                    y0, y1 = int(ys.min()), int(ys.max()) + 1
-                    cropped = (bin_m[y0:y1, x0:x1].astype(np.uint8) * 255)
+                    col_any = mask_bin.any(dim=0)
+                    row_i = row_any.to(torch.int8)
+                    col_i = col_any.to(torch.int8)
+                    bounds = torch.stack(
+                        [
+                            col_i.argmax(),
+                            row_i.argmax(),
+                            img_w - col_i.flip(0).argmax(),
+                            img_h - row_i.flip(0).argmax(),
+                        ]
+                    ).tolist()
+                    x0, y0, x1, y1 = int(bounds[0]), int(bounds[1]), int(bounds[2]), int(bounds[3])
+                    cropped = (mask_bin[y0:y1, x0:x1].to(torch.uint8) * 255).detach().cpu().numpy()
 
                 items.append(
                     _DetItem(
@@ -880,12 +919,16 @@ class KoharuLayoutHighresDetector(OfflineDetector):
         use_sfx_filter: bool = False,
         sfx_filter_include_bubble_text: bool = False,
         bubble_mask: Optional[np.ndarray] = None,
+        want_bubble_mask: bool = False,
     ):
+        orig_h, orig_w = image.shape[:2] if (image is not None and getattr(image, "ndim", 0) >= 2) else (0, 0)
+        self._last_bubble_mask = None
         self._pending_sfx_filter = bool(use_sfx_filter)
         self._pending_sfx_include_bubble = bool(sfx_filter_include_bubble_text)
         self._pending_bubble_mask = bubble_mask
+        self._pending_want_bubble_mask = bool(want_bubble_mask)
         try:
-            return await super().detect(
+            result = await super().detect(
                 image,
                 detect_size,
                 text_threshold,
@@ -896,10 +939,20 @@ class KoharuLayoutHighresDetector(OfflineDetector):
                 result_path_fn=result_path_fn,
                 det_rearrange_min_effective_short_side=det_rearrange_min_effective_short_side,
             )
+            # 若 CommonDetector 为 <400px 小图补了白/黑边，同步把 bubble_mask 裁回原图尺寸
+            if (
+                self._last_bubble_mask is not None
+                and orig_h > 0
+                and orig_w > 0
+                and self._last_bubble_mask.shape[:2] != (orig_h, orig_w)
+            ):
+                self._last_bubble_mask = self._last_bubble_mask[:orig_h, :orig_w].copy()
+            return result
         finally:
             self._pending_sfx_filter = False
             self._pending_sfx_include_bubble = False
             self._pending_bubble_mask = None
+            self._pending_want_bubble_mask = False
 
     async def _infer(
         self,
@@ -924,7 +977,8 @@ class KoharuLayoutHighresDetector(OfflineDetector):
         use_sfx_filter = bool(getattr(self, "_pending_sfx_filter", False))
         sfx_include_bubble = bool(getattr(self, "_pending_sfx_include_bubble", False))
         external_bubble_mask = getattr(self, "_pending_bubble_mask", None)
-        need_bubbles = use_sfx_filter and not sfx_include_bubble
+        want_bubble_mask = bool(getattr(self, "_pending_want_bubble_mask", False))
+        need_bubbles = want_bubble_mask or (use_sfx_filter and not sfx_include_bubble)
 
         text_thr = float(max(0.05, min(text_threshold, 0.99)))
         # onomatopoeia 置信度至少 0.40 起步；即使开启 use_sfx_filter 也先解码 onomatopoeia，
@@ -968,16 +1022,20 @@ class KoharuLayoutHighresDetector(OfflineDetector):
         items = self._merge_onomatopoeia(items, iou_thr=nms_iou)
         items = self._filter_cross_class_text_sfx(items, iou_thr=nms_iou)
 
-        # 4. 原生拟声词过滤（复用 MTU 的 use_sfx_filter / sfx_filter_include_bubble_text 开关）
+        # 4. 合成自带气泡掩码（供下游 ctx.bubble_mask 复用以跳过 MangaLens，及供原生拟声词过滤保护气泡）
         bubble_items = [it for it in items if it.label == "bubble"]
         lettering_items = [it for it in items if it.label in ("text", "onomatopoeia")]
+
+        own_bubble_mask = self._compose_union_mask(bubble_items, orig_h, orig_w) if need_bubbles else None
+        if want_bubble_mask:
+            self._last_bubble_mask = own_bubble_mask
 
         sfx_filtered_count = 0
         if use_sfx_filter and lettering_items:
             combined_bubble_mask = None
             if not sfx_include_bubble:
-                if bubble_items:
-                    combined_bubble_mask = self._compose_union_mask(bubble_items, orig_h, orig_w)
+                if own_bubble_mask is not None and np.any(own_bubble_mask):
+                    combined_bubble_mask = own_bubble_mask
                 if external_bubble_mask is not None and external_bubble_mask.shape[:2] == (orig_h, orig_w):
                     if combined_bubble_mask is None:
                         combined_bubble_mask = (external_bubble_mask > 0).astype(np.uint8) * 255
