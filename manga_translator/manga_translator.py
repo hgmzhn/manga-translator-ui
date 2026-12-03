@@ -3423,21 +3423,26 @@ class MangaTranslator:
     async def _load_and_prepare_prompts(self, config: Config, ctx: Context):
         """Loads custom HQ and line break prompts into the context object."""
         from .translators.prompt_loader import (
-            load_custom_prompt,
+            load_custom_prompt_with_path,
             load_line_break_prompt,
         )
         
         # Load custom high-quality prompt from file if specified (supports .yaml/.json)
         ctx.custom_prompt_json = None
+        ctx.custom_prompt_path = None
         if config.translator.high_quality_prompt_path:
             try:
                 prompt_path = normalize_server_resource_path(config.translator.high_quality_prompt_path)
                 if not os.path.isabs(prompt_path):
                     prompt_path = os.path.join(BASE_PATH, prompt_path)
                 
-                ctx.custom_prompt_json = load_custom_prompt(prompt_path)
+                loaded_prompt, resolved_prompt_path = load_custom_prompt_with_path(prompt_path)
+                ctx.custom_prompt_json = loaded_prompt
+                ctx.custom_prompt_path = resolved_prompt_path
                 if ctx.custom_prompt_json:
-                    logger.info(f"Successfully loaded custom HQ prompt from: {prompt_path}")
+                    logger.info(
+                        f"Successfully loaded custom HQ prompt from: {resolved_prompt_path or prompt_path}"
+                    )
                     # Log the parsed content for user verification
                     from .translators.common import _flatten_prompt_data
                     _flatten_prompt_data(ctx.custom_prompt_json)
