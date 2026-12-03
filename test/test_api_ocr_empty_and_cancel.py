@@ -176,6 +176,10 @@ def test_gemini_ocr_blank_regions_return_empty_without_retry(monkeypatch):
     "bad_response",
     [
         _OpenAIResponse({"choices": []}),
+        _OpenAIResponse({"choices": [{"finish_reason": "stop"}]}),
+        _OpenAIResponse({"choices": [{"message": None, "finish_reason": "stop"}]}),
+        _OpenAIResponse({"choices": [{"message": {}, "finish_reason": "stop"}]}),
+        _OpenAIResponse({"choices": [{"message": {"role": "assistant", "refusal": None}, "finish_reason": "stop"}]}),
         _OpenAIResponse({"choices": [{"message": {"content": ""}, "finish_reason": "content_filter"}]}),
         _OpenAIResponse({"choices": [{"message": {"content": None}, "finish_reason": "length"}]}),
         _OpenAIResponse(
