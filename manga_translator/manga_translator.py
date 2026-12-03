@@ -48,6 +48,7 @@ from .colorization import dispatch as dispatch_colorization
 from .colorization import prepare as prepare_colorization
 from .colorization import unload as unload_colorization
 from .detection import (
+    detector_skips_yolo_obb,
     detector_supports_native_bubble_mask,
     detector_supports_native_panels,
     take_detector_bubble_mask,
@@ -1974,6 +1975,12 @@ class MangaTranslator:
             use_yolo_obb = config.detector.use_yolo_obb
             if self.load_text:
                 use_yolo_obb = False
+            elif use_yolo_obb and detector_skips_yolo_obb(config.detector.detector):
+                logger.info(
+                    f"Detector '{config.detector.detector.value}' provides native layout/SFX detection; "
+                    "skipping YOLO OBB auxiliary detection."
+                )
+                use_yolo_obb = False
             result = await dispatch_detection(
                 config.detector.detector,
                 ctx.img_rgb,
@@ -2058,8 +2065,8 @@ class MangaTranslator:
                 # 兼容单张图的情况（包括混合检测调试图）
                 elif isinstance(third_elem, np.ndarray) and len(third_elem.shape) == 3:
                     try:
-                        # 如果启用了YOLO辅助检测，优先保存为混合检测调试图
-                        if config.detector.use_yolo_obb:
+                        # 如果实际启用了YOLO辅助检测，优先保存为混合检测调试图
+                        if use_yolo_obb:
                             # 保存混合检测调试图
                             hybrid_debug_path = self._result_path('hybrid_detection_boxes.png')
                             imwrite_unicode(hybrid_debug_path, cv2.cvtColor(third_elem, cv2.COLOR_RGB2BGR), logger)
@@ -2163,6 +2170,7 @@ class MangaTranslator:
                 bool(getattr(inpainter_cfg, 'solid_fill_pure_bubbles', False)),
                 (
                     bool(getattr(detector_cfg, 'use_yolo_obb', False))
+                    and not detector_skips_yolo_obb(getattr(detector_cfg, 'detector', None))
                     and bool(getattr(detector_cfg, 'use_sfx_filter', False))
                     and not bool(getattr(detector_cfg, 'sfx_filter_include_bubble_text', False))
                     and not self.load_text

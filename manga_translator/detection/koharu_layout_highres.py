@@ -57,6 +57,7 @@ class KoharuLayoutHighresDetector(OfflineDetector):
     supports_native_sfx_filter = True
     supports_native_bubble_mask = True
     supports_native_panels = True
+    skip_yolo_obb_auxiliary = True
 
     _SUBDIR = "koharu_layout_highres"
     _MODEL_FILENAME = "koharu_layout_highres/model.safetensors"

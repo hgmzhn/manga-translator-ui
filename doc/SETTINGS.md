@@ -283,7 +283,7 @@
   - 导出原文 / 生成并导出：直接使用导入框，不保存蒙版到 JSON
   - 导入翻译并渲染：不会覆盖 JSON 里的文本框；只在 JSON 缺少蒙版时用于补生成蒙版
 
-- **启用YOLO辅助检测 (use_yolo_obb)**：使用 YOLO 有向边界框辅助检测（提高检测准确率）
+- **启用YOLO辅助检测 (use_yolo_obb)**：使用 YOLO 有向边界框辅助检测（提高检测准确率；使用 `koharu_layout_highres` 时会自动跳过）
 
 - **拟声词过滤 (use_sfx_filter)**：过滤拟声词检测框，默认关闭
   - 使用 `koharu_layout_highres` 时，直接按模型原生 `onomatopoeia` 类别与自带气泡掩码过滤，**无需开启 `use_yolo_obb`**

@@ -60,7 +60,7 @@ lastUpdated: true
 
 #### 启用YOLO辅助检测 {#detector-use-yolo-obb}
 
-“启用YOLO辅助检测”开关开启后，先运行主检测器，再运行 YOLO 有向边界框检测；重叠/包含关系决定框的替换、删除或追加，辅助检测失败时回退主检测结果。需要 YOLO 模型；“导入翻译”流程会强制关闭它。默认值：`true`。
+“启用YOLO辅助检测”开关开启后，先运行主检测器，再运行 YOLO 有向边界框检测；重叠/包含关系决定框的替换、删除或追加，辅助检测失败时回退主检测结果。需要 YOLO 模型；“导入翻译”流程以及主检测器为 `koharu_layout_highres` 时会自动跳过它。默认值：`true`。
 
 #### YOLO置信度阈值 {#detector-yolo-obb-conf}
 

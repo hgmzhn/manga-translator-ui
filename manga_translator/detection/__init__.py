@@ -55,6 +55,10 @@ def detector_supports_native_panels(key: Detector) -> bool:
     detector_cls = DETECTORS.get(key)
     return bool(detector_cls is not None and getattr(detector_cls, 'supports_native_panels', False))
 
+def detector_skips_yolo_obb(key: Detector) -> bool:
+    detector_cls = DETECTORS.get(key)
+    return bool(detector_cls is not None and getattr(detector_cls, 'skip_yolo_obb_auxiliary', False))
+
 def take_detector_panels(key: Detector) -> Optional[List[Tuple[float, float, float, float]]]:
     detector = detector_cache.get(key)
     if detector is not None and hasattr(detector, 'take_last_panels'):
@@ -130,7 +134,13 @@ async def dispatch(detector_key: Detector, image: np.ndarray, detect_size: int, 
             det_rearrange_min_effective_short_side,
         )
     
-    # 如果不启用YOLO OBB，直接返回主检测器结果
+    # 如果不启用YOLO OBB，或主检测器自带完整版面/拟声词检测，直接返回主检测器结果
+    if use_yolo_obb and getattr(detector, 'skip_yolo_obb_auxiliary', False):
+        detector_name = detector_key.value if hasattr(detector_key, 'value') else str(detector_key)
+        detector.logger.info(
+            f"Detector '{detector_name}' provides native layout/SFX detection; skipping YOLO OBB auxiliary detection."
+        )
+        return main_textlines, mask, raw_image
     if not use_yolo_obb:
         return main_textlines, mask, raw_image
     

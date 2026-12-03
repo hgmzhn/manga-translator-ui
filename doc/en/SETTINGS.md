@@ -346,7 +346,7 @@ Older versions grouped the interface into broad settings tabs. In the current de
   - In `Export Original Text` / `Export Translation`: the imported boxes are used directly and the mask is not saved to JSON
   - In `Import Translation and Render`: the JSON text boxes are not overwritten; imported YOLO boxes are only used when the JSON is missing a mask and one must be generated
 
-- **`Enable YOLO Detection` (`use_yolo_obb`)**: use YOLO oriented bounding boxes as assisted detection.
+- **`Enable YOLO Detection` (`use_yolo_obb`)**: use YOLO oriented bounding boxes as assisted detection (automatically skipped when using `koharu_layout_highres`).
   - Current UI location: `Settings` -> `Detection` -> `Enable YOLO Detection`
   - Helps improve detection accuracy
 

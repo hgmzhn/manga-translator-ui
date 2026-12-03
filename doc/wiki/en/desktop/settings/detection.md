@@ -60,7 +60,7 @@ When the “Import Fixed YOLO Boxes” toggle is enabled, same-name annotations 
 
 #### Enable YOLO Detection {#detector-use-yolo-obb}
 
-When the “Enable YOLO Detection” toggle is enabled, the main detector runs first and is followed by an oriented YOLO detector; containment and overlap decide whether boxes are replaced, removed, or appended, and the main result is the fallback when auxiliary detection fails. It requires the YOLO model; the import-translation flow forces it off. Default: `true`.
+When the “Enable YOLO Detection” toggle is enabled, the main detector runs first and is followed by an oriented YOLO detector; containment and overlap decide whether boxes are replaced, removed, or appended, and the main result is the fallback when auxiliary detection fails. It requires the YOLO model; the import-translation flow and the `koharu_layout_highres` detector automatically skip it. Default: `true`.
 
 #### YOLO Confidence Threshold {#detector-yolo-obb-conf}
 
