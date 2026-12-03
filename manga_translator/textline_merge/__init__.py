@@ -578,7 +578,9 @@ async def dispatch(
         # balloon/qipao/other 组合并组
         _run_special_stage(GROUP_BUBBLE_LABELS)
 
-    # 剩余框（或禁用模型辅助时的全部框）走原始合并算法
+    # 剩余框（或禁用模型辅助时的全部框）走原始合并算法；
+    # 整块检测器（如 koharu_layout_highres）产出的 is_block_box 框本身已是独立文本块，
+    # 直接 1 框 -> 1 TextBlock，避免相邻独立气泡被二次误合并。
     remaining_textlines = []
     for i, txtln in enumerate(main_textlines):
         if i in consumed_indices:
@@ -586,17 +588,28 @@ async def dispatch(
         lbl = _get_det_label(txtln)
         if lbl in WRAP_ONLY_LABELS:
             continue
+        if getattr(txtln, 'is_block_box', False):
+            region = _build_text_block_from_txtlns(
+                [txtln],
+                (int(txtln.fg_r), int(txtln.fg_g), int(txtln.fg_b)),
+                (int(txtln.bg_r), int(txtln.bg_g), int(txtln.bg_b)),
+                config,
+            )
+            if region is not None:
+                text_regions.append(region)
+            continue
         remaining_textlines.append(txtln)
-    for txtlns, fg_color, bg_color in merge_bboxes_text_region(
-        remaining_textlines,
-        width,
-        height,
-        debug=debug,
-        edge_ratio_threshold=edge_ratio_threshold,
-        config=config
-    ):
-        region = _build_text_block_from_txtlns(list(txtlns), fg_color, bg_color, config)
-        if region is not None:
-            text_regions.append(region)
+    if remaining_textlines:
+        for txtlns, fg_color, bg_color in merge_bboxes_text_region(
+            remaining_textlines,
+            width,
+            height,
+            debug=debug,
+            edge_ratio_threshold=edge_ratio_threshold,
+            config=config
+        ):
+            region = _build_text_block_from_txtlns(list(txtlns), fg_color, bg_color, config)
+            if region is not None:
+                text_regions.append(region)
 
     return text_regions

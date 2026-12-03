@@ -1,0 +1,1027 @@
+"""
+Koharu Layout HighRes (RF-DETR Seg 2XL, 1920px) 漫画版面与文本实例分割检测器。
+模型来源: https://huggingface.co/mayocream/koharu-layout-highres
+包含白底左上角 Letterbox 预处理、单 query 消歧、去重/拟声词合并、
+原图像素级字形掩码拟合、连体气泡切分及单字字号与方向估算。
+"""
+
+import json
+import os
+import warnings
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional, Tuple
+
+import cv2
+import numpy as np
+import torch
+import torch.nn.functional as F
+from safetensors.torch import load_file
+
+from ..utils import Quadrilateral, build_det_rearrange_plan, det_rearrange_patch_array
+from .common import OfflineDetector
+
+
+@dataclass
+class _DetItem:
+    label: str
+    score: float
+    bbox: np.ndarray  # shape (4,) float32 [x1, y1, x2, y2] in page coordinates
+    mask_x: int
+    mask_y: int
+    mask: np.ndarray  # 2D uint8 (0 or 255) cropped to non-zero extent
+
+
+class KoharuLayoutHighresDetector(OfflineDetector):
+    """Koharu Layout HighRes (RF-DETR Seg 2XL) 实例分割检测器。
+
+    原生输出 4 类目标：
+      - 0: text (对白、旁白、标题等非拟声词文本)
+      - 1: onomatopoeia (拟声词 SFX)
+      - 2: bubble (对话/文本气泡)
+      - 3: panel (分镜)
+
+    特化能力：
+      - 使用训练同款白底左上角 Letterbox（1920×1920）预处理，保持漫画宽高比；
+      - CUDA 自动启用 BF16/FP16 optimize_for_inference，大幅降低显存并提速；
+      - 内置完整版面后处理：单 query 消歧、同类 IoU + text 嵌套抑制、
+        拟声词共享字形合并、原图像素级字形掩码拟合、连体气泡切分与单字字号/方向估算；
+      - 原生支持 MTU 的 use_sfx_filter / sfx_filter_include_bubble_text 开关，
+        无需开启 YOLO 辅助检测即可直接过滤拟声词并用自带 bubble 掩码保护气泡内文字。
+    """
+
+    supports_detection_rearrange = True
+    supports_native_sfx_filter = True
+
+    _SUBDIR = "koharu_layout_highres"
+    _MODEL_FILENAME = "koharu_layout_highres/model.safetensors"
+    _CONFIG_FILENAME = "koharu_layout_highres/config.json"
+
+    _MODEL_MAPPING = {
+        "model": {
+            "url": [
+                "https://hf-mirror.com/mayocream/koharu-layout-highres/resolve/main/model.safetensors",
+                "https://huggingface.co/mayocream/koharu-layout-highres/resolve/main/model.safetensors",
+            ],
+            "hash": "03de2f77281974f5084cdd8652ace2b55dc15ac0378aed66654e62537cdda255",
+            "file": _MODEL_FILENAME,
+        },
+        "config": {
+            "url": [
+                "https://hf-mirror.com/mayocream/koharu-layout-highres/resolve/main/config.json",
+                "https://huggingface.co/mayocream/koharu-layout-highres/resolve/main/config.json",
+            ],
+            "file": _CONFIG_FILENAME,
+        },
+    }
+
+    _DEFAULT_CLASSES: Dict[int, str] = {
+        0: "text",
+        1: "onomatopoeia",
+        2: "bubble",
+        3: "panel",
+    }
+
+    # 默认后处理阈值参数
+    _DEFAULT_ONOMATOPOEIA_MIN_CONF = 0.40
+    _DEFAULT_BUBBLE_CONF = 0.40
+    _DEFAULT_PANEL_CONF = 0.40
+    _NESTED_SUPPRESS_RATIO = 0.80
+    _SFX_SHARED_GLYPHS_RATIO = 0.50
+    _IN_BUBBLE_RATIO = 0.50
+
+    _IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32).reshape(3, 1, 1)
+    _IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32).reshape(3, 1, 1)
+
+    def __init__(self, *args, **kwargs):
+        os.makedirs(self.model_dir, exist_ok=True)
+        os.makedirs(self._get_file_path(self._SUBDIR), exist_ok=True)
+        super().__init__(*args, **kwargs)
+
+        self.input_size: int = 1920
+        self.num_select: int = 160
+        self.class_id_to_label: Dict[int, str] = dict(self._DEFAULT_CLASSES)
+        self.device: str = "cpu"
+        self.torch_device: torch.device = torch.device("cpu")
+        self.infer_dtype: torch.dtype = torch.float32
+        self.model: Optional[Any] = None
+        self._forward_model: Optional[Any] = None
+
+    def _resolve_device(self, device: str) -> torch.device:
+        requested = (device or "cpu").lower()
+        if requested.startswith("cuda"):
+            if torch.cuda.is_available():
+                return torch.device(device)
+            self.logger.warning("Koharu Layout HighRes: CUDA requested but unavailable; falling back to CPU")
+        elif requested.startswith("mps"):
+            if getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
+                return torch.device("mps")
+            self.logger.warning("Koharu Layout HighRes: MPS requested but unavailable; falling back to CPU")
+        return torch.device("cpu")
+
+    def _load_model_config(self) -> None:
+        config_path = self._get_file_path(self._CONFIG_FILENAME)
+        if not os.path.exists(config_path):
+            return
+        try:
+            with open(config_path, "r", encoding="utf-8") as f:
+                cfg = json.load(f)
+            if isinstance(cfg.get("resolution"), (int, float)) and int(cfg["resolution"]) > 0:
+                self.input_size = int(cfg["resolution"])
+            if isinstance(cfg.get("num_select"), (int, float)) and int(cfg["num_select"]) > 0:
+                self.num_select = int(cfg["num_select"])
+            classes = cfg.get("classes")
+            if isinstance(classes, dict) and classes:
+                self.class_id_to_label = {int(k): str(v) for k, v in classes.items()}
+        except Exception as exc:
+            self.logger.warning(f"Koharu Layout HighRes: failed to parse config.json, using defaults: {exc}")
+
+    async def _load(self, device: str):
+        weights_path = self._get_file_path(self._MODEL_FILENAME)
+        if not os.path.exists(weights_path):
+            raise FileNotFoundError(f"Koharu Layout HighRes weights not found: {weights_path}")
+
+        self._load_model_config()
+        self.torch_device = self._resolve_device(device)
+        self.device = str(self.torch_device)
+
+        if self.torch_device.type == "cuda":
+            self.infer_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+        else:
+            self.infer_dtype = torch.float32
+
+        if self.model is None:
+            from rfdetr import RFDETRSeg2XLarge
+            from rfdetr.config import PretrainWeightsCompatibilityWarning
+
+            class_names = [
+                self.class_id_to_label[i]
+                for i in sorted(self.class_id_to_label.keys())
+            ]
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", PretrainWeightsCompatibilityWarning)
+                model = RFDETRSeg2XLarge(
+                    pretrain_weights=None,
+                    resolution=self.input_size,
+                    num_select=self.num_select,
+                    num_classes=len(class_names),
+                    device=self.device,
+                )
+            state_dict = load_file(weights_path, device="cpu")
+            incompatible = model.model.model.load_state_dict(state_dict, strict=True)
+            if incompatible.missing_keys or incompatible.unexpected_keys:
+                raise RuntimeError(
+                    f"Koharu Layout HighRes incompatible weights: "
+                    f"missing={len(incompatible.missing_keys)}, unexpected={len(incompatible.unexpected_keys)}"
+                )
+            model.model.class_names = class_names
+            model.model.model.to(self.torch_device).eval()
+
+            if self.infer_dtype != torch.float32:
+                model.optimize_for_inference(compile=False, dtype=self.infer_dtype)
+                self._forward_model = model.model.inference_model
+            else:
+                self._forward_model = model.model.model
+
+            self.model = model
+        else:
+            self._forward_model.to(self.torch_device).eval()
+
+        self.logger.info(
+            f"Koharu Layout HighRes: loaded in {self.torch_device.type.upper()} mode "
+            f"(resolution={self.input_size}, dtype={self.infer_dtype})"
+        )
+
+    async def _unload(self):
+        self.model = None
+        self._forward_model = None
+        if torch.cuda.is_available():
+            try:
+                torch.cuda.empty_cache()
+            except Exception:
+                pass
+
+    def _get_rearrange_target_size(self, detect_size: int) -> int:
+        return int(getattr(self, "input_size", detect_size))
+
+    # ------------------------------------------------------------------
+    # 预处理与网络前向（白底左上角 Letterbox）
+    # ------------------------------------------------------------------
+
+    def _preprocess_letterbox(self, image_rgb: np.ndarray) -> torch.Tensor:
+        h, w = image_rgb.shape[:2]
+        res = self.input_size
+        scale = float(res) / float(max(h, w))
+        new_h = max(1, int(round(h * scale)))
+        new_w = max(1, int(round(w * scale)))
+        new_h = min(new_h, res)
+        new_w = min(new_w, res)
+
+        if (new_h, new_w) == (h, w):
+            resized = image_rgb
+        else:
+            interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LINEAR
+            resized = cv2.resize(image_rgb, (new_w, new_h), interpolation=interp)
+
+        canvas = np.full((res, res, 3), 255, dtype=np.uint8)
+        canvas[:new_h, :new_w] = resized
+
+        chw = canvas.transpose(2, 0, 1).astype(np.float32) / 255.0
+        chw = (chw - self._IMAGENET_MEAN) / self._IMAGENET_STD
+        tensor = torch.from_numpy(np.ascontiguousarray(chw)).unsqueeze(0)
+        return tensor.to(device=self.torch_device, dtype=self.infer_dtype)
+
+    @staticmethod
+    def _unpack_forward_output(output: Any) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if isinstance(output, dict):
+            return output["pred_boxes"], output["pred_logits"], output["pred_masks"]
+        if isinstance(output, (tuple, list)) and len(output) >= 3:
+            return output[0], output[1], output[2]
+        raise RuntimeError(f"Unexpected RF-DETR forward output type: {type(output)}")
+
+    @staticmethod
+    def _one_label_per_query(
+        queries: np.ndarray,
+        labels: np.ndarray,
+        scores: np.ndarray,
+        text_class_id: int = 0,
+        sfx_class_id: int = 1,
+    ) -> List[int]:
+        """每个 query 只保留 1 个类别（输入已按 score 降序排列）。
+
+        同一 query 同时命中 text 与 onomatopoeia 时默认优先保留 text；
+        但如果 onomatopoeia 置信度压倒性高于 text（sfx >= 1.5 * text 且 text < 0.50，
+        如独立拟声词 text=0.28 / sfx=0.62），则保留拟声词身份，确保原生拟声词过滤准确生效。
+        """
+        chosen: Dict[int, int] = {}
+        for idx, (q, lbl, sc) in enumerate(zip(queries.tolist(), labels.tolist(), scores.tolist())):
+            if q not in chosen:
+                chosen[q] = idx
+            elif lbl == text_class_id:
+                prev_idx = chosen[q]
+                prev_lbl = int(labels[prev_idx])
+                prev_sc = float(scores[prev_idx])
+                if prev_lbl == sfx_class_id and prev_sc >= 1.5 * sc and sc < 0.50:
+                    continue
+                chosen[q] = idx
+        return sorted(chosen.values())
+
+    def _predict_patch_items(
+        self,
+        image_rgb: np.ndarray,
+        text_thr: float,
+        sfx_thr: float,
+        bubble_thr: float,
+        need_bubbles: bool,
+    ) -> List[_DetItem]:
+        if self._forward_model is None:
+            raise RuntimeError("Koharu Layout HighRes model is not loaded")
+
+        img_h, img_w = image_rgb.shape[:2]
+        square = max(img_h, img_w)
+        pixel_values = self._preprocess_letterbox(image_rgb)
+
+        with torch.inference_mode():
+            raw_out = self._forward_model(pixel_values)
+            pred_boxes, pred_logits, pred_masks = self._unpack_forward_output(raw_out)
+
+            logits = pred_logits.float()
+            boxes_all = pred_boxes.float()
+            num_classes_with_bg = int(logits.shape[-1])
+
+            probs = logits.sigmoid().reshape(1, -1)
+            k = min(int(self.num_select), int(probs.shape[1]))
+            top_scores, top_indexes = torch.topk(probs, k, dim=1, largest=True, sorted=True)
+            scores = top_scores[0]
+            indexes = top_indexes[0]
+            query_indexes = torch.div(indexes, num_classes_with_bg, rounding_mode="floor")
+            labels = torch.remainder(indexes, num_classes_with_bg)
+
+            # 0=text, 1=onomatopoeia, 2=bubble, 3=panel, 4=__background__
+            thr_list = [
+                float(text_thr),
+                float(sfx_thr),
+                float(bubble_thr) if need_bubbles else 2.0,
+                2.0,  # panel 暂不进入 MTU 文本框
+            ]
+            while len(thr_list) < num_classes_with_bg:
+                thr_list.append(2.0)
+            thr_tensor = torch.tensor(thr_list, device=scores.device, dtype=scores.dtype)
+            keep_mask = scores > thr_tensor[labels]
+            selected = torch.nonzero(keep_mask, as_tuple=False).reshape(-1)
+            if selected.numel() == 0:
+                return []
+
+            scores_sel = scores[selected]
+            labels_sel = labels[selected]
+            queries_sel = query_indexes[selected]
+
+            boxes_cxcywh = boxes_all[0, queries_sel]
+            cx_cy = boxes_cxcywh[:, :2]
+            half_wh = boxes_cxcywh[:, 2:] * 0.5
+            boxes_xyxy = torch.cat([cx_cy - half_wh, cx_cy + half_wh], dim=1) * float(square)
+
+            scores_np = scores_sel.detach().cpu().numpy().astype(np.float32)
+            labels_np = labels_sel.detach().cpu().numpy().astype(np.int64)
+            queries_np = queries_sel.detach().cpu().numpy().astype(np.int64)
+            boxes_np = boxes_xyxy.detach().cpu().numpy().astype(np.float32)
+
+            kept_indices = self._one_label_per_query(queries_np, labels_np, scores_np, text_class_id=0, sfx_class_id=1)
+            if not kept_indices:
+                return []
+
+            items: List[_DetItem] = []
+            # 逐个将 480x480 掩码双线性上采样到 (square, square) 再裁左上角 (img_h, img_w)，
+            # 既保证零亚像素偏移，又避免一次性分配 N*square*square 的大张量。
+            for idx in kept_indices:
+                lbl_id = int(labels_np[idx])
+                label_name = self.class_id_to_label.get(lbl_id)
+                if label_name not in ("text", "onomatopoeia", "bubble"):
+                    continue
+
+                q_idx = int(queries_np[idx])
+                raw_m = pred_masks[0, q_idx : q_idx + 1].unsqueeze(0).float()
+                up_m = F.interpolate(raw_m, size=(square, square), mode="bilinear", align_corners=False)[0, 0, :img_h, :img_w]
+                bin_m = (up_m > 0.0).detach().cpu().numpy()
+
+                bbox = boxes_np[idx].copy()
+                bbox[0] = np.clip(bbox[0], 0.0, float(img_w))
+                bbox[1] = np.clip(bbox[1], 0.0, float(img_h))
+                bbox[2] = np.clip(bbox[2], 0.0, float(img_w))
+                bbox[3] = np.clip(bbox[3], 0.0, float(img_h))
+                if bbox[2] - bbox[0] < 1.0 or bbox[3] - bbox[1] < 1.0:
+                    continue
+
+                ys, xs = np.nonzero(bin_m)
+                if ys.size == 0:
+                    x0, y0 = int(np.floor(bbox[0])), int(np.floor(bbox[1]))
+                    x1, y1 = max(x0 + 1, int(np.ceil(bbox[2]))), max(y0 + 1, int(np.ceil(bbox[3])))
+                    cropped = np.full((y1 - y0, x1 - x0), 255, dtype=np.uint8)
+                else:
+                    x0, x1 = int(xs.min()), int(xs.max()) + 1
+                    y0, y1 = int(ys.min()), int(ys.max()) + 1
+                    cropped = (bin_m[y0:y1, x0:x1].astype(np.uint8) * 255)
+
+                items.append(
+                    _DetItem(
+                        label=label_name,
+                        score=float(scores_np[idx]),
+                        bbox=bbox,
+                        mask_x=x0,
+                        mask_y=y0,
+                        mask=cropped,
+                    )
+                )
+
+        return items
+
+    # ------------------------------------------------------------------
+    # 后处理：去重、字形掩码去噪补洞、拟声词合并、气泡归属、单字字号估算
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _box_area(bbox: np.ndarray) -> float:
+        return max(0.0, float(bbox[2] - bbox[0])) * max(0.0, float(bbox[3] - bbox[1]))
+
+    @classmethod
+    def _box_overlap(cls, a: np.ndarray, b: np.ndarray) -> Tuple[float, float]:
+        """返回 (IoU, 较小框被另一个框包含的比例)。"""
+        inter_w = max(0.0, float(min(a[2], b[2]) - max(a[0], b[0])))
+        inter_h = max(0.0, float(min(a[3], b[3]) - max(a[1], b[1])))
+        inter = inter_w * inter_h
+        if inter <= 0.0:
+            return 0.0, 0.0
+        area_a = cls._box_area(a)
+        area_b = cls._box_area(b)
+        union = area_a + area_b - inter
+        smaller = min(area_a, area_b)
+        return (inter / union if union > 0.0 else 0.0), (inter / smaller if smaller > 0.0 else 0.0)
+
+    @classmethod
+    def _suppress_duplicates(cls, items: List[_DetItem], iou_thr: float) -> List[_DetItem]:
+        """同类 IoU >= iou_thr 抑制低分重复框；text 额外应用 nested >= 0.8 抑制；
+        onomatopoeia 留给 _merge_onomatopoeia 按共享字形合并。
+        """
+        if len(items) <= 1:
+            return items
+        ranked = sorted(range(len(items)), key=lambda i: items[i].score, reverse=True)
+        kept: List[int] = []
+        for idx in ranked:
+            cand = items[idx]
+            is_dup = False
+            if cand.label != "onomatopoeia":
+                for k_idx in kept:
+                    other = items[k_idx]
+                    if other.label != cand.label:
+                        continue
+                    iou, nested = cls._box_overlap(other.bbox, cand.bbox)
+                    if iou >= iou_thr or (cand.label == "text" and nested >= cls._NESTED_SUPPRESS_RATIO):
+                        is_dup = True
+                        break
+            if not is_dup:
+                kept.append(idx)
+        kept_set = set(kept)
+        return [item for i, item in enumerate(items) if i in kept_set]
+
+    @staticmethod
+    def _clean_lettering_mask(item: _DetItem, img_h: int, img_w: int) -> None:
+        """字形掩码的核心几何清洗：
+        1. 丢弃 RF-DETR 预测到远处其他区域的杂散 mask 噪点（仅保留贴近 bbox 的连通域）；
+        2. 填充 bbox 内部封闭字心/描边内部洞；
+        3. 按页面尺度做 2px/1024px 轻量抗锯齿膨胀。
+        """
+        if item.mask.size == 0:
+            return
+        scale_ref = float(max(img_h, img_w)) / 1024.0
+        reach = max(2, int(round(6.0 * scale_ref)))
+        margin = max(1, int(round(2.0 * scale_ref)))
+
+        x1, y1, x2, y2 = [float(v) for v in item.bbox]
+        bw, bh = max(1.0, x2 - x1), max(1.0, y2 - y1)
+        across, down = (float(reach), bw) if bh >= bw else (bh, float(reach))
+
+        mh, mw = item.mask.shape[:2]
+        clip_x0 = max(0, int(np.floor(x1 - across)) - item.mask_x)
+        clip_y0 = max(0, int(np.floor(y1 - down)) - item.mask_y)
+        clip_x1 = min(mw, int(np.ceil(x2 + across)) - item.mask_x)
+        clip_y1 = min(mh, int(np.ceil(y2 + down)) - item.mask_y)
+
+        if clip_x1 <= clip_x0 or clip_y1 <= clip_y0:
+            # 掩码完全偏离 bbox 时兜底回退到 bbox 矩形
+            bx0, by0 = max(0, int(np.floor(x1))), max(0, int(np.floor(y1)))
+            bx1, by1 = min(img_w, max(bx0 + 1, int(np.ceil(x2)))), min(img_h, max(by0 + 1, int(np.ceil(y2))))
+            item.mask_x, item.mask_y = bx0, by0
+            item.mask = np.full((by1 - by0, bx1 - bx0), 255, dtype=np.uint8)
+            return
+
+        sub = item.mask[clip_y0:clip_y1, clip_x0:clip_x1].copy()
+        sub_x = item.mask_x + clip_x0
+        sub_y = item.mask_y + clip_y0
+
+        # 仅保留触及 bbox 外扩 reach 范围内的连通域
+        num_labels, labels_map = cv2.connectedComponents(sub, connectivity=8)
+        if num_labels > 1:
+            rx0 = max(0, int(np.floor(x1 - reach)) - sub_x)
+            ry0 = max(0, int(np.floor(y1 - reach)) - sub_y)
+            rx1 = min(sub.shape[1], int(np.ceil(x2 + reach)) - sub_x)
+            ry1 = min(sub.shape[0], int(np.ceil(y2 + reach)) - sub_y)
+            if rx1 > rx0 and ry1 > ry0:
+                valid_cc = np.unique(labels_map[ry0:ry1, rx0:rx1])
+                valid_cc = valid_cc[valid_cc != 0]
+                if valid_cc.size > 0:
+                    sub = np.where(np.isin(labels_map, valid_cc), np.uint8(255), np.uint8(0))
+
+        # 填充封闭洞（字心 / 空心描边字内部）
+        padded = cv2.copyMakeBorder(sub, margin + 1, margin + 1, margin + 1, margin + 1, cv2.BORDER_CONSTANT, value=0)
+        flood = padded.copy()
+        ff_mask = np.zeros((padded.shape[0] + 2, padded.shape[1] + 2), dtype=np.uint8)
+        cv2.floodFill(flood, ff_mask, (0, 0), 255)
+        holes = cv2.bitwise_not(flood)
+        filled = cv2.bitwise_or(padded, holes)
+
+        # 轻量膨胀收抗锯齿边缘
+        ksize = 2 * margin + 1
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ksize, ksize))
+        dilated = cv2.dilate(filled, kernel, iterations=1)
+
+        pad_x = sub_x - (margin + 1)
+        pad_y = sub_y - (margin + 1)
+        # 裁回页面有效范围
+        src_x0 = max(0, -pad_x)
+        src_y0 = max(0, -pad_y)
+        src_x1 = min(dilated.shape[1], img_w - pad_x)
+        src_y1 = min(dilated.shape[0], img_h - pad_y)
+        if src_x1 <= src_x0 or src_y1 <= src_y0:
+            return
+        valid = dilated[src_y0:src_y1, src_x0:src_x1]
+        base_x = pad_x + src_x0
+        base_y = pad_y + src_y0
+
+        ys, xs = np.nonzero(valid)
+        if ys.size == 0:
+            return
+        lx0, lx1 = int(xs.min()), int(xs.max()) + 1
+        ly0, ly1 = int(ys.min()), int(ys.max()) + 1
+        item.mask_x = base_x + lx0
+        item.mask_y = base_y + ly0
+        item.mask = valid[ly0:ly1, lx0:lx1].copy()
+
+    @staticmethod
+    def _shared_mask_ratio(a: _DetItem, b: _DetItem) -> float:
+        area_a = int(np.count_nonzero(a.mask))
+        area_b = int(np.count_nonzero(b.mask))
+        smaller = min(area_a, area_b)
+        if smaller <= 0:
+            return 0.0
+        ax0, ay0 = a.mask_x, a.mask_y
+        ax1, ay1 = ax0 + a.mask.shape[1], ay0 + a.mask.shape[0]
+        bx0, by0 = b.mask_x, b.mask_y
+        bx1, by1 = bx0 + b.mask.shape[1], by0 + b.mask.shape[0]
+        ix0, iy0 = max(ax0, bx0), max(ay0, by0)
+        ix1, iy1 = min(ax1, bx1), min(ay1, by1)
+        if ix1 <= ix0 or iy1 <= iy0:
+            return 0.0
+        sub_a = a.mask[iy0 - ay0 : iy1 - ay0, ix0 - ax0 : ix1 - ax0]
+        sub_b = b.mask[iy0 - by0 : iy1 - by0, ix0 - bx0 : ix1 - bx0]
+        both = int(np.count_nonzero((sub_a > 0) & (sub_b > 0)))
+        return float(both) / float(smaller)
+
+    @staticmethod
+    def _union_mask(a: _DetItem, b: _DetItem) -> Tuple[int, int, np.ndarray]:
+        ax0, ay0 = a.mask_x, a.mask_y
+        ax1, ay1 = ax0 + a.mask.shape[1], ay0 + a.mask.shape[0]
+        bx0, by0 = b.mask_x, b.mask_y
+        bx1, by1 = bx0 + b.mask.shape[1], by0 + b.mask.shape[0]
+        ux0, uy0 = min(ax0, bx0), min(ay0, by0)
+        ux1, uy1 = max(ax1, bx1), max(ay1, by1)
+        canvas = np.zeros((uy1 - uy0, ux1 - ux0), dtype=np.uint8)
+        canvas[ay0 - uy0 : ay1 - uy0, ax0 - ux0 : ax1 - ux0] = np.maximum(
+            canvas[ay0 - uy0 : ay1 - uy0, ax0 - ux0 : ax1 - ux0], a.mask
+        )
+        canvas[by0 - uy0 : by1 - uy0, bx0 - ux0 : bx1 - ux0] = np.maximum(
+            canvas[by0 - uy0 : by1 - uy0, bx0 - ux0 : bx1 - ux0], b.mask
+        )
+        return ux0, uy0, canvas
+
+    @classmethod
+    def _merge_onomatopoeia(cls, items: List[_DetItem], iou_thr: float) -> List[_DetItem]:
+        """合并重叠且共享 >=50% 字形像素的重复拟声词框。"""
+        others = [it for it in items if it.label != "onomatopoeia"]
+        sfx = [it for it in items if it.label == "onomatopoeia"]
+        if len(sfx) <= 1:
+            return items
+
+        while True:
+            before = len(sfx)
+            sfx.sort(key=lambda it: it.score, reverse=True)
+            merged: List[_DetItem] = []
+            for cand in sfx:
+                target = None
+                for existing in merged:
+                    iou, nested = cls._box_overlap(existing.bbox, cand.bbox)
+                    if (iou >= iou_thr or nested >= cls._NESTED_SUPPRESS_RATIO) and (
+                        cls._shared_mask_ratio(existing, cand) >= cls._SFX_SHARED_GLYPHS_RATIO
+                    ):
+                        target = existing
+                        break
+                if target is None:
+                    merged.append(cand)
+                else:
+                    area_t = cls._box_area(target.bbox)
+                    area_c = cls._box_area(cand.bbox)
+                    if area_t + area_c > 0.0:
+                        target.score = (target.score * area_t + cand.score * area_c) / (area_t + area_c)
+                    target.bbox = np.array(
+                        [
+                            min(target.bbox[0], cand.bbox[0]),
+                            min(target.bbox[1], cand.bbox[1]),
+                            max(target.bbox[2], cand.bbox[2]),
+                            max(target.bbox[3], cand.bbox[3]),
+                        ],
+                        dtype=np.float32,
+                    )
+                    ux, uy, umask = cls._union_mask(target, cand)
+                    target.mask_x = ux
+                    target.mask_y = uy
+                    target.mask = umask
+            sfx = merged
+            if len(sfx) == before:
+                break
+
+        return others + sfx
+
+    @classmethod
+    def _filter_cross_class_text_sfx(cls, items: List[_DetItem], iou_thr: float) -> List[_DetItem]:
+        """不同 query 预测出同一处文字（一个为 text、一个为 onomatopoeia）时，优先保留 text。"""
+        texts = [it for it in items if it.label == "text"]
+        if not texts:
+            return items
+        result: List[_DetItem] = []
+        for it in items:
+            if it.label != "onomatopoeia":
+                result.append(it)
+                continue
+            duplicated_by_text = False
+            for t_item in texts:
+                iou, nested = cls._box_overlap(t_item.bbox, it.bbox)
+                if (iou >= iou_thr or nested >= cls._NESTED_SUPPRESS_RATIO) and (
+                    cls._shared_mask_ratio(t_item, it) >= cls._SFX_SHARED_GLYPHS_RATIO
+                ):
+                    duplicated_by_text = True
+                    break
+            if not duplicated_by_text:
+                result.append(it)
+        return result
+
+    @staticmethod
+    def _compose_union_mask(items: List[_DetItem], img_h: int, img_w: int) -> np.ndarray:
+        canvas = np.zeros((img_h, img_w), dtype=np.uint8)
+        for it in items:
+            if it.mask.size == 0:
+                continue
+            x0, y0 = it.mask_x, it.mask_y
+            x1 = min(img_w, x0 + it.mask.shape[1])
+            y1 = min(img_h, y0 + it.mask.shape[0])
+            if x1 <= x0 or y1 <= y0:
+                continue
+            canvas[y0:y1, x0:x1] = np.maximum(
+                canvas[y0:y1, x0:x1],
+                it.mask[: y1 - y0, : x1 - x0],
+            )
+        return canvas
+
+    @classmethod
+    def _glyph_share_in_mask(cls, item: _DetItem, target_mask: np.ndarray) -> float:
+        """用字形掩码像素落入气泡掩码的比例判断文字是否归属气泡内部。"""
+        if item.mask.size == 0 or target_mask is None:
+            return 0.0
+        img_h, img_w = target_mask.shape[:2]
+        x0, y0 = item.mask_x, item.mask_y
+        x1 = min(img_w, x0 + item.mask.shape[1])
+        y1 = min(img_h, y0 + item.mask.shape[0])
+        if x1 <= x0 or y1 <= y0:
+            return 0.0
+        sub_glyph = item.mask[: y1 - y0, : x1 - x0] > 0
+        total = int(np.count_nonzero(sub_glyph))
+        if total <= 0:
+            return 0.0
+        sub_bubble = target_mask[y0:y1, x0:x1] > 0
+        inside = int(np.count_nonzero(sub_glyph & sub_bubble))
+        return float(inside) / float(total)
+
+    @staticmethod
+    def _estimate_single_char_font_size(item: _DetItem) -> float:
+        """基于字形投影估算单字字号与排列方向：
+        通过字形掩码的跨行投影轮廓拆出每一列/每一行，取不小于中位宽度行的加权中位数作为真实单字字号，
+        避免整块多行框的 min(w, h) 导致字号虚高 2–4 倍（从而影响 mask 膨胀与排版字号）。
+        """
+        bw = max(1.0, float(item.bbox[2] - item.bbox[0]))
+        bh = max(1.0, float(item.bbox[3] - item.bbox[1]))
+        fallback = min(bw, bh)
+        if item.mask.size == 0:
+            return fallback
+
+        mask_bin = (item.mask > 0).astype(np.uint32)
+        mh, mw = mask_bin.shape[:2]
+        if mh < 4 or mw < 4:
+            return fallback
+
+        def _extract_runs(profile: np.ndarray) -> List[Tuple[int, int, int]]:
+            peak = int(profile.max()) if profile.size else 0
+            if peak <= 0:
+                return []
+            gap = peak // 8
+            runs: List[Tuple[int, int, int]] = []
+            start: Optional[int] = None
+            for i, val in enumerate(profile.tolist() + [0]):
+                if val > gap and start is None:
+                    start = i
+                elif val <= gap and start is not None:
+                    breadth = i - start
+                    ink = int(profile[start:i].sum())
+                    runs.append((start, breadth, ink))
+                    start = None
+            return runs
+
+        def _weighted_median_breadth(runs: List[Tuple[int, int, int]]) -> Optional[int]:
+            if not runs:
+                return None
+            ordered = sorted(runs, key=lambda r: (r[1], r[2]))
+            total = sum(r[2] for r in ordered)
+            seen = 0
+            for _, breadth, ink in ordered:
+                seen += ink
+                if 2 * seen >= total:
+                    return breadth
+            return ordered[-1][1]
+
+        def _median_gap(runs: List[Tuple[int, int, int]]) -> float:
+            if len(runs) < 2:
+                return 0.0
+            gaps = sorted(float(runs[i + 1][0] - (runs[i][0] + runs[i][1])) for i in range(len(runs) - 1))
+            n = len(gaps)
+            return gaps[n // 2] if n % 2 == 1 else 0.5 * (gaps[n // 2 - 1] + gaps[n // 2])
+
+        col_runs = _extract_runs(mask_bin.sum(axis=0))
+        row_runs = _extract_runs(mask_bin.sum(axis=1))
+
+        # 判断是否竖排（包含“宽大于高的多列短竖排气泡”检测）
+        vertical = bh >= bw
+        if not vertical and len(col_runs) >= 2:
+            mid_col = _weighted_median_breadth(col_runs) or 0
+            broad_cols = [r for r in col_runs if 2 * r[1] > mid_col]
+            mid_row = _weighted_median_breadth(row_runs) or 0
+            broad_rows = [r for r in row_runs if 2 * r[1] > mid_row]
+            if len(broad_cols) >= 2 and _median_gap(broad_cols) > 1.5 * _median_gap(broad_rows):
+                vertical = True
+
+        active_runs = col_runs if vertical else row_runs
+        mid = _weighted_median_breadth(active_runs)
+        if not mid or mid <= 0:
+            return fallback
+        broad = [r for r in active_runs if r[1] >= mid]
+        est = _weighted_median_breadth(broad) or mid
+
+        # 轻量膨胀给每条线两边各加了约 1–2px，稍微收回到单字净尺寸并夹紧到合理范围
+        est_f = float(est)
+        return float(np.clip(est_f, min(10.0, fallback), fallback))
+
+    # ------------------------------------------------------------------
+    # 长图重排切片支持
+    # ------------------------------------------------------------------
+
+    def _detect_rearranged(
+        self,
+        image: np.ndarray,
+        rearrange_plan: dict,
+        text_thr: float,
+        sfx_thr: float,
+        bubble_thr: float,
+        need_bubbles: bool,
+    ) -> List[_DetItem]:
+        orig_h, orig_w = image.shape[:2]
+        transpose = rearrange_plan["transpose"]
+        h = rearrange_plan["h"]
+        w = rearrange_plan["w"]
+        pw_num = rearrange_plan["pw_num"]
+        rel_step_list = rearrange_plan["rel_step_list"]
+
+        self.logger.info(
+            f"Koharu Layout HighRes unified tiling: original={orig_h}x{orig_w}, "
+            f"pw_num={pw_num}, transpose={transpose}"
+        )
+
+        patch_array = det_rearrange_patch_array(rearrange_plan)
+        mapped_items: List[_DetItem] = []
+
+        for patch_idx, patch in enumerate(patch_array):
+            if patch.size == 0 or patch.shape[0] == 0 or patch.shape[1] == 0 or np.all(patch == 0):
+                continue
+
+            patch_items = self._predict_patch_items(
+                patch,
+                text_thr=text_thr,
+                sfx_thr=sfx_thr,
+                bubble_thr=bubble_thr,
+                need_bubbles=need_bubbles,
+            )
+            if not patch_items:
+                continue
+
+            patch_h, patch_w = patch.shape[:2]
+            _pw = patch_w // pw_num
+            if _pw <= 0:
+                continue
+
+            for item in patch_items:
+                x_min, y_min, x_max, y_max = [float(v) for v in item.bbox]
+                jj_start = max(0, int(np.floor(x_min / _pw)))
+                jj_end = min(pw_num - 1, int(np.floor(max(x_max - 1e-6, x_min) / _pw)))
+
+                for jj in range(jj_start, jj_end + 1):
+                    pidx = patch_idx * pw_num + jj
+                    if pidx >= len(rel_step_list):
+                        continue
+                    stripe_l = jj * _pw
+                    stripe_r = (jj + 1) * _pw
+                    if x_max <= stripe_l or x_min >= stripe_r:
+                        continue
+
+                    t = int(round(float(rel_step_list[pidx]) * h))
+                    mx1 = max(0.0, min(float(w), max(x_min, float(stripe_l)) - stripe_l))
+                    mx2 = max(0.0, min(float(w), min(x_max, float(stripe_r)) - stripe_l))
+                    my1 = max(0.0, min(float(h), y_min + t))
+                    my2 = max(0.0, min(float(h), y_max + t))
+                    if mx2 - mx1 < 1.0 or my2 - my1 < 1.0:
+                        continue
+
+                    # 映射实例掩码到条带局部坐标
+                    ix0 = max(item.mask_x, stripe_l)
+                    ix1 = min(item.mask_x + item.mask.shape[1], stripe_r)
+                    iy0 = item.mask_y
+                    iy1 = item.mask_y + item.mask.shape[0]
+                    if ix1 > ix0 and iy1 > iy0:
+                        sub_m = item.mask[iy0 - item.mask_y : iy1 - item.mask_y, ix0 - item.mask_x : ix1 - item.mask_x]
+                        dst_x0 = ix0 - stripe_l
+                        dst_y0 = iy0 + t
+                        copy_h = min(sub_m.shape[0], h - dst_y0)
+                        copy_w = min(sub_m.shape[1], w - dst_x0)
+                        if copy_h > 0 and copy_w > 0:
+                            sub_m = sub_m[:copy_h, :copy_w].copy()
+                        else:
+                            sub_m = np.zeros((0, 0), dtype=np.uint8)
+                    else:
+                        dst_x0, dst_y0 = int(round(mx1)), int(round(my1))
+                        sub_m = np.zeros((0, 0), dtype=np.uint8)
+
+                    if transpose:
+                        mapped_bbox = np.array([my1, mx1, my2, mx2], dtype=np.float32)
+                        mapped_mask = sub_m.T.copy() if sub_m.size else sub_m
+                        mapped_mx, mapped_my = dst_y0, dst_x0
+                    else:
+                        mapped_bbox = np.array([mx1, my1, mx2, my2], dtype=np.float32)
+                        mapped_mask = sub_m
+                        mapped_mx, mapped_my = dst_x0, dst_y0
+
+                    mapped_bbox[0] = np.clip(mapped_bbox[0], 0.0, float(orig_w))
+                    mapped_bbox[1] = np.clip(mapped_bbox[1], 0.0, float(orig_h))
+                    mapped_bbox[2] = np.clip(mapped_bbox[2], 0.0, float(orig_w))
+                    mapped_bbox[3] = np.clip(mapped_bbox[3], 0.0, float(orig_h))
+                    if mapped_bbox[2] - mapped_bbox[0] < 1.0 or mapped_bbox[3] - mapped_bbox[1] < 1.0:
+                        continue
+
+                    mapped_items.append(
+                        _DetItem(
+                            label=item.label,
+                            score=item.score,
+                            bbox=mapped_bbox,
+                            mask_x=mapped_mx,
+                            mask_y=mapped_my,
+                            mask=mapped_mask,
+                        )
+                    )
+
+        return mapped_items
+
+    def _build_verbose_debug(
+        self,
+        image_rgb: np.ndarray,
+        textlines: List[Quadrilateral],
+        raw_mask: np.ndarray,
+    ):
+        debug_img = image_rgb.copy()
+        color_map = {
+            "text": (0, 220, 0),
+            "onomatopoeia": (255, 140, 0),
+        }
+        for quad in textlines:
+            label = getattr(quad, "det_label", "text")
+            color = color_map.get(label, (0, 200, 255))
+            pts = quad.pts.astype(np.int32)
+            cv2.polylines(debug_img, [pts], True, color, 2)
+            tag = f"{label}:{quad.prob:.2f} (fs={int(round(quad.font_size))})"
+            origin = (int(pts[0][0]), max(15, int(pts[0][1]) - 4))
+            cv2.putText(debug_img, tag, origin, cv2.FONT_HERSHEY_SIMPLEX, 0.48, color, 1, cv2.LINE_AA)
+
+        bbox_debug_bgr = cv2.cvtColor(debug_img, cv2.COLOR_RGB2BGR)
+        mask_debug_bgr = cv2.cvtColor(raw_mask, cv2.COLOR_GRAY2BGR)
+        return (bbox_debug_bgr, mask_debug_bgr)
+
+    async def detect(
+        self,
+        image: np.ndarray,
+        detect_size: int,
+        text_threshold: float,
+        box_threshold: float,
+        unclip_ratio: float,
+        verbose: bool = False,
+        min_box_area_ratio: float = 0.0009,
+        result_path_fn=None,
+        det_rearrange_min_effective_short_side: float = 341.0,
+        use_sfx_filter: bool = False,
+        sfx_filter_include_bubble_text: bool = False,
+        bubble_mask: Optional[np.ndarray] = None,
+    ):
+        self._pending_sfx_filter = bool(use_sfx_filter)
+        self._pending_sfx_include_bubble = bool(sfx_filter_include_bubble_text)
+        self._pending_bubble_mask = bubble_mask
+        try:
+            return await super().detect(
+                image,
+                detect_size,
+                text_threshold,
+                box_threshold,
+                unclip_ratio,
+                verbose=verbose,
+                min_box_area_ratio=min_box_area_ratio,
+                result_path_fn=result_path_fn,
+                det_rearrange_min_effective_short_side=det_rearrange_min_effective_short_side,
+            )
+        finally:
+            self._pending_sfx_filter = False
+            self._pending_sfx_include_bubble = False
+            self._pending_bubble_mask = None
+
+    async def _infer(
+        self,
+        image: np.ndarray,
+        detect_size: int,
+        text_threshold: float,
+        box_threshold: float,
+        unclip_ratio: float,
+        verbose: bool = False,
+        result_path_fn=None,
+        det_rearrange_min_effective_short_side: float = 341.0,
+    ):
+        if image is None or not isinstance(image, np.ndarray) or image.size == 0 or len(image.shape) < 2:
+            self.logger.error("Koharu Layout HighRes: input image is empty or invalid")
+            return [], np.zeros((100, 100), dtype=np.uint8), None
+
+        orig_h, orig_w = image.shape[:2]
+        if orig_h == 0 or orig_w == 0:
+            self.logger.error(f"Koharu Layout HighRes: invalid image dimensions {orig_h}x{orig_w}")
+            return [], np.zeros((100, 100), dtype=np.uint8), None
+
+        use_sfx_filter = bool(getattr(self, "_pending_sfx_filter", False))
+        sfx_include_bubble = bool(getattr(self, "_pending_sfx_include_bubble", False))
+        external_bubble_mask = getattr(self, "_pending_bubble_mask", None)
+        need_bubbles = use_sfx_filter and not sfx_include_bubble
+
+        text_thr = float(max(0.05, min(text_threshold, 0.99)))
+        # onomatopoeia 置信度至少 0.40 起步；即使开启 use_sfx_filter 也先解码 onomatopoeia，
+        # 避免强拟声词(如 sfx=0.62 / text=0.28)在 query 消歧阶段漏成弱 text 逃过拟声词过滤。
+        sfx_thr = max(text_thr, self._DEFAULT_ONOMATOPOEIA_MIN_CONF)
+        nms_iou = float(max(0.10, min(box_threshold, 0.95)))
+
+        rearrange_plan = build_det_rearrange_plan(
+            image,
+            tgt_size=self.input_size,
+            min_effective_short_side=det_rearrange_min_effective_short_side,
+        )
+
+        if rearrange_plan is not None:
+            items = self._detect_rearranged(
+                image,
+                rearrange_plan=rearrange_plan,
+                text_thr=text_thr,
+                sfx_thr=sfx_thr,
+                bubble_thr=self._DEFAULT_BUBBLE_CONF,
+                need_bubbles=need_bubbles,
+            )
+        else:
+            items = self._predict_patch_items(
+                image,
+                text_thr=text_thr,
+                sfx_thr=sfx_thr,
+                bubble_thr=self._DEFAULT_BUBBLE_CONF,
+                need_bubbles=need_bubbles,
+            )
+
+        # 1. 同类 NMS + text 嵌套抑制
+        items = self._suppress_duplicates(items, iou_thr=nms_iou)
+
+        # 2. 对所有文字/拟声词掩码做去噪、补洞与轻量抗锯齿膨胀
+        for it in items:
+            if it.label in ("text", "onomatopoeia"):
+                self._clean_lettering_mask(it, orig_h, orig_w)
+
+        # 3. 拟声词共享字形合并 + 跨类 text/onomatopoeia 去重（优先 text）
+        items = self._merge_onomatopoeia(items, iou_thr=nms_iou)
+        items = self._filter_cross_class_text_sfx(items, iou_thr=nms_iou)
+
+        # 4. 原生拟声词过滤（复用 MTU 的 use_sfx_filter / sfx_filter_include_bubble_text 开关）
+        bubble_items = [it for it in items if it.label == "bubble"]
+        lettering_items = [it for it in items if it.label in ("text", "onomatopoeia")]
+
+        sfx_filtered_count = 0
+        if use_sfx_filter and lettering_items:
+            combined_bubble_mask = None
+            if not sfx_include_bubble:
+                if bubble_items:
+                    combined_bubble_mask = self._compose_union_mask(bubble_items, orig_h, orig_w)
+                if external_bubble_mask is not None and external_bubble_mask.shape[:2] == (orig_h, orig_w):
+                    if combined_bubble_mask is None:
+                        combined_bubble_mask = (external_bubble_mask > 0).astype(np.uint8) * 255
+                    else:
+                        combined_bubble_mask = cv2.bitwise_or(
+                            combined_bubble_mask,
+                            (external_bubble_mask > 0).astype(np.uint8) * 255,
+                        )
+
+            kept_lettering: List[_DetItem] = []
+            for it in lettering_items:
+                if it.label != "onomatopoeia":
+                    kept_lettering.append(it)
+                    continue
+                if not sfx_include_bubble and combined_bubble_mask is not None:
+                    if self._glyph_share_in_mask(it, combined_bubble_mask) >= self._IN_BUBBLE_RATIO:
+                        kept_lettering.append(it)
+                        continue
+                sfx_filtered_count += 1
+            lettering_items = kept_lettering
+
+        raw_mask = self._compose_union_mask(lettering_items, orig_h, orig_w)
+
+        textlines: List[Quadrilateral] = []
+        for it in lettering_items:
+            x1, y1, x2, y2 = [float(v) for v in it.bbox]
+            pts = np.round(
+                np.array([[x1, y1], [x2, y1], [x2, y2], [x1, y2]], dtype=np.float32)
+            ).astype(np.int32)
+            if cv2.contourArea(pts) <= 1.0:
+                continue
+            quad = Quadrilateral(pts, "", float(it.score))
+            est_fs = self._estimate_single_char_font_size(it)
+            quad.font_size = float(est_fs)
+            quad.estimated_font_size = float(est_fs)
+            quad.det_label = it.label
+            quad.is_block_box = True
+            textlines.append(quad)
+
+        self.logger.info(
+            f"Koharu Layout HighRes detected {len(textlines)} regions "
+            f"(text_thr={text_thr:.2f}, sfx_thr={sfx_thr:.2f}, nms_iou={nms_iou:.2f}, "
+            f"sfx_filtered={sfx_filtered_count})"
+        )
+
+        debug_img = self._build_verbose_debug(image, textlines, raw_mask) if verbose else None
+        return textlines, raw_mask, debug_img

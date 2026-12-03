@@ -62,6 +62,11 @@ dependencies = [
     "scipy==1.16.1",
     # YOLO OBB / MangaLens 气泡检测运行时依赖 ultralytics
     "ultralytics==8.4.14",
+    # Koharu Layout HighRes (RF-DETR Seg 2XL) 运行时依赖
+    "rfdetr==1.7.0",
+    "supervision==0.32.3",
+    "pyDeprecate==0.7.0",
+    "defusedxml==0.7.1",
     # sentencepiece 已移除，改用 tokenizers 库 (use_fast=True)
     "setuptools==83.0.0",
     "Shapely==2.1.1",

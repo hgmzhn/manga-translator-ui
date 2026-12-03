@@ -92,6 +92,7 @@ class Detector(str, Enum):
     dbconvnext = "dbconvnext"
     ctd = "ctd"
     craft = "craft"
+    koharu_layout_highres = "koharu_layout_highres"
     # paddle = "paddle"  # 已移除（需要 rusty_manga_image_translator）
     none = "none"
 

@@ -16,6 +16,7 @@ from .craft import CRAFTDetector
 from .ctd import ComicTextDetector
 from .dbnet_convnext import DBConvNextDetector
 from .default import DefaultDetector
+from .koharu_layout_highres import KoharuLayoutHighresDetector
 
 # from .paddle_rust import PaddleDetector  # 已移除
 from .none import NoneDetector
@@ -26,6 +27,7 @@ DETECTORS = {
     Detector.dbconvnext: DBConvNextDetector,
     Detector.ctd: ComicTextDetector,
     Detector.craft: CRAFTDetector,
+    Detector.koharu_layout_highres: KoharuLayoutHighresDetector,
     # Detector.paddle: PaddleDetector,  # 已移除
     Detector.none: NoneDetector,
 }
@@ -66,17 +68,34 @@ async def dispatch(detector_key: Detector, image: np.ndarray, detect_size: int, 
     detector = get_detector(detector_key)
     if isinstance(detector, OfflineDetector):
         await detector.load(device)
-    main_textlines, mask, raw_image = await detector.detect(
-        image,
-        detect_size,
-        text_threshold,
-        box_threshold,
-        unclip_ratio,
-        verbose,
-        min_box_area_ratio,
-        result_path_fn,
-        det_rearrange_min_effective_short_side,
-    )
+    native_sfx_filter = bool(getattr(detector, 'supports_native_sfx_filter', False))
+    if native_sfx_filter:
+        main_textlines, mask, raw_image = await detector.detect(
+            image,
+            detect_size,
+            text_threshold,
+            box_threshold,
+            unclip_ratio,
+            verbose,
+            min_box_area_ratio,
+            result_path_fn,
+            det_rearrange_min_effective_short_side,
+            use_sfx_filter=use_sfx_filter,
+            sfx_filter_include_bubble_text=sfx_filter_include_bubble_text,
+            bubble_mask=bubble_mask,
+        )
+    else:
+        main_textlines, mask, raw_image = await detector.detect(
+            image,
+            detect_size,
+            text_threshold,
+            box_threshold,
+            unclip_ratio,
+            verbose,
+            min_box_area_ratio,
+            result_path_fn,
+            det_rearrange_min_effective_short_side,
+        )
     
     # 如果不启用YOLO OBB，直接返回主检测器结果
     if not use_yolo_obb:
@@ -95,11 +114,12 @@ async def dispatch(detector_key: Detector, image: np.ndarray, detect_size: int, 
         )
         
         # 智能合并：YOLO框可以替换过小的主检测器框，或添加新框
+        # 若主检测器已原生完成拟声词过滤，则合并阶段不再重复套用基于 YOLO 重叠的拟声词过滤。
         combined_textlines = merge_detection_boxes(
             yolo_textlines,
             main_textlines,
             overlap_threshold=yolo_obb_overlap_threshold,
-            use_sfx_filter=use_sfx_filter,
+            use_sfx_filter=(use_sfx_filter and not native_sfx_filter),
             sfx_filter_include_bubble_text=sfx_filter_include_bubble_text,
             image=image,
             bubble_mask=bubble_mask,
