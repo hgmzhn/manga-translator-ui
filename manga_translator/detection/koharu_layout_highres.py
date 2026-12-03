@@ -66,6 +66,7 @@ class KoharuLayoutHighresDetector(OfflineDetector):
     _MODEL_MAPPING = {
         "model": {
             "url": [
+                "https://www.modelscope.cn/models/hgmzhn/manga-translator-ui/resolve/master/koharu-layout-highres/model.safetensors",
                 "https://hf-mirror.com/mayocream/koharu-layout-highres/resolve/main/model.safetensors",
                 "https://huggingface.co/mayocream/koharu-layout-highres/resolve/main/model.safetensors",
             ],
@@ -74,9 +75,11 @@ class KoharuLayoutHighresDetector(OfflineDetector):
         },
         "config": {
             "url": [
+                "https://www.modelscope.cn/models/hgmzhn/manga-translator-ui/resolve/master/koharu-layout-highres/config.json",
                 "https://hf-mirror.com/mayocream/koharu-layout-highres/resolve/main/config.json",
                 "https://huggingface.co/mayocream/koharu-layout-highres/resolve/main/config.json",
             ],
+            "hash": "ef4697d18fcdab4e9237e1e6890ea6e7efe4efa063f0088e3600e43fb72a7c29",
             "file": _CONFIG_FILENAME,
         },
     }
