@@ -93,6 +93,8 @@ class KoharuLayoutHighresDetector(OfflineDetector):
     _IN_BUBBLE_RATIO = 0.50
     _PAPER_TOLERANCE = 32
     _PLAIN_PAPER_RATIO = 0.99
+    _WAIST_NOTCH_RATIO = 0.04
+    _WAIST_SIDE_RATIO = 0.90
 
     _IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32).reshape(3, 1, 1)
     _IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32).reshape(3, 1, 1)
@@ -1108,6 +1110,354 @@ class KoharuLayoutHighresDetector(OfflineDetector):
             )
         return canvas
 
+    @staticmethod
+    def _bbox_chord_side_share(bbox: np.ndarray, p0: np.ndarray, p1: np.ndarray) -> float:
+        """采样文本框内 5x5 网格，计算落在线段 p0->p1 正侧的比例（0.0~1.0）。"""
+        x0, y0, x1, y1 = float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3])
+        xs = np.linspace(x0 + 0.1 * (x1 - x0), x1 - 0.1 * (x1 - x0), 5, dtype=np.float64)
+        ys = np.linspace(y0 + 0.1 * (y1 - y0), y1 - 0.1 * (y1 - y0), 5, dtype=np.float64)
+        gx, gy = np.meshgrid(xs, ys)
+        dx = float(p1[0] - p0[0])
+        dy = float(p1[1] - p0[1])
+        cross = dx * (gy - float(p0[1])) - dy * (gx - float(p0[0]))
+        return float(np.count_nonzero(cross >= 0.0)) / float(cross.size)
+
+    @classmethod
+    def _cut_waist_chords(
+        cls,
+        comp_mask: np.ndarray,
+        member_bboxes: List[np.ndarray],
+        glyph_protect: np.ndarray,
+        seam_px: int,
+        depth: int = 0,
+    ) -> None:
+        """对连体气泡优先查找轮廓凹口（convexity defects）并以最短有效切弦一分为二。"""
+        if depth >= 6 or len(member_bboxes) < 2:
+            return
+        area = cv2.countNonZero(comp_mask)
+        if area < 64:
+            return
+
+        padded = cv2.copyMakeBorder(comp_mask, 1, 1, 1, 1, cv2.BORDER_CONSTANT, value=0)
+        contours, _ = cv2.findContours(padded, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+        if not contours:
+            return
+        cnt = max(contours, key=cv2.contourArea)
+        arc = cv2.arcLength(cnt, True)
+        if arc <= 0.0:
+            return
+        poly = cv2.approxPolyDP(cnt, max(1.0, 0.002 * arc), True)
+        if len(poly) < 4:
+            return
+        try:
+            hull = cv2.convexHull(poly, returnPoints=False)
+            if hull is None or len(hull) < 3:
+                return
+            defects = cv2.convexityDefects(poly, hull)
+        except cv2.error:
+            return
+        if defects is None or len(defects) < 2:
+            return
+
+        min_depth = cls._WAIST_NOTCH_RATIO * float(np.sqrt(float(area)))
+        notches: List[np.ndarray] = []
+        for d in defects.reshape(-1, 4):
+            depth_px = float(d[3]) / 256.0
+            if depth_px >= min_depth:
+                pt = poly[int(d[2]), 0].astype(np.float64) - 1.0  # 扣回 1px border
+                notches.append(pt)
+        if len(notches) < 2:
+            return
+
+        # 按弦长升序测试所有凹口对，选第一条穿过气泡内部且完整隔离成员文本的切弦
+        pairs: List[Tuple[float, np.ndarray, np.ndarray]] = []
+        for i in range(len(notches)):
+            for j in range(i + 1, len(notches)):
+                dist = float(np.hypot(notches[j][0] - notches[i][0], notches[j][1] - notches[i][1]))
+                if dist >= 3.0:
+                    pairs.append((dist, notches[i], notches[j]))
+        pairs.sort(key=lambda t: t[0])
+
+        h, w = comp_mask.shape[:2]
+        for _, p0, p1 in pairs:
+            pos_members: List[np.ndarray] = []
+            neg_members: List[np.ndarray] = []
+            valid_split = True
+            for mb in member_bboxes:
+                share = cls._bbox_chord_side_share(mb, p0, p1)
+                if share >= cls._WAIST_SIDE_RATIO:
+                    pos_members.append(mb)
+                elif (1.0 - share) >= cls._WAIST_SIDE_RATIO:
+                    neg_members.append(mb)
+                else:
+                    valid_split = False
+                    break
+            if not valid_split or not pos_members or not neg_members:
+                continue
+
+            # 检验弦中段确实穿过气泡内部（而非绕经气泡外部凹槽）
+            ts = np.linspace(0.15, 0.85, 15)
+            sx = np.clip(np.round(p0[0] + ts * (p1[0] - p0[0])).astype(np.int32), 0, w - 1)
+            sy = np.clip(np.round(p0[1] + ts * (p1[1] - p0[1])).astype(np.int32), 0, h - 1)
+            if float(np.count_nonzero(comp_mask[sy, sx])) < 0.70 * float(ts.size):
+                continue
+
+            # 沿切弦刻出细缝（保护字形像素不被误擦）
+            seam = np.zeros_like(comp_mask)
+            cv2.line(
+                seam,
+                (int(round(p0[0])), int(round(p0[1]))),
+                (int(round(p1[0])), int(round(p1[1]))),
+                255,
+                thickness=seam_px,
+                lineType=cv2.LINE_8,
+            )
+            carve = (seam > 0) & (~glyph_protect)
+            if not np.any(carve):
+                continue
+            comp_mask[carve] = 0
+
+            # 若切后子连通域仍含多个文本块，继续递归切分
+            sub_n, sub_labels = cv2.connectedComponents(comp_mask, connectivity=4)
+            if sub_n > 2:
+                groups: Dict[int, List[np.ndarray]] = {}
+                for mb in member_bboxes:
+                    cx = int(np.clip(round(0.5 * (float(mb[0]) + float(mb[2]))), 0, w - 1))
+                    cy = int(np.clip(round(0.5 * (float(mb[1]) + float(mb[3]))), 0, h - 1))
+                    cid = int(sub_labels[cy, cx])
+                    if cid == 0:
+                        bx0, by0 = max(0, int(np.floor(mb[0]))), max(0, int(np.floor(mb[1])))
+                        bx1, by1 = min(w, int(np.ceil(mb[2]))), min(h, int(np.ceil(mb[3])))
+                        patch = sub_labels[by0:by1, bx0:bx1]
+                        nz = patch[patch > 0]
+                        if nz.size > 0:
+                            cid = int(np.bincount(nz).argmax())
+                    if cid > 0:
+                        groups.setdefault(cid, []).append(mb)
+                for cid, grp in groups.items():
+                    if len(grp) >= 2:
+                        sub_m = np.where(sub_labels == cid, np.uint8(255), np.uint8(0))
+                        cls._cut_waist_chords(sub_m, grp, glyph_protect, seam_px, depth=depth + 1)
+                        comp_mask[(sub_labels == cid) & (sub_m == 0)] = 0
+            return
+
+    @staticmethod
+    def _watershed_split_component(
+        comp_mask: np.ndarray,
+        member_bboxes: List[np.ndarray],
+        glyph_protect: np.ndarray,
+        seam_px: int,
+    ) -> None:
+        """对切弦后仍同属一个连通域的多文本气泡，在距离变换上做多级种子分水岭，于最窄腰部刻出分隔缝。"""
+        if len(member_bboxes) < 2:
+            return
+        h, w = comp_mask.shape[:2]
+        if h < 4 or w < 4:
+            return
+
+        # 降采样到最大边 <= 256px 做快速多级洪水填充，再映射回原分辨率刻缝
+        max_side = max(h, w)
+        scale = 256.0 / float(max_side) if max_side > 256 else 1.0
+        ds_w = max(4, int(round(w * scale)))
+        ds_h = max(4, int(round(h * scale)))
+        if scale < 1.0:
+            ds_comp = (cv2.resize(comp_mask, (ds_w, ds_h), interpolation=cv2.INTER_AREA) > 0).astype(np.uint8) * 255
+        else:
+            ds_comp = comp_mask
+        ds_bool = ds_comp > 0
+        if not np.any(ds_bool):
+            return
+
+        dist = cv2.distanceTransform(np.where(ds_bool, np.uint8(255), np.uint8(0)), cv2.DIST_L2, 5)
+        max_dist = float(dist.max())
+        if max_dist <= 0.0:
+            return
+        dist_u8 = np.clip(np.round(dist * (255.0 / max_dist)), 0, 255).astype(np.uint8)
+
+        # 按框面积从小到大播种（重叠区域由较小框优先占有）
+        order = sorted(
+            range(len(member_bboxes)),
+            key=lambda i: max(0.0, float(member_bboxes[i][2] - member_bboxes[i][0]))
+            * max(0.0, float(member_bboxes[i][3] - member_bboxes[i][1])),
+        )
+        labels = np.zeros((ds_h, ds_w), dtype=np.int32)
+        seeded_count = 0
+        ys_comp, xs_comp = np.nonzero(ds_bool)
+        for seed_id, idx in enumerate(order, start=1):
+            mb = member_bboxes[idx]
+            x0 = max(0, min(ds_w - 1, int(np.floor(float(mb[0]) * scale))))
+            y0 = max(0, min(ds_h - 1, int(np.floor(float(mb[1]) * scale))))
+            x1 = max(x0 + 1, min(ds_w, int(np.ceil(float(mb[2]) * scale))))
+            y1 = max(y0 + 1, min(ds_h, int(np.ceil(float(mb[3]) * scale))))
+            roi = labels[y0:y1, x0:x1]
+            can_seed = ds_bool[y0:y1, x0:x1] & (roi == 0)
+            if np.any(can_seed):
+                roi[can_seed] = seed_id
+                seeded_count += 1
+            else:
+                # 兜底：若框中心略偏出气泡，取距离框中心最近的气泡像素播种
+                cx = 0.5 * (float(mb[0]) + float(mb[2])) * scale
+                cy = 0.5 * (float(mb[1]) + float(mb[3])) * scale
+                d2 = (xs_comp - cx) ** 2 + (ys_comp - cy) ** 2
+                nearest = int(np.argmin(d2))
+                ny, nx = int(ys_comp[nearest]), int(xs_comp[nearest])
+                if labels[ny, nx] == 0:
+                    labels[ny, nx] = seed_id
+                    seeded_count += 1
+
+        if seeded_count < 2:
+            return
+
+        # 从高距离（气泡腹地中心）向低距离（窄腰部）分 32 级递降做 4-邻域洪水填充
+        for level in range(248, -1, -8):
+            allowed = ds_bool & (dist_u8 >= level)
+            while True:
+                unlabeled = allowed & (labels == 0)
+                if not np.any(unlabeled):
+                    break
+                cand = np.zeros_like(labels)
+                cand[1:, :] = np.where(cand[1:, :] == 0, labels[:-1, :], cand[1:, :])
+                cand[:-1, :] = np.where(cand[:-1, :] == 0, labels[1:, :], cand[:-1, :])
+                cand[:, 1:] = np.where(cand[:, 1:] == 0, labels[:, :-1], cand[:, 1:])
+                cand[:, :-1] = np.where(cand[:, :-1] == 0, labels[:, 1:], cand[:, :-1])
+                grow = unlabeled & (cand > 0)
+                if not np.any(grow):
+                    break
+                labels[grow] = cand[grow]
+
+        if scale < 1.0:
+            full_labels = cv2.resize(labels.astype(np.uint16), (w, h), interpolation=cv2.INTER_NEAREST)
+        else:
+            full_labels = labels
+
+        # 提取不同标签交界线并刻出细分隔缝
+        boundary = np.zeros((h, w), dtype=np.uint8)
+        diff_h = (full_labels[:, :-1] > 0) & (full_labels[:, 1:] > 0) & (full_labels[:, :-1] != full_labels[:, 1:])
+        diff_v = (full_labels[:-1, :] > 0) & (full_labels[1:, :] > 0) & (full_labels[:-1, :] != full_labels[1:, :])
+        boundary[:, :-1] |= np.where(diff_h, np.uint8(255), np.uint8(0))
+        boundary[:, 1:] |= np.where(diff_h, np.uint8(255), np.uint8(0))
+        boundary[:-1, :] |= np.where(diff_v, np.uint8(255), np.uint8(0))
+        boundary[1:, :] |= np.where(diff_v, np.uint8(255), np.uint8(0))
+
+        if not np.any(boundary):
+            return
+        if seam_px > 2:
+            k = max(3, (seam_px | 1))
+            boundary = cv2.dilate(boundary, np.ones((k, k), dtype=np.uint8), iterations=1)
+        carve = (boundary > 0) & (comp_mask > 0) & (~glyph_protect)
+        comp_mask[carve] = 0
+
+    @classmethod
+    def _split_conjoined_bubbles_in_mask(
+        cls,
+        bubble_mask: np.ndarray,
+        text_items: List[_DetItem],
+    ) -> None:
+        """检测并切分包含多个独立对白块的连体气泡：
+        在 own_bubble_mask 内部于窄腰处刻出 2px 级细分隔缝（保护字形像素），
+        让下游 balloon_fill 与蒙版膨胀限制自动将连体双气泡按独立空间处理。
+        """
+        if bubble_mask is None or bubble_mask.size == 0 or len(text_items) < 2:
+            return
+        img_h, img_w = bubble_mask.shape[:2]
+        cc_n, cc_labels, cc_stats, _ = cv2.connectedComponentsWithStats(bubble_mask, connectivity=4)
+        if cc_n <= 1:
+            return
+
+        # 将每个 text 归属到覆盖其最多字形像素（>= 50%）的气泡连通域
+        groups: Dict[int, List[_DetItem]] = {}
+        for it in text_items:
+            if it.mask.size == 0:
+                continue
+            x0, y0 = it.mask_x, it.mask_y
+            x1 = min(img_w, x0 + it.mask.shape[1])
+            y1 = min(img_h, y0 + it.mask.shape[0])
+            if x1 <= x0 or y1 <= y0:
+                continue
+            glyph_bool = it.mask[: y1 - y0, : x1 - x0] > 0
+            total = int(np.count_nonzero(glyph_bool))
+            if total == 0:
+                continue
+            cc_vals = cc_labels[y0:y1, x0:x1][glyph_bool]
+            nz_vals = cc_vals[cc_vals > 0]
+            if nz_vals.size == 0:
+                continue
+            counts = np.bincount(nz_vals)
+            best_cid = int(counts.argmax())
+            if float(counts[best_cid]) / float(total) >= cls._IN_BUBBLE_RATIO:
+                groups.setdefault(best_cid, []).append(it)
+
+        seam_px = max(2, int(round(float(max(img_h, img_w)) / 1024.0 * 2.0)))
+
+        for cid, members in groups.items():
+            if len(members) < 2:
+                continue
+            rx = int(cc_stats[cid, cv2.CC_STAT_LEFT])
+            ry = int(cc_stats[cid, cv2.CC_STAT_TOP])
+            rw = int(cc_stats[cid, cv2.CC_STAT_WIDTH])
+            rh = int(cc_stats[cid, cv2.CC_STAT_HEIGHT])
+            if rw < 4 or rh < 4:
+                continue
+
+            comp_bool = cc_labels[ry : ry + rh, rx : rx + rw] == cid
+            work_mask = np.where(comp_bool, np.uint8(255), np.uint8(0))
+
+            # 汇总局部成员字形保护掩码与局部坐标 bbox
+            glyph_protect = np.zeros((rh, rw), dtype=bool)
+            local_bboxes: List[np.ndarray] = []
+            for m in members:
+                local_bboxes.append(
+                    np.array(
+                        [
+                            float(m.bbox[0]) - rx,
+                            float(m.bbox[1]) - ry,
+                            float(m.bbox[2]) - rx,
+                            float(m.bbox[3]) - ry,
+                        ],
+                        dtype=np.float32,
+                    )
+                )
+                gx0 = max(rx, m.mask_x)
+                gy0 = max(ry, m.mask_y)
+                gx1 = min(rx + rw, m.mask_x + m.mask.shape[1])
+                gy1 = min(ry + rh, m.mask_y + m.mask.shape[0])
+                if gx1 > gx0 and gy1 > gy0:
+                    glyph_protect[gy0 - ry : gy1 - ry, gx0 - rx : gx1 - rx] |= (
+                        m.mask[gy0 - m.mask_y : gy1 - m.mask_y, gx0 - m.mask_x : gx1 - m.mask_x] > 0
+                    )
+
+            # 阶段 A：优先按轮廓凹口切弦分割连体双气泡
+            cls._cut_waist_chords(work_mask, local_bboxes, glyph_protect, seam_px)
+
+            # 阶段 B：切弦后若仍有子连通域包含 >=2 个文本块，用距离变换多级分水岭兜底切分
+            sub_n, sub_labels = cv2.connectedComponents(work_mask, connectivity=4)
+            if sub_n > 1:
+                sub_groups: Dict[int, List[np.ndarray]] = {}
+                for mb in local_bboxes:
+                    cx = int(np.clip(round(0.5 * (float(mb[0]) + float(mb[2]))), 0, rw - 1))
+                    cy = int(np.clip(round(0.5 * (float(mb[1]) + float(mb[3]))), 0, rh - 1))
+                    scid = int(sub_labels[cy, cx])
+                    if scid == 0:
+                        bx0, by0 = max(0, int(np.floor(mb[0]))), max(0, int(np.floor(mb[1])))
+                        bx1, by1 = min(rw, int(np.ceil(mb[2]))), min(rh, int(np.ceil(mb[3])))
+                        patch = sub_labels[by0:by1, bx0:bx1]
+                        nz = patch[patch > 0]
+                        if nz.size > 0:
+                            scid = int(np.bincount(nz).argmax())
+                    if scid > 0:
+                        sub_groups.setdefault(scid, []).append(mb)
+                for scid, grp in sub_groups.items():
+                    if len(grp) >= 2:
+                        sub_m = np.where(sub_labels == scid, np.uint8(255), np.uint8(0))
+                        cls._watershed_split_component(sub_m, grp, glyph_protect, seam_px)
+                        work_mask[(sub_labels == scid) & (sub_m == 0)] = 0
+
+            # 回写刻缝结果到全局 bubble_mask（仅修改当前连通域像素）
+            carved = comp_bool & (work_mask == 0)
+            if np.any(carved):
+                roi_dst = bubble_mask[ry : ry + rh, rx : rx + rw]
+                roi_dst[carved] = 0
+
     @classmethod
     def _glyph_share_in_mask(cls, item: _DetItem, target_mask: np.ndarray) -> float:
         """用字形掩码像素落入气泡掩码的比例判断文字是否归属气泡内部。"""
@@ -1509,7 +1859,11 @@ class KoharuLayoutHighresDetector(OfflineDetector):
         lettering_items = [it for it in items if it.label in ("text", "onomatopoeia")]
 
         own_bubble_mask = self._compose_union_mask(bubble_items, orig_h, orig_w) if need_bubbles else None
-        if want_bubble_mask:
+        if want_bubble_mask and own_bubble_mask is not None:
+            text_only_items = [it for it in lettering_items if it.label == "text"]
+            self._split_conjoined_bubbles_in_mask(own_bubble_mask, text_only_items)
+            self._last_bubble_mask = own_bubble_mask
+        elif want_bubble_mask:
             self._last_bubble_mask = own_bubble_mask
 
         sfx_filtered_count = 0
