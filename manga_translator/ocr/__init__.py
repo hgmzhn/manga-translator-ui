@@ -111,6 +111,7 @@ async def dispatch(
     verbose: bool = False,
     runtime_config=None,
     bubble_mask: Optional[np.ndarray] = None,
+    cancel_check=None,
 ) -> List[Quadrilateral]:
     ocr = get_ocr(ocr_key)
     if isinstance(ocr, OfflineOCR):
@@ -118,13 +119,18 @@ async def dispatch(
     runtime_config = runtime_config or config
     ocr_config = _resolve_ocr_config(config)
     if getattr(ocr, "SUPPORTS_RUNTIME_CONFIG", False):
+        recognize_kwargs = {
+            "runtime_config": runtime_config,
+            "bubble_mask": bubble_mask,
+        }
+        if cancel_check is not None and getattr(ocr, "SUPPORTS_CANCEL_CHECK", False):
+            recognize_kwargs["cancel_check"] = cancel_check
         return await ocr.recognize(
             image,
             regions,
             ocr_config,
             verbose,
-            runtime_config=runtime_config,
-            bubble_mask=bubble_mask,
+            **recognize_kwargs,
         )
     return await ocr.recognize(image, regions, ocr_config, verbose, bubble_mask=bubble_mask)
 
