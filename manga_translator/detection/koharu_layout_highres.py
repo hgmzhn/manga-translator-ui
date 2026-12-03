@@ -52,6 +52,7 @@ class KoharuLayoutHighresDetector(OfflineDetector):
     supports_detection_rearrange = True
     supports_native_sfx_filter = True
     supports_native_bubble_mask = True
+    supports_native_panels = True
 
     _SUBDIR = "koharu_layout_highres"
     _MODEL_FILENAME = "koharu_layout_highres/model.safetensors"
@@ -109,12 +110,19 @@ class KoharuLayoutHighresDetector(OfflineDetector):
         self._mean_tensor: Optional[torch.Tensor] = None
         self._std_tensor: Optional[torch.Tensor] = None
         self._last_bubble_mask: Optional[np.ndarray] = None
+        self._last_panels: Optional[List[Tuple[float, float, float, float]]] = None
 
     def take_last_bubble_mask(self) -> Optional[np.ndarray]:
         """取出最近一次检测产出的气泡掩码（与原图同尺寸 uint8 0/255）并清空缓存。"""
         mask = self._last_bubble_mask
         self._last_bubble_mask = None
         return mask
+
+    def take_last_panels(self) -> Optional[List[Tuple[float, float, float, float]]]:
+        """取出最近一次检测产出的分镜框列表 [(x1, y1, x2, y2), ...] 并清空缓存。"""
+        panels = self._last_panels
+        self._last_panels = None
+        return panels
 
     def _resolve_device(self, device: str) -> torch.device:
         requested = (device or "cpu").lower()
@@ -189,6 +197,13 @@ class KoharuLayoutHighresDetector(OfflineDetector):
             if self.infer_dtype != torch.float32:
                 model.optimize_for_inference(compile=False, dtype=self.infer_dtype)
                 self._forward_model = model.model.inference_model
+                # 将原始 FP32 权重挪回 CPU，释放重复显存，同时保留 FP16 溢出回退能力
+                if self.torch_device.type == "cuda":
+                    model.model.model.to("cpu")
+                    try:
+                        torch.cuda.empty_cache()
+                    except Exception:
+                        pass
             else:
                 self._forward_model = model.model.model
 
@@ -214,7 +229,28 @@ class KoharuLayoutHighresDetector(OfflineDetector):
         self._mean_tensor = None
         self._std_tensor = None
         self._last_bubble_mask = None
+        self._last_panels = None
         if torch.cuda.is_available():
+            try:
+                torch.cuda.empty_cache()
+            except Exception:
+                pass
+
+    def _fallback_to_fp32(self) -> None:
+        """半精度（尤其旧 N 卡 FP16）出现 NaN/Inf 时自动切回 FP32 兜底。"""
+        if self.infer_dtype == torch.float32 or self.model is None:
+            return
+        prev_dtype = self.infer_dtype
+        self.logger.warning(
+            f"Koharu Layout HighRes: non-finite outputs detected in {prev_dtype}, falling back to FP32"
+        )
+        try:
+            self.model.remove_optimized_model()
+        except Exception:
+            pass
+        self._forward_model = self.model.model.model.to(self.torch_device).eval()
+        self.infer_dtype = torch.float32
+        if self.torch_device.type == "cuda":
             try:
                 torch.cuda.empty_cache()
             except Exception:
@@ -298,6 +334,8 @@ class KoharuLayoutHighresDetector(OfflineDetector):
         sfx_thr: float,
         bubble_thr: float,
         need_bubbles: bool,
+        panel_thr: float = 0.40,
+        need_panels: bool = False,
     ) -> List[_DetItem]:
         if self._forward_model is None:
             raise RuntimeError("Koharu Layout HighRes model is not loaded")
@@ -309,6 +347,14 @@ class KoharuLayoutHighresDetector(OfflineDetector):
         with torch.inference_mode():
             raw_out = self._forward_model(pixel_values)
             pred_boxes, pred_logits, pred_masks = self._unpack_forward_output(raw_out)
+
+            # 旧 N 卡跑 FP16（或异常半精度驱动）若出现 NaN/Inf，自动切回 FP32 重跑一次
+            if self.infer_dtype != torch.float32 and not bool(
+                (torch.isfinite(pred_logits).all() & torch.isfinite(pred_boxes).all()).item()
+            ):
+                self._fallback_to_fp32()
+                raw_out = self._forward_model(pixel_values.to(dtype=torch.float32))
+                pred_boxes, pred_logits, pred_masks = self._unpack_forward_output(raw_out)
 
             logits = pred_logits.float()
             boxes_all = pred_boxes.float()
@@ -327,7 +373,7 @@ class KoharuLayoutHighresDetector(OfflineDetector):
                 float(text_thr),
                 float(sfx_thr),
                 float(bubble_thr) if need_bubbles else 2.0,
-                2.0,  # panel 暂不进入 MTU 文本框
+                float(panel_thr) if need_panels else 2.0,
             ]
             while len(thr_list) < num_classes_with_bg:
                 thr_list.append(2.0)
@@ -356,13 +402,14 @@ class KoharuLayoutHighresDetector(OfflineDetector):
                 return []
 
             items: List[_DetItem] = []
-            # 在 GPU 上完成 480x480 -> (square, square) 插值、二值化与
-            # 非零包围盒裁切，仅将紧凑的实例小块拷贝回 CPU，大幅降低高分图 PCIe 传输与 CPU 扫描开销。
+            # 在 GPU 上完成 480x480 -> (square, square) 插值、二值化与非零包围盒裁切
+            # （单次同步读取 has_any 与四边界），仅将紧凑小块拷回 CPU；
+            # panel 只需 bbox 供分镜排序，直接跳过掩码插值，零额外显存/耗时开销。
             mask_interp_dtype = self.infer_dtype if self.torch_device.type == "cuda" else torch.float32
             for idx in kept_indices:
                 lbl_id = int(labels_np[idx])
                 label_name = self.class_id_to_label.get(lbl_id)
-                if label_name not in ("text", "onomatopoeia", "bubble"):
+                if label_name not in ("text", "onomatopoeia", "bubble", "panel"):
                     continue
 
                 bbox = boxes_np[idx].copy()
@@ -373,6 +420,19 @@ class KoharuLayoutHighresDetector(OfflineDetector):
                 if bbox[2] - bbox[0] < 1.0 or bbox[3] - bbox[1] < 1.0:
                     continue
 
+                if label_name == "panel":
+                    items.append(
+                        _DetItem(
+                            label=label_name,
+                            score=float(scores_np[idx]),
+                            bbox=bbox,
+                            mask_x=0,
+                            mask_y=0,
+                            mask=np.zeros((0, 0), dtype=np.uint8),
+                        )
+                    )
+                    continue
+
                 q_idx = int(queries_np[idx])
                 raw_m = pred_masks[0, q_idx : q_idx + 1].unsqueeze(0).to(dtype=mask_interp_dtype)
                 up_m = F.interpolate(raw_m, size=(square, square), mode="bilinear", align_corners=False)[
@@ -380,24 +440,25 @@ class KoharuLayoutHighresDetector(OfflineDetector):
                 ]
                 mask_bin = up_m > 0.0
                 row_any = mask_bin.any(dim=1)
-                if not bool(row_any.any()):
+                col_any = mask_bin.any(dim=0)
+                row_i = row_any.to(torch.int8)
+                col_i = col_any.to(torch.int8)
+                meta = torch.stack(
+                    [
+                        row_any.any().to(torch.int64),
+                        col_i.argmax(),
+                        row_i.argmax(),
+                        img_w - col_i.flip(0).argmax(),
+                        img_h - row_i.flip(0).argmax(),
+                    ]
+                ).tolist()
+                if meta[0] == 0:
                     x0, y0 = int(np.floor(bbox[0])), int(np.floor(bbox[1]))
                     x1 = min(img_w, max(x0 + 1, int(np.ceil(bbox[2]))))
                     y1 = min(img_h, max(y0 + 1, int(np.ceil(bbox[3]))))
                     cropped = np.full((y1 - y0, x1 - x0), 255, dtype=np.uint8)
                 else:
-                    col_any = mask_bin.any(dim=0)
-                    row_i = row_any.to(torch.int8)
-                    col_i = col_any.to(torch.int8)
-                    bounds = torch.stack(
-                        [
-                            col_i.argmax(),
-                            row_i.argmax(),
-                            img_w - col_i.flip(0).argmax(),
-                            img_h - row_i.flip(0).argmax(),
-                        ]
-                    ).tolist()
-                    x0, y0, x1, y1 = int(bounds[0]), int(bounds[1]), int(bounds[2]), int(bounds[3])
+                    x0, y0, x1, y1 = int(meta[1]), int(meta[2]), int(meta[3]), int(meta[4])
                     cropped = (mask_bin[y0:y1, x0:x1].to(torch.uint8) * 255).detach().cpu().numpy()
 
                 items.append(
@@ -651,6 +712,55 @@ class KoharuLayoutHighresDetector(OfflineDetector):
                 result.append(it)
         return result
 
+    @classmethod
+    def _disjoint_lettering_masks(cls, items: List[_DetItem]) -> None:
+        """相邻字块掩码若有像素重叠，按像素中心到各自 bbox 的距离归属更近的框；
+        若同时位于两框内部（距离均为 0），归属面积更小的框，避免大框抢占旁边小注脚笔画。
+        """
+        lettering = [
+            it for it in items
+            if it.label in ("text", "onomatopoeia") and it.mask.size > 0
+        ]
+        if len(lettering) <= 1:
+            return
+        lettering.sort(key=lambda it: cls._box_area(it.bbox))
+
+        for rank, small in enumerate(lettering):
+            sx0, sy0 = small.mask_x, small.mask_y
+            sx1, sy1 = sx0 + small.mask.shape[1], sy0 + small.mask.shape[0]
+            sb = small.bbox
+            for large in lettering[rank + 1 :]:
+                lx0, ly0 = large.mask_x, large.mask_y
+                lx1, ly1 = lx0 + large.mask.shape[1], ly0 + large.mask.shape[0]
+                ox0, oy0 = max(sx0, lx0), max(sy0, ly0)
+                ox1, oy1 = min(sx1, lx1), min(sy1, ly1)
+                if ox1 <= ox0 or oy1 <= oy0:
+                    continue
+
+                sub_s = small.mask[oy0 - sy0 : oy1 - sy0, ox0 - sx0 : ox1 - sx0]
+                sub_l = large.mask[oy0 - ly0 : oy1 - ly0, ox0 - lx0 : ox1 - lx0]
+                overlap = (sub_s > 0) & (sub_l > 0)
+                if not np.any(overlap):
+                    continue
+
+                lb = large.bbox
+                xs = np.arange(ox0, ox1, dtype=np.float32) + 0.5
+                ys = np.arange(oy0, oy1, dtype=np.float32) + 0.5
+                dx_s = np.maximum(np.maximum(sb[0] - xs, xs - sb[2]), 0.0)
+                dy_s = np.maximum(np.maximum(sb[1] - ys, ys - sb[3]), 0.0)
+                dx_l = np.maximum(np.maximum(lb[0] - xs, xs - lb[2]), 0.0)
+                dy_l = np.maximum(np.maximum(lb[1] - ys, ys - lb[3]), 0.0)
+
+                dist_s = (dx_s * dx_s)[None, :] + (dy_s * dy_s)[:, None]
+                dist_l = (dx_l * dx_l)[None, :] + (dy_l * dy_l)[:, None]
+
+                large_closer = overlap & (dist_l < dist_s)
+                small_wins = overlap & ~large_closer
+                if np.any(large_closer):
+                    sub_s[large_closer] = 0
+                if np.any(small_wins):
+                    sub_l[small_wins] = 0
+
     @staticmethod
     def _compose_union_mask(items: List[_DetItem], img_h: int, img_w: int) -> np.ndarray:
         canvas = np.zeros((img_h, img_w), dtype=np.uint8)
@@ -776,6 +886,8 @@ class KoharuLayoutHighresDetector(OfflineDetector):
         sfx_thr: float,
         bubble_thr: float,
         need_bubbles: bool,
+        panel_thr: float = 0.40,
+        need_panels: bool = False,
     ) -> List[_DetItem]:
         orig_h, orig_w = image.shape[:2]
         transpose = rearrange_plan["transpose"]
@@ -802,6 +914,8 @@ class KoharuLayoutHighresDetector(OfflineDetector):
                 sfx_thr=sfx_thr,
                 bubble_thr=bubble_thr,
                 need_bubbles=need_bubbles,
+                panel_thr=panel_thr,
+                need_panels=need_panels,
             )
             if not patch_items:
                 continue
@@ -920,13 +1034,16 @@ class KoharuLayoutHighresDetector(OfflineDetector):
         sfx_filter_include_bubble_text: bool = False,
         bubble_mask: Optional[np.ndarray] = None,
         want_bubble_mask: bool = False,
+        want_panels: bool = False,
     ):
         orig_h, orig_w = image.shape[:2] if (image is not None and getattr(image, "ndim", 0) >= 2) else (0, 0)
         self._last_bubble_mask = None
+        self._last_panels = None
         self._pending_sfx_filter = bool(use_sfx_filter)
         self._pending_sfx_include_bubble = bool(sfx_filter_include_bubble_text)
         self._pending_bubble_mask = bubble_mask
         self._pending_want_bubble_mask = bool(want_bubble_mask)
+        self._pending_want_panels = bool(want_panels)
         try:
             result = await super().detect(
                 image,
@@ -939,7 +1056,7 @@ class KoharuLayoutHighresDetector(OfflineDetector):
                 result_path_fn=result_path_fn,
                 det_rearrange_min_effective_short_side=det_rearrange_min_effective_short_side,
             )
-            # 若 CommonDetector 为 <400px 小图补了白/黑边，同步把 bubble_mask 裁回原图尺寸
+            # 若 CommonDetector 为 <400px 小图补了白/黑边，同步把 bubble_mask / panels 裁回原图尺寸
             if (
                 self._last_bubble_mask is not None
                 and orig_h > 0
@@ -947,12 +1064,23 @@ class KoharuLayoutHighresDetector(OfflineDetector):
                 and self._last_bubble_mask.shape[:2] != (orig_h, orig_w)
             ):
                 self._last_bubble_mask = self._last_bubble_mask[:orig_h, :orig_w].copy()
+            if self._last_panels is not None and orig_h > 0 and orig_w > 0:
+                clamped_panels: List[Tuple[float, float, float, float]] = []
+                for px1, py1, px2, py2 in self._last_panels:
+                    cx1 = max(0.0, min(float(orig_w), float(px1)))
+                    cy1 = max(0.0, min(float(orig_h), float(py1)))
+                    cx2 = max(0.0, min(float(orig_w), float(px2)))
+                    cy2 = max(0.0, min(float(orig_h), float(py2)))
+                    if cx2 - cx1 >= 1.0 and cy2 - cy1 >= 1.0:
+                        clamped_panels.append((cx1, cy1, cx2, cy2))
+                self._last_panels = clamped_panels
             return result
         finally:
             self._pending_sfx_filter = False
             self._pending_sfx_include_bubble = False
             self._pending_bubble_mask = None
             self._pending_want_bubble_mask = False
+            self._pending_want_panels = False
 
     async def _infer(
         self,
@@ -978,6 +1106,7 @@ class KoharuLayoutHighresDetector(OfflineDetector):
         sfx_include_bubble = bool(getattr(self, "_pending_sfx_include_bubble", False))
         external_bubble_mask = getattr(self, "_pending_bubble_mask", None)
         want_bubble_mask = bool(getattr(self, "_pending_want_bubble_mask", False))
+        want_panels = bool(getattr(self, "_pending_want_panels", False))
         need_bubbles = want_bubble_mask or (use_sfx_filter and not sfx_include_bubble)
 
         text_thr = float(max(0.05, min(text_threshold, 0.99)))
@@ -1000,6 +1129,8 @@ class KoharuLayoutHighresDetector(OfflineDetector):
                 sfx_thr=sfx_thr,
                 bubble_thr=self._DEFAULT_BUBBLE_CONF,
                 need_bubbles=need_bubbles,
+                panel_thr=self._DEFAULT_PANEL_CONF,
+                need_panels=want_panels,
             )
         else:
             items = self._predict_patch_items(
@@ -1008,6 +1139,8 @@ class KoharuLayoutHighresDetector(OfflineDetector):
                 sfx_thr=sfx_thr,
                 bubble_thr=self._DEFAULT_BUBBLE_CONF,
                 need_bubbles=need_bubbles,
+                panel_thr=self._DEFAULT_PANEL_CONF,
+                need_panels=want_panels,
             )
 
         # 1. 同类 NMS + text 嵌套抑制
@@ -1018,11 +1151,26 @@ class KoharuLayoutHighresDetector(OfflineDetector):
             if it.label in ("text", "onomatopoeia"):
                 self._clean_lettering_mask(it, orig_h, orig_w)
 
-        # 3. 拟声词共享字形合并 + 跨类 text/onomatopoeia 去重（优先 text）
+        # 3. 拟声词共享字形合并 + 跨类去重（优先 text）+ 像素级重叠字形互斥切分
         items = self._merge_onomatopoeia(items, iou_thr=nms_iou)
         items = self._filter_cross_class_text_sfx(items, iou_thr=nms_iou)
+        self._disjoint_lettering_masks(items)
 
-        # 4. 合成自带气泡掩码（供下游 ctx.bubble_mask 复用以跳过 MangaLens，及供原生拟声词过滤保护气泡）
+        # 4. 收集自带分镜框与气泡掩码（供下游跳过 Kumiko / MangaLens 及原生拟声词过滤保护气泡）
+        if want_panels:
+            panel_items = [it for it in items if it.label == "panel"]
+            self._last_panels = [
+                (
+                    float(np.clip(it.bbox[0], 0.0, float(orig_w))),
+                    float(np.clip(it.bbox[1], 0.0, float(orig_h))),
+                    float(np.clip(it.bbox[2], 0.0, float(orig_w))),
+                    float(np.clip(it.bbox[3], 0.0, float(orig_h))),
+                )
+                for it in panel_items
+                if float(it.bbox[2]) - float(it.bbox[0]) >= 1.0
+                and float(it.bbox[3]) - float(it.bbox[1]) >= 1.0
+            ]
+
         bubble_items = [it for it in items if it.label == "bubble"]
         lettering_items = [it for it in items if it.label in ("text", "onomatopoeia")]
 

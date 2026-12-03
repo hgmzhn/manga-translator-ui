@@ -1,4 +1,4 @@
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -51,6 +51,16 @@ def take_detector_bubble_mask(key: Detector) -> Optional[np.ndarray]:
         return detector.take_last_bubble_mask()
     return None
 
+def detector_supports_native_panels(key: Detector) -> bool:
+    detector_cls = DETECTORS.get(key)
+    return bool(detector_cls is not None and getattr(detector_cls, 'supports_native_panels', False))
+
+def take_detector_panels(key: Detector) -> Optional[List[Tuple[float, float, float, float]]]:
+    detector = detector_cache.get(key)
+    if detector is not None and hasattr(detector, 'take_last_panels'):
+        return detector.take_last_panels()
+    return None
+
 async def prepare(detector_key: Detector):
     detector = get_detector(detector_key)
     if isinstance(detector, OfflineDetector):
@@ -62,7 +72,8 @@ async def dispatch(detector_key: Detector, image: np.ndarray, detect_size: int, 
                    result_path_fn=None, det_rearrange_min_effective_short_side: float = 341.0,
                    use_sfx_filter: bool = False, sfx_filter_include_bubble_text: bool = False,
                    bubble_mask: Optional[np.ndarray] = None,
-                   want_bubble_mask: bool = False):
+                   want_bubble_mask: bool = False,
+                   want_panels: bool = False):
     """
     检测调度函数，支持混合检测模式
     
@@ -75,6 +86,7 @@ async def dispatch(detector_key: Detector, image: np.ndarray, detect_size: int, 
         result_path_fn: 结果路径生成函数（用于保存调试图）
         det_rearrange_min_effective_short_side: 长图检测重排后的最低有效短边分辨率
         want_bubble_mask: 是否请求支持原生气泡掩码的主检测器一并产出 bubble_mask 供下游复用
+        want_panels: 是否请求支持原生分镜框的主检测器一并产出 panels 供下游排序复用
     """
     # 主检测器检测
     detector = get_detector(detector_key)
@@ -82,7 +94,8 @@ async def dispatch(detector_key: Detector, image: np.ndarray, detect_size: int, 
         await detector.load(device)
     native_sfx_filter = bool(getattr(detector, 'supports_native_sfx_filter', False))
     native_bubble_mask = bool(getattr(detector, 'supports_native_bubble_mask', False))
-    if native_sfx_filter or native_bubble_mask:
+    native_panels = bool(getattr(detector, 'supports_native_panels', False))
+    if native_sfx_filter or native_bubble_mask or native_panels:
         detect_kwargs = {}
         if native_sfx_filter:
             detect_kwargs['use_sfx_filter'] = use_sfx_filter
@@ -90,6 +103,8 @@ async def dispatch(detector_key: Detector, image: np.ndarray, detect_size: int, 
             detect_kwargs['bubble_mask'] = bubble_mask
         if native_bubble_mask:
             detect_kwargs['want_bubble_mask'] = want_bubble_mask
+        if native_panels:
+            detect_kwargs['want_panels'] = want_panels
         main_textlines, mask, raw_image = await detector.detect(
             image,
             detect_size,

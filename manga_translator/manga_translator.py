@@ -48,7 +48,9 @@ from .colorization import prepare as prepare_colorization
 from .colorization import unload as unload_colorization
 from .detection import (
     detector_supports_native_bubble_mask,
+    detector_supports_native_panels,
     take_detector_bubble_mask,
+    take_detector_panels,
 )
 from .detection import dispatch as dispatch_detection
 from .detection import prepare as prepare_detection
@@ -348,6 +350,7 @@ class MangaTranslator:
     _CONTEXT_INTERMEDIATE_FIELDS = (
         'img_rgb',
         'bubble_mask',
+        'detected_panels',
         'img_colorized',
         'upscaled',
         'img_inpainted',
@@ -1940,8 +1943,9 @@ class MangaTranslator:
             self.save_text
         )
 
-        # 若当前检测器原生提供高质量气泡掩码（如 koharu_layout_highres），
-        # 跳过检测前的 MangaLens 预热，直接在单次检测推理中同步复用气泡掩码。
+        # 若当前检测器原生提供高质量气泡掩码/分镜框（如 koharu_layout_highres），
+        # 跳过检测前的 MangaLens 预热，直接在单次检测推理中同步复用气泡掩码与分镜框。
+        ctx.detected_panels = None
         detector_provides_bubble_mask = (
             not should_use_imported_labels_only
             and detector_supports_native_bubble_mask(config.detector.detector)
@@ -1950,6 +1954,11 @@ class MangaTranslator:
             detector_provides_bubble_mask
             and ctx.bubble_mask is None
             and self._should_prime_bubble_cache(config)
+        )
+        want_native_panels = (
+            not should_use_imported_labels_only
+            and detector_supports_native_panels(config.detector.detector)
+            and not bool(getattr(config, 'force_simple_sort', False))
         )
         if not detector_provides_bubble_mask:
             self._prime_bubble_detection_cache(config, ctx)
@@ -1983,6 +1992,7 @@ class MangaTranslator:
                 sfx_filter_include_bubble_text=bool(getattr(config.detector, 'sfx_filter_include_bubble_text', False)),
                 bubble_mask=ctx.bubble_mask,
                 want_bubble_mask=want_native_bubble_mask,
+                want_panels=want_native_panels,
             )
 
             if want_native_bubble_mask and ctx.bubble_mask is None:
@@ -1999,6 +2009,15 @@ class MangaTranslator:
                     )
                 else:
                     self._prime_bubble_detection_cache(config, ctx)
+
+            if want_native_panels:
+                native_panels = take_detector_panels(config.detector.detector)
+                if native_panels is not None:
+                    ctx.detected_panels = native_panels
+                    logger.info(
+                        f"Panel boxes reused from detector '{config.detector.detector.value}' "
+                        f"(skipped Kumiko, panels={len(native_panels)})"
+                    )
         
             # 处理bbox调试图（如果检测器返回了）
             if self.verbose and result and len(result) == 3 and result[2] is not None:
@@ -3025,7 +3044,8 @@ class MangaTranslator:
             text_regions,
             right_to_left=config.render.rtl,
             img=ctx.img_rgb,
-            force_simple_sort=config.force_simple_sort
+            force_simple_sort=config.force_simple_sort,
+            panels=getattr(ctx, 'detected_panels', None),
         )   
         
         
@@ -4973,8 +4993,14 @@ class MangaTranslator:
 
         if self.verbose and ctx.text_regions:
             show_panels = not config.force_simple_sort  # 当不使用简单排序时显示panel
-            bboxes = visualize_textblocks(cv2.cvtColor(ctx.img_rgb, cv2.COLOR_BGR2RGB), ctx.text_regions, 
-                                        show_panels=show_panels, img_rgb=ctx.img_rgb, right_to_left=config.render.rtl)
+            bboxes = visualize_textblocks(
+                cv2.cvtColor(ctx.img_rgb, cv2.COLOR_BGR2RGB),
+                ctx.text_regions,
+                show_panels=show_panels,
+                img_rgb=ctx.img_rgb,
+                right_to_left=config.render.rtl,
+                panels=getattr(ctx, 'detected_panels', None),
+            )
             imwrite_unicode(self._result_path('bboxes.png'), bboxes, logger)
 
         # Apply pre-dictionary after textline merge
