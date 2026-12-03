@@ -2668,10 +2668,12 @@ class MangaTranslator:
                 self.verbose,
                 runtime_config=config,
                 bubble_mask=ctx.bubble_mask,
+                cancel_check=self._cancel_check_callback,
             )
 
             # --- BEGIN: HYBRID OCR LOGIC ---
             if config.ocr.use_hybrid_ocr:
+                self._check_cancelled()
                 # Identify textlines that failed recognition or have low confidence
                 # 判断失败条件：文本为空 或 置信度低于阈值
                 failed_indices = [
@@ -2699,6 +2701,7 @@ class MangaTranslator:
                         self.verbose,
                         runtime_config=config,
                         bubble_mask=ctx.bubble_mask,
+                        cancel_check=self._cancel_check_callback,
                     )
                     
                     # Merge the results back into the original list

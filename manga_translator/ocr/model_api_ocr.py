@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import contextlib
 import io
 import os
 from typing import List
@@ -66,6 +67,7 @@ class BaseAPIOCR(OfflineOCR):
     BROWSER_HEADERS = {}
     PROVIDER_NAME = "API OCR"
     SUPPORTS_RUNTIME_CONFIG = True
+    SUPPORTS_CANCEL_CHECK = True
     ALLOW_EMPTY_LOCAL_API_KEY = False
     RUNTIME_PROVIDER = ""
 
@@ -174,6 +176,10 @@ class BaseAPIOCR(OfflineOCR):
         except (TypeError, ValueError):
             return 1
 
+    def _check_cancelled(self, cancel_check) -> None:
+        if cancel_check is not None and cancel_check():
+            raise asyncio.CancelledError("OCR cancelled")
+
     async def recognize(
         self,
         image: np.ndarray,
@@ -182,6 +188,7 @@ class BaseAPIOCR(OfflineOCR):
         verbose: bool = False,
         runtime_config=None,
         bubble_mask: np.ndarray = None,
+        cancel_check=None,
     ) -> List[Quadrilateral]:
         if bool(getattr(config, 'use_model_bubble_filter', False)):
             threshold = float(getattr(config, 'model_bubble_overlap_threshold', 0.1))
@@ -193,6 +200,7 @@ class BaseAPIOCR(OfflineOCR):
             verbose,
             runtime_config=runtime_config,
             bubble_mask=bubble_mask,
+            cancel_check=cancel_check,
         )
 
     async def _load_color_model(self, device: str):
@@ -316,6 +324,7 @@ class BaseAPIOCR(OfflineOCR):
         runtime_config=None,
         runtime_settings=None,
         custom_params_config=None,
+        cancel_check=None,
     ) -> str:
         settings = runtime_settings or self._read_runtime_config(runtime_config)
         if not settings.api_key:
@@ -333,8 +342,6 @@ class BaseAPIOCR(OfflineOCR):
                         custom_params_config=custom_params_config,
                     )
                 )
-                if not text:
-                    raise RuntimeError(f"{self.PROVIDER_NAME} response did not contain OCR text.")
                 return text
             finally:
                 await self._close_client(client)
@@ -348,6 +355,7 @@ class BaseAPIOCR(OfflineOCR):
                 operation_name="OCR request",
                 logger=self.logger,
                 runtime_config=runtime_config,
+                cancel_check=cancel_check,
             )
 
         return await _do_request()
@@ -360,7 +368,9 @@ class BaseAPIOCR(OfflineOCR):
         verbose: bool = False,
         runtime_config=None,
         bubble_mask: np.ndarray = None,
+        cancel_check=None,
     ) -> List[Quadrilateral]:
+        self._check_cancelled(cancel_check)
         text_height = 48
         ignore_bubble = config.ignore_bubble
         use_model_bubble_filter = bool(getattr(config, "use_model_bubble_filter", False))
@@ -376,19 +386,25 @@ class BaseAPIOCR(OfflineOCR):
                 f"{self.PROVIDER_NAME} has no available API candidates for OCR request."
             )
 
-        for idx, (q, direction) in enumerate(quadrilaterals):
-            region_img = q.get_transformed_region(image, direction, text_height)
+        try:
+            for idx, (q, direction) in enumerate(quadrilaterals):
+                self._check_cancelled(cancel_check)
+                region_img = q.get_transformed_region(image, direction, text_height)
 
-            if ignore_bubble > 0 or use_model_bubble_filter:
-                if self._should_ignore_region(region_img, ignore_bubble, image, q, config, bubble_mask=bubble_mask):
-                    self.logger.info(
-                        f"[FILTERED] Region {idx} ignored - Non-bubble area detected "
-                        f"(ignore_bubble={ignore_bubble}, model_filter={use_model_bubble_filter})"
-                    )
-                    self._cleanup_ocr_memory(region_img)
-                    continue
+                if ignore_bubble > 0 or use_model_bubble_filter:
+                    if self._should_ignore_region(region_img, ignore_bubble, image, q, config, bubble_mask=bubble_mask):
+                        self.logger.info(
+                            f"[FILTERED] Region {idx} ignored - Non-bubble area detected "
+                            f"(ignore_bubble={ignore_bubble}, model_filter={use_model_bubble_filter})"
+                        )
+                        self._cleanup_ocr_memory(region_img)
+                        continue
 
-            pending_regions.append((idx, q, region_img))
+                pending_regions.append((idx, q, region_img))
+        except BaseException:
+            for _, _, region_img in pending_regions:
+                self._cleanup_ocr_memory(region_img)
+            raise
 
         if not pending_regions:
             return output_regions
@@ -397,7 +413,9 @@ class BaseAPIOCR(OfflineOCR):
 
         async def _process_region(idx: int, q: Quadrilateral, region_img: np.ndarray) -> Quadrilateral:
             try:
+                self._check_cancelled(cancel_check)
                 async with semaphore:
+                    self._check_cancelled(cancel_check)
                     text = await self._recognize_single(
                         region_img,
                         ocr_prompt,
@@ -406,12 +424,19 @@ class BaseAPIOCR(OfflineOCR):
                         custom_params_config=(
                             runtime_config if runtime_config is not None else config
                         ),
+                        cancel_check=cancel_check,
                     )
-                    self.logger.info(f"[OCR] Region {idx}: {text}")
-                    q.text = text
-                    q.prob = 0.9
-
-                    self._estimate_colors_48px(region_img, q)
+                    if text:
+                        self.logger.info(f"[OCR] Region {idx}: {text}")
+                        q.text = text
+                        q.prob = 0.9
+                        self._estimate_colors_48px(region_img, q)
+                    else:
+                        self.logger.info(f"[OCR] Region {idx}: (empty)")
+                        q.text = ""
+                        q.prob = 0.0
+                        q.fg_r = q.fg_g = q.fg_b = 0
+                        q.bg_r = q.bg_g = q.bg_b = 255
             except APIRotationExhaustedError as e:
                 self.logger.error(f"[ERROR] Region {idx} OCR failed: {e}")
                 raise
@@ -425,11 +450,23 @@ class BaseAPIOCR(OfflineOCR):
                 self._cleanup_ocr_memory(region_img)
             return q
 
-        output_regions.extend(
-            await asyncio.gather(
-                *(_process_region(idx, q, region_img) for idx, q, region_img in pending_regions)
-            )
-        )
+        tasks = [
+            asyncio.create_task(_process_region(idx, q, region_img))
+            for idx, q, region_img in pending_regions
+        ]
+        try:
+            output_regions.extend(await asyncio.gather(*tasks))
+        except BaseException:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            with contextlib.suppress(BaseException):
+                done, _ = await asyncio.wait(tasks, timeout=2.0)
+                for task in done:
+                    if not task.cancelled():
+                        with contextlib.suppress(BaseException):
+                            task.exception()
+            raise
 
         return output_regions
 
@@ -460,6 +497,7 @@ class ModelOpenAIOCR(BaseAPIOCR):
     PROVIDER_NAME = "OpenAI OCR"
     ALLOW_EMPTY_LOCAL_API_KEY = True
     RUNTIME_PROVIDER = "openai"
+    _NORMAL_FINISH_REASONS = {"", "stop", "end_turn", "eos"}
 
     def _create_client(self, api_key: str, base_url: str):
         from ..translators.common import AsyncOpenAICurlCffi
@@ -530,9 +568,32 @@ class ModelOpenAIOCR(BaseAPIOCR):
         response = await client.chat.completions.create(
             **request_params,
         )
-        if not getattr(response, "choices", None):
+        choices = getattr(response, "choices", None)
+        if not choices:
+            raise RuntimeError(f"{self.PROVIDER_NAME} response did not contain choices.")
+        choice = choices[0]
+        message = getattr(choice, "message", None)
+        if message is None:
+            raise RuntimeError(f"{self.PROVIDER_NAME} response choice did not contain a message.")
+        text = self._extract_openai_text(getattr(message, "content", None))
+        if not self._normalize_ocr_text(text):
+            refusal = getattr(message, "refusal", None)
+            if isinstance(refusal, str):
+                refusal = refusal.strip()
+            if refusal:
+                raise RuntimeError(f"{self.PROVIDER_NAME} refused OCR request: {refusal}")
+            finish_reason = getattr(choice, "finish_reason", None)
+            finish_reason_value = getattr(finish_reason, "value", finish_reason)
+            finish_reason_norm = (
+                str(finish_reason_value).strip().lower() if finish_reason_value is not None else ""
+            )
+            if finish_reason_norm not in self._NORMAL_FINISH_REASONS:
+                raise RuntimeError(
+                    f"{self.PROVIDER_NAME} response returned empty OCR text "
+                    f"(finish_reason={finish_reason})."
+                )
             return ""
-        return self._extract_openai_text(response.choices[0].message.content)
+        return text
 
 
 class ModelGeminiOCR(BaseAPIOCR):
@@ -547,6 +608,7 @@ class ModelGeminiOCR(BaseAPIOCR):
     BROWSER_HEADERS = GEMINI_BROWSER_HEADERS
     PROVIDER_NAME = "Gemini OCR"
     RUNTIME_PROVIDER = "gemini"
+    _NORMAL_FINISH_REASONS = {"STOP"}
     SAFETY_SETTINGS = [
         {"category": "HARM_CATEGORY_HARASSMENT", "threshold": "OFF"},
         {"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "OFF"},
@@ -570,8 +632,46 @@ class ModelGeminiOCR(BaseAPIOCR):
         candidates = getattr(response, "candidates", None) or []
         if not candidates:
             return getattr(response, "text", "") or ""
-        parts = getattr(candidates[0].content, "parts", None) or []
+        content = getattr(candidates[0], "content", None)
+        parts = getattr(content, "parts", None) or []
         return "".join(part.text for part in parts if getattr(part, "text", None))
+
+    def _validate_and_extract_gemini_text(self, response) -> str:
+        from ..translators.common import (
+            extract_gemini_response_diagnostics,
+            format_gemini_response_diagnostics,
+            gemini_diagnostics_indicate_safety,
+        )
+
+        text = self._extract_gemini_text(response)
+        if self._normalize_ocr_text(text):
+            return text
+
+        diagnostics = extract_gemini_response_diagnostics(response)
+        block_reason = (diagnostics.get("block_reason_str") or "").strip().upper()
+        if block_reason and block_reason != "BLOCK_REASON_UNSPECIFIED":
+            raise RuntimeError(
+                f"{self.PROVIDER_NAME} response was blocked "
+                f"({format_gemini_response_diagnostics(diagnostics)})."
+            )
+        if gemini_diagnostics_indicate_safety(diagnostics):
+            raise RuntimeError(
+                f"{self.PROVIDER_NAME} response was blocked "
+                f"({format_gemini_response_diagnostics(diagnostics)})."
+            )
+        candidates = getattr(response, "candidates", None) or []
+        if not candidates:
+            raise RuntimeError(
+                f"{self.PROVIDER_NAME} response did not contain candidates "
+                f"({format_gemini_response_diagnostics(diagnostics)})."
+            )
+        finish_reason = (diagnostics.get("finish_reason_str") or "").strip().upper()
+        if finish_reason not in self._NORMAL_FINISH_REASONS:
+            raise RuntimeError(
+                f"{self.PROVIDER_NAME} response returned empty OCR text "
+                f"({format_gemini_response_diagnostics(diagnostics)})."
+            )
+        return ""
 
     async def _request_ocr_text(
         self,
@@ -611,4 +711,4 @@ class ModelGeminiOCR(BaseAPIOCR):
             request_kwargs["generationConfig"] = generation_overrides
         request_kwargs.update(request_overrides)
         response = await client.models.generate_content(**request_kwargs)
-        return self._extract_gemini_text(response)
+        return self._validate_and_extract_gemini_text(response)

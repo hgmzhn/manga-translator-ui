@@ -481,11 +481,12 @@ class _OpenAIResponse:
 
     class Choice:
         class Message:
-            def __init__(self, content):
+            def __init__(self, content, refusal=None):
                 self.content = content
+                self.refusal = refusal
 
-        def __init__(self, message_content, finish_reason):
-            self.message = self.Message(message_content)
+        def __init__(self, message_content, finish_reason, refusal=None, *, has_message=True):
+            self.message = self.Message(message_content, refusal=refusal) if has_message else None
             self.finish_reason = finish_reason
 
     class Usage:
@@ -495,14 +496,30 @@ class _OpenAIResponse:
             self.completion_tokens = completion_tokens
 
     def __init__(self, data):
+        data = data if isinstance(data, dict) else {}
         self.model = data.get('model', '')
-        self.choices = [
-            self.Choice(
-                choice['message']['content'],
-                choice.get('finish_reason', 'stop')
+        self.choices = []
+        for choice in data.get('choices') or []:
+            if not isinstance(choice, dict):
+                self.choices.append(self.Choice(None, 'stop', has_message=False))
+                continue
+            message = choice.get('message')
+            finish_reason = choice.get('finish_reason', 'stop')
+            if not isinstance(message, dict):
+                self.choices.append(self.Choice(None, finish_reason, has_message=False))
+                continue
+            refusal = message.get('refusal')
+            has_refusal = bool(refusal.strip()) if isinstance(refusal, str) else bool(refusal)
+            if 'content' not in message and not has_refusal:
+                self.choices.append(self.Choice(None, finish_reason, has_message=False))
+                continue
+            self.choices.append(
+                self.Choice(
+                    message.get('content'),
+                    finish_reason,
+                    refusal=refusal,
+                )
             )
-            for choice in data.get('choices', [])
-        ]
         usage_data = data.get('usage', {})
         self.usage = self.Usage(
             usage_data.get('total_tokens', 0),
