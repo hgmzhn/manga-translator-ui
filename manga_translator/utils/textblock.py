@@ -645,7 +645,12 @@ class TextBlock(object):
         """Render alignment(/gravity) determined through used language."""
         if self._alignment in ('left', 'center', 'right'):
             return self._alignment
-        if len(self.lines) == 1:
+        effective_line_count = len(self.lines)
+        if effective_line_count <= 1:
+            est_lines = getattr(self, 'estimated_line_count', None)
+            if isinstance(est_lines, (int, float)) and int(est_lines) > effective_line_count:
+                effective_line_count = int(est_lines)
+        if effective_line_count == 1:
             return 'center'
 
         if self.direction == 'h':
