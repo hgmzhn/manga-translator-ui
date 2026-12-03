@@ -8,6 +8,7 @@ Koharu Layout HighRes (RF-DETR Seg 2XL, 1920px) 漫画版面与文本实例分�
 import json
 import os
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -90,6 +91,8 @@ class KoharuLayoutHighresDetector(OfflineDetector):
     _NESTED_SUPPRESS_RATIO = 0.80
     _SFX_SHARED_GLYPHS_RATIO = 0.50
     _IN_BUBBLE_RATIO = 0.50
+    _PAPER_TOLERANCE = 32
+    _PLAIN_PAPER_RATIO = 0.99
 
     _IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32).reshape(3, 1, 1)
     _IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32).reshape(3, 1, 1)
@@ -523,17 +526,299 @@ class KoharuLayoutHighresDetector(OfflineDetector):
         return [item for i, item in enumerate(items) if i in kept_set]
 
     @staticmethod
-    def _clean_lettering_mask(item: _DetItem, img_h: int, img_w: int) -> None:
-        """字形掩码的核心几何清洗：
+    def _fill_mask_holes(mask_u8: np.ndarray) -> np.ndarray:
+        """4-连通填充二值掩码中不触及边界的内部封闭洞。"""
+        if mask_u8.size == 0:
+            return mask_u8
+        padded = cv2.copyMakeBorder(mask_u8, 1, 1, 1, 1, cv2.BORDER_CONSTANT, value=0)
+        flood = padded.copy()
+        ff_mask = np.zeros((padded.shape[0] + 2, padded.shape[1] + 2), dtype=np.uint8)
+        cv2.floodFill(flood, ff_mask, (0, 0), 255)
+        holes = cv2.bitwise_not(flood)
+        return cv2.bitwise_or(padded, holes)[1:-1, 1:-1]
+
+    @staticmethod
+    def _rect_dilate_bin(mask_u8: np.ndarray, radius: int) -> np.ndarray:
+        """O(1)/像素的矩形核（L∞ 范数）二值膨胀，数学等价于 MORPH_RECT dilate。"""
+        if radius <= 0 or mask_u8.size == 0:
+            return mask_u8 > 0
+        ksize = 2 * radius + 1
+        src = (mask_u8 > 0).astype(np.uint8)
+        return cv2.boxFilter(src, cv2.CV_32S, (ksize, ksize), normalize=False, borderType=cv2.BORDER_CONSTANT) > 0
+
+    @staticmethod
+    def _rect_close_bin(mask_u8: np.ndarray, radius: int) -> np.ndarray:
+        """O(1)/像素的矩形核（L∞ 范数）二值闭运算（先膨胀再腐蚀）。"""
+        if radius <= 0 or mask_u8.size == 0:
+            return mask_u8
+        ksize = 2 * radius + 1
+        src = (mask_u8 > 0).astype(np.uint8)
+        dilated = (
+            cv2.boxFilter(src, cv2.CV_32S, (ksize, ksize), normalize=False, borderType=cv2.BORDER_CONSTANT) > 0
+        )
+        inv = (~dilated).astype(np.uint8)
+        eroded = (
+            cv2.boxFilter(inv, cv2.CV_32S, (ksize, ksize), normalize=False, borderType=cv2.BORDER_CONSTANT) == 0
+        )
+        return np.where(eroded, np.uint8(255), np.uint8(0))
+
+    @classmethod
+    def _build_closed_block(
+        cls,
+        mask_u8: np.ndarray,
+        mask_x: int,
+        mask_y: int,
+        img_h: int,
+        img_w: int,
+        radius: int,
+    ) -> Tuple[np.ndarray, int, int]:
+        """对字形掩码做 L∞ 闭运算并填洞，得到连续文本块包络。"""
+        if mask_u8.size == 0 or radius <= 0:
+            return mask_u8, mask_x, mask_y
+        pad = 2 * radius
+        padded = cv2.copyMakeBorder(mask_u8, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=0)
+        closed = cls._rect_close_bin(padded, radius)
+        closed = cls._fill_mask_holes(closed)
+
+        pad_x = mask_x - pad
+        pad_y = mask_y - pad
+        src_x0 = max(0, -pad_x)
+        src_y0 = max(0, -pad_y)
+        src_x1 = min(closed.shape[1], img_w - pad_x)
+        src_y1 = min(closed.shape[0], img_h - pad_y)
+        if src_x1 <= src_x0 or src_y1 <= src_y0:
+            return mask_u8, mask_x, mask_y
+        valid = closed[src_y0:src_y1, src_x0:src_x1]
+        ys, xs = np.nonzero(valid)
+        if ys.size == 0:
+            return mask_u8, mask_x, mask_y
+        lx0, lx1 = int(xs.min()), int(xs.max()) + 1
+        ly0, ly1 = int(ys.min()), int(ys.max()) + 1
+        return valid[ly0:ly1, lx0:lx1].copy(), pad_x + src_x0 + lx0, pad_y + src_y0 + ly0
+
+    @classmethod
+    def _extract_page_ink(
+        cls,
+        block_mask: np.ndarray,
+        blk_x: int,
+        blk_y: int,
+        bbox: np.ndarray,
+        image_rgb: np.ndarray,
+        reach: int,
+    ) -> Optional[Tuple[np.ndarray, int, int, Optional[Tuple[int, int, int, int]]]]:
+        """在原图局部裁剪区做单次 Otsu 阈值分割（自动适配白底黑字 / 深底白字）：
+        1. 拉回被 RF-DETR 掩码在边缘截断的笔画末端（连通块须在 reach 内终止，防止蔓延到边框/画线）；
+        2. 在纯色纸底（气泡/白底）上补回被 RF-DETR 漏掉的细笔画（如“一”/标点）与被框半截的字形，
+           并返回反向扩展 bbox 所需的 held_extent。
+        """
+        img_h, img_w = image_rgb.shape[:2]
+        blk_h, blk_w = block_mask.shape[:2]
+        if blk_h == 0 or blk_w == 0:
+            return None
+
+        bx0 = max(0, int(np.floor(float(bbox[0]))))
+        by0 = max(0, int(np.floor(float(bbox[1]))))
+        bx1 = min(img_w, max(bx0 + 1, int(np.ceil(float(bbox[2])))))
+        by1 = min(img_h, max(by0 + 1, int(np.ceil(float(bbox[3])))))
+        line = min(bx1 - bx0, by1 - by0)
+        if line <= 0:
+            return None
+
+        if (by1 - by0) >= (bx1 - bx0):
+            lined = (bx0, max(0, by0 - line), bx1, min(img_h, by1 + line))
+        else:
+            lined = (max(0, bx0 - line), by0, min(img_w, bx1 + line), by1)
+
+        around = line + reach
+        left = max(0, min(blk_x - reach, bx0 - around))
+        top = max(0, min(blk_y - reach, by0 - around))
+        right = min(img_w, max(blk_x + blk_w + reach, bx1 + around))
+        bottom = min(img_h, max(blk_y + blk_h + reach, by1 + around))
+        crop_w, crop_h = right - left, bottom - top
+        if crop_w <= 0 or crop_h <= 0:
+            return None
+
+        raw_crop = image_rgb[top:bottom, left:right]
+        if raw_crop.ndim == 2:
+            gray = raw_crop
+            crop_rgb = np.stack([raw_crop, raw_crop, raw_crop], axis=-1)
+        else:
+            crop_rgb = raw_crop[:, :, :3]
+            gray = cv2.cvtColor(crop_rgb, cv2.COLOR_RGB2GRAY)
+
+        # Otsu 仅在 block ∪ bbox 内求阈值，避免远处大块画面暗部干扰弱对比度文字
+        reg_x0 = max(left, min(bx0, blk_x)) - left
+        reg_y0 = max(top, min(by0, blk_y)) - top
+        reg_x1 = min(right, max(bx1, blk_x + blk_w)) - left
+        reg_y1 = min(bottom, max(by1, blk_y + blk_h)) - top
+        region_gray = gray[reg_y0:reg_y1, reg_x0:reg_x1]
+        if region_gray.size == 0 or int(region_gray.min()) == int(region_gray.max()):
+            return None
+
+        otsu_thr, _ = cv2.threshold(region_gray, 0, 255, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)
+        dark = gray <= otsu_thr
+
+        inside = np.zeros((crop_h, crop_w), dtype=bool)
+        ox, oy = blk_x - left, blk_y - top
+        inside[oy : oy + blk_h, ox : ox + blk_w] = block_mask > 0
+
+        around_mask = ~inside
+        around_cnt = int(np.count_nonzero(around_mask))
+        if around_cnt > 0:
+            dark_around = int(np.count_nonzero(dark & around_mask))
+            light_ink = (2 * dark_around) > around_cnt
+        else:
+            covered_cnt = int(np.count_nonzero(inside))
+            dark_covered = int(np.count_nonzero(dark & inside))
+            light_ink = (2 * dark_covered) > covered_cnt
+
+        all_ink_bool = (~dark) if light_ink else dark
+        all_ink_u8 = np.where(all_ink_bool, np.uint8(255), np.uint8(0))
+
+        # 1. 拉回 block 边缘被截断且在 reach 内终止的字形末端
+        inside_u8 = np.where(inside, np.uint8(255), np.uint8(0))
+        near = cls._rect_dilate_bin(inside_u8, reach)
+        ring_u8 = np.where(near & (~inside) & all_ink_bool, np.uint8(255), np.uint8(0))
+
+        cut_off = np.zeros((crop_h, crop_w), dtype=bool)
+        ring_n, ring_labels = cv2.connectedComponents(ring_u8, connectivity=8)
+        if ring_n > 1:
+            k3 = np.ones((3, 3), dtype=np.uint8)
+            joins_zone = cv2.dilate(np.where(inside & all_ink_bool, np.uint8(255), np.uint8(0)), k3) > 0
+            outside_near_zone = cv2.dilate(np.where(~near, np.uint8(255), np.uint8(0)), k3) > 0
+            outside_near_zone[0, :] = True
+            outside_near_zone[-1, :] = True
+            outside_near_zone[:, 0] = True
+            outside_near_zone[:, -1] = True
+
+            join_vals = ring_labels[joins_zone]
+            if join_vals.size > 0:
+                lut = np.bincount(join_vals, minlength=ring_n) > 0
+                lut[0] = False
+                if np.any(lut):
+                    run_vals = ring_labels[outside_near_zone]
+                    if run_vals.size > 0:
+                        lut[np.bincount(run_vals, minlength=ring_n) > 0] = False
+                    if np.any(lut):
+                        cut_off = lut[ring_labels]
+
+        # 2. 纯色纸底（气泡/白底）上补回漏掉的细笔画与被框半截的完整字形，并记录 held_extent
+        edges_u8 = cv2.dilate(all_ink_u8, np.ones((5, 5), dtype=np.uint8))
+        not_edges_u8 = cv2.bitwise_not(edges_u8)
+
+        def _is_plain_paper(rect_page: Tuple[int, int, int, int]) -> bool:
+            rx0 = max(0, rect_page[0] - left)
+            ry0 = max(0, rect_page[1] - top)
+            rx1 = min(crop_w, rect_page[2] - left)
+            ry1 = min(crop_h, rect_page[3] - top)
+            if rx1 <= rx0 or ry1 <= ry0:
+                return False
+            sub_mask = not_edges_u8[ry0:ry1, rx0:rx1]
+            cnt = cv2.countNonZero(sub_mask)
+            if cnt < 16:
+                return False
+            sub_rgb = crop_rgb[ry0:ry1, rx0:rx1]
+            mid = cnt // 2
+            # OpenCV C++ 带掩码直方图 + inRange，避免 4K 大图上的大数组拷贝与排序
+            medians = []
+            for ch in range(3):
+                hist = cv2.calcHist([sub_rgb], [ch], sub_mask, [256], [0, 256]).reshape(-1)
+                medians.append(int(np.searchsorted(hist.cumsum(), mid, side="right")))
+            tol = cls._PAPER_TOLERANCE
+            lo = (max(0, medians[0] - tol), max(0, medians[1] - tol), max(0, medians[2] - tol))
+            hi = (min(255, medians[0] + tol), min(255, medians[1] + tol), min(255, medians[2] + tol))
+            in_range = cv2.inRange(sub_rgb, lo, hi)
+            close_cnt = cv2.countNonZero(cv2.bitwise_and(in_range, sub_mask))
+            return float(close_cnt) >= cls._PLAIN_PAPER_RATIO * float(cnt)
+
+        boxed = (bx0, by0, bx1, by1)
+        plain_box = _is_plain_paper(boxed)
+        plain_line = _is_plain_paper(lined)
+
+        kept_pieces_mask = np.zeros((crop_h, crop_w), dtype=bool)
+        held_extent: Optional[Tuple[int, int, int, int]] = None
+
+        if plain_box or plain_line:
+            bx0_c, by0_c, bx1_c, by1_c = bx0 - left, by0 - top, bx1 - left, by1 - top
+            lx0_c, ly0_c, lx1_c, ly1_c = lined[0] - left, lined[1] - top, lined[2] - left, lined[3] - top
+
+            # 找到框内面积最大的纸底连通域（4-连通）
+            paper_u8 = cv2.bitwise_not(all_ink_u8)
+            paper_n, paper_labels = cv2.connectedComponents(paper_u8, connectivity=4)
+            own_paper_id = 0
+            if paper_n > 1:
+                box_paper_ids = paper_labels[by0_c:by1_c, bx0_c:bx1_c]
+                counts = np.bincount(box_paper_ids.ravel(), minlength=paper_n)
+                counts[0] = 0
+                best_id = int(counts.argmax())
+                if counts[best_id] > 0:
+                    own_paper_id = best_id
+
+            pieces_n, pieces_labels, pieces_stats, _ = cv2.connectedComponentsWithStats(all_ink_u8, connectivity=8)
+            if pieces_n > 1:
+                box_inside = inside[by0_c:by1_c, bx0_c:bx1_c]
+                held_vals = pieces_labels[by0_c:by1_c, bx0_c:bx1_c][box_inside]
+                held_lut = np.bincount(held_vals, minlength=pieces_n) > 0 if held_vals.size > 0 else np.zeros(pieces_n, dtype=bool)
+                held_lut[0] = False
+
+                on_own_lut = np.zeros(pieces_n, dtype=bool)
+                if own_paper_id > 0:
+                    cross3 = cv2.getStructuringElement(cv2.MORPH_CROSS, (3, 3))
+                    own_dilated = cv2.dilate(
+                        np.where(paper_labels == own_paper_id, np.uint8(255), np.uint8(0)), cross3
+                    ) > 0
+                    own_vals = pieces_labels[own_dilated]
+                    if own_vals.size > 0:
+                        on_own_lut = np.bincount(own_vals, minlength=pieces_n) > 0
+                        on_own_lut[0] = False
+
+                keep_lut = np.zeros(pieces_n, dtype=bool)
+                hx0, hy0, hx1, hy1 = crop_w, crop_h, 0, 0
+                for pid in range(1, pieces_n):
+                    px = int(pieces_stats[pid, cv2.CC_STAT_LEFT])
+                    py = int(pieces_stats[pid, cv2.CC_STAT_TOP])
+                    pw = int(pieces_stats[pid, cv2.CC_STAT_WIDTH])
+                    ph = int(pieces_stats[pid, cv2.CC_STAT_HEIGHT])
+                    if max(pw, ph) > line:
+                        continue
+                    leaves_box = (px < bx0_c) or (py < by0_c) or (px + pw > bx1_c) or (py + ph > by1_c)
+                    leaves_line = (px < lx0_c) or (py < ly0_c) or (px + pw > lx1_c) or (py + ph > ly1_c)
+                    whole = plain_box and bool(held_lut[pid])
+                    if whole or (
+                        (plain_box and not leaves_box)
+                        or (plain_line and not leaves_line and bool(on_own_lut[pid]))
+                    ):
+                        keep_lut[pid] = True
+                    if whole:
+                        hx0 = min(hx0, px)
+                        hy0 = min(hy0, py)
+                        hx1 = max(hx1, px + pw)
+                        hy1 = max(hy1, py + ph)
+
+                if np.any(keep_lut):
+                    kept_pieces_mask = keep_lut[pieces_labels]
+                if hx1 > hx0 and hy1 > hy0:
+                    held_extent = (left + hx0, top + hy0, left + hx1, top + hy1)
+
+        ink_bool = (inside & all_ink_bool) | cut_off | kept_pieces_mask
+        if not np.any(ink_bool):
+            return None
+        return np.where(ink_bool, np.uint8(255), np.uint8(0)), left, top, held_extent
+
+    @classmethod
+    def _clean_lettering_mask(cls, item: _DetItem, image_rgb: np.ndarray) -> None:
+        """原图像素级字形掩码精修：
         1. 丢弃 RF-DETR 预测到远处其他区域的杂散 mask 噪点（仅保留贴近 bbox 的连通域）；
-        2. 填充 bbox 内部封闭字心/描边内部洞；
-        3. 按页面尺度做 2px/1024px 轻量抗锯齿膨胀。
+        2. 回到原图像素做 Otsu 自适应字形拟合，拉回截断的笔画末端与纯底漏检细笔画，
+           并按完整字形反向微扩 bbox 防止切字；
+        3. 仅在 bbox 内部填充封闭字心/描边内部洞，最后做 2px/1024px 轻量抗锯齿膨胀。
         """
         if item.mask.size == 0:
             return
+        img_h, img_w = image_rgb.shape[:2]
         scale_ref = float(max(img_h, img_w)) / 1024.0
-        reach = max(2, int(round(6.0 * scale_ref)))
-        margin = max(1, int(round(2.0 * scale_ref)))
+        reach = max(1, min(127, int(round(6.0 * scale_ref))))
+        margin = max(1, min(127, int(round(2.0 * scale_ref))))
 
         x1, y1, x2, y2 = [float(v) for v in item.bbox]
         bw, bh = max(1.0, x2 - x1), max(1.0, y2 - y1)
@@ -546,7 +831,6 @@ class KoharuLayoutHighresDetector(OfflineDetector):
         clip_y1 = min(mh, int(np.ceil(y2 + down)) - item.mask_y)
 
         if clip_x1 <= clip_x0 or clip_y1 <= clip_y0:
-            # 掩码完全偏离 bbox 时兜底回退到 bbox 矩形
             bx0, by0 = max(0, int(np.floor(x1))), max(0, int(np.floor(y1)))
             bx1, by1 = min(img_w, max(bx0 + 1, int(np.ceil(x2)))), min(img_h, max(by0 + 1, int(np.ceil(y2))))
             item.mask_x, item.mask_y = bx0, by0
@@ -568,23 +852,69 @@ class KoharuLayoutHighresDetector(OfflineDetector):
                 valid_cc = np.unique(labels_map[ry0:ry1, rx0:rx1])
                 valid_cc = valid_cc[valid_cc != 0]
                 if valid_cc.size > 0:
-                    sub = np.where(np.isin(labels_map, valid_cc), np.uint8(255), np.uint8(0))
+                    cc_lut = np.zeros(num_labels, dtype=np.uint8)
+                    cc_lut[valid_cc] = 255
+                    sub = cc_lut[labels_map]
 
-        # 填充封闭洞（字心 / 空心描边字内部）
-        padded = cv2.copyMakeBorder(sub, margin + 1, margin + 1, margin + 1, margin + 1, cv2.BORDER_CONSTANT, value=0)
-        flood = padded.copy()
-        ff_mask = np.zeros((padded.shape[0] + 2, padded.shape[1] + 2), dtype=np.uint8)
-        cv2.floodFill(flood, ff_mask, (0, 0), 255)
-        holes = cv2.bitwise_not(flood)
-        filled = cv2.bitwise_or(padded, holes)
+        # 紧凑裁切清洗后的 RF-DETR 掩码
+        ys, xs = np.nonzero(sub)
+        if ys.size == 0:
+            return
+        sx0, sx1 = int(xs.min()), int(xs.max()) + 1
+        sy0, sy1 = int(ys.min()), int(ys.max()) + 1
+        sub = sub[sy0:sy1, sx0:sx1].copy()
+        sub_x += sx0
+        sub_y += sy0
+
+        # 原图像素级字形拟合（失败或无墨迹对比时回退纯几何清洗）
+        block_mask, blk_x, blk_y = cls._build_closed_block(sub, sub_x, sub_y, img_h, img_w, reach)
+        ink_res = cls._extract_page_ink(block_mask, blk_x, blk_y, item.bbox, image_rgb, reach)
+
+        if ink_res is not None:
+            ink_mask, ink_x, ink_y, held_extent = ink_res
+            if held_extent is not None:
+                hx0, hy0, hx1, hy1 = held_extent
+                item.bbox = np.array(
+                    [
+                        max(0.0, min(float(item.bbox[0]), float(hx0))),
+                        max(0.0, min(float(item.bbox[1]), float(hy0))),
+                        min(float(img_w), max(float(item.bbox[2]), float(hx1))),
+                        min(float(img_h), max(float(item.bbox[3]), float(hy1))),
+                    ],
+                    dtype=np.float32,
+                )
+
+            # 合并 ink_mask 与清洗后的 RF-DETR sub 掩码到带 margin 留白的画布
+            ux0 = min(ink_x, sub_x) - margin
+            uy0 = min(ink_y, sub_y) - margin
+            ux1 = max(ink_x + ink_mask.shape[1], sub_x + sub.shape[1]) + margin
+            uy1 = max(ink_y + ink_mask.shape[0], sub_y + sub.shape[0]) + margin
+            canvas = np.zeros((uy1 - uy0, ux1 - ux0), dtype=np.uint8)
+            canvas[ink_y - uy0 : ink_y - uy0 + ink_mask.shape[0], ink_x - ux0 : ink_x - ux0 + ink_mask.shape[1]] = (
+                ink_mask
+            )
+            sub_dst = canvas[sub_y - uy0 : sub_y - uy0 + sub.shape[0], sub_x - ux0 : sub_x - ux0 + sub.shape[1]]
+            np.maximum(sub_dst, sub, out=sub_dst)
+            pad_x, pad_y = ux0, uy0
+        else:
+            canvas = cv2.copyMakeBorder(sub, margin, margin, margin, margin, cv2.BORDER_CONSTANT, value=0)
+            pad_x, pad_y = sub_x - margin, sub_y - margin
+
+        # 仅填充 bbox 内部封闭洞（避免把框外闭合背景误填成实心）
+        enclosed = cls._fill_mask_holes(canvas)
+        bx0_c = max(0, int(np.floor(float(item.bbox[0]))) - pad_x)
+        by0_c = max(0, int(np.floor(float(item.bbox[1]))) - pad_y)
+        bx1_c = min(canvas.shape[1], int(np.ceil(float(item.bbox[2]))) - pad_x)
+        by1_c = min(canvas.shape[0], int(np.ceil(float(item.bbox[3]))) - pad_y)
+        if bx1_c > bx0_c and by1_c > by0_c:
+            roi = canvas[by0_c:by1_c, bx0_c:bx1_c]
+            np.maximum(roi, enclosed[by0_c:by1_c, bx0_c:bx1_c], out=roi)
 
         # 轻量膨胀收抗锯齿边缘
         ksize = 2 * margin + 1
         kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ksize, ksize))
-        dilated = cv2.dilate(filled, kernel, iterations=1)
+        dilated = cv2.dilate(canvas, kernel, iterations=1)
 
-        pad_x = sub_x - (margin + 1)
-        pad_y = sub_y - (margin + 1)
         # 裁回页面有效范围
         src_x0 = max(0, -pad_x)
         src_y0 = max(0, -pad_y)
@@ -1146,10 +1476,14 @@ class KoharuLayoutHighresDetector(OfflineDetector):
         # 1. 同类 NMS + text 嵌套抑制
         items = self._suppress_duplicates(items, iou_thr=nms_iou)
 
-        # 2. 对所有文字/拟声词掩码做去噪、补洞与轻量抗锯齿膨胀
-        for it in items:
-            if it.label in ("text", "onomatopoeia"):
-                self._clean_lettering_mask(it, orig_h, orig_w)
+        # 2. 对所有文字/拟声词掩码做原图像素级字形拟合、去噪补洞与防切字扩框（多线程并行）
+        lettering_to_clean = [it for it in items if it.label in ("text", "onomatopoeia")]
+        if len(lettering_to_clean) > 1:
+            workers = min(8, len(lettering_to_clean), os.cpu_count() or 4)
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                list(pool.map(lambda it: self._clean_lettering_mask(it, image), lettering_to_clean))
+        elif lettering_to_clean:
+            self._clean_lettering_mask(lettering_to_clean[0], image)
 
         # 3. 拟声词共享字形合并 + 跨类去重（优先 text）+ 像素级重叠字形互斥切分
         items = self._merge_onomatopoeia(items, iou_thr=nms_iou)
