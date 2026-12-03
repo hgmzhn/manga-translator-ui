@@ -578,6 +578,8 @@ class ModelOpenAIOCR(BaseAPIOCR):
         text = self._extract_openai_text(getattr(message, "content", None))
         if not self._normalize_ocr_text(text):
             refusal = getattr(message, "refusal", None)
+            if isinstance(refusal, str):
+                refusal = refusal.strip()
             if refusal:
                 raise RuntimeError(f"{self.PROVIDER_NAME} refused OCR request: {refusal}")
             finish_reason = getattr(choice, "finish_reason", None)

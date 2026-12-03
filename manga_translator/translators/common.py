@@ -481,11 +481,12 @@ class _OpenAIResponse:
 
     class Choice:
         class Message:
-            def __init__(self, content):
+            def __init__(self, content, refusal=None):
                 self.content = content
+                self.refusal = refusal
 
-        def __init__(self, message_content, finish_reason):
-            self.message = self.Message(message_content)
+        def __init__(self, message_content, finish_reason, refusal=None):
+            self.message = self.Message(message_content, refusal=refusal)
             self.finish_reason = finish_reason
 
     class Usage:
@@ -496,13 +497,16 @@ class _OpenAIResponse:
 
     def __init__(self, data):
         self.model = data.get('model', '')
-        self.choices = [
-            self.Choice(
-                choice['message']['content'],
-                choice.get('finish_reason', 'stop')
+        self.choices = []
+        for choice in data.get('choices', []):
+            message = choice.get('message') or {}
+            self.choices.append(
+                self.Choice(
+                    message.get('content'),
+                    choice.get('finish_reason', 'stop'),
+                    refusal=message.get('refusal'),
+                )
             )
-            for choice in data.get('choices', [])
-        ]
         usage_data = data.get('usage', {})
         self.usage = self.Usage(
             usage_data.get('total_tokens', 0),

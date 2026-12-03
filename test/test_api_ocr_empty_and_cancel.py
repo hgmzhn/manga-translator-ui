@@ -98,7 +98,7 @@ def test_openai_ocr_blank_regions_return_empty_without_retry(monkeypatch):
         [
             _OpenAIResponse({"choices": [{"message": {"content": "나중에"}, "finish_reason": "stop"}]}),
             _OpenAIResponse({"choices": [{"message": {"content": ""}, "finish_reason": "stop"}]}),
-            _OpenAIResponse({"choices": [{"message": {"content": "  \n\t "}, "finish_reason": "stop"}]}),
+            _OpenAIResponse({"choices": [{"message": {"content": "  \n\t ", "refusal": "  "}, "finish_reason": "stop"}]}),
             _OpenAIResponse({"choices": [{"message": {"content": None}, "finish_reason": "stop"}]}),
             _OpenAIResponse({"choices": [{"message": {"content": "```\n```"}, "finish_reason": None}]}),
         ]
@@ -178,13 +178,25 @@ def test_gemini_ocr_blank_regions_return_empty_without_retry(monkeypatch):
         _OpenAIResponse({"choices": []}),
         _OpenAIResponse({"choices": [{"message": {"content": ""}, "finish_reason": "content_filter"}]}),
         _OpenAIResponse({"choices": [{"message": {"content": None}, "finish_reason": "length"}]}),
-        SimpleNamespace(
-            choices=[
-                SimpleNamespace(
-                    message=SimpleNamespace(content=None, refusal="I cannot read this image."),
-                    finish_reason="stop",
-                )
-            ]
+        _OpenAIResponse(
+            {
+                "choices": [
+                    {
+                        "message": {"content": None, "refusal": "I cannot read this image."},
+                        "finish_reason": "stop",
+                    }
+                ]
+            }
+        ),
+        _OpenAIResponse(
+            {
+                "choices": [
+                    {
+                        "message": {"refusal": "Policy refusal without content field."},
+                        "finish_reason": "stop",
+                    }
+                ]
+            }
         ),
     ],
 )
