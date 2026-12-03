@@ -599,6 +599,9 @@ async def dispatch(
                 detected_dir = getattr(txtln, 'detected_direction', None)
                 if detected_dir in ('h', 'v'):
                     region.detected_direction = detected_dir
+                est_lines = getattr(txtln, 'estimated_line_count', None)
+                if isinstance(est_lines, (int, float)) and int(est_lines) >= 1:
+                    region.estimated_line_count = int(est_lines)
                 text_regions.append(region)
             continue
         remaining_textlines.append(txtln)

@@ -1942,11 +1942,7 @@ class CommonTranslator(InfererModule):
                     region_count = 1
                     # 尝试从 text_regions 获取
                     if text_regions and region_idx < len(text_regions):
-                        region = text_regions[region_idx]
-                        if hasattr(region, 'lines') and region.lines is not None:
-                            region_count = len(region.lines)
-                        elif isinstance(region, dict) and 'lines' in region:
-                            region_count = len(region['lines'])
+                        region_count = self._resolve_region_line_count(text_regions[region_idx])
                     
                     # 如果获取失败（比如纯文本模式下 text_regions 为空），回退到数换行符
                     if region_count == 1 and text:
@@ -1976,6 +1972,25 @@ class CommonTranslator(InfererModule):
             'text_regions': getattr(ctx, 'text_regions', []) if ctx else []
         }]
         return self._build_unified_user_prompt(batch_data, ctx, prev_context, retry_attempt, retry_reason, is_image_mode=False)
+
+    @staticmethod
+    def _resolve_region_line_count(region) -> int:
+        """获取文本块的原始行/列数；整块检测器仅产出 1 个框但提供 estimated_line_count 时优先使用估计值。"""
+        line_count = 1
+        if hasattr(region, 'lines') and region.lines is not None:
+            line_count = len(region.lines)
+        elif isinstance(region, dict) and 'lines' in region and region['lines'] is not None:
+            line_count = len(region['lines'])
+
+        if line_count <= 1:
+            est = (
+                region.get('estimated_line_count')
+                if isinstance(region, dict)
+                else getattr(region, 'estimated_line_count', None)
+            )
+            if isinstance(est, (int, float)) and int(est) > line_count:
+                line_count = int(est)
+        return max(1, int(line_count))
 
     def _validate_br_markers(self, translations: List[str], queries: List[str] = None, ctx=None, batch_indices: List[int] = None, batch_data: List = None, split_level: int = 0) -> bool:
         """
@@ -2025,7 +2040,7 @@ class CommonTranslator(InfererModule):
 
                 if region_idx < len(ctx.text_regions):
                     region = ctx.text_regions[region_idx]
-                    region_count = len(region.lines) if hasattr(region, 'lines') else 1
+                    region_count = self._resolve_region_line_count(region)
                     region_counts.append(region_count)
                     if region_count < 2:
                         single_region_indices.append(idx)
@@ -2038,7 +2053,7 @@ class CommonTranslator(InfererModule):
                 for data in batch_data:
                     if 'text_regions' in data and data['text_regions'] and region_idx < len(data['text_regions']):
                         region = data['text_regions'][region_idx]
-                        region_count = len(region.lines) if hasattr(region, 'lines') else 1
+                        region_count = self._resolve_region_line_count(region)
                         region_counts.append(region_count)
                         if region_count < 2:
                             single_region_indices.append(idx)
