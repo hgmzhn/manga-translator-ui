@@ -45,7 +45,7 @@ lastUpdated: true
 - `OpenAI OCR`：需要对应 API 配置。
 - `Gemini OCR`：需要对应 API 配置。
 
-离线模型加载到所选设备，API 引擎需要对应 API 配置。默认值：`48px`。
+离线模型加载到所选设备，API 引擎需要对应 API 配置。搭配 `koharu_layout_highres` 检测器时，推荐优先使用 `hayai_ocr`、`mocr`、`paddleocr_vl`、`openai_ocr`、`gemini_ocr` 等块级/多行 OCR；若选用 `32px`、`48px`、`48px_ctc`、`paddleocr*` 等单行 OCR，流程也会自动按字形投影切分为单行后识别并还原回整块区域。默认值：`48px`。
 
 #### 混合 OCR {#hybrid-ocr}
 

@@ -1492,22 +1492,30 @@ class KoharuLayoutHighresDetector(OfflineDetector):
         return float(inside) / float(total)
 
     @classmethod
-    def _estimate_typography_metrics(cls, item: _DetItem) -> Tuple[float, str, int]:
+    def _estimate_typography_metrics(
+        cls,
+        item: _DetItem,
+        img_h: int = 0,
+        img_w: int = 0,
+    ) -> Tuple[float, str, int, Optional[List[Quadrilateral]]]:
         """基于字形掩码的跨行投影轮廓同时估算：
         1. 真实单字字号（取不小于中位宽度行的加权中位数，避免整块多行框字号虚高）；
-        2. 文本排版方向（'v' / 'h'），可准确识别“宽大于高的多列短竖排气泡”与“高大于宽的多行横排框”；
-        3. 估算的原始列数/行数（过滤窄注音/振假名），供下游 AI 断句准确获知原气泡行数。
+        2. 文本排版方向（'v' / 'h'），可准确识别“宽大于高的多列短竖排气泡”；
+        3. 估算的原始列数/行数（过滤窄注音/振假名），供下游 AI 断句与竖排顶格对齐；
+        4. 按主列/主行切出的单行子框列表（按阅读顺序排列），仅在下游选用 48px/32px/paddleocr
+           等单行 OCR 时按需启用，块级 OCR 保持整块输入不变。
         """
         bw = max(1.0, float(item.bbox[2] - item.bbox[0]))
         bh = max(1.0, float(item.bbox[3] - item.bbox[1]))
         fallback = min(bw, bh)
         default_dir = "v" if bh >= bw else "h"
         if item.mask.size == 0:
-            return fallback, default_dir, 1
+            return fallback, default_dir, 1, None
 
         # 优先使用未膨胀的原图字形墨迹掩码（并与 disjoint 清洗后的 item.mask 求交），
         # 这样振假名与正文字列之间保留清晰缝隙，不会被膨胀粘连成单列。
         source_mask = item.mask
+        src_x0, src_y0 = item.mask_x, item.mask_y
         if item.ink_mask is not None and item.ink_mask.size > 0:
             ix0, iy0 = item.ink_x, item.ink_y
             ix1, iy1 = ix0 + item.ink_mask.shape[1], iy0 + item.ink_mask.shape[0]
@@ -1522,11 +1530,12 @@ class KoharuLayoutHighresDetector(OfflineDetector):
                 )
                 if np.any(inter):
                     source_mask = np.where(inter, np.uint8(255), np.uint8(0))
+                    src_x0, src_y0 = ox0, oy0
 
         mask_bin = (source_mask > 0).astype(np.uint32)
         mh, mw = mask_bin.shape[:2]
         if mh < 4 or mw < 4:
-            return fallback, default_dir, 1
+            return fallback, default_dir, 1, None
 
         def _extract_runs(axis_is_col: bool) -> List[Tuple[int, int, float, int]]:
             """返回 [(start, breadth, length_along, ink_count), ...]。"""
@@ -1579,7 +1588,6 @@ class KoharuLayoutHighresDetector(OfflineDetector):
         col_gap = _median_gap(broad_cols)
         row_gap = _median_gap(broad_rows)
         med_broad_col = _weighted_median_run(broad_cols)
-        med_broad_row = _weighted_median_run(broad_rows)
 
         # 方向判定：默认按高宽比；对“宽大于高的多列短竖排气泡”（列长 >= 3 字且列间距 >= 1.5x 行距）纠正为竖排。
         # 不做反向“高大于宽 -> 横排”翻转，避免日漫 2 列竖排短气泡（如 4 个对齐片假名）被误判为横排。
@@ -1598,19 +1606,90 @@ class KoharuLayoutHighresDetector(OfflineDetector):
         active_runs = col_runs if vertical else row_runs
         mid_run = _weighted_median_run(active_runs)
         if mid_run is None or mid_run[1] <= 0:
-            return fallback, direction, 1
+            return fallback, direction, 1, None
         broad = [r for r in active_runs if r[1] >= mid_run[1]]
         est_run = _weighted_median_run(broad) or mid_run
         est_f = float(np.clip(float(est_run[1]), min(10.0, fallback), fallback))
 
-        # 估算有效主行/列数：过滤宽 <= 0.55 * est_f 的窄注音/振假名与杂散细划
-        main_lines = [r for r in active_runs if float(r[1]) > 0.55 * est_f]
+        # 先合并同列内被极窄间隙断开的并排符号（如竖排 “!?”、“川”），前提是合并后总宽度不超过单字字号 est_f，
+        # 避免误把振假名并入正文字列。
+        merged_active: List[Tuple[int, int, float, int]] = []
+        max_intra_gap = max(4.0, 0.25 * est_f)
+        for run in active_runs:
+            if merged_active:
+                prev = merged_active[-1]
+                gap_px = float(run[0] - (prev[0] + prev[1]))
+                combined_breadth = (run[0] + run[1]) - prev[0]
+                if gap_px <= max_intra_gap and float(combined_breadth) <= est_f * 1.05:
+                    merged_active[-1] = (
+                        prev[0],
+                        combined_breadth,
+                        max(prev[2], run[2]),
+                        prev[3] + run[3],
+                    )
+                    continue
+            merged_active.append(run)
+
+        # 估算有效主行/列数：过滤窄注音/振假名，同时保留全高细标点列（如纯 “ー…!” 列）
+        full_along = float(mh if vertical else mw)
+        peak_run_ink = max((r[3] for r in merged_active), default=1)
+        main_lines = [
+            r for r in merged_active
+            if float(r[1]) > 0.55 * est_f
+            or (
+                float(r[1]) > 0.35 * est_f
+                and r[2] >= 0.70 * full_along
+                and float(r[3]) >= 0.25 * float(peak_run_ink)
+            )
+        ]
         line_count = max(1, len(main_lines))
-        return est_f, direction, line_count
+
+        # 构造按阅读顺序排列的单行子框（竖排从右到左，横排从上到下），供单行 OCR 自动切行复用
+        sub_quads: Optional[List[Quadrilateral]] = None
+        if len(main_lines) >= 2:
+            ordered_lines = sorted(main_lines, key=lambda r: r[0], reverse=vertical)
+            pad_across = min(max(2, int(round(0.08 * est_f))), 5)
+            pad_along = max(2, int(round(0.14 * est_f)))
+            max_x = float(img_w) if img_w > 0 else float(src_x0 + mw + pad_along)
+            max_y = float(img_h) if img_h > 0 else float(src_y0 + mh + pad_along)
+            built: List[Quadrilateral] = []
+            for start, breadth, _, _ in ordered_lines:
+                if vertical:
+                    col_slice = mask_bin[:, start : start + breadth]
+                    nz_y = np.flatnonzero(col_slice.any(axis=1))
+                    if nz_y.size == 0:
+                        continue
+                    sx0 = max(0.0, float(src_x0 + start - pad_across))
+                    sx1 = min(max_x, float(src_x0 + start + breadth + pad_across))
+                    sy0 = max(0.0, float(src_y0 + int(nz_y[0]) - pad_along))
+                    sy1 = min(max_y, float(src_y0 + int(nz_y[-1]) + 1 + pad_along))
+                else:
+                    row_slice = mask_bin[start : start + breadth, :]
+                    nz_x = np.flatnonzero(row_slice.any(axis=0))
+                    if nz_x.size == 0:
+                        continue
+                    sx0 = max(0.0, float(src_x0 + int(nz_x[0]) - pad_along))
+                    sx1 = min(max_x, float(src_x0 + int(nz_x[-1]) + 1 + pad_along))
+                    sy0 = max(0.0, float(src_y0 + start - pad_across))
+                    sy1 = min(max_y, float(src_y0 + start + breadth + pad_across))
+                if sx1 - sx0 < 2.0 or sy1 - sy0 < 2.0:
+                    continue
+                spts = np.round(
+                    np.array([[sx0, sy0], [sx1, sy0], [sx1, sy1], [sx0, sy1]], dtype=np.float32)
+                ).astype(np.int32)
+                sq = Quadrilateral(spts, "", float(item.score))
+                sq.font_size = float(est_f)
+                sq.direction = direction
+                sq.assigned_direction = direction
+                built.append(sq)
+            if len(built) >= 2:
+                sub_quads = built
+
+        return est_f, direction, line_count, sub_quads
 
     @classmethod
     def _estimate_single_char_font_size(cls, item: _DetItem) -> float:
-        est_fs, _, _ = cls._estimate_typography_metrics(item)
+        est_fs, _, _, _ = cls._estimate_typography_metrics(item)
         return est_fs
 
     # ------------------------------------------------------------------
@@ -1963,10 +2042,12 @@ class KoharuLayoutHighresDetector(OfflineDetector):
             if cv2.contourArea(pts) <= 1.0:
                 continue
             quad = Quadrilateral(pts, "", float(it.score))
-            est_fs, est_dir, est_lines = self._estimate_typography_metrics(it)
+            est_fs, est_dir, est_lines, sub_quads = self._estimate_typography_metrics(it, orig_h, orig_w)
             quad.font_size = float(est_fs)
             quad.estimated_font_size = float(est_fs)
             quad.estimated_line_count = int(est_lines)
+            if sub_quads is not None:
+                quad.sub_textlines = sub_quads
             quad.direction = est_dir
             quad.assigned_direction = est_dir
             quad.detected_direction = est_dir

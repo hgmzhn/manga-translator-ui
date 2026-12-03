@@ -255,6 +255,7 @@
   - **default**：默认检测器（DBNet + ResNet34）
   - **ctd**：Comic 文本检测器
   - **craft**：CRAFT 检测器
+  - **koharu_layout_highres**：高分版面实例分割检测器（RF-DETR Seg 2XL 1920px），输出整块对白与拟声词，原生支持拟声词过滤、气泡掩码复用（跳过 MangaLens）与分镜排序（跳过 Kumiko），推荐 `text_threshold` 设为 `0.30` 左右；最适配块级/多行 OCR（`hayai_ocr`、`mocr`、`paddleocr_vl`、`openai_ocr`、`gemini_ocr`），选用 `48px`/`48px_ctc`/`32px`/`paddleocr` 等单行 OCR 时也会自动按字形投影切行识别
 
 - **检测大小 (detection_size)**：检测时的图像缩放尺寸（默认 2048，越大越准确但越慢）
 
@@ -284,11 +285,9 @@
 
 - **启用YOLO辅助检测 (use_yolo_obb)**：使用 YOLO 有向边界框辅助检测（提高检测准确率）
 
-- **拟声词过滤 (use_sfx_filter)**：过滤缺少 YOLO 支持的主检测框，默认关闭
-  - 主检测框被 YOLO `other` 框完整包裹时保留
-  - 主检测框与其他 YOLO OBB 框的重叠率达到 `yolo_obb_overlap_threshold` 时保留
-  - 两项都不满足时过滤，适合减少拟声词、装饰字等误检
-  - 需同时启用 `use_yolo_obb`
+- **拟声词过滤 (use_sfx_filter)**：过滤拟声词检测框，默认关闭
+  - 使用 `koharu_layout_highres` 时，直接按模型原生 `onomatopoeia` 类别与自带气泡掩码过滤，**无需开启 `use_yolo_obb`**
+  - 其他检测器需同时启用 `use_yolo_obb`：主检测框被 YOLO `other` 框完整包裹、或与其他 YOLO OBB 框重叠率达到 `yolo_obb_overlap_threshold` 时保留，否则过滤
 
 - **YOLO置信度阈值 (yolo_obb_conf)**：YOLO 辅助检测的置信度阈值（值越高越严格）
 

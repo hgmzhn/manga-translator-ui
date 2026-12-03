@@ -1942,7 +1942,7 @@ class CommonTranslator(InfererModule):
                     region_count = 1
                     # 尝试从 text_regions 获取
                     if text_regions and region_idx < len(text_regions):
-                        region_count = self._resolve_region_line_count(text_regions[region_idx])
+                        region_count = CommonTranslator._resolve_region_line_count(text_regions[region_idx])
                     
                     # 如果获取失败（比如纯文本模式下 text_regions 为空），回退到数换行符
                     if region_count == 1 and text:
@@ -2040,7 +2040,7 @@ class CommonTranslator(InfererModule):
 
                 if region_idx < len(ctx.text_regions):
                     region = ctx.text_regions[region_idx]
-                    region_count = self._resolve_region_line_count(region)
+                    region_count = CommonTranslator._resolve_region_line_count(region)
                     region_counts.append(region_count)
                     if region_count < 2:
                         single_region_indices.append(idx)
@@ -2053,7 +2053,7 @@ class CommonTranslator(InfererModule):
                 for data in batch_data:
                     if 'text_regions' in data and data['text_regions'] and region_idx < len(data['text_regions']):
                         region = data['text_regions'][region_idx]
-                        region_count = self._resolve_region_line_count(region)
+                        region_count = CommonTranslator._resolve_region_line_count(region)
                         region_counts.append(region_count)
                         if region_count < 2:
                             single_region_indices.append(idx)

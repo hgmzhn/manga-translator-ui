@@ -29,6 +29,7 @@ The “Text Detector” combo box is on Settings → Detection and selects the m
 - `dbconvnext`: DBNet-family detector.
 - `ctd`: manga-oriented detector.
 - `craft`: general-purpose text detector (not recommended for manga).
+- `koharu_layout_highres`: high-resolution instance segmentation detector (1920px block-level dialogue + SFX, with native SFX filtering, bubble-mask reuse, and panel sorting; no YOLO assistance needed; best paired with block/multi-line OCRs such as `hayai_ocr`, `mocr`, `paddleocr_vl`, `openai_ocr`, `gemini_ocr`, and also supports single-line OCRs such as `48px`, `48px_ctc`, `32px`, `paddleocr*` via automatic glyph-projection line splitting).
 - `none`: runs no detector and returns no detections.
 
 Default: `default`.
@@ -71,7 +72,7 @@ When the “Enable YOLO Detection” toggle is enabled, the main detector runs f
 
 #### SFX Filter {#detector-use-sfx-filter}
 
-“SFX Filter” does not filter text inside bubbles: bubble text is protected by the bubble mask by default and is only filtered when “Include Bubble Text in SFX Filter” is enabled. When enabled, main-detector boxes that are neither fully wrapped by a YOLO `other` box nor overlapped by a non-`other` YOLO box at the configured threshold are filtered; it depends on “Enable YOLO Detection”. Default: `false`.
+“SFX Filter” does not filter text inside bubbles: bubble text is protected by the bubble mask by default and is only filtered when “Include Bubble Text in SFX Filter” is enabled. With `koharu_layout_highres`, filtering uses the model’s native `onomatopoeia` class and bubble mask directly without requiring “Enable YOLO Detection”; with other detectors, main-detector boxes that are neither fully wrapped by a YOLO `other` box nor overlapped by a non-`other` YOLO box at the configured threshold are filtered, which depends on “Enable YOLO Detection”. Default: `false`.
 
 #### Include Bubble Text in SFX Filter {#detector-sfx-filter-include-bubble-text}
 

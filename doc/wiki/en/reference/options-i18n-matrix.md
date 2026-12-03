@@ -82,6 +82,7 @@ Theme, UI language, and app-level toggles live in the “General” group of the
 | `dbconvnext` | dbconvnext | dbconvnext | Same as above |
 | `ctd` | ctd | ctd | Same as above |
 | `craft` | craft | craft | Same as above |
+| `koharu_layout_highres` | koharu_layout_highres | koharu_layout_highres | Same as above |
 | `none` | none | none | Same as above |
 
 ### OCR engines and VLM OCR language hints {#ocr-options}

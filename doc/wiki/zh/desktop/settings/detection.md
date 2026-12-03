@@ -29,6 +29,7 @@ lastUpdated: true
 - `dbconvnext`：DBNet 变体检测器。
 - `ctd`：面向漫画文本的检测器。
 - `craft`：通用文本检测器（不推荐用于漫画）。
+- `koharu_layout_highres`：高分版面实例分割检测器（1920px 整块对白+拟声词，原生支持拟声词过滤、气泡掩码复用与分镜排序，无需开启 YOLO 辅助检测；推荐搭配 `hayai_ocr`/`mocr`/`paddleocr_vl`/`openai_ocr`/`gemini_ocr` 等块级 OCR，选用 `48px`/`48px_ctc`/`32px`/`paddleocr` 等单行 OCR 时也会自动按字形投影切行识别）。
 - `none`：不运行检测器，返回空检测结果。
 
 默认值：`default`。
@@ -71,7 +72,7 @@ lastUpdated: true
 
 #### 拟声词过滤 {#detector-use-sfx-filter}
 
-“拟声词过滤”不会过滤气泡内文本：气泡内文本默认由气泡掩码保护，只有开启“气泡文本参与拟声词过滤”才会纳入过滤。开关开启后，过滤既未被 YOLO `other` 框完整包裹、也未与非 `other` YOLO 框达到重叠阈值的主检测框；它依赖“启用YOLO辅助检测”。默认值：`false`。
+“拟声词过滤”不会过滤气泡内文本：气泡内文本默认由气泡掩码保护，只有开启“气泡文本参与拟声词过滤”才会纳入过滤。使用 `koharu_layout_highres` 时可直接按模型原生拟声词类别与自带气泡掩码过滤，无需开启“启用YOLO辅助检测”；其他检测器开启后，过滤既未被 YOLO `other` 框完整包裹、也未与非 `other` YOLO 框达到重叠阈值的主检测框，依赖“启用YOLO辅助检测”。默认值：`false`。
 
 #### 气泡文本参与拟声词过滤 {#detector-sfx-filter-include-bubble-text}
 

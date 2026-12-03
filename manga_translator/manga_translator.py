@@ -6,7 +6,7 @@ import os
 import time
 import traceback
 import unicodedata
-from typing import Any, List, Optional
+from typing import Any, List, Optional, Tuple
 
 import cv2
 import langcodes
@@ -17,12 +17,13 @@ import regex as re
 import torch
 from PIL import Image, ImageFile
 
-from .config import Colorizer, Config, Inpainter, Renderer, Translator
+from .config import Colorizer, Config, Inpainter, Ocr, Renderer, Translator
 from .server_paths import normalize_server_resource_path
 from .utils import (
     BASE_PATH,
     Context,
     ModelWrapper,
+    Quadrilateral,
     TextBlock,
     build_bubble_mask_from_mangalens_result,
     build_det_rearrange_plan,
@@ -2675,6 +2676,177 @@ class MangaTranslator:
 
         return filtered_textlines
 
+    _BLOCK_LEVEL_OCR_ENGINES = {
+        Ocr.mocr,
+        Ocr.paddleocr_vl,
+        Ocr.hayai_ocr,
+        Ocr.openai_ocr,
+        Ocr.gemini_ocr,
+        'mocr',
+        'paddleocr_vl',
+        'hayai_ocr',
+        'hayai_ocr_v2',
+        'openai_ocr',
+        'gemini_ocr',
+    }
+
+    @classmethod
+    def _is_single_line_ocr_engine(cls, ocr_engine) -> bool:
+        ocr_val = ocr_engine.value if hasattr(ocr_engine, 'value') else ocr_engine
+        return ocr_engine not in cls._BLOCK_LEVEL_OCR_ENGINES and ocr_val not in cls._BLOCK_LEVEL_OCR_ENGINES
+
+    @staticmethod
+    def _join_subline_texts(parts: List[str]) -> str:
+        def _is_tight_join_char(ch: str) -> bool:
+            return (
+                '\u2010' <= ch <= '\u204f'
+                or '\u3000' <= ch <= '\u9fff'
+                or '\uff00' <= ch <= '\uffef'
+            )
+
+        joined = ''
+        for raw in parts:
+            part = (raw or '').strip()
+            if not part:
+                continue
+            if not joined:
+                joined = part
+                continue
+            if _is_tight_join_char(joined[-1]) or _is_tight_join_char(part[0]) or part[0] in '!?.,:;)]}':
+                joined += part
+            else:
+                joined += ' ' + part
+        return joined
+
+    async def _dispatch_ocr_with_block_split(
+        self,
+        ocr_engine,
+        image: np.ndarray,
+        input_textlines: List[Quadrilateral],
+        ocr_config,
+        runtime_config: Config,
+        bubble_mask: Optional[np.ndarray],
+    ) -> List[Quadrilateral]:
+        """当整块检测器（如 koharu_layout_highres）附带了按字形投影切出的 sub_textlines，
+        且当前 OCR 为 48px/32px/paddleocr 等单行模型时，先拆成单行识别再按原块重组，
+        使单行 OCR 无需重新 merge 也能准确识别多列气泡；块级 OCR 及其他检测器零改动直通。
+        """
+        if not input_textlines or not self._is_single_line_ocr_engine(ocr_engine):
+            return await dispatch_ocr(
+                ocr_engine,
+                image,
+                input_textlines,
+                ocr_config,
+                self.device,
+                self.verbose,
+                runtime_config=runtime_config,
+                bubble_mask=bubble_mask,
+                cancel_check=self._cancel_check_callback,
+            )
+
+        has_splittable = any(
+            len(getattr(tl, 'sub_textlines', None) or []) >= 2 for tl in input_textlines
+        )
+        if not has_splittable:
+            return await dispatch_ocr(
+                ocr_engine,
+                image,
+                input_textlines,
+                ocr_config,
+                self.device,
+                self.verbose,
+                runtime_config=runtime_config,
+                bubble_mask=bubble_mask,
+                cancel_check=self._cancel_check_callback,
+            )
+
+        flat_lines: List[Quadrilateral] = []
+        split_parent_indices: set = set()
+        for p_idx, tl in enumerate(input_textlines):
+            subs = getattr(tl, 'sub_textlines', None) or []
+            if len(subs) >= 2:
+                split_parent_indices.add(p_idx)
+                for s_idx, sq in enumerate(subs):
+                    # 拷贝子框避免混合 OCR 或二次调用相互污染状态
+                    sq_copy = Quadrilateral(sq.pts.copy(), '', float(sq.prob))
+                    sq_copy.font_size = float(getattr(sq, 'font_size', tl.font_size))
+                    sq_copy.direction = getattr(sq, 'direction', tl.direction)
+                    sq_copy.assigned_direction = getattr(sq, 'assigned_direction', tl.assigned_direction)
+                    sq_copy._block_split_parent_idx = p_idx
+                    sq_copy._block_split_sub_idx = s_idx
+                    flat_lines.append(sq_copy)
+            else:
+                tl._block_split_parent_idx = p_idx
+                tl._block_split_sub_idx = 0
+                flat_lines.append(tl)
+
+        logger.info(
+            f"Single-line OCR '{ocr_engine.value if hasattr(ocr_engine, 'value') else ocr_engine}' "
+            f"with block boxes: expanded {len(input_textlines)} blocks -> {len(flat_lines)} projected lines"
+        )
+
+        raw_results = await dispatch_ocr(
+            ocr_engine,
+            image,
+            flat_lines,
+            ocr_config,
+            self.device,
+            self.verbose,
+            runtime_config=runtime_config,
+            bubble_mask=bubble_mask,
+            cancel_check=self._cancel_check_callback,
+        )
+
+        grouped: dict[int, List[Tuple[int, Quadrilateral]]] = {}
+        for res_tl in raw_results:
+            p_idx = getattr(res_tl, '_block_split_parent_idx', None)
+            s_idx = int(getattr(res_tl, '_block_split_sub_idx', 0))
+            if hasattr(res_tl, '_block_split_parent_idx'):
+                delattr(res_tl, '_block_split_parent_idx')
+            if hasattr(res_tl, '_block_split_sub_idx'):
+                delattr(res_tl, '_block_split_sub_idx')
+            if p_idx is not None:
+                grouped.setdefault(int(p_idx), []).append((s_idx, res_tl))
+
+        # 清理可能被 ignore_bubble 跳过而未出现在 raw_results 中的临时标记
+        for tl in input_textlines:
+            if hasattr(tl, '_block_split_parent_idx'):
+                delattr(tl, '_block_split_parent_idx')
+            if hasattr(tl, '_block_split_sub_idx'):
+                delattr(tl, '_block_split_sub_idx')
+
+        reassembled: List[Quadrilateral] = []
+        for p_idx, parent_tl in enumerate(input_textlines):
+            entries = grouped.get(p_idx)
+            if not entries:
+                continue
+            if p_idx not in split_parent_indices:
+                reassembled.append(entries[0][1])
+                continue
+
+            entries.sort(key=lambda pair: pair[0])
+            sub_results = [pair[1] for pair in entries]
+            non_empty = [s for s in sub_results if (getattr(s, 'text', '') or '').strip()]
+            if non_empty:
+                parent_tl.text = self._join_subline_texts([s.text for s in non_empty])
+                weights = [max(1.0, float(getattr(s, 'area', 1.0))) for s in non_empty]
+                w_sum = sum(weights)
+                parent_tl.prob = float(sum(float(getattr(s, 'prob', 0.0)) * w for s, w in zip(non_empty, weights)) / w_sum)
+                parent_tl.fg_r = int(round(sum(int(getattr(s, 'fg_r', 0)) * w for s, w in zip(non_empty, weights)) / w_sum))
+                parent_tl.fg_g = int(round(sum(int(getattr(s, 'fg_g', 0)) * w for s, w in zip(non_empty, weights)) / w_sum))
+                parent_tl.fg_b = int(round(sum(int(getattr(s, 'fg_b', 0)) * w for s, w in zip(non_empty, weights)) / w_sum))
+                parent_tl.bg_r = int(round(sum(int(getattr(s, 'bg_r', 255)) * w for s, w in zip(non_empty, weights)) / w_sum))
+                parent_tl.bg_g = int(round(sum(int(getattr(s, 'bg_g', 255)) * w for s, w in zip(non_empty, weights)) / w_sum))
+                parent_tl.bg_b = int(round(sum(int(getattr(s, 'bg_b', 255)) * w for s, w in zip(non_empty, weights)) / w_sum))
+                prev_est = int(getattr(parent_tl, 'estimated_line_count', 1) or 1)
+                parent_tl.estimated_line_count = max(prev_est, len(non_empty))
+            else:
+                parent_tl.text = ''
+                parent_tl.prob = max((float(getattr(s, 'prob', 0.0)) for s in sub_results), default=0.0)
+            reassembled.append(parent_tl)
+
+        return reassembled
+
     async def _run_ocr(self, config: Config, ctx: Context):
         # ✅ 检查停止标志
         await asyncio.sleep(0)
@@ -2711,16 +2883,13 @@ class MangaTranslator:
             primary_ocr_engine = config.ocr.ocr
             ocr_name = primary_ocr_engine.value if hasattr(primary_ocr_engine, 'value') else primary_ocr_engine
             logger.info(f"Running primary OCR with: {ocr_name}")
-            textlines = await dispatch_ocr(
+            textlines = await self._dispatch_ocr_with_block_split(
                 primary_ocr_engine,
                 ctx.img_rgb,
                 ctx.textlines,
                 config.ocr,
-                self.device,
-                self.verbose,
-                runtime_config=config,
-                bubble_mask=ctx.bubble_mask,
-                cancel_check=self._cancel_check_callback,
+                config,
+                ctx.bubble_mask,
             )
 
             # --- BEGIN: HYBRID OCR LOGIC ---
@@ -2744,16 +2913,13 @@ class MangaTranslator:
                     
                     secondary_ocr_name = secondary_ocr_engine.value if hasattr(secondary_ocr_engine, 'value') else secondary_ocr_engine
                     logger.info(f"Running secondary OCR with: {secondary_ocr_name}")
-                    secondary_results = await dispatch_ocr(
+                    secondary_results = await self._dispatch_ocr_with_block_split(
                         secondary_ocr_engine,
                         ctx.img_rgb,
                         failed_textlines,
                         secondary_config,
-                        self.device,
-                        self.verbose,
-                        runtime_config=config,
-                        bubble_mask=ctx.bubble_mask,
-                        cancel_check=self._cancel_check_callback,
+                        config,
+                        ctx.bubble_mask,
                     )
                     
                     # Merge the results back into the original list

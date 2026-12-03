@@ -304,6 +304,7 @@ Older versions grouped the interface into broad settings tabs. In the current de
   - `default`: default detector (`DBNet + ResNet34`)
   - `ctd`: comic text detector
   - `craft`: CRAFT detector
+  - `koharu_layout_highres`: high-resolution instance segmentation detector (RF-DETR Seg 2XL, 1920px) outputting block-level dialogue and SFX, with native SFX filtering, bubble-mask reuse (skips MangaLens), and panel reuse (skips Kumiko); recommended `text_threshold` is around `0.30`. Best paired with block/multi-line OCRs (`hayai_ocr`, `mocr`, `paddleocr_vl`, `openai_ocr`, `gemini_ocr`), while single-line OCRs (`48px`, `48px_ctc`, `32px`, `paddleocr*`) are also supported via automatic glyph-projection line splitting.
 
 - **`Detection Size` (`detection_size`)**: image scale size used during detection.
   - Current UI location: `Settings` -> `Detection` -> `Detection Size`
@@ -349,11 +350,9 @@ Older versions grouped the interface into broad settings tabs. In the current de
   - Current UI location: `Settings` -> `Detection` -> `Enable YOLO Detection`
   - Helps improve detection accuracy
 
-- **`SFX Filter` (`use_sfx_filter`)**: filter main-detector boxes that lack YOLO support. Disabled by default.
-  - Keep a main box when it is fully wrapped by a YOLO `other` box
-  - Keep a main box when its overlap with another YOLO OBB box reaches `yolo_obb_overlap_threshold`
-  - Filter it when neither condition is met, reducing false detections from sound effects and decorative text
-  - Requires `use_yolo_obb`
+- **`SFX Filter` (`use_sfx_filter`)**: filter sound-effect (SFX) detection boxes. Disabled by default.
+  - With `koharu_layout_highres`: filters natively using the model's own `onomatopoeia` class and bubble masks (**does not require `use_yolo_obb`**)
+  - With other detectors (requires `use_yolo_obb`): keeps a main box when it is fully wrapped by a YOLO `other` box or overlaps another YOLO OBB box at or above `yolo_obb_overlap_threshold`; filters it otherwise
 
 - **`YOLO Confidence Threshold` (`yolo_obb_conf`)**: confidence threshold for YOLO-assisted detection.
   - Current UI location: `Settings` -> `Detection` -> `YOLO Confidence Threshold`

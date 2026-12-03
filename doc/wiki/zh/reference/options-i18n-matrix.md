@@ -82,6 +82,7 @@ lastUpdated: true
 | `dbconvnext` | dbconvnext | dbconvnext | 同上 |
 | `ctd` | ctd | ctd | 同上 |
 | `craft` | craft | craft | 同上 |
+| `koharu_layout_highres` | koharu_layout_highres | koharu_layout_highres | 同上 |
 | `none` | none | none | 同上 |
 
 ### OCR 引擎与 VLM OCR 语言提示 {#ocr-options}

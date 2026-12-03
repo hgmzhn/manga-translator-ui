@@ -45,7 +45,7 @@ The “OCR Model” combo box is on Settings → OCR and selects the primary OCR
 - `OpenAI OCR`: requires the corresponding API configuration.
 - `Gemini OCR`: requires the corresponding API configuration.
 
-Offline models load on the selected device; API engines need their API configuration. Default: `48px`.
+Offline models load on the selected device; API engines need their API configuration. When paired with `koharu_layout_highres`, block/multi-line OCRs (`hayai_ocr`, `mocr`, `paddleocr_vl`, `openai_ocr`, `gemini_ocr`) are recommended; single-line OCRs (`32px`, `48px`, `48px_ctc`, `paddleocr*`) are also supported via automatic glyph-projection line splitting and block reassembly. Default: `48px`.
 
 #### Hybrid OCR {#hybrid-ocr}
 
