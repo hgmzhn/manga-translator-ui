@@ -608,7 +608,7 @@ class ModelGeminiOCR(BaseAPIOCR):
     BROWSER_HEADERS = GEMINI_BROWSER_HEADERS
     PROVIDER_NAME = "Gemini OCR"
     RUNTIME_PROVIDER = "gemini"
-    _NORMAL_FINISH_REASONS = {"", "STOP"}
+    _NORMAL_FINISH_REASONS = {"STOP"}
     SAFETY_SETTINGS = [
         {"category": "HARM_CATEGORY_HARASSMENT", "threshold": "OFF"},
         {"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "OFF"},

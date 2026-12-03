@@ -142,6 +142,7 @@ def test_gemini_ocr_blank_regions_return_empty_without_retry(monkeypatch):
         [
             _GeminiResponse({"candidates": [{"content": {"parts": [{"text": "テスト"}]}, "finishReason": "STOP"}]}),
             _GeminiResponse({"candidates": [{"content": {"role": "model"}, "finishReason": "STOP"}]}),
+            _GeminiResponse({"candidates": [{"finishReason": "STOP"}]}),
             _GeminiResponse({"candidates": [{"content": {"parts": [{"text": "  \n "}]}, "finishReason": "STOP"}]}),
         ]
     )
@@ -160,15 +161,15 @@ def test_gemini_ocr_blank_regions_return_empty_without_retry(monkeypatch):
     monkeypatch.setattr(ocr, "_estimate_colors_48px", lambda region, q: color_calls.append(q.text))
 
     runtime_config = Config(cli=CliConfig(attempts=-1), ocr=OcrConfig(ocr=Ocr.gemini_ocr, ai_ocr_concurrency=1))
-    quads = [_make_quad(10 + i * 50, 10, 50 + i * 50, 50) for i in range(3)]
+    quads = [_make_quad(10 + i * 50, 10, 50 + i * 50, 50) for i in range(4)]
 
     results = asyncio.run(
         ocr.recognize(_make_image(), quads, runtime_config.ocr, runtime_config=runtime_config)
     )
 
-    assert call_count == 3
-    assert [q.text for q in results] == ["テスト", "", ""]
-    assert [q.prob for q in results] == [0.9, 0.0, 0.0]
+    assert call_count == 4
+    assert [q.text for q in results] == ["テスト", "", "", ""]
+    assert [q.prob for q in results] == [0.9, 0.0, 0.0, 0.0]
     assert color_calls == ["テスト"]
 
 
@@ -241,6 +242,8 @@ def test_openai_ocr_abnormal_empty_responses_still_retry_and_failover(monkeypatc
     "bad_response",
     [
         _GeminiResponse({"candidates": []}),
+        _GeminiResponse({"candidates": [{}]}),
+        _GeminiResponse({"candidates": [{"content": {"role": "model"}}]}),
         _GeminiResponse({"candidates": [], "promptFeedback": {"blockReason": "SAFETY"}}),
         _GeminiResponse({"candidates": [{"content": {"role": "model"}, "finishReason": "SAFETY"}]}),
         _GeminiResponse({"candidates": [{"content": {"role": "model"}, "finishReason": "MAX_TOKENS"}]}),
