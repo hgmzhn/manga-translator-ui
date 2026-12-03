@@ -17,6 +17,7 @@
 [![模型](https://img.shields.io/badge/%E6%A8%A1%E5%9E%8B-MangaJaNai-orange)](https://github.com/the-database/MangaJaNai)
 [![模型](https://img.shields.io/badge/%E6%A8%A1%E5%9E%8B-YSG-orange)](https://github.com/lhj5426/YSG)
 [![模型](https://img.shields.io/badge/Model-MangaLens%20Bubble%20Segmentation-orange?logo=huggingface)](https://huggingface.co/huyvux3005/manga109-segmentation-bubble)
+[![模型](https://img.shields.io/badge/Model-Koharu%20Layout%20HighRes-orange?logo=huggingface)](https://huggingface.co/mayocream/koharu-layout-highres)
 [![OCR](https://img.shields.io/badge/OCR-PaddleOCR-blue)](https://github.com/PaddlePaddle/PaddleOCR)
 [![OCR](https://img.shields.io/badge/OCR-MangaOCR-blue)](https://github.com/kha-white/manga-ocr)
 [![OCR](https://img.shields.io/badge/OCR-PaddleOCR--VL--1.5-blue)](https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.5)
@@ -238,6 +239,7 @@ uv run --no-sync python -m manga_translator --help
 - [the-database/MangaJaNai](https://github.com/the-database/MangaJaNai) — MangaJaNai/IllustrationJaNai 超分辨率模型
 - [lhj5426/YSG](https://github.com/lhj5426/YSG) — 提供模型支持
 - [huyvux3005/manga109-segmentation-bubble](https://huggingface.co/huyvux3005/manga109-segmentation-bubble) — MangaLens Bubble Segmentation 气泡分割模型
+- [mayocream/koharu-layout-highres](https://huggingface.co/mayocream/koharu-layout-highres) — Koharu Layout HighRes 漫画版面与文本实例分割模型
 - [PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR) — 提供 OCR 模型支持
 - [kha-white/manga-ocr](https://github.com/kha-white/manga-ocr) — MangaOCR 模型支持
 - [PaddlePaddle/PaddleOCR-VL-1.5](https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.5) — 官方 PaddleOCR-VL-1.5 模型页

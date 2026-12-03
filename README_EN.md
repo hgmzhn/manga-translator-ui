@@ -17,6 +17,7 @@
 [![Model](https://img.shields.io/badge/Model-MangaJaNai-orange)](https://github.com/the-database/MangaJaNai)
 [![Model](https://img.shields.io/badge/Model-YSG-orange)](https://github.com/lhj5426/YSG)
 [![Model](https://img.shields.io/badge/Model-MangaLens%20Bubble%20Segmentation-orange?logo=huggingface)](https://huggingface.co/huyvux3005/manga109-segmentation-bubble)
+[![Model](https://img.shields.io/badge/Model-Koharu%20Layout%20HighRes-orange?logo=huggingface)](https://huggingface.co/mayocream/koharu-layout-highres)
 [![OCR](https://img.shields.io/badge/OCR-PaddleOCR-blue)](https://github.com/PaddlePaddle/PaddleOCR)
 [![OCR](https://img.shields.io/badge/OCR-MangaOCR-blue)](https://github.com/kha-white/manga-ocr)
 [![OCR](https://img.shields.io/badge/OCR-PaddleOCR--VL--1.5-blue)](https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.5)
@@ -238,6 +239,7 @@ uv run --no-sync python -m manga_translator --help
 - [the-database/MangaJaNai](https://github.com/the-database/MangaJaNai) — MangaJaNai / IllustrationJaNai super-resolution models
 - [lhj5426/YSG](https://github.com/lhj5426/YSG) — model support
 - [huyvux3005/manga109-segmentation-bubble](https://huggingface.co/huyvux3005/manga109-segmentation-bubble) — MangaLens Bubble Segmentation model
+- [mayocream/koharu-layout-highres](https://huggingface.co/mayocream/koharu-layout-highres) — Koharu Layout HighRes manga layout and text instance segmentation model
 - [PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR) — OCR model support
 - [kha-white/manga-ocr](https://github.com/kha-white/manga-ocr) — MangaOCR model support
 - [PaddlePaddle/PaddleOCR-VL-1.5](https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.5) — official PaddleOCR-VL-1.5 model page
