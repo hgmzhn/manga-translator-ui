@@ -47,8 +47,9 @@ The editor view is a vertical stack of the top toolbar and a horizontal splitter
 2. Click "Add Folder": a multi-select folder picker opens; the selected folders are scanned recursively for supported images and added to the list.
 3. Click "Clear List": removes every file, clears the canvas, and releases the image cache.
 4. Drag and drop files or folders onto the list: equivalent to "Add Files"/"Add Folder".
-5. Each row shows a 40×40 thumbnail (or a folder/archive/document icon before it is ready), the file name, a status dot with "Translated" or "Untranslated", and a trailing `×` remove button. Folder nodes expand into a tree, and child images use the same translated/untranslated coloring.
-6. Click an image row: it becomes the current page and loads into the canvas; clicking a folder row only expands/collapses it and does not switch pages.
+5. Press `Ctrl+V` (`Command+V` on macOS) while the list is focused to paste images/folders copied in Explorer (`Ctrl+C`) or Finder (`Command+C`); it behaves exactly like adding them.
+6. Each row shows a 40×40 thumbnail (or a folder/archive/document icon before it is ready), the file name, a status dot with "Translated" or "Untranslated", and a trailing `×` remove button. Folder nodes expand into a tree, and child images use the same translated/untranslated coloring.
+7. Click an image row: it becomes the current page and loads into the canvas; clicking a folder row only expands/collapses it and does not switch pages.
 
 ### Select and switch pages {#switch-page}
 

@@ -28,12 +28,15 @@ from PyQt6.QtGui import (
     QFontMetrics,
     QImage,
     QImageReader,
+    QKeySequence,
     QMouseEvent,
     QPainter,
     QPen,
     QPixmap,
 )
 from PyQt6.QtWidgets import (
+    QAbstractItemView,
+    QApplication,
     QStyle,
     QStyledItemDelegate,
     QStyleOptionViewItem,
@@ -1187,3 +1190,43 @@ class FileListView(TreeView):
         if paths:
             self.files_dropped.emit(paths)
         event.acceptProposedAction()
+
+    # --- 剪贴板粘贴：与拖放共用 files_dropped 通道 ---
+
+    @staticmethod
+    def clipboard_local_paths() -> list[str]:
+        """系统剪贴板里的本地文件/文件夹路径（去重、保持顺序）。"""
+        clipboard = QApplication.clipboard()
+        mime = clipboard.mimeData() if clipboard is not None else None
+        if mime is None or not mime.hasUrls():
+            return []
+        paths: list[str] = []
+        seen: set[str] = set()
+        for url in mime.urls():
+            path = url.toLocalFile()
+            if not path or not os.path.exists(path):
+                continue
+            key = canonical_path_key(path)
+            if key in seen:
+                continue
+            seen.add(key)
+            paths.append(path)
+        return paths
+
+    def paste_paths_from_clipboard(self) -> bool:
+        """把剪贴板里的文件/文件夹追加进列表；没有可粘贴路径时返回 False。"""
+        paths = self.clipboard_local_paths()
+        if not paths:
+            return False
+        self.files_dropped.emit(paths)
+        return True
+
+    def keyPressEvent(self, event) -> None:
+        if (
+            event.matches(QKeySequence.StandardKey.Paste)
+            and self.state() != QAbstractItemView.State.EditingState
+            and self.paste_paths_from_clipboard()
+        ):
+            event.accept()
+            return
+        super().keyPressEvent(event)

@@ -1,4 +1,4 @@
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -16,6 +16,7 @@ from .craft import CRAFTDetector
 from .ctd import ComicTextDetector
 from .dbnet_convnext import DBConvNextDetector
 from .default import DefaultDetector
+from .koharu_layout_highres import KoharuLayoutHighresDetector
 
 # from .paddle_rust import PaddleDetector  # 已移除
 from .none import NoneDetector
@@ -26,6 +27,7 @@ DETECTORS = {
     Detector.dbconvnext: DBConvNextDetector,
     Detector.ctd: ComicTextDetector,
     Detector.craft: CRAFTDetector,
+    Detector.koharu_layout_highres: KoharuLayoutHighresDetector,
     # Detector.paddle: PaddleDetector,  # 已移除
     Detector.none: NoneDetector,
 }
@@ -39,6 +41,30 @@ def get_detector(key: Detector, *args, **kwargs) -> CommonDetector:
         detector_cache[key] = detector(*args, **kwargs)
     return detector_cache[key]
 
+def detector_supports_native_bubble_mask(key: Detector) -> bool:
+    detector_cls = DETECTORS.get(key)
+    return bool(detector_cls is not None and getattr(detector_cls, 'supports_native_bubble_mask', False))
+
+def take_detector_bubble_mask(key: Detector) -> Optional[np.ndarray]:
+    detector = detector_cache.get(key)
+    if detector is not None and hasattr(detector, 'take_last_bubble_mask'):
+        return detector.take_last_bubble_mask()
+    return None
+
+def detector_supports_native_panels(key: Detector) -> bool:
+    detector_cls = DETECTORS.get(key)
+    return bool(detector_cls is not None and getattr(detector_cls, 'supports_native_panels', False))
+
+def detector_skips_yolo_obb(key: Detector) -> bool:
+    detector_cls = DETECTORS.get(key)
+    return bool(detector_cls is not None and getattr(detector_cls, 'skip_yolo_obb_auxiliary', False))
+
+def take_detector_panels(key: Detector) -> Optional[List[Tuple[float, float, float, float]]]:
+    detector = detector_cache.get(key)
+    if detector is not None and hasattr(detector, 'take_last_panels'):
+        return detector.take_last_panels()
+    return None
+
 async def prepare(detector_key: Detector):
     detector = get_detector(detector_key)
     if isinstance(detector, OfflineDetector):
@@ -49,7 +75,9 @@ async def dispatch(detector_key: Detector, image: np.ndarray, detect_size: int, 
                    use_yolo_obb: bool = False, yolo_obb_conf: float = 0.4, yolo_obb_overlap_threshold: float = 0.1, min_box_area_ratio: float = 0.0009,
                    result_path_fn=None, det_rearrange_min_effective_short_side: float = 341.0,
                    use_sfx_filter: bool = False, sfx_filter_include_bubble_text: bool = False,
-                   bubble_mask: Optional[np.ndarray] = None):
+                   bubble_mask: Optional[np.ndarray] = None,
+                   want_bubble_mask: bool = False,
+                   want_panels: bool = False):
     """
     检测调度函数，支持混合检测模式
     
@@ -61,24 +89,58 @@ async def dispatch(detector_key: Detector, image: np.ndarray, detect_size: int, 
         min_box_area_ratio: 最小检测框面积占比（相对图片总像素）
         result_path_fn: 结果路径生成函数（用于保存调试图）
         det_rearrange_min_effective_short_side: 长图检测重排后的最低有效短边分辨率
+        want_bubble_mask: 是否请求支持原生气泡掩码的主检测器一并产出 bubble_mask 供下游复用
+        want_panels: 是否请求支持原生分镜框的主检测器一并产出 panels 供下游排序复用
     """
     # 主检测器检测
     detector = get_detector(detector_key)
     if isinstance(detector, OfflineDetector):
         await detector.load(device)
-    main_textlines, mask, raw_image = await detector.detect(
-        image,
-        detect_size,
-        text_threshold,
-        box_threshold,
-        unclip_ratio,
-        verbose,
-        min_box_area_ratio,
-        result_path_fn,
-        det_rearrange_min_effective_short_side,
-    )
+    native_sfx_filter = bool(getattr(detector, 'supports_native_sfx_filter', False))
+    native_bubble_mask = bool(getattr(detector, 'supports_native_bubble_mask', False))
+    native_panels = bool(getattr(detector, 'supports_native_panels', False))
+    if native_sfx_filter or native_bubble_mask or native_panels:
+        detect_kwargs = {}
+        if native_sfx_filter:
+            detect_kwargs['use_sfx_filter'] = use_sfx_filter
+            detect_kwargs['sfx_filter_include_bubble_text'] = sfx_filter_include_bubble_text
+            detect_kwargs['bubble_mask'] = bubble_mask
+        if native_bubble_mask:
+            detect_kwargs['want_bubble_mask'] = want_bubble_mask
+        if native_panels:
+            detect_kwargs['want_panels'] = want_panels
+        main_textlines, mask, raw_image = await detector.detect(
+            image,
+            detect_size,
+            text_threshold,
+            box_threshold,
+            unclip_ratio,
+            verbose,
+            min_box_area_ratio,
+            result_path_fn,
+            det_rearrange_min_effective_short_side,
+            **detect_kwargs,
+        )
+    else:
+        main_textlines, mask, raw_image = await detector.detect(
+            image,
+            detect_size,
+            text_threshold,
+            box_threshold,
+            unclip_ratio,
+            verbose,
+            min_box_area_ratio,
+            result_path_fn,
+            det_rearrange_min_effective_short_side,
+        )
     
-    # 如果不启用YOLO OBB，直接返回主检测器结果
+    # 如果不启用YOLO OBB，或主检测器自带完整版面/拟声词检测，直接返回主检测器结果
+    if use_yolo_obb and getattr(detector, 'skip_yolo_obb_auxiliary', False):
+        detector_name = detector_key.value if hasattr(detector_key, 'value') else str(detector_key)
+        detector.logger.info(
+            f"Detector '{detector_name}' provides native layout/SFX detection; skipping YOLO OBB auxiliary detection."
+        )
+        return main_textlines, mask, raw_image
     if not use_yolo_obb:
         return main_textlines, mask, raw_image
     
@@ -95,14 +157,16 @@ async def dispatch(detector_key: Detector, image: np.ndarray, detect_size: int, 
         )
         
         # 智能合并：YOLO框可以替换过小的主检测器框，或添加新框
+        # 若主检测器已原生完成拟声词过滤，则合并阶段不再重复套用基于 YOLO 重叠的拟声词过滤。
+        effective_bubble_mask = bubble_mask if bubble_mask is not None else getattr(detector, '_last_bubble_mask', None)
         combined_textlines = merge_detection_boxes(
             yolo_textlines,
             main_textlines,
             overlap_threshold=yolo_obb_overlap_threshold,
-            use_sfx_filter=use_sfx_filter,
+            use_sfx_filter=(use_sfx_filter and not native_sfx_filter),
             sfx_filter_include_bubble_text=sfx_filter_include_bubble_text,
             image=image,
-            bubble_mask=bubble_mask,
+            bubble_mask=effective_bubble_mask,
         )
         
         replaced_count = len(main_textlines) + len(yolo_textlines) - len(combined_textlines)

@@ -82,6 +82,7 @@ Theme, UI language, and app-level toggles live in the “General” group of the
 | `dbconvnext` | dbconvnext | dbconvnext | Same as above |
 | `ctd` | ctd | ctd | Same as above |
 | `craft` | craft | craft | Same as above |
+| `koharu_layout_highres` | koharu_layout_highres | koharu_layout_highres | Same as above |
 | `none` | none | none | Same as above |
 
 ### OCR engines and VLM OCR language hints {#ocr-options}
@@ -99,7 +100,7 @@ Theme, UI language, and app-level toggles live in the “General” group of the
 | `paddleocr_latin` | paddleocr_latin | paddleocr_latin | Same as above |
 | `paddleocr_thai` | paddleocr_thai | paddleocr_thai | Same as above |
 | `paddleocr_vl` | paddleocr_vl | paddleocr_vl | Same as above |
-| `hayai_ocr_v2` | hayai_ocr_v2 | hayai_ocr_v2 | Same as above |
+| `hayai_ocr` | hayai_ocr | hayai_ocr | Same as above |
 | `openai_ocr` | openai_ocr | openai_ocr | Same as above |
 | `gemini_ocr` | gemini_ocr | gemini_ocr | Same as above |
 | `auto` | Auto | 自动 | `ocr.ocr_vl_language_hint`, Settings OCR |

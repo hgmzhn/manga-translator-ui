@@ -283,12 +283,12 @@ def _current_region_direction_mismatch(region: Any) -> bool:
 
 
 def should_force_no_wrap_single_region(region: Any) -> bool:
-    return bool(
-        region is not None
-        and hasattr(region, "lines")
-        and len(region.lines) == 1
-        and not _current_region_direction_mismatch(region)
-    )
+    if region is None or not hasattr(region, "lines") or len(region.lines) != 1:
+        return False
+    est_lines = getattr(region, "estimated_line_count", None)
+    if isinstance(est_lines, (int, float)) and int(est_lines) > 1:
+        return False
+    return not _current_region_direction_mismatch(region)
 
 # ---------------------------------------------------------------------------
 # 竖排换行引擎（完全内嵌，不依赖 text_render.calc_vertical）

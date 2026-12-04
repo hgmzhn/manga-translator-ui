@@ -255,6 +255,7 @@
   - **default**：默认检测器（DBNet + ResNet34）
   - **ctd**：Comic 文本检测器
   - **craft**：CRAFT 检测器
+  - **koharu_layout_highres**：高分版面实例分割检测器（RF-DETR Seg 2XL 1920px），输出整块对白与拟声词，原生支持拟声词过滤、气泡掩码复用（跳过 MangaLens）与分镜排序（跳过 Kumiko），推荐 `text_threshold` 设为 `0.30` 左右；最适配块级/多行 OCR（`hayai_ocr`、`mocr`、`paddleocr_vl`、`openai_ocr`、`gemini_ocr`），选用 `48px`/`48px_ctc`/`32px`/`paddleocr` 等单行 OCR 时也会自动按字形投影切行识别；GPU 下半精度异常会自动回退 FP32，亦可通过环境变量 `MANGA_KOHARU_DTYPE=fp32|fp16|bf16` 手动指定推理精度
 
 - **检测大小 (detection_size)**：检测时的图像缩放尺寸（默认 2048，越大越准确但越慢）
 
@@ -282,13 +283,11 @@
   - 导出原文 / 生成并导出：直接使用导入框，不保存蒙版到 JSON
   - 导入翻译并渲染：不会覆盖 JSON 里的文本框；只在 JSON 缺少蒙版时用于补生成蒙版
 
-- **启用YOLO辅助检测 (use_yolo_obb)**：使用 YOLO 有向边界框辅助检测（提高检测准确率）
+- **启用YOLO辅助检测 (use_yolo_obb)**：使用 YOLO 有向边界框辅助检测（提高检测准确率；使用 `koharu_layout_highres` 时会自动跳过）
 
-- **拟声词过滤 (use_sfx_filter)**：过滤缺少 YOLO 支持的主检测框，默认关闭
-  - 主检测框被 YOLO `other` 框完整包裹时保留
-  - 主检测框与其他 YOLO OBB 框的重叠率达到 `yolo_obb_overlap_threshold` 时保留
-  - 两项都不满足时过滤，适合减少拟声词、装饰字等误检
-  - 需同时启用 `use_yolo_obb`
+- **拟声词过滤 (use_sfx_filter)**：过滤拟声词检测框，默认关闭
+  - 使用 `koharu_layout_highres` 时，直接按模型原生 `onomatopoeia` 类别与自带气泡掩码过滤，**无需开启 `use_yolo_obb`**
+  - 其他检测器需同时启用 `use_yolo_obb`：主检测框被 YOLO `other` 框完整包裹、或与其他 YOLO OBB 框重叠率达到 `yolo_obb_overlap_threshold` 时保留，否则过滤
 
 - **YOLO置信度阈值 (yolo_obb_conf)**：YOLO 辅助检测的置信度阈值（值越高越严格）
 
@@ -325,12 +324,14 @@
   - 默认关闭
 
 - **逐块修复 (per_block_inpainting)**：将优化蒙版拆成孤立连通块逐块裁窗修复，替代整页修复
-  - 每个（未被纯色填充的）优化蒙版连通块按自身外接框裁取 2 倍窗口，反射补方后单独喂给修复模型再贴回
-  - 每次只传入当前连通块的蒙版；即使相邻连通块的裁窗重叠，也不会混入同一次修复
+  - 同一文本框内布局紧凑的多个连通块会合并为一组，用联合蒙版一次推理；跨框、分散或会导致被迫缩图的情况保持拆分
+  - 默认（CUDA / MPS / CPU）按每个裁窗的自然最长边镜像补方，保持 1:1 清晰度且不增加多余填充算力；仅在 ROCm（AMD GPU）下默认启用 `256 / 384 / 512 / 768 / 1024 / 1536 / 2048` 固定画布桶（不超过「修复大小 (inpainting_size)」，亦可通过 `MANGA_INPAINT_CANVAS_BUCKETS=1/0` 手动覆写），避免 MIOpen 逐块重编译算子
+  - 图与蒙版使用 `BORDER_REFLECT` 同步补齐：补边里的文字也带蒙版，否则模型会照着镜像把文字原样画回来
+  - 贴回时仅覆盖本组蒙版像素，不影响裁窗内未选中背景及邻近已修复区域
   - 每块补成正方形后长宽比为 1，不会进入长图切片流程
+  - 同一组的多个连通块共用一次修复；不同组的裁窗即使重叠，也不会混入同一次修复
   - 可避免整页长条掩码留下文字鬼影，但每块可用上下文更少，复杂背景的修复效果可能变差
   - CPU 下较小裁窗可能提高推理速度；连通块很多时，多次模型调用的固定开销可能抵消收益
-  - 直接处理所有剩余优化蒙版连通块，不依赖文本区域或文本行框
   - 默认关闭；关闭时保持原有整页修复行为
   - 两个开关可自由组合，全关即完全恢复旧行为
 
@@ -515,7 +516,7 @@
   - **paddleocr_latin**：拉丁字母文本推荐，英文建议优先使用
   - **paddleocr_thai**：泰文推荐
   - **`paddleocr_vl`**：PaddleOCR-VL-1.5 通用模型（效果最好，最吃配置），建议配合下方 VLM OCR 语言提示或自定义提示词使用
-  - **`hayai_ocr_v2`**：Hayai OCR v2 crop-level 视觉语言 OCR，适合文本框识别，不使用 VLM OCR 提示词设置
+  - **`hayai_ocr`**：Hayai OCR v2.7 Supernova crop-level 视觉语言 OCR，适合文本框整框识别，不使用 VLM OCR 提示词设置
   - **openai_ocr**：调用 OpenAI 兼容多模态接口逐框 OCR，文字颜色仍由本地 `48px` 模型提取
   - **gemini_ocr**：调用 Gemini 多模态接口逐框 OCR，文字颜色仍由本地 `48px` 模型提取
   - **AI OCR 提醒**：通常效果最好，但与本地 OCR 的差距往往不大；由于是按文本框逐次请求，十分消耗请求次数，如果是按次收费的站点不建议使用

@@ -144,6 +144,9 @@ except ImportError:
 with redirect_stdout(StringIO()):
     import qfluentwidgets  # noqa: F401
 
+from ui.qfluentwidgets_patches import install_qfluentwidgets_safety_patches
+install_qfluentwidgets_safety_patches()
+
 from ui.main_window import MainWindow
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import QApplication

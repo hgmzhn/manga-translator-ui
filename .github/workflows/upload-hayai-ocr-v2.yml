@@ -1,4 +1,4 @@
-name: Upload Hayai OCR v2 to ModelScope
+name: Upload Hayai OCR v2.7 Supernova to ModelScope
 
 on:
   workflow_dispatch:
@@ -6,7 +6,7 @@ on:
       commit_message:
         description: ModelScope commit message
         required: false
-        default: Upload Hayai OCR v2 model
+        default: Upload Hayai OCR v2.7 Supernova model
         type: string
 
 concurrency:
@@ -18,13 +18,13 @@ permissions:
 
 env:
   MODELSCOPE_REPO: hgmzhn/manga-translator-ui
-  MODELSCOPE_PATH: hayai-ocr-v2
-  HF_REPO: JustANormalTinkerer/hayai-ocr-v2
-  HF_REVISION: 4a4ce477c9a8841f208b94e1d9ed5c0938965e05
+  MODELSCOPE_PATH: hayai-ocr-v2.7-supernova
+  HF_REPO: JustANormalTinkerer/hayai-ocr-v2.7-supernova
+  HF_REVISION: 90fc61482c33858ee9ea227cd797f6fdff33345c
 
 jobs:
   upload:
-    name: Upload Hayai OCR v2 model files
+    name: Upload Hayai OCR v2.7 Supernova model files
     runs-on: ubuntu-latest
     timeout-minutes: 90
 
@@ -61,10 +61,10 @@ jobs:
           print("ModelScope login succeeded")
           PY
 
-      - name: Download and verify Hayai OCR v2 files
+      - name: Download and verify Hayai OCR v2.7 Supernova files
         shell: bash
         env:
-          MODEL_DIR: ${{ runner.temp }}/hayai-ocr-v2
+          MODEL_DIR: ${{ runner.temp }}/hayai-ocr-v2.7-supernova
         run: |
           set -euo pipefail
           mkdir -p "$MODEL_DIR"
@@ -80,16 +80,19 @@ jobs:
             mv "$destination.part" "$destination"
           }
 
-          # README and custom modeling files are required for a usable Transformers model.
+          # README, custom modeling, and custom processor files are required for a usable Transformers model.
           download README.md
           download config.json
           download configuration_hayai.py
           download model.safetensors
           download modeling_hayai.py
+          download preprocessor_config.json
+          download processing_hayai.py
+          download processor_config.json
           download tokenizer.json
           download tokenizer_config.json
 
-          expected_size=622502784
+          expected_size=633564960
           actual_size=$(stat -c '%s' "$MODEL_DIR/model.safetensors")
           if [ "$actual_size" -ne "$expected_size" ]; then
             echo "Unexpected model.safetensors size: $actual_size (expected $expected_size)"
@@ -97,16 +100,16 @@ jobs:
           fi
 
           printf '%s  %s\n' \
-            '4c645b221db8428cda04991be234c18133bb8861142a3d87cba04c5099b02328' \
+            '3d8c1971cfb7d2e6d8070041389673ceefed5dc597c9cefbc13be54f837f53cf' \
             "$MODEL_DIR/model.safetensors" \
             | sha256sum --check --status
 
-      - name: Upload Hayai OCR v2 to ModelScope
+      - name: Upload Hayai OCR v2.7 Supernova to ModelScope
         shell: bash
         env:
           MODELSCOPE_TOKEN: ${{ secrets.MODELSCOPE_TOKEN }}
           MODELSCOPE_API_TOKEN: ${{ secrets.MODELSCOPE_TOKEN }}
-          MODEL_DIR: ${{ runner.temp }}/hayai-ocr-v2
+          MODEL_DIR: ${{ runner.temp }}/hayai-ocr-v2.7-supernova
           COMMIT_MESSAGE: ${{ inputs.commit_message }}
         run: |
           set -euo pipefail

@@ -30,7 +30,7 @@ def _get_paddleocr_vl_class():
     return ModelPaddleOCRVL
 
 def _get_hayai_ocr_class():
-    """延迟导入 ModelHayaiOCR，只有在真正使用 hayai_ocr_v2 时才导入"""
+    """延迟导入 ModelHayaiOCR，只有在真正使用 hayai_ocr 时才导入"""
     from .model_hayai import ModelHayaiOCR
     return ModelHayaiOCR
 
@@ -56,7 +56,7 @@ OCRS = {
     Ocr.paddleocr_latin: ModelPaddleOCRLatin,
     Ocr.paddleocr_thai: ModelPaddleOCRThai,
     Ocr.paddleocr_vl: _get_paddleocr_vl_class,  # 延迟导入 PaddleOCR-VL
-    Ocr.hayai_ocr_v2: _get_hayai_ocr_class,  # 延迟导入 Hayai OCR
+    Ocr.hayai_ocr: _get_hayai_ocr_class,  # 延迟导入 Hayai OCR
     Ocr.openai_ocr: _get_openai_ocr_class,
     Ocr.gemini_ocr: _get_gemini_ocr_class,
 }
@@ -77,7 +77,14 @@ def _resolve_ocr_config(config: Optional[Any]) -> Any:
         return OcrConfig(ocr=config)
     return config
 
+def _normalize_ocr_key(key: Ocr | str) -> Ocr | str:
+    if isinstance(key, str) and key == "hayai_ocr_v2":
+        return Ocr.hayai_ocr
+    return key
+
+
 def get_ocr(key: Ocr, *args, **kwargs) -> CommonOCR:
+    key = _normalize_ocr_key(key)
     if key not in OCRS:
         raise ValueError(f'Could not find OCR for: "{key}". Choose from the following: %s' % ','.join(OCRS))
     # Use cache to avoid reloading models in the same translation session
@@ -104,6 +111,7 @@ async def dispatch(
     verbose: bool = False,
     runtime_config=None,
     bubble_mask: Optional[np.ndarray] = None,
+    cancel_check=None,
 ) -> List[Quadrilateral]:
     ocr = get_ocr(ocr_key)
     if isinstance(ocr, OfflineOCR):
@@ -111,17 +119,23 @@ async def dispatch(
     runtime_config = runtime_config or config
     ocr_config = _resolve_ocr_config(config)
     if getattr(ocr, "SUPPORTS_RUNTIME_CONFIG", False):
+        recognize_kwargs = {
+            "runtime_config": runtime_config,
+            "bubble_mask": bubble_mask,
+        }
+        if cancel_check is not None and getattr(ocr, "SUPPORTS_CANCEL_CHECK", False):
+            recognize_kwargs["cancel_check"] = cancel_check
         return await ocr.recognize(
             image,
             regions,
             ocr_config,
             verbose,
-            runtime_config=runtime_config,
-            bubble_mask=bubble_mask,
+            **recognize_kwargs,
         )
     return await ocr.recognize(image, regions, ocr_config, verbose, bubble_mask=bubble_mask)
 
 async def unload(ocr_key: Ocr):
+    ocr_key = _normalize_ocr_key(ocr_key)
     ocr = ocr_cache.pop(ocr_key, None)
     if isinstance(ocr, OfflineOCR):
         await ocr.unload()

@@ -440,7 +440,7 @@
       "wiki_page": "desktop/settings/ocr-filter-and-merge.md",
       "control": "combo",
       "defaults": {
-        "release_json_value": "hayai_ocr_v2",
+        "release_json_value": "hayai_ocr",
         "source": "config/config-example.json (release) -> desktop_qt_ui/core/config_models.py#OcrSettings.ocr"
       },
       "lifecycle_stages": [

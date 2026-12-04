@@ -44,6 +44,17 @@ class OcrSettings(BaseModel):
     ai_ocr_concurrency: int = 1
     ai_ocr_custom_prompt: Optional[str] = None
 
+    @model_validator(mode="before")
+    @classmethod
+    def _migrate_legacy_ocr_names(cls, data: Any):
+        if not isinstance(data, dict):
+            return data
+        normalized = dict(data)
+        for field_name in ("ocr", "secondary_ocr"):
+            if normalized.get(field_name) == "hayai_ocr_v2":
+                normalized[field_name] = "hayai_ocr"
+        return normalized
+
 
 class DetectorSettings(BaseModel):
     detector: str = "default"
@@ -263,6 +274,8 @@ class AppSection(BaseModel):
             normalized["theme"] = "light"
         if normalized.get("theme_user_preference") not in _VALID_THEME_PREFERENCES:
             normalized["theme_user_preference"] = "light"
+        if normalized.get("editor_ocr") == "hayai_ocr_v2":
+            normalized["editor_ocr"] = "hayai_ocr"
         return normalized
 
 

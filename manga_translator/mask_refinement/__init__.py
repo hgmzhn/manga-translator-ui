@@ -204,8 +204,12 @@ async def dispatch(
     mask_resized[mask_resized > 0] = 255
     textlines = []
     for region in text_regions:
+        region_fs = float(getattr(region, 'font_size', -1) or -1)
         for l in region.lines:
             q = Quadrilateral(l * scale_factor, '', 0)
+            if region_fs > 0:
+                # 整块检测器的 region.font_size 已估算为单字尺寸，避免用多行大框短边导致 mask 过度膨胀
+                q.font_size = min(float(q.font_size), region_fs * scale_factor)
             textlines.append(q)
 
     final_mask = complete_mask(img_resized, mask_resized, textlines, dilation_offset=dilation_offset,kernel_size=kernel_size) if method == 'fit_text' else complete_mask_fill([txtln.aabb.xywh for txtln in textlines], mask_resized.shape[:2])

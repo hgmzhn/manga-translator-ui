@@ -1,6 +1,7 @@
 import os
 import shutil
 
+from PyQt6 import sip
 from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtGui import QBrush
 from PyQt6.QtWidgets import (
@@ -51,19 +52,39 @@ def _find_asset_item(list_widget: QListWidget, filename: str) -> QListWidgetItem
     return None
 
 
-def _create_asset_list_item(self, filename: str, *, is_current: bool, tooltip_text: str | None = None) -> QListWidgetItem:
-    item = QListWidgetItem(filename)
+def _apply_asset_list_item_style(
+    item: QListWidgetItem,
+    filename: str,
+    *,
+    is_current: bool,
+    tooltip_text: str | None = None,
+) -> None:
     item.setData(Qt.ItemDataRole.UserRole, filename)
+    font = item.font()
     if is_current:
         item.setText(f"{_CURRENT_ASSET_PREFIX}{filename}")
-        font = item.font()
         font.setBold(True)
         item.setFont(font)
         accent_color = themeColor().toRgb()
         if accent_color.isValid():
             item.setForeground(QBrush(accent_color))
-        if tooltip_text:
-            item.setToolTip(tooltip_text)
+        item.setToolTip(tooltip_text or "")
+    else:
+        item.setText(filename)
+        font.setBold(False)
+        item.setFont(font)
+        item.setData(Qt.ItemDataRole.ForegroundRole, None)
+        item.setToolTip("")
+
+
+def _create_asset_list_item(self, filename: str, *, is_current: bool, tooltip_text: str | None = None) -> QListWidgetItem:
+    item = QListWidgetItem(filename)
+    _apply_asset_list_item_style(
+        item,
+        filename,
+        is_current=is_current,
+        tooltip_text=tooltip_text,
+    )
     return item
 
 
@@ -182,6 +203,32 @@ def refresh_prompt_manager(self):
         _set_prompt_status(self, "Found {count} prompt files.", count=len(prompt_files))
         return
 
+    existing_filenames = [
+        _get_asset_item_filename(self.prompt_list_widget.item(idx))
+        for idx in range(self.prompt_list_widget.count())
+    ]
+
+    if existing_filenames == list(prompt_files):
+        # 文件列表未变，仅就地更新当前激活项高亮，避免清空列表触发重复重建预览
+        for idx, prompt in enumerate(prompt_files):
+            item = self.prompt_list_widget.item(idx)
+            if item is not None:
+                _apply_asset_list_item_style(
+                    item,
+                    prompt,
+                    is_current=(prompt == selected_filename),
+                    tooltip_text=self._t("Current prompt: {filename}", filename=prompt),
+                )
+        if current_item is None and preferred_filename:
+            matching_item = _find_asset_item(self.prompt_list_widget, preferred_filename)
+            if matching_item:
+                self.prompt_list_widget.setCurrentItem(matching_item)
+        self._prompt_manager_signature = signature
+        if not self.prompt_list_widget.currentItem() and hasattr(self, "prompt_preview_panel"):
+            self.prompt_preview_panel.clear()
+        _set_prompt_status(self, "Found {count} prompt files.", count=len(prompt_files))
+        return
+
     self.prompt_list_widget.blockSignals(True)
     try:
         self.prompt_list_widget.clear()
@@ -210,14 +257,19 @@ def refresh_prompt_manager(self):
 
 
 def apply_selected_prompt(self):
-    current_item = self.prompt_list_widget.currentItem() if hasattr(self, "prompt_list_widget") else None
+    list_widget = getattr(self, "prompt_list_widget", None)
+    if list_widget is None or sip.isdeleted(list_widget):
+        return
+    current_item = list_widget.currentItem()
     if not current_item:
         return
     filename = _get_asset_item_filename(current_item)
     if not filename:
         return
     selected_path = os.path.join("dict", filename).replace("\\", "/")
-    self.setting_changed.emit("translator.high_quality_prompt_path", selected_path)
+    current_prompt_path = self.config_service.get_config().translator.high_quality_prompt_path or ""
+    if current_prompt_path.replace("\\", "/") != selected_path:
+        self.setting_changed.emit("translator.high_quality_prompt_path", selected_path)
     self._refresh_prompt_manager()
     _set_prompt_status(self, "Current prompt: {filename}", filename=filename)
 
@@ -235,7 +287,11 @@ def on_prompt_selection_changed(self, current, previous):
         return
     dict_dir = resource_path("dict")
     file_path = os.path.join(dict_dir, filename)
-    self.prompt_preview_panel.load_file(file_path)
+    scheduler = getattr(self.prompt_preview_panel, "schedule_load_file", None)
+    if callable(scheduler):
+        scheduler(file_path)
+    else:
+        self.prompt_preview_panel.load_file(file_path)
 
 
 def open_prompt_editor(self, file_path: str):
