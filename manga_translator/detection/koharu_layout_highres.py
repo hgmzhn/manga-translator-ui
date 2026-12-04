@@ -97,7 +97,10 @@ class KoharuLayoutHighresDetector(OfflineDetector):
     _DEFAULT_PANEL_CONF = 0.40
     _NESTED_SUPPRESS_RATIO = 0.80
     _SFX_SHARED_GLYPHS_RATIO = 0.50
-    _IN_BUBBLE_RATIO = 0.50
+    _IN_BUBBLE_RATIO = 0.50  # 连体气泡归属判定阈值
+    _SFX_EXEMPT_RAW_IN_BUBBLE_RATIO = 0.85  # 拟声词免过滤：原气泡掩码内字形掩码占比下限
+    _SFX_EXEMPT_TOL_IN_BUBBLE_RATIO = 0.92  # 拟声词免过滤：边缘容差气泡掩码内字形掩码占比下限
+    _SFX_BUBBLE_EDGE_TOL_PX_1024 = 4.0  # 气泡边缘容差半径（按 1024px 基准缩放，吸收 480->1920 掩码量化误差）
     _PAPER_TOLERANCE = 32
     _PLAIN_PAPER_RATIO = 0.99
     _WAIST_NOTCH_RATIO = 0.04
@@ -333,8 +336,10 @@ class KoharuLayoutHighresDetector(OfflineDetector):
             elif lbl == text_class_id:
                 prev_idx = chosen[q]
                 prev_lbl = int(labels[prev_idx])
+                if prev_lbl != sfx_class_id:
+                    continue
                 prev_sc = float(scores[prev_idx])
-                if prev_lbl == sfx_class_id and prev_sc >= 1.5 * sc and sc < 0.50:
+                if prev_sc >= 1.5 * sc and sc < 0.50:
                     continue
                 chosen[q] = idx
         return sorted(chosen.values())
@@ -1128,6 +1133,25 @@ class KoharuLayoutHighresDetector(OfflineDetector):
             )
         return canvas
 
+    @classmethod
+    def _compose_bubble_mask(cls, items: List[_DetItem], img_h: int, img_w: int) -> np.ndarray:
+        """合成气泡掩码，合成前对每个气泡实例填补内部封闭空洞，避免气泡内粗笔画造成掩码空洞。"""
+        canvas = np.zeros((img_h, img_w), dtype=np.uint8)
+        for it in items:
+            if it.mask.size == 0:
+                continue
+            filled = cls._fill_mask_holes(it.mask)
+            x0, y0 = it.mask_x, it.mask_y
+            x1 = min(img_w, x0 + filled.shape[1])
+            y1 = min(img_h, y0 + filled.shape[0])
+            if x1 <= x0 or y1 <= y0:
+                continue
+            canvas[y0:y1, x0:x1] = np.maximum(
+                canvas[y0:y1, x0:x1],
+                filled[: y1 - y0, : x1 - x0],
+            )
+        return canvas
+
     @staticmethod
     def _bbox_chord_side_share(bbox: np.ndarray, p0: np.ndarray, p1: np.ndarray) -> float:
         """采样文本框内 5x5 网格，计算落在线段 p0->p1 正侧的比例（0.0~1.0）。"""
@@ -1478,22 +1502,55 @@ class KoharuLayoutHighresDetector(OfflineDetector):
 
     @classmethod
     def _glyph_share_in_mask(cls, item: _DetItem, target_mask: np.ndarray) -> float:
-        """用字形掩码像素落入气泡掩码的比例判断文字是否归属气泡内部。"""
-        if item.mask.size == 0 or target_mask is None:
+        """用完整清洗后的字形掩码（item.mask）像素落入气泡掩码的比例判断文字是否归属气泡内部。
+
+        注意：不可单独改用 item.ink_mask；当低对比度彩色拟声词紧邻白色气泡时，
+        局部 Otsu 阈值可能反相，导致 ink_mask 仅残存邻近气泡内的几个白边像素而误判为 100% 在气泡内。
+        """
+        if target_mask is None:
             return 0.0
-        img_h, img_w = target_mask.shape[:2]
+        glyph_mask = item.mask
         x0, y0 = item.mask_x, item.mask_y
-        x1 = min(img_w, x0 + item.mask.shape[1])
-        y1 = min(img_h, y0 + item.mask.shape[0])
-        if x1 <= x0 or y1 <= y0:
+        if glyph_mask.size == 0:
             return 0.0
-        sub_glyph = item.mask[: y1 - y0, : x1 - x0] > 0
-        total = int(np.count_nonzero(sub_glyph))
+        total = int(np.count_nonzero(glyph_mask))
         if total <= 0:
             return 0.0
-        sub_bubble = target_mask[y0:y1, x0:x1] > 0
+        img_h, img_w = target_mask.shape[:2]
+        sx0 = max(0, -x0)
+        sy0 = max(0, -y0)
+        dx0 = max(0, x0)
+        dy0 = max(0, y0)
+        dx1 = min(img_w, x0 + glyph_mask.shape[1])
+        dy1 = min(img_h, y0 + glyph_mask.shape[0])
+        if dx1 <= dx0 or dy1 <= dy0:
+            return 0.0
+        sx1 = sx0 + (dx1 - dx0)
+        sy1 = sy0 + (dy1 - dy0)
+        sub_glyph = glyph_mask[sy0:sy1, sx0:sx1] > 0
+        sub_bubble = target_mask[dy0:dy1, dx0:dx1] > 0
         inside = int(np.count_nonzero(sub_glyph & sub_bubble))
         return float(inside) / float(total)
+
+    @classmethod
+    def _calc_bubble_edge_tol_px(cls, img_h: int, img_w: int) -> int:
+        return max(1, min(16, int(round(cls._SFX_BUBBLE_EDGE_TOL_PX_1024 * float(max(img_h, img_w)) / 1024.0))))
+
+    @classmethod
+    def _is_onomatopoeia_in_bubble(
+        cls,
+        item: _DetItem,
+        bubble_mask: np.ndarray,
+        tolerant_bubble_mask: Optional[np.ndarray] = None,
+    ) -> bool:
+        """判断拟声词是否完整位于气泡内：有明显笔画突出气泡区域时不视为气泡文本。"""
+        raw_share = cls._glyph_share_in_mask(item, bubble_mask)
+        if raw_share < cls._SFX_EXEMPT_RAW_IN_BUBBLE_RATIO:
+            return False
+        if tolerant_bubble_mask is None:
+            return True
+        tol_share = cls._glyph_share_in_mask(item, tolerant_bubble_mask)
+        return tol_share >= cls._SFX_EXEMPT_TOL_IN_BUBBLE_RATIO
 
     @classmethod
     def _estimate_typography_metrics(
@@ -2000,13 +2057,7 @@ class KoharuLayoutHighresDetector(OfflineDetector):
         bubble_items = [it for it in items if it.label == "bubble"]
         lettering_items = [it for it in items if it.label in ("text", "onomatopoeia")]
 
-        own_bubble_mask = self._compose_union_mask(bubble_items, orig_h, orig_w) if need_bubbles else None
-        if want_bubble_mask and own_bubble_mask is not None:
-            text_only_items = [it for it in lettering_items if it.label == "text"]
-            self._split_conjoined_bubbles_in_mask(own_bubble_mask, text_only_items)
-            self._last_bubble_mask = own_bubble_mask
-        elif want_bubble_mask:
-            self._last_bubble_mask = own_bubble_mask
+        own_bubble_mask = self._compose_bubble_mask(bubble_items, orig_h, orig_w) if need_bubbles else None
 
         sfx_filtered_count = 0
         if use_sfx_filter and lettering_items:
@@ -2014,14 +2065,31 @@ class KoharuLayoutHighresDetector(OfflineDetector):
             if not sfx_include_bubble:
                 if own_bubble_mask is not None and np.any(own_bubble_mask):
                     combined_bubble_mask = own_bubble_mask
-                if external_bubble_mask is not None and external_bubble_mask.shape[:2] == (orig_h, orig_w):
-                    if combined_bubble_mask is None:
-                        combined_bubble_mask = (external_bubble_mask > 0).astype(np.uint8) * 255
-                    else:
-                        combined_bubble_mask = cv2.bitwise_or(
-                            combined_bubble_mask,
-                            (external_bubble_mask > 0).astype(np.uint8) * 255,
-                        )
+                if external_bubble_mask is not None and getattr(external_bubble_mask, "ndim", 0) >= 2:
+                    eh, ew = external_bubble_mask.shape[:2]
+                    if 0 < eh <= orig_h and 0 < ew <= orig_w:
+                        ext_bin = (external_bubble_mask > 0).astype(np.uint8) * 255
+                        if combined_bubble_mask is None:
+                            if (eh, ew) == (orig_h, orig_w):
+                                combined_bubble_mask = ext_bin
+                            else:
+                                combined_bubble_mask = np.zeros((orig_h, orig_w), dtype=np.uint8)
+                                combined_bubble_mask[:eh, :ew] = ext_bin
+                        else:
+                            combined_bubble_mask[:eh, :ew] = cv2.bitwise_or(
+                                combined_bubble_mask[:eh, :ew],
+                                ext_bin,
+                            )
+
+            tolerant_bubble_mask = None
+            if (
+                not sfx_include_bubble
+                and combined_bubble_mask is not None
+                and np.any(combined_bubble_mask)
+                and any(it.label == "onomatopoeia" for it in lettering_items)
+            ):
+                tol_px = self._calc_bubble_edge_tol_px(orig_h, orig_w)
+                tolerant_bubble_mask = self._rect_dilate_bin(combined_bubble_mask, tol_px).astype(np.uint8) * 255
 
             kept_lettering: List[_DetItem] = []
             for it in lettering_items:
@@ -2029,11 +2097,17 @@ class KoharuLayoutHighresDetector(OfflineDetector):
                     kept_lettering.append(it)
                     continue
                 if not sfx_include_bubble and combined_bubble_mask is not None:
-                    if self._glyph_share_in_mask(it, combined_bubble_mask) >= self._IN_BUBBLE_RATIO:
+                    if self._is_onomatopoeia_in_bubble(it, combined_bubble_mask, tolerant_bubble_mask):
                         kept_lettering.append(it)
                         continue
                 sfx_filtered_count += 1
             lettering_items = kept_lettering
+
+        if want_bubble_mask:
+            if own_bubble_mask is not None:
+                text_only_items = [it for it in lettering_items if it.label == "text"]
+                self._split_conjoined_bubbles_in_mask(own_bubble_mask, text_only_items)
+            self._last_bubble_mask = own_bubble_mask
 
         raw_mask = self._compose_union_mask(lettering_items, orig_h, orig_w)
 

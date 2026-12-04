@@ -72,11 +72,11 @@ When the “Enable YOLO Detection” toggle is enabled, the main detector runs f
 
 #### SFX Filter {#detector-use-sfx-filter}
 
-“SFX Filter” does not filter text inside bubbles: bubble text is protected by the bubble mask by default and is only filtered when “Include Bubble Text in SFX Filter” is enabled. With `koharu_layout_highres`, filtering uses the model’s native `onomatopoeia` class and bubble mask directly without requiring “Enable YOLO Detection”; with other detectors, main-detector boxes that are neither fully wrapped by a YOLO `other` box nor overlapped by a non-`other` YOLO box at the configured threshold are filtered, which depends on “Enable YOLO Detection”. Default: `false`.
+“SFX Filter” protects bubble text by default via the bubble mask, and only filters bubble text when “Include Bubble Text in SFX Filter” is enabled. With `koharu_layout_highres`, filtering uses the model’s native `onomatopoeia` class and bubble mask directly without requiring “Enable YOLO Detection”, and onomatopoeia that visibly protrudes outside a bubble is no longer treated as bubble text and still participates in filtering; with other detectors, main-detector boxes that are neither fully wrapped by a YOLO `other` box nor overlapped by a non-`other` YOLO box at the configured threshold are filtered, which depends on “Enable YOLO Detection”. Default: `false`.
 
 #### Include Bubble Text in SFX Filter {#detector-sfx-filter-include-bubble-text}
 
-When the “Include Bubble Text in SFX Filter” toggle is off, text inside a bubble that YOLO does not support remains protected by the bubble mask; enabling it skips that exemption and bubble text is filtered too. Enabling it can remove bubble dialogue. Default: `false`.
+When the “Include Bubble Text in SFX Filter” toggle is off, bubble text remains protected by the bubble mask (with `koharu_layout_highres`, onomatopoeia visibly protruding outside the bubble region is no longer treated as bubble text and still participates in filtering); enabling it skips that exemption and bubble text is filtered too. Enabling it can remove bubble dialogue. Default: `false`.
 
 #### Min Box Area Ratio {#detector-min-box-area-ratio}
 
