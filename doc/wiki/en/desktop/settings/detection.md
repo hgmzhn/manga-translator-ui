@@ -29,7 +29,7 @@ The “Text Detector” combo box is on Settings → Detection and selects the m
 - `dbconvnext`: DBNet-family detector.
 - `ctd`: manga-oriented detector.
 - `craft`: general-purpose text detector (not recommended for manga).
-- `koharu_layout_highres`: high-resolution instance segmentation detector (1920px block-level dialogue + SFX, with native SFX filtering, bubble-mask reuse, and panel sorting; no YOLO assistance needed; best paired with block/multi-line OCRs such as `hayai_ocr`, `mocr`, `paddleocr_vl`, `openai_ocr`, `gemini_ocr`, and also supports single-line OCRs such as `48px`, `48px_ctc`, `32px`, `paddleocr*` via automatic glyph-projection line splitting; GPU half-precision errors or non-finite outputs fall back to FP32 automatically, or can be overridden via `MANGA_KOHARU_DTYPE=fp32|fp16|bf16`).
+- `koharu_layout_highres`: high-resolution instance segmentation detector (1920px block-level dialogue + SFX, with native SFX filtering, bubble-mask reuse, and panel sorting; no YOLO assistance needed; best paired with block/multi-line OCRs such as `hayai_ocr`, `mocr`, `paddleocr_vl`, `openai_ocr`, `gemini_ocr`, and also supports single-line OCRs such as `48px`, `48px_ctc`, `32px`, `paddleocr*` via automatic glyph-projection line splitting; recommended `text_threshold` is `0.25–0.35`; GPU half-precision errors or non-finite outputs fall back to FP32 automatically, or can be overridden via `MANGA_KOHARU_DTYPE=fp32|fp16|bf16`).
 - `none`: runs no detector and returns no detections.
 
 Default: `default`.
@@ -44,7 +44,7 @@ Default: `default`.
 
 #### Text Threshold {#detector-text-threshold}
 
-“Text Threshold” is a floating-point input. A higher text-confidence threshold is stricter and may miss text; lowering it retains weaker candidates and may add false positives. It controls the text response separately from “Box Generation Threshold”. Default: `0.5`.
+“Text Threshold” is a floating-point input. A higher text-confidence threshold is stricter and may miss text; lowering it retains weaker candidates and may add false positives. It controls the text response separately from “Box Generation Threshold”. For `koharu_layout_highres`, `0.25–0.35` is recommended (closer to the model's training distribution; keeping the generic `0.5` default may miss weaker dialogue or titles). Default: `0.5`.
 
 #### Box Generation Threshold {#detector-box-threshold}
 
@@ -72,11 +72,11 @@ When the “Enable YOLO Detection” toggle is enabled, the main detector runs f
 
 #### SFX Filter {#detector-use-sfx-filter}
 
-“SFX Filter” protects bubble text by default via the bubble mask, and only filters bubble text when “Include Bubble Text in SFX Filter” is enabled. With `koharu_layout_highres`, filtering uses the model’s native `onomatopoeia` class and bubble mask directly without requiring “Enable YOLO Detection”, and onomatopoeia that visibly protrudes outside a bubble is no longer treated as bubble text and still participates in filtering; with other detectors, main-detector boxes that are neither fully wrapped by a YOLO `other` box nor overlapped by a non-`other` YOLO box at the configured threshold are filtered, which depends on “Enable YOLO Detection”. Default: `false`.
+When “SFX Filter” is off, no text or onomatopoeia is filtered. When enabled: with `koharu_layout_highres`, regular dialogue (`text` class) is always preserved and only detections classified as `onomatopoeia` are filtered using the model’s native bubble mask without requiring “Enable YOLO Detection”—onomatopoeia fully inside bubbles is exempt by default, while onomatopoeia visibly protruding outside bubble boundaries is not treated as bubble text and is still filtered; with other detectors, main-detector boxes that are neither fully wrapped by a YOLO `other` box nor overlapped by a non-`other` YOLO box at the configured threshold are filtered, which depends on “Enable YOLO Detection”. Whether bubble text participates is controlled by “Include Bubble Text in SFX Filter”. Default: `false`.
 
 #### Include Bubble Text in SFX Filter {#detector-sfx-filter-include-bubble-text}
 
-When the “Include Bubble Text in SFX Filter” toggle is off, bubble text remains protected by the bubble mask (with `koharu_layout_highres`, onomatopoeia visibly protruding outside the bubble region is no longer treated as bubble text and still participates in filtering); enabling it skips that exemption and bubble text is filtered too. Enabling it can remove bubble dialogue. Default: `false`.
+Takes effect only when “SFX Filter” is enabled. For other detectors: when disabled, text inside bubbles is exempt from SFX filtering; when enabled, bubble text also participates (which can remove bubble dialogue). For `koharu_layout_highres`: regular dialogue text is always preserved, and this option only controls detections classified as `onomatopoeia`—when disabled, onomatopoeia fully inside bubbles is exempt while onomatopoeia visibly protruding outside bubble boundaries is still filtered; when enabled, in-bubble onomatopoeia is filtered as well. Default: `false`.
 
 #### Min Box Area Ratio {#detector-min-box-area-ratio}
 
