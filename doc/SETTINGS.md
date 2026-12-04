@@ -255,7 +255,7 @@
   - **default**：默认检测器（DBNet + ResNet34）
   - **ctd**：Comic 文本检测器
   - **craft**：CRAFT 检测器
-  - **koharu_layout_highres**：高分版面实例分割检测器（RF-DETR Seg 2XL 1920px），输出整块对白与拟声词，原生支持拟声词过滤、气泡掩码复用（跳过 MangaLens）与分镜排序（跳过 Kumiko），推荐 `text_threshold` 设为 `0.30` 左右；最适配块级/多行 OCR（`hayai_ocr`、`mocr`、`paddleocr_vl`、`openai_ocr`、`gemini_ocr`），选用 `48px`/`48px_ctc`/`32px`/`paddleocr` 等单行 OCR 时也会自动按字形投影切行识别
+  - **koharu_layout_highres**：高分版面实例分割检测器（RF-DETR Seg 2XL 1920px），输出整块对白与拟声词，原生支持拟声词过滤、气泡掩码复用（跳过 MangaLens）与分镜排序（跳过 Kumiko），推荐 `text_threshold` 设为 `0.30` 左右；最适配块级/多行 OCR（`hayai_ocr`、`mocr`、`paddleocr_vl`、`openai_ocr`、`gemini_ocr`），选用 `48px`/`48px_ctc`/`32px`/`paddleocr` 等单行 OCR 时也会自动按字形投影切行识别；GPU 下半精度异常会自动回退 FP32，亦可通过环境变量 `MANGA_KOHARU_DTYPE=fp32|fp16|bf16` 手动指定推理精度
 
 - **检测大小 (detection_size)**：检测时的图像缩放尺寸（默认 2048，越大越准确但越慢）
 

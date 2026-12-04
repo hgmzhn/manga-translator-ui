@@ -151,6 +151,33 @@ class KoharuLayoutHighresDetector(OfflineDetector):
             self.logger.warning("Koharu Layout HighRes: MPS requested but unavailable; falling back to CPU")
         return torch.device("cpu")
 
+    def _is_rocm(self) -> bool:
+        return self.torch_device.type == "cuda" and bool(getattr(torch.version, "hip", None))
+
+    @staticmethod
+    def _is_oom_error(exc: BaseException) -> bool:
+        for attr in (
+            getattr(torch, "OutOfMemoryError", None),
+            getattr(getattr(torch, "cuda", None), "OutOfMemoryError", None),
+        ):
+            if isinstance(attr, type) and isinstance(exc, attr):
+                return True
+        return "out of memory" in str(exc).lower()
+
+    def _select_infer_dtype(self) -> torch.dtype:
+        if self.torch_device.type != "cuda":
+            return torch.float32
+        env_dtype = os.environ.get("MANGA_KOHARU_DTYPE", "").strip().lower()
+        if env_dtype in ("fp32", "float32"):
+            return torch.float32
+        if env_dtype in ("fp16", "float16"):
+            return torch.float16
+        if env_dtype in ("bf16", "bfloat16"):
+            return torch.bfloat16
+        if env_dtype:
+            self.logger.warning(f"Koharu Layout HighRes: ignoring invalid MANGA_KOHARU_DTYPE={env_dtype!r}")
+        return torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+
     def _load_model_config(self) -> None:
         config_path = self._get_file_path(self._CONFIG_FILENAME)
         if not os.path.exists(config_path):
@@ -177,10 +204,7 @@ class KoharuLayoutHighresDetector(OfflineDetector):
         self.torch_device = self._resolve_device(device)
         self.device = str(self.torch_device)
 
-        if self.torch_device.type == "cuda":
-            self.infer_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
-        else:
-            self.infer_dtype = torch.float32
+        self.infer_dtype = self._select_infer_dtype()
 
         if self.model is None:
             from rfdetr import RFDETRSeg2XLarge
@@ -210,15 +234,34 @@ class KoharuLayoutHighresDetector(OfflineDetector):
             model.model.model.to(self.torch_device).eval()
 
             if self.infer_dtype != torch.float32:
-                model.optimize_for_inference(compile=False, dtype=self.infer_dtype)
-                self._forward_model = model.model.inference_model
-                # 将原始 FP32 权重挪回 CPU，释放重复显存，同时保留 FP16 溢出回退能力
-                if self.torch_device.type == "cuda":
-                    model.model.model.to("cpu")
+                try:
+                    model.optimize_for_inference(compile=False, dtype=self.infer_dtype)
+                    self._forward_model = model.model.inference_model
+                    # 将原始 FP32 权重挪回 CPU，释放重复显存，同时保留半精度异常/溢出回退能力
+                    if self.torch_device.type == "cuda":
+                        model.model.model.to("cpu")
+                        try:
+                            torch.cuda.empty_cache()
+                        except Exception:
+                            pass
+                except RuntimeError as exc:
+                    if self._is_oom_error(exc):
+                        raise
+                    self.logger.warning(
+                        f"Koharu Layout HighRes: optimize_for_inference failed in {self.infer_dtype} ({exc}), "
+                        f"falling back to FP32"
+                    )
                     try:
-                        torch.cuda.empty_cache()
+                        model.remove_optimized_model()
                     except Exception:
                         pass
+                    self.infer_dtype = torch.float32
+                    if self.torch_device.type == "cuda":
+                        try:
+                            torch.cuda.empty_cache()
+                        except Exception:
+                            pass
+                    self._forward_model = model.model.model.to(self.torch_device).eval()
             else:
                 self._forward_model = model.model.model
 
@@ -233,8 +276,9 @@ class KoharuLayoutHighresDetector(OfflineDetector):
             [0.229, 0.224, 0.225], device=self.torch_device, dtype=torch.float32
         ).view(1, 3, 1, 1)
 
+        backend = "ROCm" if self._is_rocm() else self.torch_device.type.upper()
         self.logger.info(
-            f"Koharu Layout HighRes: loaded in {self.torch_device.type.upper()} mode "
+            f"Koharu Layout HighRes: loaded in {backend} mode "
             f"(resolution={self.input_size}, dtype={self.infer_dtype})"
         )
 
@@ -251,25 +295,26 @@ class KoharuLayoutHighresDetector(OfflineDetector):
             except Exception:
                 pass
 
-    def _fallback_to_fp32(self) -> None:
-        """半精度（尤其旧 N 卡 FP16）出现 NaN/Inf 时自动切回 FP32 兜底。"""
+    def _fallback_to_fp32(self, reason: str = "non-finite outputs detected") -> None:
+        """半精度（旧 N 卡 FP16 或 ROCm 半精度异常）出现 NaN/Inf 或运行时报错时自动切回 FP32 兜底。"""
         if self.infer_dtype == torch.float32 or self.model is None:
             return
         prev_dtype = self.infer_dtype
         self.logger.warning(
-            f"Koharu Layout HighRes: non-finite outputs detected in {prev_dtype}, falling back to FP32"
+            f"Koharu Layout HighRes: {reason} in {prev_dtype}, falling back to FP32"
         )
+        self._forward_model = None
         try:
             self.model.remove_optimized_model()
         except Exception:
             pass
-        self._forward_model = self.model.model.model.to(self.torch_device).eval()
-        self.infer_dtype = torch.float32
         if self.torch_device.type == "cuda":
             try:
                 torch.cuda.empty_cache()
             except Exception:
                 pass
+        self._forward_model = self.model.model.model.to(self.torch_device).eval()
+        self.infer_dtype = torch.float32
 
     def _get_rearrange_target_size(self, detect_size: int) -> int:
         return int(getattr(self, "input_size", detect_size))
@@ -362,13 +407,25 @@ class KoharuLayoutHighresDetector(OfflineDetector):
         pixel_values = self._preprocess_letterbox(image_rgb)
 
         with torch.inference_mode():
-            raw_out = self._forward_model(pixel_values)
-            pred_boxes, pred_logits, pred_masks = self._unpack_forward_output(raw_out)
+            try:
+                raw_out = self._forward_model(pixel_values)
+                pred_boxes, pred_logits, pred_masks = self._unpack_forward_output(raw_out)
+            except RuntimeError as exc:
+                if self.infer_dtype == torch.float32 or self._is_oom_error(exc):
+                    raise
+                self._fallback_to_fp32(reason=f"runtime error ({exc})")
+                raw_out = self._forward_model(pixel_values.to(dtype=torch.float32))
+                pred_boxes, pred_logits, pred_masks = self._unpack_forward_output(raw_out)
 
-            # 旧 N 卡跑 FP16（或异常半精度驱动）若出现 NaN/Inf，自动切回 FP32 重跑一次
+            # 半精度（旧 N 卡 FP16 / ROCm 驱动异常）若出现 NaN/Inf，自动切回 FP32 重跑一次
             if self.infer_dtype != torch.float32 and not bool(
-                (torch.isfinite(pred_logits).all() & torch.isfinite(pred_boxes).all()).item()
+                (
+                    torch.isfinite(pred_logits).all()
+                    & torch.isfinite(pred_boxes).all()
+                    & torch.isfinite(pred_masks).all()
+                ).item()
             ):
+                del raw_out, pred_boxes, pred_logits, pred_masks
                 self._fallback_to_fp32()
                 raw_out = self._forward_model(pixel_values.to(dtype=torch.float32))
                 pred_boxes, pred_logits, pred_masks = self._unpack_forward_output(raw_out)
@@ -422,7 +479,10 @@ class KoharuLayoutHighresDetector(OfflineDetector):
             # 在 GPU 上完成 480x480 -> (square, square) 插值、二值化与非零包围盒裁切
             # （单次同步读取 has_any 与四边界），仅将紧凑小块拷回 CPU；
             # panel 只需 bbox 供分镜排序，直接跳过掩码插值，零额外显存/耗时开销。
-            mask_interp_dtype = self.infer_dtype if self.torch_device.type == "cuda" else torch.float32
+            # ROCm 下掩码双线性插值统一使用 FP32，避开半精度插值核潜在兼容性问题；CUDA 保持原精度
+            mask_interp_dtype = (
+                self.infer_dtype if (self.torch_device.type == "cuda" and not self._is_rocm()) else torch.float32
+            )
             for idx in kept_indices:
                 lbl_id = int(labels_np[idx])
                 label_name = self.class_id_to_label.get(lbl_id)

@@ -29,7 +29,7 @@ lastUpdated: true
 - `dbconvnext`：DBNet 变体检测器。
 - `ctd`：面向漫画文本的检测器。
 - `craft`：通用文本检测器（不推荐用于漫画）。
-- `koharu_layout_highres`：高分版面实例分割检测器（1920px 整块对白+拟声词，原生支持拟声词过滤、气泡掩码复用与分镜排序，无需开启 YOLO 辅助检测；推荐搭配 `hayai_ocr`/`mocr`/`paddleocr_vl`/`openai_ocr`/`gemini_ocr` 等块级 OCR，选用 `48px`/`48px_ctc`/`32px`/`paddleocr` 等单行 OCR 时也会自动按字形投影切行识别）。
+- `koharu_layout_highres`：高分版面实例分割检测器（1920px 整块对白+拟声词，原生支持拟声词过滤、气泡掩码复用与分镜排序，无需开启 YOLO 辅助检测；推荐搭配 `hayai_ocr`/`mocr`/`paddleocr_vl`/`openai_ocr`/`gemini_ocr` 等块级 OCR，选用 `48px`/`48px_ctc`/`32px`/`paddleocr` 等单行 OCR 时也会自动按字形投影切行识别；GPU 下半精度异常会自动回退 FP32，也可通过 `MANGA_KOHARU_DTYPE=fp32|fp16|bf16` 手动指定精度）。
 - `none`：不运行检测器，返回空检测结果。
 
 默认值：`default`。

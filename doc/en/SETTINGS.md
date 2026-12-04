@@ -304,7 +304,7 @@ Older versions grouped the interface into broad settings tabs. In the current de
   - `default`: default detector (`DBNet + ResNet34`)
   - `ctd`: comic text detector
   - `craft`: CRAFT detector
-  - `koharu_layout_highres`: high-resolution instance segmentation detector (RF-DETR Seg 2XL, 1920px) outputting block-level dialogue and SFX, with native SFX filtering, bubble-mask reuse (skips MangaLens), and panel reuse (skips Kumiko); recommended `text_threshold` is around `0.30`. Best paired with block/multi-line OCRs (`hayai_ocr`, `mocr`, `paddleocr_vl`, `openai_ocr`, `gemini_ocr`), while single-line OCRs (`48px`, `48px_ctc`, `32px`, `paddleocr*`) are also supported via automatic glyph-projection line splitting.
+  - `koharu_layout_highres`: high-resolution instance segmentation detector (RF-DETR Seg 2XL, 1920px) outputting block-level dialogue and SFX, with native SFX filtering, bubble-mask reuse (skips MangaLens), and panel reuse (skips Kumiko); recommended `text_threshold` is around `0.30`. Best paired with block/multi-line OCRs (`hayai_ocr`, `mocr`, `paddleocr_vl`, `openai_ocr`, `gemini_ocr`), while single-line OCRs (`48px`, `48px_ctc`, `32px`, `paddleocr*`) are also supported via automatic glyph-projection line splitting. On GPU, half-precision errors or non-finite outputs automatically fall back to FP32, and the inference dtype can also be overridden via `MANGA_KOHARU_DTYPE=fp32|fp16|bf16`.
 
 - **`Detection Size` (`detection_size`)**: image scale size used during detection.
   - Current UI location: `Settings` -> `Detection` -> `Detection Size`

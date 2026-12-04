@@ -29,7 +29,7 @@ The “Text Detector” combo box is on Settings → Detection and selects the m
 - `dbconvnext`: DBNet-family detector.
 - `ctd`: manga-oriented detector.
 - `craft`: general-purpose text detector (not recommended for manga).
-- `koharu_layout_highres`: high-resolution instance segmentation detector (1920px block-level dialogue + SFX, with native SFX filtering, bubble-mask reuse, and panel sorting; no YOLO assistance needed; best paired with block/multi-line OCRs such as `hayai_ocr`, `mocr`, `paddleocr_vl`, `openai_ocr`, `gemini_ocr`, and also supports single-line OCRs such as `48px`, `48px_ctc`, `32px`, `paddleocr*` via automatic glyph-projection line splitting).
+- `koharu_layout_highres`: high-resolution instance segmentation detector (1920px block-level dialogue + SFX, with native SFX filtering, bubble-mask reuse, and panel sorting; no YOLO assistance needed; best paired with block/multi-line OCRs such as `hayai_ocr`, `mocr`, `paddleocr_vl`, `openai_ocr`, `gemini_ocr`, and also supports single-line OCRs such as `48px`, `48px_ctc`, `32px`, `paddleocr*` via automatic glyph-projection line splitting; GPU half-precision errors or non-finite outputs fall back to FP32 automatically, or can be overridden via `MANGA_KOHARU_DTYPE=fp32|fp16|bf16`).
 - `none`: runs no detector and returns no detections.
 
 Default: `default`.
