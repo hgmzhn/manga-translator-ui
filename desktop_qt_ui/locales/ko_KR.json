@@ -627,6 +627,8 @@
   "Redo last undone operation": "마지막으로 취소한 작업 다시 실행",
   "OCR Selected Regions": "선택한 영역 OCR 인식",
   "Translate Selected Regions": "선택한 영역 번역",
+  "Erase Text in Region": "영역 원문 지우기",
+  "Mask Whole Region Box": "영역 상자 전체를 마스크로 칠하기",
   "Copy Region": "영역 복사",
   "Paste Style": "스타일 붙여넣기",
   "Delete Selected Regions": "선택한 영역 {count}개 삭제",
