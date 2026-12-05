@@ -105,7 +105,10 @@ class ExportJob:
         )
         object.__setattr__(self, "paste_overlays", paste_overlays)
 
-        source_image = image_like_to_pil(self.export_base.source_image)
+        source = self.export_base.source_image
+        if isinstance(source, np.ndarray):
+            source = np.array(source, copy=True)
+        source_image = image_like_to_pil(source)
         if source_image is None:
             raise ValueError("export source image is empty")
         render_image = source_image

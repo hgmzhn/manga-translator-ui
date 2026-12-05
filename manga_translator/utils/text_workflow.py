@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from decimal import Decimal
 import glob
 import json
 import logging
@@ -622,7 +623,7 @@ def _load_large_json_optimized(json_file_path: str):
         import ijson
 
         with open(json_file_path, 'rb') as f:
-            return dict(ijson.kvitems(f, ''))
+            return dict(ijson.kvitems(f, '', use_float=True))
     except ImportError:
         logger.warning("ijson is unavailable; using standard loading for large files")
         with open(json_file_path, 'r', encoding='utf-8') as f:
@@ -826,6 +827,8 @@ def safe_update_large_json_from_text(
 
             class OptimizedJSONEncoder(json.JSONEncoder):
                 def default(self, obj):
+                    if isinstance(obj, Decimal):
+                        return float(obj)
                     if hasattr(obj, 'tolist'):
                         return obj.tolist()
                     if hasattr(obj, '__int__'):
@@ -840,12 +843,8 @@ def safe_update_large_json_from_text(
         write_time = time.time() - start_time
         logger.info(f"Temporary file written in {write_time:.2f} seconds")
 
-        logger.debug(f"Atomically moving temporary file to final destination: {os.path.basename(json_file_path)}")
-        if os.name == 'nt':
-            if os.path.exists(json_file_path):
-                os.remove(json_file_path)
-
-        shutil.move(temp_path, json_file_path)
+        logger.debug(f"Atomically replacing destination file: {os.path.basename(json_file_path)}")
+        os.replace(temp_path, json_file_path)
         temp_path = None
 
         logger.debug("Clearing source data from memory.")

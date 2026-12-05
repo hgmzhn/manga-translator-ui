@@ -93,11 +93,10 @@ class AsyncJobManager:
     
     def submit_coroutine(self, coro: Coroutine) -> Optional[Future]:
         """提交协程到专用事件循环。"""
-        if not self._running or self._loop is None:
-            return None
-
-        future = asyncio.run_coroutine_threadsafe(coro, self._loop)
         with self._lock:
+            if not self._running or self._loop is None or self._stopping:
+                return None
+            future = asyncio.run_coroutine_threadsafe(coro, self._loop)
             self._futures.add(future)
         future.add_done_callback(self._discard_future)
         return future
@@ -148,10 +147,10 @@ class AsyncJobManager:
         Args:
             wait: 是否等待所有任务完成
         """
-        if not self._running:
-            return
-        
-        self._stopping = True
+        with self._lock:
+            if not self._running or self._stopping:
+                return
+            self._stopping = True
         
         if not wait:
             self.cancel_all()
@@ -176,11 +175,10 @@ class AsyncJobManager:
 
         with self._lock:
             self._futures.clear()
-
-        self._loop = None
-        self._thread = None
-        self._running = False
-        self._stopping = False
+            self._loop = None
+            self._thread = None
+            self._running = False
+            self._stopping = False
 
     
     def __del__(self):

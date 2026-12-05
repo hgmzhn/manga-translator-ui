@@ -617,3 +617,14 @@ def set_system_fonts_enabled(enabled: bool) -> None:
             callback(enabled)
         except Exception as exc:
             logger.debug("Font catalog listener error: %s", exc)
+
+
+def __getattr__(name: str):
+    """为历史 `utils.font_list.FontComboBox` 导入路径提供延迟兼容导出。"""
+    if name == "FontComboBox":
+        from importlib import import_module
+
+        combo_cls = import_module("ui.widgets.font_combo_box").FontComboBox
+        globals()[name] = combo_cls
+        return combo_cls
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

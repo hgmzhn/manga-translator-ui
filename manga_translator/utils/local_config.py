@@ -9,6 +9,8 @@ import os
 import sys
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from pydantic import TypeAdapter
+
 from ..config import Config
 from ..custom_api_params import (
     ensure_custom_api_params_file,
@@ -171,17 +173,85 @@ class LocalConfigSnapshot:
         return copy.deepcopy(self._data)
 
 
+_BOOL_ADAPTER = TypeAdapter(bool)
+
+_CLI_COMPAT_ROOT_DEFAULTS: Dict[str, Any] = {
+    "filter_text_enabled": True,
+    "mask_dilation_offset": 70,
+}
+
+_CLI_COMPAT_SECTION_DEFAULTS: Dict[str, Dict[str, Any]] = {
+    "app": {"last_output_path": ""},
+    "translator": {
+        "target_lang": "CHS",
+        "high_quality_prompt_path": "dict/prompt_example.yaml",
+    },
+    "ocr": {
+        "use_hybrid_ocr": True,
+        "secondary_ocr": "mocr",
+        "prob": 0.1,
+    },
+    "detector": {
+        "box_threshold": 0.5,
+        "unclip_ratio": 2.5,
+    },
+    "inpainter": {
+        "inpainter": "lama_mpe",
+        "inpainting_precision": "fp32",
+    },
+    "render": {
+        "disable_auto_wrap": True,
+        "font_size_minimum": 0,
+        "font_family": "",
+        "disable_system_fonts": False,
+        "line_spacing": 1.0,
+        "letter_spacing": 1.0,
+    },
+    "cli": {
+        "format": "不指定",
+        "overwrite": True,
+        "save_text": True,
+        "load_text": False,
+        "template": False,
+        "generate_and_export": False,
+        "colorize_only": False,
+        "upscale_only": False,
+        "inpaint_only": False,
+    },
+}
+
+_EXTRA_BOOL_PATHS: Tuple[Tuple[str, ...], ...] = (
+    ("filter_text_enabled",),
+    ("render", "disable_system_fonts"),
+    ("cli", "load_text"),
+    ("cli", "template"),
+    ("cli", "generate_and_export"),
+    ("cli", "colorize_only"),
+    ("cli", "upscale_only"),
+    ("cli", "inpaint_only"),
+)
+
+
 def _default_local_config_dict() -> Dict[str, Any]:
     base = Config().model_dump(mode="json")
-    base.setdefault("app", {"last_output_path": ""})
-    base.setdefault("filter_text_enabled", True)
-    cli = base.setdefault("cli", {})
-    cli.setdefault("load_text", False)
-    cli.setdefault("inpaint_only", False)
+    for key, value in _CLI_COMPAT_ROOT_DEFAULTS.items():
+        base[key] = value
+    for section, defaults in _CLI_COMPAT_SECTION_DEFAULTS.items():
+        target_section = base.setdefault(section, {})
+        if isinstance(target_section, dict):
+            target_section.update(copy.deepcopy(defaults))
     return base
 
 
 def _validate_engine_sections(candidate: Dict[str, Any]) -> Config:
+    if "app" in candidate:
+        app_section = candidate["app"]
+        if not isinstance(app_section, dict):
+            raise ValueError("app section must be a JSON object")
+        last_output_path = app_section.get("last_output_path", "")
+        if not isinstance(last_output_path, str):
+            raise ValueError("app.last_output_path must be a string")
+
     explicit_keys = {
         "render",
         "upscale",
@@ -213,6 +283,32 @@ def _validate_engine_sections(candidate: Dict[str, Any]) -> Config:
                 continue
         engine_payload[key] = val
     return Config.model_validate(engine_payload)
+
+
+def _validate_and_normalize_local_config(candidate: Dict[str, Any]) -> Dict[str, Any]:
+    """校验引擎/App/CLI 扩展字段并将规范化后的值回写到配置字典。"""
+    validated = _validate_engine_sections(candidate)
+    normalized = copy.deepcopy(candidate)
+    engine_dumped = validated.model_dump(mode="json")
+
+    for key, value in engine_dumped.items():
+        if isinstance(value, dict) and isinstance(normalized.get(key), dict):
+            normalized[key].update(value)
+        else:
+            normalized[key] = value
+
+    for path in _EXTRA_BOOL_PATHS:
+        if len(path) == 1:
+            key = path[0]
+            if key in normalized:
+                normalized[key] = _BOOL_ADAPTER.validate_python(normalized[key])
+        else:
+            section, key = path
+            section_dict = normalized.get(section)
+            if isinstance(section_dict, dict) and key in section_dict:
+                section_dict[key] = _BOOL_ADAPTER.validate_python(section_dict[key])
+
+    return normalized
 
 
 class LocalConfigService:
@@ -254,13 +350,12 @@ class LocalConfigService:
             merged, error_keys = safe_merge_config_dict(
                 base_dict,
                 loaded_data,
-                _validate_engine_sections,
+                _validate_and_normalize_local_config,
                 logger_instance=self.logger,
             )
 
             try:
-                _validate_engine_sections(merged)
-                self._current_dict = merged
+                self._current_dict = _validate_and_normalize_local_config(merged)
             except Exception as final_err:
                 self.logger.error(f"Configuration validation failed; using defaults: {final_err}")
                 self._current_dict = _default_local_config_dict()
