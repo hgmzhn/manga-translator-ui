@@ -29,7 +29,7 @@ import threading
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Optional, Sequence
 
-from editor.rich_text_editing import (
+from core.rich_text_editing import (
     apply_ruby_to_range,
     apply_style_to_range,
     apply_tcy_to_range,
@@ -41,7 +41,7 @@ from editor.rich_text_editing import (
     styled_segments_for_range,
     visible_text_from_document,
 )
-from editor.rich_text_presets import normalize_rich_text_preset
+from core.rich_text_presets import normalize_rich_text_preset
 from manga_translator.rendering.rich_text import ensure_rich_text_document
 from manga_translator.rendering.rich_text_sync import document_has_styling
 from utils.json_encoder import CustomJSONEncoder

@@ -39,11 +39,11 @@ from qfluentwidgets import (
     FluentIcon as FIF,
 )
 
-from editor.rich_text_editing import StyledTextSegment
+from core.rich_text_editing import StyledTextSegment
 from services import get_config_service, get_i18n_manager
-from utils.font_list import FontComboBox
 
 from .color_picker import ColorPickerWidget
+from .font_combo_box import FontComboBox
 from .hover_hint import set_hover_hint
 from .wheel_filter import TopLevelComboBox as ComboBox
 from .widget_cleanup import clear_layout

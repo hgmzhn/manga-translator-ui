@@ -15,9 +15,9 @@ from PyQt6.QtGui import (
 from PyQt6.QtWidgets import QGraphicsEllipseItem, QGraphicsView
 from qfluentwidgets import Action, RoundMenu
 
-from editor.image_utils import image_like_to_rgb_array
 from editor.mask_region import normalize_mask_for_shape
 from services import get_config_service
+from utils.image_conversion import image_like_to_rgb_array
 
 from .graphics_items import RegionTextItem
 

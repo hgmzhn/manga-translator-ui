@@ -6,15 +6,17 @@
 """
 
 import asyncio
+import copy
 import json
 import logging
 import os
 import tempfile
 import time
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 import numpy as np
+from core.export_models import ExportBase
 from manga_translator.image_formats import resolve_pil_image_format
 from manga_translator.rendering.rich_text import is_redundant_plain_document
 from manga_translator.utils import open_pil_image, save_pil_image
@@ -24,14 +26,123 @@ from manga_translator.utils.path_manager import (
     get_json_path,
 )
 from PIL import Image
-
-from editor.document_state import ExportBase
-from editor.image_utils import image_like_to_pil, image_like_to_rgb_array
 from utils.asyncio_cleanup import shutdown_event_loop
+from utils.image_conversion import image_like_to_pil, image_like_to_rgb_array
 from utils.json_encoder import CustomJSONEncoder
 
-if TYPE_CHECKING:
-    from editor.controller_export_service import ExportJob
+
+def _close_images(*images: object) -> None:
+    closed: set[int] = set()
+    for image in images:
+        identity = id(image)
+        if identity in closed:
+            continue
+        closed.add(identity)
+        close = getattr(image, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:
+                pass
+
+
+@dataclass(frozen=True, slots=True)
+class ExportJob:
+    """导出工作线程消费的不可变任务快照。"""
+
+    automatic: bool
+    source_path: str
+    output_path: str
+    export_base: ExportBase
+    regions: list[dict]
+    config: dict
+    paint_overlay: Optional[np.ndarray] = None
+    stamp_overlay: Optional[np.ndarray] = None
+    # 可编辑贴片记录：整页预合成放到导出 worker（execute_export_job）内进行，
+    # 避免在 GUI 线程分配整页大缓冲
+    paste_overlays: tuple = ()
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.automatic, bool):
+            raise TypeError("automatic export flag must be bool")
+        if not self.source_path or not self.output_path:
+            raise ValueError("export source and output paths are required")
+        if not isinstance(self.export_base, ExportBase):
+            raise TypeError("export_base must be an ExportBase")
+        if not isinstance(self.regions, list) or not all(
+            isinstance(region, dict) for region in self.regions
+        ):
+            raise TypeError("export regions must be a list of dictionaries")
+        if not isinstance(self.config, dict):
+            raise TypeError("export config must be a dictionary")
+
+        regions = copy.deepcopy(self.regions)
+        config = copy.deepcopy(self.config)
+        config.setdefault("render", {})["disable_auto_wrap"] = True
+        config.setdefault("upscale", {})["upscale_ratio"] = None
+        config.setdefault("colorizer", {})["colorizer"] = "none"
+        overlays = {}
+        for field_name in ("paint_overlay", "stamp_overlay"):
+            overlay = getattr(self, field_name)
+            if overlay is None:
+                overlays[field_name] = None
+                continue
+            array = np.asarray(overlay)
+            if array.ndim != 3 or array.shape[2] != 4:
+                overlays[field_name] = None
+                continue
+            if not np.any(array[..., 3]):
+                overlays[field_name] = None
+                continue
+            owned = np.array(array, copy=True)
+            owned.setflags(write=False)
+            overlays[field_name] = owned
+
+        paste_overlays = tuple(
+            copy.deepcopy(item)
+            for item in self.paste_overlays
+            if isinstance(item, dict)
+        )
+        object.__setattr__(self, "paste_overlays", paste_overlays)
+
+        source_image = image_like_to_pil(self.export_base.source_image)
+        if source_image is None:
+            raise ValueError("export source image is empty")
+        render_image = source_image
+        try:
+            if self.export_base.kind == "paired":
+                render_image = image_like_to_rgb_array(
+                    self.export_base.render_image,
+                    copy=True,
+                )
+                if render_image is None:
+                    raise ValueError("paired export render image is empty")
+            export_base = ExportBase(
+                self.export_base.kind,
+                source_image,
+                render_image,
+                self.export_base.mask,
+                self.export_base.inpaint_key,
+            )
+        except Exception:
+            _close_images(source_image, render_image)
+            raise
+
+        object.__setattr__(self, "export_base", export_base)
+        object.__setattr__(self, "regions", regions)
+        object.__setattr__(self, "config", config)
+        for field_name, overlay in overlays.items():
+            object.__setattr__(self, field_name, overlay)
+
+    @property
+    def source_key(self) -> str:
+        return os.path.normcase(os.path.abspath(self.source_path))
+
+    def release_resources(self) -> None:
+        _close_images(
+            self.export_base.source_image,
+            self.export_base.render_image,
+        )
 
 
 _WINDOWS_TRANSIENT_REPLACE_WINERRORS = frozenset({5, 32})
@@ -236,7 +347,9 @@ class ExportService:
             paste_overlay = None
             if job.paste_overlays:
                 try:
-                    from editor.paste_overlay_state import compose_paste_overlays
+                    from manga_translator.utils.paste_overlay_state import (
+                        compose_paste_overlays,
+                    )
 
                     canvas_size = getattr(source_image, "size", None)
                     if not (
@@ -747,7 +860,9 @@ class ExportService:
         # 贴片（图块叠加）列表：纯 JSON 字典，图片内容为 base64 PNG（RGBA）
         if paste_overlays:
             try:
-                from editor.paste_overlay_state import serialize_paste_overlays
+                from manga_translator.utils.paste_overlay_state import (
+                    serialize_paste_overlays,
+                )
 
                 formatted_data[image_key]["paste_overlays"] = serialize_paste_overlays(
                     paste_overlays

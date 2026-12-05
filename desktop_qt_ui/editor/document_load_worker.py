@@ -164,7 +164,7 @@ class DocumentLoadWorker:
                     "QImageReader fallback for %s: %s", image_path, reader_err
                 )
         try:
-            from .image_utils import image_like_to_qimage
+            from utils.image_conversion import image_like_to_qimage
 
             image_resource.qimage = image_like_to_qimage(image)
         except Exception as conv_err:

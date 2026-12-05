@@ -4,12 +4,13 @@ from typing import Any, Dict, Iterable, List, Optional
 
 from PyQt6.QtCore import QObject, pyqtSignal
 
-from .core.types import MaskType
+from core.export_models import ExportBase
+from core.types import MaskType
+
 from .document_state import (
     _UNSET,
     DisplayLayers,
     DocumentSnapshot,
-    ExportBase,
     MaskMutation,
 )
 from .inpaint_state import InpaintArtifact, InpaintKey

@@ -43,7 +43,7 @@ from qfluentwidgets import (
     LineEdit as FluentLineEdit,
 )
 
-from editor.rich_text_editing import (
+from core.rich_text_editing import (
     normalize_text_style,
     text_style_from_control_values,
     text_style_to_control_values,
@@ -57,8 +57,8 @@ from ui.secondary_pages.base_rule_editor import (
 )
 from ui.secondary_pages.themed_message_box import themed_question, themed_warning
 from ui.widgets.color_picker import ColorPickerWidget
+from ui.widgets.font_combo_box import FontComboBox
 from ui.widgets.wheel_filter import TopLevelComboBox as ComboBox
-from utils.font_list import FontComboBox
 
 
 def _rules_path() -> str:

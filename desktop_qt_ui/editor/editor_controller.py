@@ -31,8 +31,8 @@ from .controller_export_service import (
 )
 from .controller_inpaint_service import EditorControllerInpaintService
 from .editor_model import EditorModel
-from .image_utils import image_like_to_display_array
 from .render_text_value import has_renderable_text, render_text_value_from_region
+from utils.image_conversion import image_like_to_display_array
 
 _UNSET = object()
 

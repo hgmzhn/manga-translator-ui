@@ -1,14 +1,5 @@
-"""Editor-owned mask type identifiers."""
+"""向后兼容导出层：实现已上移至 ``core.types``。"""
 
-from enum import Enum
+from core.types import MaskType
 
-
-class MaskType(str, Enum):
-    """蒙版类型"""
-    RAW = "raw"              # 原始蒙版
-    REFINED = "refined"      # 优化后的蒙版
-
-
-
-
-
+__all__ = ["MaskType"]

@@ -5,7 +5,7 @@ import _bootstrap  # noqa: F401
 import os
 from pathlib import Path
 
-from editor.core.resource_manager import ResourceManager
+from core.resource_manager import ResourceManager
 from editor.document_state import DocumentSnapshot
 from editor.session import EditorSession
 from PIL import Image
