@@ -71,6 +71,14 @@ class ServiceContainer:
         
         # 初始化i18n服务 - 从配置读取语言设置
         locale_dir = os.path.join(self.root_dir, "desktop_qt_ui", "locales")
+        if not (
+            os.path.isdir(locale_dir)
+            and any(
+                entry.endswith(".json") and not entry.startswith(".")
+                for entry in os.listdir(locale_dir)
+            )
+        ):
+            locale_dir = "locales"
         config = self.services['config'].get_config()
         ui_language = config.app.ui_language if hasattr(config.app, 'ui_language') else "auto"
         self.services['i18n'] = setup_i18n(locale_dir=locale_dir, fallback_locale="zh_CN", config_language=ui_language)

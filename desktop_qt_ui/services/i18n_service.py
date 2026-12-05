@@ -6,6 +6,7 @@ import json
 import locale
 import logging
 import os
+import sys
 from dataclasses import dataclass
 from typing import Dict, Optional
 
@@ -23,9 +24,30 @@ class I18nManager:
     
     def __init__(self, locale_dir: str = "locales", fallback_locale: str = "zh_CN", config_language: str = "auto"):
         if not os.path.isabs(locale_dir):
-            # 相对路径以当前服务目录为基准。
+            # 相对路径以当前服务目录为基准；打包环境回退检查 _MEIPASS 与可执行文件目录。
             current_dir = os.path.dirname(os.path.abspath(__file__))
-            self.locale_dir = os.path.join(current_dir, '..', locale_dir)
+            candidates = [os.path.join(current_dir, '..', locale_dir)]
+            if getattr(sys, "frozen", False):
+                meipass = getattr(sys, "_MEIPASS", None)
+                if meipass:
+                    candidates.extend([
+                        os.path.join(meipass, locale_dir),
+                        os.path.join(meipass, "desktop_qt_ui", locale_dir),
+                    ])
+                exe_dir = os.path.dirname(sys.executable)
+                candidates.extend([
+                    os.path.join(exe_dir, locale_dir),
+                    os.path.join(exe_dir, "desktop_qt_ui", locale_dir),
+                ])
+
+            self.locale_dir = candidates[0]
+            for candidate in candidates:
+                if os.path.isdir(candidate) and any(
+                    entry.endswith(".json") and not entry.startswith(".")
+                    for entry in os.listdir(candidate)
+                ):
+                    self.locale_dir = candidate
+                    break
         else:
             self.locale_dir = locale_dir
         

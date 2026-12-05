@@ -1,5 +1,6 @@
 import _bootstrap  # noqa: F401
 import json
+import sys
 from string import Formatter
 from types import SimpleNamespace
 
@@ -257,3 +258,38 @@ def test_all_locale_files_complete_no_duplicates_and_valid_placeholders():
         for key, value in data.items():
             assert isinstance(value, str) and value.strip(), (name, key)
             assert _placeholders(value) == _placeholders(zh_data[key]), (name, key)
+
+
+def test_frozen_pyinstaller_locale_resolution(tmp_path, monkeypatch):
+    exe_dir = tmp_path / "dist_app"
+    exe_dir.mkdir()
+    meipass_dir = exe_dir / "_internal"
+    (meipass_dir / "locales").mkdir(parents=True)
+    (meipass_dir / "locales" / "zh_CN.json").write_text(
+        json.dumps({"Hello": "你好"}, ensure_ascii=False), encoding="utf-8"
+    )
+    (meipass_dir / "locales" / "fr_FR.json").write_text(
+        json.dumps({"Hello": "Bonjour"}, ensure_ascii=False), encoding="utf-8"
+    )
+
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "_MEIPASS", str(meipass_dir), raising=False)
+    monkeypatch.setattr(sys, "executable", str(exe_dir / "MangaTranslator.exe"))
+    monkeypatch.setattr(i18n_service, "_i18n_manager", i18n_service._i18n_manager)
+    monkeypatch.setattr(services.ServiceManager, "_container", None)
+
+    fake_config = SimpleNamespace(
+        app=SimpleNamespace(ui_language="fr_FR"),
+        cli=SimpleNamespace(verbose=False),
+    )
+    monkeypatch.setattr(services, "LogService", lambda: SimpleNamespace(set_console_log_level=lambda *_: None))
+    monkeypatch.setattr(services, "StateManager", lambda: SimpleNamespace(set_app_ready=lambda *_: None))
+    monkeypatch.setattr(services, "ConfigService", lambda root: SimpleNamespace(get_config=lambda: fake_config))
+    monkeypatch.setattr(services, "PresetService", lambda config_service=None: SimpleNamespace())
+
+    container = services.ServiceContainer(str(exe_dir))
+    container._init_essential_services()
+
+    manager = container.services["i18n"]
+    assert set(manager.get_available_locales().keys()) == {"fr_FR", "zh_CN"}
+    assert manager.translate("Hello") == "Bonjour"
