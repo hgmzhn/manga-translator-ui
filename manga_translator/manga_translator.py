@@ -1020,15 +1020,15 @@ class MangaTranslator:
         skipped_count: int = 0,
     ) -> List[Context]:
         """Export original or translated text without touching the project JSON."""
-        from desktop_qt_ui.services import workflow_service
+        from .utils import text_workflow
 
         generator = (
-            workflow_service.generate_translated_text
+            text_workflow.generate_translated_text
             if self.generate_and_export
-            else workflow_service.generate_original_text
+            else text_workflow.generate_original_text
         )
         export_label = "translated" if self.generate_and_export else "original"
-        template_path = workflow_service.get_template_path_from_config()
+        template_path = text_workflow.get_template_path_from_config()
         display_total = global_total if global_total is not None else len(images_with_configs)
         results: List[Context] = []
 
@@ -1136,10 +1136,10 @@ class MangaTranslator:
         try:
             json_path = find_json_path(image_name)
             if json_path and os.path.exists(json_path):
-                from desktop_qt_ui.services import workflow_service
-                template_path = workflow_service.get_template_path_from_config()
+                from .utils import text_workflow
+                template_path = text_workflow.get_template_path_from_config()
                 if template_path and os.path.exists(template_path):
-                    export_result = getattr(workflow_service, generator_name)(json_path, template_path)
+                    export_result = getattr(text_workflow, generator_name)(json_path, template_path)
                     ctx.output_path = export_result
                     logger.info(f"{export_log_label} for {os.path.basename(image_name)}: {export_result}")
                 else:
@@ -1346,7 +1346,7 @@ class MangaTranslator:
                         continue
                     
                     # 执行TXT到JSON的导入
-                    from desktop_qt_ui.services.workflow_service import (
+                    from .utils.text_workflow import (
                         safe_update_large_json_from_text,
                     )
                     result = safe_update_large_json_from_text(txt_path, json_path, template_path)
@@ -1365,7 +1365,7 @@ class MangaTranslator:
                 logger.debug(f"No TXT files found for import ({skip_count} images)")
                 
         except ImportError as e:
-            logger.warning(f"Cannot import workflow_service, skipping TXT to JSON import: {e}")
+            logger.warning(f"Cannot import text_workflow, skipping TXT to JSON import: {e}")
         except Exception as e:
             logger.warning(f"Error during TXT to JSON import: {e}")
 
@@ -1477,7 +1477,7 @@ class MangaTranslator:
         if pending:
             try:
                 # 物化磁盘持久化的可编辑贴片列表；解析/合成失败则跳过，不影响其它层
-                from desktop_qt_ui.editor.paste_overlay_state import (
+                from .utils.paste_overlay_state import (
                     compose_paste_overlays,
                     parse_page_paste_overlays,
                 )

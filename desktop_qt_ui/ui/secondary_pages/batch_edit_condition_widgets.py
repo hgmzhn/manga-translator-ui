@@ -50,8 +50,8 @@ from services.batch_edit_schemes import (
 )
 from ui.secondary_pages.fluent_dialog import DialogCode
 from ui.widgets.color_picker import ColorPickerWidget
+from ui.widgets.font_combo_box import FontComboBox
 from ui.widgets.wheel_filter import TopLevelComboBox as ComboBox
-from utils.font_list import FontComboBox
 
 
 # ─── 值编辑器 ───

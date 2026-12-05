@@ -5,6 +5,8 @@ from typing import Any, Optional
 
 import numpy as np
 
+from core.export_models import InpaintKey
+
 
 def _owned_array(value: np.ndarray) -> np.ndarray:
     array = np.asarray(value)
@@ -12,12 +14,6 @@ def _owned_array(value: np.ndarray) -> np.ndarray:
         array = np.array(array, copy=True)
     array.setflags(write=False)
     return array
-
-
-@dataclass(frozen=True, slots=True)
-class InpaintKey:
-    document_id: int
-    mask_revision: int
 
 
 @dataclass(frozen=True, slots=True)

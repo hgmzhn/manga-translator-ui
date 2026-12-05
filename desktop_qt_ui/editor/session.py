@@ -3,7 +3,9 @@ from __future__ import annotations
 import copy
 from typing import Any, Optional
 
-from .core.types import MaskType
+from core.export_models import ExportBase, _arrays_equal
+from core.types import MaskType
+
 from .document_state import (
     _UNSET,
     DisplayLayers,
@@ -11,10 +13,8 @@ from .document_state import (
     DocumentSnapshot,
     EditorDocument,
     EditorWorkspaceState,
-    ExportBase,
     LoadedInpaintSidecar,
     MaskMutation,
-    _arrays_equal,
 )
 from .inpaint_state import InpaintArtifact, InpaintKey
 

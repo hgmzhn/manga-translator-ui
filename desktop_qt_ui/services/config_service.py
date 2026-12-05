@@ -20,21 +20,20 @@ from manga_translator.api_key_rotation import (
     get_rotation_env_keys,
     get_rotation_slot_count,
 )
-from manga_translator.colorization.prompt_loader import ensure_ai_colorizer_prompt_file
-from manga_translator.custom_api_params import (
-    ensure_custom_api_params_file,
-    migrate_legacy_custom_api_params_config,
-)
-from manga_translator.ocr.prompt_loader import ensure_ai_ocr_prompt_file
-from manga_translator.rendering.prompt_loader import ensure_ai_renderer_prompt_file
+from manga_translator.custom_api_params import migrate_legacy_custom_api_params_config
 from manga_translator.runtime_paths import get_config_path
 from manga_translator.utils.dotenv_utils import (
-    APP_DOTENV_PATH_ENV,
     format_env_line,
     load_app_dotenv,
     read_dotenv_file,
     remove_invalid_dotenv_lines,
     validate_env_key,
+)
+from manga_translator.utils.local_config import (
+    ensure_default_prompt_and_param_files,
+    initialize_app_dotenv,
+    safe_merge_config_dict,
+    sync_config_dict,
 )
 from manga_translator.utils.openai_compat import resolve_openai_compatible_api_key
 
@@ -154,20 +153,10 @@ class ConfigService(QObject):
         # .env文件应该在exe所在目录（可写位置）
         # 打包后：E:\manga-translator-cpu-v1.9.2\.env
         # 开发时：项目根目录\.env
-        if getattr(sys, "frozen", False):
-            exe_dir = os.path.dirname(sys.executable)
-            self.env_path = os.path.join(exe_dir, ".env")
-        else:
-            self.env_path = os.path.join(self.root_dir, ".env")
-        os.environ[APP_DOTENV_PATH_ENV] = self.env_path
-        self._deferred_write_error: Optional[str] = None
-        self._remove_invalid_env_lines()
-        try:
-            self._env_values = read_dotenv_file(self.env_path)
-            load_app_dotenv(self.env_path, override=True)
-        except Exception as exc:
-            self.logger.error(f"Failed to load .env: {exc}")
-            self._env_values = {}
+        self.env_path, self._env_values, self._deferred_write_error = initialize_app_dotenv(
+            self.root_dir,
+            logger_instance=self.logger,
+        )
 
         # Use get_default_config_path() for PyInstaller compatibility
         # Temporarily set a placeholder, will be properly set after initialization
@@ -180,13 +169,7 @@ class ConfigService(QObject):
         # Set the correct default config path
         self.default_config_path = self.get_default_config_path()
         self.user_config_path = self.get_user_config_path()
-        try:
-            ensure_custom_api_params_file(logger=self.logger)
-            ensure_ai_ocr_prompt_file()
-            ensure_ai_renderer_prompt_file()
-            ensure_ai_colorizer_prompt_file()
-        except Exception as exc:
-            self.logger.error(f"Failed to create local configuration template: {exc}")
+        ensure_default_prompt_and_param_files(logger_instance=self.logger)
         self.logger.debug(f"Default configuration: {os.path.basename(self.default_config_path)}")
         self.logger.debug(f"User configuration: {os.path.basename(self.user_config_path)}")
         self.logger.debug(f"Default configuration exists: {os.path.exists(self.default_config_path)}")
@@ -406,49 +389,14 @@ class ConfigService(QObject):
                     json.loads(content)
                 )
 
-            # 获取默认配置作为基础
+            # 获取默认配置作为基础，逐个键安全合并验证
             default_config = AppSettings()
-            new_config_dict = default_config.model_dump()
-
-            # 逐个键安全合并，验证每个值
-            error_keys = []
-
-            def safe_deep_update(target, source, path=""):
-                """安全的深层合并，逐个键验证"""
-                for key, value in source.items():
-                    current_path = f"{path}.{key}" if path else key
-                    try:
-                        if (
-                            isinstance(value, dict)
-                            and key in target
-                            and isinstance(target[key], dict)
-                        ):
-                            # 递归处理嵌套字典
-                            safe_deep_update(target[key], value, current_path)
-                        else:
-                            # 尝试设置值，验证是否有效
-                            old_value = target.get(key)
-                            target[key] = value
-
-                            # 尝试用新值创建配置对象来验证
-                            try:
-                                AppSettings.model_validate(new_config_dict)
-                            except Exception as validate_err:
-                                # 验证失败，恢复默认值
-                                target[key] = old_value
-                                error_keys.append(
-                                    (current_path, value, str(validate_err))
-                                )
-                                self.logger.warning(
-                                    f"Invalid value for configuration key '{current_path}': {value}; using default: {old_value}"
-                                )
-                    except Exception as e:
-                        error_keys.append((current_path, value, str(e)))
-                        self.logger.warning(
-                            f"Failed to load configuration key '{current_path}': {e}; keeping default value"
-                        )
-
-            safe_deep_update(new_config_dict, loaded_data)
+            new_config_dict, error_keys = safe_merge_config_dict(
+                default_config.model_dump(),
+                loaded_data,
+                AppSettings.model_validate,
+                logger_instance=self.logger,
+            )
 
             # 最终验证并创建配置对象
             try:
@@ -1055,28 +1003,8 @@ class ConfigService(QObject):
             self.logger.error(f"Failed to synchronize user configuration: {e}")
 
     def _sync_dict(self, template: dict, user: dict) -> dict:
-        """
-        递归同步字典
-        - 保留模板中存在的键
-        - 删除模板中不存在的键
-        - 保持用户设置的值
-        """
-        result = {}
-
-        for key in template.keys():
-            if key in user:
-                # 用户配置有这个键
-                if isinstance(template[key], dict) and isinstance(user[key], dict):
-                    # 递归处理嵌套字典
-                    result[key] = self._sync_dict(template[key], user[key])
-                else:
-                    # 使用用户的值
-                    result[key] = user[key]
-            else:
-                # 用户配置没有这个键，使用模板的值
-                result[key] = template[key]
-
-        return result
+        """递归同步字典（委托给无 Qt 共享实现）。"""
+        return sync_config_dict(template, user)
 
     def load_default_config(self) -> bool:
         """加载默认配置"""

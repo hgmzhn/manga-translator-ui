@@ -21,11 +21,12 @@ from qfluentwidgets import (
 from qfluentwidgets import LineEdit as FluentLineEdit
 from qfluentwidgets import PushButton as QPushButton
 
+from ui.widgets.font_combo_box import FontComboBox
 from ui.widgets.hover_hint import set_hover_hint
 from ui.widgets.toggle_switch import ToggleSwitch
 from ui.widgets.wheel_filter import NoWheelComboBox as QComboBox
 from ui.widgets.widget_cleanup import clear_layout
-from utils.font_list import FontComboBox, set_system_fonts_enabled
+from utils.font_list import set_system_fonts_enabled
 
 
 class IntRangeValidator(QIntValidator):

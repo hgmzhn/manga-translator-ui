@@ -6,8 +6,8 @@ import logging
 import os
 from typing import Any, Dict, Optional
 
-# 导入编辑器核心模块（使用绝对导入）
-from desktop_qt_ui.editor.core import ResourceManager
+# 导入核心资源管理模块
+from core.resource_manager import ResourceManager
 
 from .async_service import AsyncService
 

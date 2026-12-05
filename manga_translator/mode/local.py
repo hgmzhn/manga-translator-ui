@@ -18,7 +18,6 @@ ROOT_DIR = (
     else Path(__file__).resolve().parent.parent.parent
 )
 sys.path.insert(0, str(ROOT_DIR))
-sys.path.insert(0, str(ROOT_DIR / 'desktop_qt_ui'))
 
 # 内存管理默认值
 DEFAULT_MEMORY_THRESHOLD_MB = 8000  # 默认8GB
@@ -94,7 +93,6 @@ async def translate_files(input_paths, output_dir, config_service, verbose=False
     import logging
     import logging.handlers
 
-    from desktop_qt_ui.services.file_service import FileService
     from manga_translator import Config, MangaTranslator
     from manga_translator.utils import (
         get_logger,
@@ -102,6 +100,7 @@ async def translate_files(input_paths, output_dir, config_service, verbose=False
         open_pil_image,
         set_log_level,
     )
+    from manga_translator.utils.file_discovery import collect_image_files
     
     init_logging()
     if verbose:
@@ -211,33 +210,8 @@ async def translate_files(input_paths, output_dir, config_service, verbose=False
     print(f"保存质量: {cli_config.get('save_quality', 95)}")
     print(f"{'='*60}\n")
     
-    # 收集所有图片文件
-    file_service = FileService()
-    all_files = []
-    
-    # 分离文件和文件夹
-    folders = []
-    individual_files = []
-    
-    for input_path in input_paths:
-        input_path = os.path.abspath(input_path)
-        if os.path.isfile(input_path):
-            individual_files.append(input_path)
-        elif os.path.isdir(input_path):
-            folders.append(input_path)
-    
-    # 对文件夹进行自然排序（与UI模式保持一致）
-    folders.sort(key=file_service._natural_sort_key)
-    
-    # 按文件夹分组处理
-    for folder in folders:
-        # 递归获取文件夹中的所有图片（已经使用自然排序）
-        folder_files = file_service.get_image_files_from_folder(folder, recursive=True)
-        all_files.extend(folder_files)
-    
-    # 处理单独添加的文件（使用自然排序）
-    individual_files.sort(key=file_service._natural_sort_key)
-    all_files.extend(individual_files)
+    # 收集所有图片文件（按自然顺序排序）
+    all_files = collect_image_files(input_paths, recursive=True)
     
     if not all_files:
         print("❌ 未找到图片文件")
@@ -428,12 +402,12 @@ async def translate_files(input_paths, output_dir, config_service, verbose=False
 
 async def run_local_mode(args):
     """运行 local 模式的入口函数"""
-    # 延迟导入配置服务
-    from desktop_qt_ui.services.config_service import ConfigService
-    from desktop_qt_ui.services.file_service import FileService
-    
+    # 延迟导入无 Qt 配置服务与文件发现工具
+    from manga_translator.utils.file_discovery import collect_image_files
+    from manga_translator.utils.local_config import LocalConfigService
+
     # 初始化配置服务
-    config_service = ConfigService(str(ROOT_DIR))
+    config_service = LocalConfigService(str(ROOT_DIR))
     
     # 如果指定了配置文件，加载它
     config_path = getattr(args, 'config', None)
@@ -450,29 +424,10 @@ async def run_local_mode(args):
     if use_subprocess:
         # 子进程模式
         print("\n🔧 启用子进程模式（支持内存管理）")
-        
+
         # 收集文件
-        file_service = FileService()
-        all_files = []
         input_paths = args.input
-        
-        folders = []
-        individual_files = []
-        
-        for input_path in input_paths:
-            input_path = os.path.abspath(input_path)
-            if os.path.isfile(input_path):
-                individual_files.append(input_path)
-            elif os.path.isdir(input_path):
-                folders.append(input_path)
-        
-        folders.sort(key=file_service._natural_sort_key)
-        for folder in folders:
-            folder_files = file_service.get_image_files_from_folder(folder, recursive=True)
-            all_files.extend(folder_files)
-        
-        individual_files.sort(key=file_service._natural_sort_key)
-        all_files.extend(individual_files)
+        all_files = collect_image_files(input_paths, recursive=True)
         
         if not all_files:
             print("❌ 未找到图片文件")

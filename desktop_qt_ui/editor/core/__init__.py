@@ -1,20 +1,13 @@
-"""编辑器核心模块
+"""向后兼容导出层：共享基础设施已上移至 ``core`` 包。"""
 
-此模块包含编辑器的核心数据结构、类型定义和管理器。
-"""
-
-from .async_job_manager import AsyncJobManager
-from .resource_manager import ResourceManager
-from .resources import ImageResource
-from .types import MaskType
+from core.async_job_manager import AsyncJobManager
+from core.resource_manager import ResourceManager
+from core.resources import ImageResource
+from core.types import MaskType
 
 __all__ = [
-    # Types
     "MaskType",
-    # Resources
     "ImageResource",
-    # Managers
     "AsyncJobManager",
     "ResourceManager",
 ]
-

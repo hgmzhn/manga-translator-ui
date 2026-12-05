@@ -69,9 +69,8 @@ def worker_translate_batch(
     import asyncio
     
     async def _do_translate():
-        # 添加路径
+        # 添加项目根路径
         sys.path.insert(0, str(ROOT_DIR))
-        sys.path.insert(0, str(ROOT_DIR / 'desktop_qt_ui'))
         
         import logging
 
