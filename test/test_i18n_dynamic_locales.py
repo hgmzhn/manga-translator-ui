@@ -275,6 +275,7 @@ def test_frozen_pyinstaller_locale_resolution(tmp_path, monkeypatch):
     monkeypatch.setattr(sys, "frozen", True, raising=False)
     monkeypatch.setattr(sys, "_MEIPASS", str(meipass_dir), raising=False)
     monkeypatch.setattr(sys, "executable", str(exe_dir / "MangaTranslator.exe"))
+    monkeypatch.setattr(i18n_service, "__file__", str(exe_dir / "services" / "i18n_service.py"))
     monkeypatch.setattr(i18n_service, "_i18n_manager", i18n_service._i18n_manager)
     monkeypatch.setattr(services.ServiceManager, "_container", None)
 
