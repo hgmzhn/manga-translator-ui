@@ -916,12 +916,18 @@ def _finalize_settings_ui(self, build_seq: int | None = None):
     self.preset_combo = QComboBox()
     self.preset_combo.setMinimumWidth(180)
     self.preset_combo.setEditable(False)
-    self._refresh_preset_list()
+    self._current_preset_name = ""
+    self._refresh_preset_list(emit_change=False)
 
-    saved_preset = self.controller.config_service.get_current_preset()
+    saved_preset = self.controller.config_service.get_current_preset() or ""
     index = self.preset_combo.findText(saved_preset)
     if index >= 0:
-        self.preset_combo.setCurrentIndex(index)
+        self.preset_combo.blockSignals(True)
+        try:
+            self.preset_combo.setCurrentIndex(index)
+        finally:
+            self.preset_combo.blockSignals(False)
+        self._current_preset_name = self.preset_combo.currentText()
 
     self.add_preset_button = QPushButton("+")
     self.add_preset_button.setFixedWidth(36)
@@ -937,8 +943,6 @@ def _finalize_settings_ui(self, build_seq: int | None = None):
     self.env_preset_layout.addWidget(self.delete_preset_button)
     self.env_preset_layout.addStretch()
 
-    self._current_preset_name = self.preset_combo.currentText() if self.preset_combo.count() > 0 else ""
-
     self.add_preset_button.clicked.connect(self._on_add_preset_clicked)
     self.delete_preset_button.clicked.connect(self._on_delete_preset_clicked)
     self.preset_combo.currentTextChanged.connect(self._on_preset_changed)
@@ -952,6 +956,8 @@ def _finalize_settings_ui(self, build_seq: int | None = None):
     
     _refresh_env_api_groups(self, force=True)
     self._refresh_api_feature_selectors()
+    if index < 0 and self.preset_combo.count() > 0:
+        self._on_preset_changed(self.preset_combo.currentText())
 
     self._refresh_prompt_manager()
     self._settings_rendered_signature = getattr(self, "_settings_pending_signature", None)
