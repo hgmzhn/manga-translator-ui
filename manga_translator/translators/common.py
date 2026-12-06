@@ -1869,16 +1869,7 @@ class CommonTranslator(InfererModule):
             target_lang_full=target_lang_full,
         )
 
-    def _build_unified_user_prompt(
-        self,
-        batch_data: List[Dict],
-        ctx=None,
-        prev_context: str = "",
-        retry_attempt: int = 0,
-        retry_reason: str = "",
-        is_image_mode: bool = True,
-        images_attached: Optional[bool] = None,
-    ) -> str:
+    def _build_unified_user_prompt(self, batch_data: List[Dict], ctx=None, prev_context: str = "", retry_attempt: int = 0, retry_reason: str = "", is_image_mode: bool = True) -> str:
         """
         统一的用户提示词构建方法（支持多模态和纯文本）
         Unified user prompt builder for both multimodal and text-only modes.
@@ -1890,7 +1881,6 @@ class CommonTranslator(InfererModule):
             retry_attempt: Retry attempt count.
             retry_reason: Reason for retry.
             is_image_mode: Whether to include image-specific descriptions.
-            images_attached: Whether images are actually attached in the request (for fallback retries).
 
         Returns:
             Constructed user prompt string.
@@ -1901,14 +1891,6 @@ class CommonTranslator(InfererModule):
         enable_ai_break = False
         if ctx and hasattr(ctx, 'config') and ctx.config and hasattr(ctx.config, 'render'):
             enable_ai_break = getattr(ctx.config.render, 'disable_auto_wrap', False)
-
-        has_images = bool(
-            is_image_mode
-            and any(isinstance(data, dict) and data.get('image') is not None for data in batch_data)
-        )
-        if images_attached is not None:
-            has_images = has_images and bool(images_attached)
-        has_auto_block_regions = False
 
         prompt = ""
 
@@ -1966,33 +1948,19 @@ class CommonTranslator(InfererModule):
                         if newline_count > 0:
                             region_count = newline_count + 1
                     
-                    # 高质量多模态模式下，未拆分的整块框（is_block_box）且估算行数为 1 时，
-                    # 放开 N=1 强约束，让模型结合原图视觉判断实际行数决定是否断句。
-                    if region_count == 1 and has_images and CommonTranslator._is_unsplit_block_region(region):
-                        item["original_region_count"] = "auto"
-                        has_auto_block_regions = True
-                    else:
-                        item["original_region_count"] = region_count
+                    item["original_region_count"] = region_count
                 
                 input_data.append(item)
                 text_index += 1
 
         prompt += json.dumps(input_data, ensure_ascii=False, indent=2)
-        if has_auto_block_regions:
-            prompt += (
-                '\n\nNOTE FOR "original_region_count": "auto": '
-                'These regions come from whole-bubble detection without a reliable pre-counted line count. '
-                'Visually inspect each corresponding numbered box in the attached image to determine its actual source line/column count N, '
-                'then follow the [BR] rules (output 0 [BR] markers if the box clearly has only 1 line/column; '
-                'insert [BR] markers for N >= 2 lines/columns to match the visual layout).'
-            )
         prompt += "\n\nCRITICAL: Provide translations in the exact same order as the input array. Follow the OUTPUT FORMAT specified in the System Prompt."
 
         return prompt
 
-    def _build_user_prompt_for_hq(self, batch_data: List, ctx=None, prev_context: str = "", retry_attempt: int = 0, retry_reason: str = "", images_attached: Optional[bool] = None) -> str:
+    def _build_user_prompt_for_hq(self, batch_data: List, ctx=None, prev_context: str = "", retry_attempt: int = 0, retry_reason: str = "") -> str:
         """Alias for backward compatibility (HQ mode)"""
-        return self._build_unified_user_prompt(batch_data, ctx, prev_context, retry_attempt, retry_reason, is_image_mode=True, images_attached=images_attached)
+        return self._build_unified_user_prompt(batch_data, ctx, prev_context, retry_attempt, retry_reason, is_image_mode=True)
 
     def _build_user_prompt_for_texts(self, texts: List[str], ctx=None, prev_context: str = "", retry_attempt: int = 0, retry_reason: str = "") -> str:
         """Alias for text mode: wraps texts into batch_data"""
@@ -2022,22 +1990,7 @@ class CommonTranslator(InfererModule):
                 line_count = int(est)
         return max(1, int(line_count))
 
-    @staticmethod
-    def _is_unsplit_block_region(region) -> bool:
-        """判断是否为整块检测器产出的未拆分单框（is_block_box 且仅 1 个框）。"""
-        if region is None:
-            return False
-        is_block = (
-            region.get('is_block_box', False)
-            if isinstance(region, dict)
-            else getattr(region, 'is_block_box', False)
-        )
-        if not is_block:
-            return False
-        lines = region.get('lines') if isinstance(region, dict) else getattr(region, 'lines', None)
-        return lines is None or len(lines) <= 1
-
-    def _validate_br_markers(self, translations: List[str], queries: List[str] = None, ctx=None, batch_indices: List[int] = None, batch_data: List = None, split_level: int = 0, allow_visual_block_br: Optional[bool] = None) -> bool:
+    def _validate_br_markers(self, translations: List[str], queries: List[str] = None, ctx=None, batch_indices: List[int] = None, batch_data: List = None, split_level: int = 0) -> bool:
         """
         检查翻译结果是否包含必要的[BR]标记
         Check if translations contain necessary [BR] markers
@@ -2072,18 +2025,9 @@ class CommonTranslator(InfererModule):
         if not ai_break_enabled:
             return True  # AI断句未启用，不需要处理BR
 
-        has_hq_images = bool(
-            batch_data and any(isinstance(data, dict) and data.get('image') is not None for data in batch_data)
-        )
-        if allow_visual_block_br is None:
-            allow_visual_block_br = has_hq_images
-        else:
-            allow_visual_block_br = bool(allow_visual_block_br) and has_hq_images
-
         # 提取每个翻译对应的区域数
         region_counts = []
         single_region_indices = []  # 已确认应严格按 N=1 清理断句标记的翻译下标
-        relaxed_block_count = 0
 
         resolved_regions = []
         if ctx and hasattr(ctx, 'text_regions') and ctx.text_regions:
@@ -2104,18 +2048,10 @@ class CommonTranslator(InfererModule):
             resolved_regions = [None] * len(translations)
 
         for idx, region in enumerate(resolved_regions):
-            if region is not None:
-                region_count = CommonTranslator._resolve_region_line_count(region)
-                is_relaxed_block = allow_visual_block_br and CommonTranslator._is_unsplit_block_region(region)
-            else:
-                region_count = 1
-                is_relaxed_block = False
+            region_count = CommonTranslator._resolve_region_line_count(region) if region is not None else 1
             region_counts.append(region_count)
             if region_count < 2:
-                if is_relaxed_block:
-                    relaxed_block_count += 1
-                else:
-                    single_region_indices.append(idx)
+                single_region_indices.append(idx)
 
         # 单区域清理（与「AI断句检查」开关无关，只依赖 AI 断句开启）：
         # 模型不遵守 N=1 规则返回 [BR]/<br>/【BR】 时，统一清理成单行，
@@ -2174,14 +2110,9 @@ class CommonTranslator(InfererModule):
                 return True
             else:
                 # 全部通过
-                suffix = f" ({relaxed_block_count} unsplit block region(s) left to visual judgment)" if relaxed_block_count else ""
-                self.logger.info(f"[AI Line Break Check] ✓ All translations for multiline regions contain [BR] markers (checked {needs_check_count}/{len(translations)} translations){suffix}")
+                self.logger.info(f"[AI Line Break Check] ✓ All translations for multiline regions contain [BR] markers (checked {needs_check_count}/{len(translations)} translations)")
                 return True
 
-        if relaxed_block_count > 0:
-            self.logger.info(
-                f"[AI Line Break Check] ✓ Left {relaxed_block_count}/{len(translations)} unsplit block region(s) to HQ visual judgment"
-            )
         return True  # 没有需要检查的翻译，直接通过
 
     def _validate_translation_quality(self, queries: List[str], translations: List[str]) -> Tuple[bool, str]:
