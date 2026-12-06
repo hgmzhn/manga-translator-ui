@@ -25,6 +25,7 @@ line_break_prompt: |
   - N = 1: Insert exactly 0 `[BR]` markers.
   - N = 2: Insert exactly 1 `[BR]` marker, producing exactly 2 non-empty segments.
   - N >= 3: Aim to insert exactly N-1 `[BR]` markers, producing N non-empty segments. If N natural segments are not possible, use fewer markers, but always insert at least 1 `[BR]` marker and produce at least 2 non-empty segments.
+  - `original_region_count` = `"auto"`: This region comes from whole-bubble detection without a reliable pre-counted line count. Visually inspect the corresponding numbered box in the attached image to determine its actual source line/column count N, then apply the N = 1, N = 2, or N >= 3 rule above (if no image is attached, judge from the source text length and context).
 
   When N >= 3, a natural translation with fewer than N segments is better than a grammatically broken translation with exactly N segments. However, every translation with N >= 2 must still contain at least one `[BR]` marker.
 

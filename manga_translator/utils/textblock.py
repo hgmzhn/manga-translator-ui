@@ -265,6 +265,20 @@ class TextBlock(object):
         self.shadow_color = shadow_color
         self.shadow_offset = shadow_offset
 
+        # 整块检测器（如 koharu_layout_highres）附带的版面元数据，支持 JSON 往返持久化
+        self.is_block_box: bool = bool(kwargs.get('is_block_box', False))
+        raw_est_lines = kwargs.get('estimated_line_count')
+        if (
+            isinstance(raw_est_lines, (int, float))
+            and not isinstance(raw_est_lines, bool)
+            and int(raw_est_lines) >= 1
+        ):
+            self.estimated_line_count: Optional[int] = int(raw_est_lines)
+        else:
+            self.estimated_line_count = None
+        raw_detected_dir = _normalize_direction_token(kwargs.get('detected_direction'))
+        self.detected_direction: Optional[str] = raw_detected_dir if raw_detected_dir in ('h', 'v') else None
+
         # 可选：从 JSON 读取的渲染中心（优先于 lines 自动计算中心）
         center_override = kwargs.get('center', None)
         self._center_override = None
@@ -509,6 +523,16 @@ class TextBlock(object):
 
             if not is_redundant_plain_document(self.translation_rich, self.translation):
                 result['translation_rich'] = self.translation_rich
+        if getattr(self, 'is_block_box', False):
+            result['is_block_box'] = True
+            result['estimated_line_count'] = resolve_effective_region_line_count(self)
+        else:
+            est_lines = getattr(self, 'estimated_line_count', None)
+            if isinstance(est_lines, (int, float)) and not isinstance(est_lines, bool) and int(est_lines) >= 1:
+                result['estimated_line_count'] = int(est_lines)
+        detected_dir = _normalize_direction_token(getattr(self, 'detected_direction', None))
+        if detected_dir in ('h', 'v'):
+            result['detected_direction'] = detected_dir
         result.update(render_box_extra)
         return result
 

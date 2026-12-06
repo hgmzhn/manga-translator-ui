@@ -1755,27 +1755,114 @@ class KoharuLayoutHighresDetector(OfflineDetector):
         if mh < 4 or mw < 4:
             return fallback, default_dir, 1, None
 
-        def _extract_runs(axis_is_col: bool) -> List[Tuple[int, int, float, int]]:
-            """返回 [(start, breadth, length_along, ink_count), ...]。"""
+        def _make_run(profile: np.ndarray, axis_is_col: bool, s: int, e: int) -> Optional[Tuple[int, int, float, int]]:
+            if e <= s:
+                return None
+            breadth = e - s
+            ink = int(profile[s:e].sum())
+            if ink <= 0:
+                return None
+            slice_any = mask_bin[:, s:e].any(axis=1) if axis_is_col else mask_bin[s:e, :].any(axis=0)
+            nz = np.flatnonzero(slice_any)
+            length_along = float(int(nz[-1]) - int(nz[0]) + 1) if nz.size > 0 else 0.0
+            return (s, breadth, length_along, ink)
+
+        def _extract_runs(axis_is_col: bool) -> Tuple[np.ndarray, List[Tuple[int, int, float, int]]]:
+            """两阶段局部峰值切分，返回 (profile, [(start, breadth, length_along, ink_count), ...])：
+            1. 先按低噪声门限切出彼此分离的候选段，避免长列的高 peak 削薄或吞掉 1~2 字短列；
+            2. 再在每个候选段内部按自身局部峰值 seg_peak // 8 切开微弱粘连桥，保持振假名与噪点抑制能力。
+            """
             profile = mask_bin.sum(axis=0) if axis_is_col else mask_bin.sum(axis=1)
             peak = int(profile.max()) if profile.size else 0
             if peak <= 0:
-                return []
-            gap = peak // 8
+                return profile, []
+
+            low_gap = min(2, peak // 32)
+            raw_segments: List[Tuple[int, int]] = []
+            seg_start: Optional[int] = None
+            prof_list = profile.tolist()
+            for i, val in enumerate(prof_list + [0]):
+                if val > low_gap and seg_start is None:
+                    seg_start = i
+                elif val <= low_gap and seg_start is not None:
+                    raw_segments.append((seg_start, i))
+                    seg_start = None
+
             runs: List[Tuple[int, int, float, int]] = []
-            start: Optional[int] = None
-            for i, val in enumerate(profile.tolist() + [0]):
-                if val > gap and start is None:
-                    start = i
-                elif val <= gap and start is not None:
-                    breadth = i - start
-                    ink = int(profile[start:i].sum())
-                    slice_any = mask_bin[:, start:i].any(axis=1) if axis_is_col else mask_bin[start:i, :].any(axis=0)
-                    nz = np.flatnonzero(slice_any)
-                    length_along = float(int(nz[-1]) - int(nz[0]) + 1) if nz.size > 0 else 0.0
-                    runs.append((start, breadth, length_along, ink))
-                    start = None
-            return runs
+            for seg_s, seg_e in raw_segments:
+                seg_peak = int(profile[seg_s:seg_e].max())
+                if seg_peak <= 0:
+                    continue
+                seg_gap = seg_peak // 8
+                sub_start: Optional[int] = None
+                for offset, val in enumerate(prof_list[seg_s:seg_e] + [0]):
+                    if val > seg_gap and sub_start is None:
+                        sub_start = seg_s + offset
+                    elif val <= seg_gap and sub_start is not None:
+                        run = _make_run(profile, axis_is_col, sub_start, seg_s + offset)
+                        if run is not None:
+                            runs.append(run)
+                        sub_start = None
+            return profile, runs
+
+        def _split_wide_runs(
+            runs: List[Tuple[int, int, float, int]],
+            profile: np.ndarray,
+            axis_is_col: bool,
+            ref_size: float,
+            depth: int = 0,
+        ) -> List[Tuple[int, int, float, int]]:
+            """当多列气泡中已有正常列宽参考 ref_size，但局部两列被振假名/微斜粘连成 >= 1.9x 宽 run 时，
+            在内部深谷处切开；单 run（无可靠参考列宽）不调用，避免误切「川/門/い」等双竖笔单列。
+            """
+            if depth >= 4 or ref_size < 6.0:
+                return runs
+            out: List[Tuple[int, int, float, int]] = []
+            margin = max(2, int(round(0.45 * ref_size)))
+            min_half_breadth = max(2.0, 0.55 * ref_size)
+            for run in runs:
+                s, b, _, _ = run
+                if float(b) < 1.90 * ref_size or b <= 2 * margin + 1:
+                    out.append(run)
+                    continue
+                seg = profile[s : s + b].astype(np.float32)
+                if seg.size >= 5:
+                    smooth = np.convolve(seg, np.array([0.25, 0.5, 0.25], dtype=np.float32), mode="same")
+                else:
+                    smooth = seg
+                search = smooth[margin : b - margin]
+                if search.size == 0:
+                    out.append(run)
+                    continue
+                v_rel = margin + int(np.argmin(search))
+                v_val = float(smooth[v_rel])
+                left_peak = float(smooth[:v_rel].max()) if v_rel > 0 else 0.0
+                right_peak = float(smooth[v_rel + 1 :].max()) if v_rel + 1 < b else 0.0
+                side_min_peak = min(left_peak, right_peak)
+                if side_min_peak <= 0.0 or v_val > 0.35 * side_min_peak:
+                    out.append(run)
+                    continue
+
+                cut_gap = max(v_val, 0.125 * side_min_peak)
+                l_end = v_rel
+                while l_end > 0 and float(smooth[l_end - 1]) <= cut_gap:
+                    l_end -= 1
+                r_start = v_rel + 1
+                while r_start < b and float(smooth[r_start]) <= cut_gap:
+                    r_start += 1
+
+                left_run = _make_run(profile, axis_is_col, s, s + l_end)
+                right_run = _make_run(profile, axis_is_col, s + r_start, s + b)
+                if (
+                    left_run is None
+                    or right_run is None
+                    or float(left_run[1]) < min_half_breadth
+                    or float(right_run[1]) < min_half_breadth
+                ):
+                    out.append(run)
+                    continue
+                out.extend(_split_wide_runs([left_run, right_run], profile, axis_is_col, ref_size, depth + 1))
+            return out
 
         def _weighted_median_run(runs: List[Tuple[int, int, float, int]]) -> Optional[Tuple[int, int, float, int]]:
             if not runs:
@@ -1796,8 +1883,8 @@ class KoharuLayoutHighresDetector(OfflineDetector):
             n = len(gaps)
             return gaps[n // 2] if n % 2 == 1 else 0.5 * (gaps[n // 2 - 1] + gaps[n // 2])
 
-        col_runs = _extract_runs(axis_is_col=True)
-        row_runs = _extract_runs(axis_is_col=False)
+        col_profile, col_runs = _extract_runs(axis_is_col=True)
+        row_profile, row_runs = _extract_runs(axis_is_col=False)
 
         mid_col_run = _weighted_median_run(col_runs)
         mid_row_run = _weighted_median_run(row_runs)
@@ -1821,6 +1908,7 @@ class KoharuLayoutHighresDetector(OfflineDetector):
             vertical = True
 
         direction = "v" if vertical else "h"
+        active_profile = col_profile if vertical else row_profile
         active_runs = col_runs if vertical else row_runs
         mid_run = _weighted_median_run(active_runs)
         if mid_run is None or mid_run[1] <= 0:
@@ -1828,6 +1916,35 @@ class KoharuLayoutHighresDetector(OfflineDetector):
         broad = [r for r in active_runs if r[1] >= mid_run[1]]
         est_run = _weighted_median_run(broad) or mid_run
         est_f = float(np.clip(float(est_run[1]), min(10.0, fallback), fallback))
+
+        # 多列气泡中若有局部两列被振假名/紧凑列距粘连成 >=1.9x 宽 run，借助其他正常列宽在深谷处拆回单列
+        if len(active_runs) >= 2:
+            full_along_pre = float(mh if vertical else mw)
+            widest_run = max(active_runs, key=lambda r: (r[1], r[3]))
+            widest_ink = max(1, widest_run[3])
+            widest_density = float(widest_run[3]) / float(max(1, widest_run[1]))
+            split_ref = est_f
+            # 若 3/4/5 列中有 2 列粘连导致 est_f 虚高，选墨量与密度接近完整实列的独立列宽作为参考，
+            # 同时避免把窄振假名误当参考列宽
+            substantial = [
+                float(r[1])
+                for r in active_runs
+                if r[1] >= 8
+                and r[2] >= 0.50 * full_along_pre
+                and float(r[3]) >= 0.25 * float(widest_ink)
+                and (float(r[3]) / float(max(1, r[1]))) >= 0.65 * widest_density
+            ]
+            if substantial:
+                min_sub = min(substantial)
+                if min_sub < split_ref:
+                    split_ref = min_sub
+            split_runs = _split_wide_runs(active_runs, active_profile, vertical, split_ref)
+            if len(split_runs) > len(active_runs):
+                active_runs = split_runs
+                mid_run = _weighted_median_run(active_runs) or mid_run
+                broad = [r for r in active_runs if r[1] >= mid_run[1]]
+                est_run = _weighted_median_run(broad) or mid_run
+                est_f = float(np.clip(float(est_run[1]), min(10.0, fallback), fallback))
 
         # 先合并同列内被极窄间隙断开的并排符号（如竖排 “!?”、“川”），前提是合并后总宽度不超过单字字号 est_f，
         # 避免误把振假名并入正文字列。
