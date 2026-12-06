@@ -1750,6 +1750,29 @@ class KoharuLayoutHighresDetector(OfflineDetector):
                     source_mask = np.where(inter, np.uint8(255), np.uint8(0))
                     src_x0, src_y0 = ox0, oy0
 
+        # 将投影统计与单行切分严格限定在当前 bbox（含少量边缘容差）范围内，
+        # 防止大块纯白底页面上 _extract_page_ink 沿 plain_line 误吸入的远处其他段落污染行数与 sub_quads。
+        scale_clip = (float(max(img_h, img_w)) / 1024.0) if (img_h > 0 and img_w > 0) else 1.0
+        bbox_pad = max(4, min(24, int(round(4.0 * scale_clip))))
+        bx0_clip = int(np.floor(float(item.bbox[0]))) - bbox_pad
+        by0_clip = int(np.floor(float(item.bbox[1]))) - bbox_pad
+        bx1_clip = int(np.ceil(float(item.bbox[2]))) + bbox_pad
+        by1_clip = int(np.ceil(float(item.bbox[3]))) + bbox_pad
+        cx0 = max(src_x0, bx0_clip)
+        cy0 = max(src_y0, by0_clip)
+        cx1 = min(src_x0 + source_mask.shape[1], bx1_clip)
+        cy1 = min(src_y0 + source_mask.shape[0], by1_clip)
+        if cx1 > cx0 and cy1 > cy0 and (
+            cx0 > src_x0
+            or cy0 > src_y0
+            or cx1 < src_x0 + source_mask.shape[1]
+            or cy1 < src_y0 + source_mask.shape[0]
+        ):
+            clipped = source_mask[cy0 - src_y0 : cy1 - src_y0, cx0 - src_x0 : cx1 - src_x0]
+            if np.any(clipped):
+                source_mask = clipped
+                src_x0, src_y0 = cx0, cy0
+
         mask_bin = (source_mask > 0).astype(np.uint32)
         mh, mw = mask_bin.shape[:2]
         if mh < 4 or mw < 4:
@@ -1893,9 +1916,30 @@ class KoharuLayoutHighresDetector(OfflineDetector):
         col_gap = _median_gap(broad_cols)
         row_gap = _median_gap(broad_rows)
         med_broad_col = _weighted_median_run(broad_cols)
+        med_broad_row = _weighted_median_run(broad_rows)
 
-        # 方向判定：默认按高宽比；对“宽大于高的多列短竖排气泡”（列长 >= 3 字且列间距 >= 1.5x 行距）纠正为竖排。
-        # 不做反向“高大于宽 -> 横排”翻转，避免日漫 2 列竖排短气泡（如 4 个对齐片假名）被误判为横排。
+        def _count_col_v_segments(col_run: Tuple[int, int, float, int]) -> int:
+            s, b, _, _ = col_run
+            if b <= 0:
+                return 0
+            row_any = mask_bin[:, s : s + b].any(axis=1).tolist()
+            min_seg_h = max(2, int(round(0.30 * float(b))))
+            cnt = 0
+            seg_len = 0
+            for v in row_any + [False]:
+                if v:
+                    seg_len += 1
+                elif seg_len > 0:
+                    if seg_len >= min_seg_h:
+                        cnt += 1
+                    seg_len = 0
+            return cnt
+
+        # 方向判定：默认按高宽比；
+        # 1. 对“宽大于高的多列短竖排气泡”（列长 >= 3 字、列间距 >= 1.5x 行距，且半数以上宽列内
+        #    确有 >=2 段垂直字符分段，排除单行窄体英文/汉字大标题如 "Twilight Obscura"）纠正为竖排；
+        # 2. 对“高大于宽的密集多行横排块”（>=5 条清晰水平行、列投影糊成 >=4 倍行高的宽块、
+        #    每行宽度 >= 5 字且行长宽比 > 列长宽比）纠正为横排，避免误伤正常日漫竖排气泡与 2~3 列白描边竖排独白。
         vertical = bh >= bw
         if (
             not vertical
@@ -1905,7 +1949,30 @@ class KoharuLayoutHighresDetector(OfflineDetector):
             and col_gap > row_gap
             and col_gap >= 1.5 * row_gap
         ):
-            vertical = True
+            stacked_cols = sum(1 for r in broad_cols if _count_col_v_segments(r) >= 2)
+            if stacked_cols >= max(2, (len(broad_cols) + 1) // 2):
+                vertical = True
+        elif (
+            vertical
+            and med_broad_row is not None
+            and med_broad_col is not None
+            and len(broad_rows) >= 5
+            and med_broad_row[1] > 0
+            and med_broad_col[1] > 0
+        ):
+            row_h = float(med_broad_row[1])
+            col_w = float(med_broad_col[1])
+            row_aspect = float(med_broad_row[2]) / row_h
+            col_aspect = float(med_broad_col[2]) / col_w
+            if (
+                row_gap >= max(2.0, 0.15 * row_h)
+                and row_gap > col_gap
+                and row_gap >= 1.5 * col_gap
+                and col_w >= 4.0 * row_h
+                and row_aspect >= 5.0
+                and row_aspect > col_aspect
+            ):
+                vertical = False
 
         direction = "v" if vertical else "h"
         active_profile = col_profile if vertical else row_profile

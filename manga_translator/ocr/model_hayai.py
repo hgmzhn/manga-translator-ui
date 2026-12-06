@@ -7,6 +7,7 @@ tokenizer are downloaded into ``models/ocr/hayai-ocr-v2.7-supernova``.
 
 from __future__ import annotations
 
+import math
 import os
 from typing import Any, ClassVar, List
 
@@ -79,6 +80,9 @@ class ModelHayaiOCR(ModelPaddleOCRVL):
     OCR_BATCH_SIZE = 16
     COLOR_BATCH_SIZE = 16
     MAX_NEW_TOKENS = 128
+    LARGE_BLOCK_MIN_SUBLINES = 6
+    CHUNK_TARGET_CHARS = 70.0
+    CHUNK_MAX_LINES = 4
 
     _MODEL_MAPPING: ClassVar[dict[str, dict[str, Any]]] = {
         "readme": _hayai_mapping(
@@ -406,6 +410,192 @@ class ModelHayaiOCR(ModelPaddleOCRVL):
             for q, direction, _region, _width in chunk:
                 self._estimate_colors_48px(image, q, direction)
 
+    @staticmethod
+    def _join_chunk_texts(parts: list[str]) -> str:
+        """按中/日文紧凑拼接、拉丁/英文词间补空格的规则合并多片 OCR 文本。"""
+        def _is_tight_join_char(ch: str) -> bool:
+            return (
+                "\u2010" <= ch <= "\u204f"
+                or "\u3000" <= ch <= "\u9fff"
+                or "\uff00" <= ch <= "\uffef"
+            )
+
+        joined = ""
+        for raw in parts:
+            part = (raw or "").strip()
+            if not part:
+                continue
+            if not joined:
+                joined = part
+                continue
+            if _is_tight_join_char(joined[-1]) or _is_tight_join_char(part[0]) or part[0] in "!?.,:;)]}":
+                joined += part
+            else:
+                joined += " " + part
+        return joined
+
+    @classmethod
+    def _plan_large_block_chunks(
+        cls,
+        q: Quadrilateral,
+        direction: str,
+        parent_box: tuple[int, int, int, int],
+        image_width: int,
+        image_height: int,
+    ) -> list[tuple[int, int, int, int]] | None:
+        """对包含 >= LARGE_BLOCK_MIN_SUBLINES 条清晰投影子行的超大整块，
+        按估算字数自适应划成若干相邻行组（目标每片 <= CHUNK_TARGET_CHARS 字，1~4 行/片），
+        并在相邻分片接缝处取中点切分，避免撞上 Hayai 的 512 patches / 128 tokens 上限。
+        若子行不单调或重度重叠（如严重倾斜/弯曲文本），返回 None 回退整块识别。
+        """
+        subs = getattr(q, "sub_textlines", None)
+        if not isinstance(subs, (list, tuple)) or len(subs) < cls.LARGE_BLOCK_MIN_SUBLINES:
+            return None
+
+        is_vertical = direction == "v"
+        px1, py1, px2, py2 = parent_box
+        sub_boxes: list[tuple[int, int, int, int]] = []
+        for sq in subs:
+            sq_dir = getattr(sq, "direction", None) or getattr(sq, "assigned_direction", None)
+            if sq_dir in ("h", "v") and sq_dir != direction:
+                return None
+            pts = getattr(sq, "pts", None)
+            if pts is None or getattr(pts, "size", 0) == 0:
+                return None
+            sx1 = max(int(np.floor(pts[:, 0].min())), 0)
+            sy1 = max(int(np.floor(pts[:, 1].min())), 0)
+            sx2 = min(int(np.ceil(pts[:, 0].max())) + 1, image_width)
+            sy2 = min(int(np.ceil(pts[:, 1].max())) + 1, image_height)
+            if sx2 - sx1 < 2 or sy2 - sy1 < 2:
+                return None
+            # 丢弃中心落在当前父框外的游离子行，并把保留子行裁回父框范围内
+            scx = 0.5 * (sx1 + sx2)
+            scy = 0.5 * (sy1 + sy2)
+            if scx < px1 or scx > px2 or scy < py1 or scy > py2:
+                continue
+            sx1 = max(px1, sx1)
+            sy1 = max(py1, sy1)
+            sx2 = min(px2, sx2)
+            sy2 = min(py2, sy2)
+            if sx2 - sx1 < 2 or sy2 - sy1 < 2:
+                continue
+            sub_boxes.append((sx1, sy1, sx2, sy2))
+
+        if len(sub_boxes) < cls.LARGE_BLOCK_MIN_SUBLINES:
+            return None
+
+        # 严格校验子行沿阅读方向单调排列且相邻子行无重度重叠
+        for i in range(len(sub_boxes) - 1):
+            a = sub_boxes[i]
+            b = sub_boxes[i + 1]
+            if is_vertical:
+                # 竖排从右到左
+                cx_a = 0.5 * (a[0] + a[2])
+                cx_b = 0.5 * (b[0] + b[2])
+                if cx_a <= cx_b:
+                    return None
+                overlap = float(max(0, b[2] - a[0]))
+                min_span = float(min(a[2] - a[0], b[2] - b[0]))
+            else:
+                # 横排从上到下
+                cy_a = 0.5 * (a[1] + a[3])
+                cy_b = 0.5 * (b[1] + b[3])
+                if cy_a >= cy_b:
+                    return None
+                overlap = float(max(0, a[3] - b[1]))
+                min_span = float(min(a[3] - a[1], b[3] - b[1]))
+            if min_span <= 0.0 or overlap >= 0.35 * min_span:
+                return None
+
+        cross_spans = sorted((b[2] - b[0]) if is_vertical else (b[3] - b[1]) for b in sub_boxes)
+        along_spans = sorted((b[3] - b[1]) if is_vertical else (b[2] - b[0]) for b in sub_boxes)
+        mid_idx = len(sub_boxes) // 2
+        p75_idx = int(round(0.75 * (len(along_spans) - 1)))
+        char_size = max(8.0, float(cross_spans[mid_idx]))
+        along_ref = max(char_size, float(along_spans[p75_idx]))
+        est_chars_per_line = max(1.0, along_ref / char_size)
+
+        max_lines = max(1, min(cls.CHUNK_MAX_LINES, int(cls.CHUNK_TARGET_CHARS // est_chars_per_line)))
+
+        # 优先在明显的大空白/段落分隔处（间距 > 1.5 * char_size）自然断开，再对每段均衡切分，
+        # 避免单个分片横跨大片留白或插图浪费 patch 预算。
+        para_gap_thr = 1.5 * char_size
+        segments: list[list[tuple[int, int, int, int]]] = [[sub_boxes[0]]]
+        for sb in sub_boxes[1:]:
+            prev = segments[-1][-1]
+            inter_gap = float((prev[0] - sb[2]) if is_vertical else (sb[1] - prev[3]))
+            if inter_gap > para_gap_thr:
+                segments.append([sb])
+            else:
+                segments[-1].append(sb)
+
+        groups: list[list[tuple[int, int, int, int]]] = []
+        for seg in segments:
+            seg_n = len(seg)
+            # 若整块只有 1 段，强制至少拆成 2 片以发挥分片意义；多段本身已自然拆开
+            min_seg_chunks = 2 if len(segments) == 1 else 1
+            seg_chunks = max(min_seg_chunks, int(math.ceil(seg_n / float(max_lines))))
+            base, rem = divmod(seg_n, seg_chunks)
+            cursor = 0
+            for g_idx in range(seg_chunks):
+                size = base + (1 if g_idx < rem else 0)
+                groups.append(seg[cursor : cursor + size])
+                cursor += size
+
+        pad_along = max(2, int(round(0.12 * char_size)))
+        pad_cross = max(2, int(round(0.25 * char_size)))
+        raw_chunks: list[list[int]] = []
+        for g_idx, grp in enumerate(groups):
+            gx1 = min(b[0] for b in grp)
+            gy1 = min(b[1] for b in grp)
+            gx2 = max(b[2] for b in grp)
+            gy2 = max(b[3] for b in grp)
+            if is_vertical:
+                gy1 = max(max(0, py1), gy1 - pad_along)
+                gy2 = min(min(image_height, py2), gy2 + pad_along)
+                if g_idx == 0:
+                    gx2 = min(min(image_width, px2), gx2 + pad_cross)
+                if g_idx == len(groups) - 1:
+                    gx1 = max(max(0, px1), gx1 - pad_cross)
+            else:
+                gx1 = max(max(0, px1), gx1 - pad_along)
+                gx2 = min(min(image_width, px2), gx2 + pad_along)
+                if g_idx == 0:
+                    gy1 = max(max(0, py1), gy1 - pad_cross)
+                if g_idx == len(groups) - 1:
+                    gy2 = min(min(image_height, py2), gy2 + pad_cross)
+            raw_chunks.append([gx1, gy1, gx2, gy2])
+
+        # 相邻分片接缝处理：常规窄缝/微重叠处取中点保证零像素重叠；大空白间隙最多各留 pad_cross 避免浪费 patch 预算
+        for g_idx in range(len(raw_chunks) - 1):
+            cur = raw_chunks[g_idx]
+            nxt = raw_chunks[g_idx + 1]
+            if is_vertical:
+                gap = cur[0] - nxt[2]
+                if gap > 2 * pad_cross:
+                    cur[0] = max(0, cur[0] - pad_cross)
+                    nxt[2] = min(image_width, nxt[2] + pad_cross)
+                else:
+                    mid_x = int(round(0.5 * (cur[0] + nxt[2])))
+                    cur[0] = max(0, min(cur[2] - 2, mid_x))
+                    nxt[2] = min(image_width, max(nxt[0] + 2, mid_x))
+            else:
+                gap = nxt[1] - cur[3]
+                if gap > 2 * pad_cross:
+                    cur[3] = min(image_height, cur[3] + pad_cross)
+                    nxt[1] = max(0, nxt[1] - pad_cross)
+                else:
+                    mid_y = int(round(0.5 * (cur[3] + nxt[1])))
+                    cur[3] = min(image_height, max(cur[1] + 2, mid_y))
+                    nxt[1] = max(0, min(nxt[3] - 2, mid_y))
+
+        final_boxes: list[tuple[int, int, int, int]] = []
+        for cx1, cy1, cx2, cy2 in raw_chunks:
+            if cx2 - cx1 < 2 or cy2 - cy1 < 2:
+                return None
+            final_boxes.append((cx1, cy1, cx2, cy2))
+        return final_boxes
+
     async def _infer(
         self,
         image: np.ndarray,
@@ -424,7 +614,7 @@ class ModelHayaiOCR(ModelPaddleOCRVL):
         if not quadrilaterals:
             return []
 
-        valid_entries: list[tuple[int, Quadrilateral, str]] = []
+        valid_entries: list[tuple[int, Quadrilateral, str, int, int]] = []
         pil_crops: list[Image.Image] = []
 
         for idx, (q, direction) in enumerate(quadrilaterals):
@@ -433,9 +623,6 @@ class ModelHayaiOCR(ModelPaddleOCRVL):
             y1 = max(int(np.floor(q.pts[:, 1].min())), 0)
             x2 = min(int(np.ceil(q.pts[:, 0].max())) + 1, image_width)
             y2 = min(int(np.ceil(q.pts[:, 1].max())) + 1, image_height)
-            region_img = image[y1:y2, x1:x2].copy()
-            if region_img.size == 0:
-                region_img = np.full((2, 2, 3), 255, dtype=np.uint8)
 
             if ignore_bubble > 0 or use_model_bubble_filter:
                 filter_region = q.get_transformed_region(image, direction, text_height)
@@ -453,12 +640,35 @@ class ModelHayaiOCR(ModelPaddleOCRVL):
                         f"[FILTERED] Region {idx} ignored - Non-bubble area detected "
                         f"(ignore_bubble={ignore_bubble}, model_filter={use_model_bubble_filter})"
                     )
-                    self._cleanup_ocr_memory(region_img)
                     continue
 
-            pil_crops.append(normalize_rgb_image(Image.fromarray(region_img)))
-            valid_entries.append((idx, q, direction))
-            self._cleanup_ocr_memory(region_img)
+            crop_start = len(pil_crops)
+            chunk_boxes = self._plan_large_block_chunks(
+                q,
+                direction,
+                (x1, y1, x2, y2),
+                image_width,
+                image_height,
+            )
+            if chunk_boxes is not None:
+                for cx1, cy1, cx2, cy2 in chunk_boxes:
+                    sub_img = image[cy1:cy2, cx1:cx2].copy()
+                    if sub_img.size == 0:
+                        sub_img = np.full((2, 2, 3), 255, dtype=np.uint8)
+                    pil_crops.append(normalize_rgb_image(Image.fromarray(sub_img)))
+                    self._cleanup_ocr_memory(sub_img)
+                valid_entries.append((idx, q, direction, crop_start, len(chunk_boxes)))
+                self.logger.info(
+                    f"[Hayai OCR] Region {idx}: chunked {len(q.sub_textlines)} projected lines "
+                    f"into {len(chunk_boxes)} crops"
+                )
+            else:
+                region_img = image[y1:y2, x1:x2].copy()
+                if region_img.size == 0:
+                    region_img = np.full((2, 2, 3), 255, dtype=np.uint8)
+                pil_crops.append(normalize_rgb_image(Image.fromarray(region_img)))
+                valid_entries.append((idx, q, direction, crop_start, 1))
+                self._cleanup_ocr_memory(region_img)
 
         if not valid_entries:
             return []
@@ -469,7 +679,27 @@ class ModelHayaiOCR(ModelPaddleOCRVL):
         output_regions: List[Quadrilateral] = []
         color_targets: list[tuple[Quadrilateral, str]] = []
 
-        for (idx, q, direction), text, err in zip(valid_entries, texts, errors):
+        for idx, q, direction, crop_start, crop_count in valid_entries:
+            if crop_count == 1:
+                text = texts[crop_start]
+                err = errors[crop_start]
+            else:
+                chunk_texts = texts[crop_start : crop_start + crop_count]
+                chunk_errs = errors[crop_start : crop_start + crop_count]
+                if all(e is not None for e in chunk_errs):
+                    text = ""
+                    err = chunk_errs[0]
+                else:
+                    failed_cnt = sum(1 for e in chunk_errs if e is not None)
+                    if failed_cnt > 0:
+                        first_err = next(e for e in chunk_errs if e is not None)
+                        self.logger.warning(
+                            f"[Hayai OCR] Region {idx}: {failed_cnt}/{crop_count} chunks failed "
+                            f"(first error: {first_err}); joining remaining chunks"
+                        )
+                    text = self._join_chunk_texts(chunk_texts)
+                    err = None
+
             if err is not None:
                 self.logger.error(f"[ERROR] Region {idx} OCR failed: {err}")
                 q.text = ""
