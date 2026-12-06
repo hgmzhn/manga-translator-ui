@@ -917,6 +917,7 @@ def _finalize_settings_ui(self, build_seq: int | None = None):
     self.preset_combo.setMinimumWidth(180)
     self.preset_combo.setEditable(False)
     self._current_preset_name = ""
+    had_existing_presets = bool(self.controller.get_presets_list())
     self._refresh_preset_list(emit_change=False)
 
     saved_preset = self.controller.config_service.get_current_preset() or ""
@@ -928,6 +929,12 @@ def _finalize_settings_ui(self, build_seq: int | None = None):
         finally:
             self.preset_combo.blockSignals(False)
         self._current_preset_name = self.preset_combo.currentText()
+    elif not had_existing_presets:
+        self.preset_combo.blockSignals(True)
+        try:
+            self.preset_combo.setCurrentIndex(-1)
+        finally:
+            self.preset_combo.blockSignals(False)
 
     self.add_preset_button = QPushButton("+")
     self.add_preset_button.setFixedWidth(36)
@@ -956,7 +963,7 @@ def _finalize_settings_ui(self, build_seq: int | None = None):
     
     _refresh_env_api_groups(self, force=True)
     self._refresh_api_feature_selectors()
-    if index < 0 and self.preset_combo.count() > 0:
+    if index < 0 and had_existing_presets and self.preset_combo.count() > 0:
         self._on_preset_changed(self.preset_combo.currentText())
 
     self._refresh_prompt_manager()

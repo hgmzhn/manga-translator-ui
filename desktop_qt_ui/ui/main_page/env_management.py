@@ -1846,6 +1846,19 @@ def on_preset_changed(self, new_preset_name: str):
                 widget.blockSignals(False)
         self._refresh_env_api_groups()
         self._refresh_api_feature_selectors()
+    else:
+        self.preset_combo.blockSignals(True)
+        try:
+            if old_preset_name and self.preset_combo.findText(old_preset_name) >= 0:
+                self.preset_combo.setCurrentText(old_preset_name)
+            else:
+                self.preset_combo.setCurrentIndex(-1)
+        finally:
+            self.preset_combo.blockSignals(False)
+        if hasattr(self, "delete_preset_button"):
+            self.delete_preset_button.setEnabled(
+                self.preset_combo.currentText() not in ("", "默认")
+            )
 
 
 def update_output_path_display(self, path: str):
