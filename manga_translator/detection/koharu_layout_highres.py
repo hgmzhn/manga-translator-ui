@@ -671,6 +671,72 @@ class KoharuLayoutHighresDetector(OfflineDetector):
         return valid[ly0:ly1, lx0:lx1].copy(), pad_x + src_x0 + lx0, pad_y + src_y0 + ly0
 
     @classmethod
+    def _determine_light_ink(
+        cls,
+        dark: np.ndarray,
+        inside: np.ndarray,
+        bx0_c: int,
+        by0_c: int,
+        bx1_c: int,
+        by1_c: int,
+        reach: int,
+        scale_ref: float,
+        bubble_crop: Optional[np.ndarray] = None,
+    ) -> bool:
+        """基于紧贴文本的局部背景（优先限定在所属气泡内部）判定深底白字 vs 白底黑字，
+        避免白气泡位于暗色调分镜时因采样到气泡外暗背景而发生极性反相。
+        """
+        crop_h, crop_w = dark.shape[:2]
+        in_bbox = np.zeros((crop_h, crop_w), dtype=bool)
+        if bx1_c > bx0_c and by1_c > by0_c:
+            in_bbox[by0_c:by1_c, bx0_c:bx1_c] = True
+
+        ring_r = max(3, min(int(reach), max(3, int(round(4.0 * scale_ref)))))
+        union_u8 = np.where(inside | in_bbox, np.uint8(255), np.uint8(0))
+        tight_ring = cls._rect_dilate_bin(union_u8, ring_r) & (~(inside | in_bbox))
+        inner_bg = in_bbox & (~inside)
+        local_bg = tight_ring | inner_bg
+
+        # 1. 文本主体位于气泡掩码内（覆盖 >= 70%）时，仅在气泡内局部背景统计极性
+        if bubble_crop is not None and bubble_crop.shape == dark.shape:
+            inside_cnt = int(np.count_nonzero(inside))
+            if inside_cnt > 0:
+                in_bubble_cnt = int(np.count_nonzero(inside & bubble_crop))
+                if float(in_bubble_cnt) >= 0.70 * float(inside_cnt):
+                    bubble_bg = bubble_crop & local_bg
+                    bg_cnt = int(np.count_nonzero(bubble_bg))
+                    if bg_cnt >= 16:
+                        dark_bg = int(np.count_nonzero(dark & bubble_bg))
+                        return (2 * dark_bg) > bg_cnt
+                    bubble_box = bubble_crop & (in_bbox if np.any(in_bbox) else inside)
+                    bb_cnt = int(np.count_nonzero(bubble_box))
+                    if bb_cnt > 0:
+                        dark_bb = int(np.count_nonzero(dark & bubble_box))
+                        return (2 * dark_bb) > bb_cnt
+
+        # 2. 无气泡掩码或气泡外文本：用紧贴文本 2~4px 窄环 + 框内纸底占比联合判定
+        box_mask = in_bbox if np.any(in_bbox) else inside
+        box_cnt = int(np.count_nonzero(box_mask))
+        dark_box_ratio = (
+            float(np.count_nonzero(dark & box_mask)) / float(box_cnt)
+            if box_cnt > 0
+            else 0.0
+        )
+
+        bg_cnt = int(np.count_nonzero(local_bg))
+        if bg_cnt >= 16:
+            dark_ring_ratio = float(np.count_nonzero(dark & local_bg)) / float(bg_cnt)
+            # 窄环若蹭到极窄气泡黑边（环偏暗但框内超过 65% 为亮纸底），以框内纸底为准；
+            # 但当外环超过 80% 明确为亮/暗纯底（如超粗黑字落在白底上）时，保留外环判定。
+            if dark_box_ratio < 0.35 and dark_ring_ratio < 0.85:
+                return False
+            if dark_box_ratio > 0.65 and dark_ring_ratio > 0.20:
+                return True
+            return dark_ring_ratio > 0.5
+
+        return dark_box_ratio > 0.5
+
+    @classmethod
     def _extract_page_ink(
         cls,
         block_mask: np.ndarray,
@@ -679,6 +745,7 @@ class KoharuLayoutHighresDetector(OfflineDetector):
         bbox: np.ndarray,
         image_rgb: np.ndarray,
         reach: int,
+        bubble_mask: Optional[np.ndarray] = None,
     ) -> Optional[Tuple[np.ndarray, int, int, Optional[Tuple[int, int, int, int]]]]:
         """在原图局部裁剪区做单次 Otsu 阈值分割（自动适配白底黑字 / 深底白字）：
         1. 拉回被 RF-DETR 掩码在边缘截断的笔画末端（连通块须在 reach 内终止，防止蔓延到边框/画线）；
@@ -698,16 +765,22 @@ class KoharuLayoutHighresDetector(OfflineDetector):
         if line <= 0:
             return None
 
+        # 仅沿文字行进方向外扩 lined，跨行方向保持适度留白，避免宽多列气泡无谓吃进远处暗背景
+        scale_ref = float(max(img_h, img_w)) / 1024.0
+        pad_reach = reach + 1
+        side_pad = max(pad_reach, min(line, int(round(36.0 * scale_ref))))
         if (by1 - by0) >= (bx1 - bx0):
             lined = (bx0, max(0, by0 - line), bx1, min(img_h, by1 + line))
+            left = max(0, min(blk_x - pad_reach, bx0 - side_pad))
+            right = min(img_w, max(blk_x + blk_w + pad_reach, bx1 + side_pad))
+            top = max(0, min(blk_y - pad_reach, lined[1] - pad_reach))
+            bottom = min(img_h, max(blk_y + blk_h + pad_reach, lined[3] + pad_reach))
         else:
             lined = (max(0, bx0 - line), by0, min(img_w, bx1 + line), by1)
-
-        around = line + reach
-        left = max(0, min(blk_x - reach, bx0 - around))
-        top = max(0, min(blk_y - reach, by0 - around))
-        right = min(img_w, max(blk_x + blk_w + reach, bx1 + around))
-        bottom = min(img_h, max(blk_y + blk_h + reach, by1 + around))
+            left = max(0, min(blk_x - pad_reach, lined[0] - pad_reach))
+            right = min(img_w, max(blk_x + blk_w + pad_reach, lined[2] + pad_reach))
+            top = max(0, min(blk_y - pad_reach, by0 - side_pad))
+            bottom = min(img_h, max(blk_y + blk_h + pad_reach, by1 + side_pad))
         crop_w, crop_h = right - left, bottom - top
         if crop_w <= 0 or crop_h <= 0:
             return None
@@ -735,22 +808,33 @@ class KoharuLayoutHighresDetector(OfflineDetector):
         inside = np.zeros((crop_h, crop_w), dtype=bool)
         ox, oy = blk_x - left, blk_y - top
         inside[oy : oy + blk_h, ox : ox + blk_w] = block_mask > 0
+        inside_u8 = np.where(inside, np.uint8(255), np.uint8(0))
 
-        around_mask = ~inside
-        around_cnt = int(np.count_nonzero(around_mask))
-        if around_cnt > 0:
-            dark_around = int(np.count_nonzero(dark & around_mask))
-            light_ink = (2 * dark_around) > around_cnt
-        else:
-            covered_cnt = int(np.count_nonzero(inside))
-            dark_covered = int(np.count_nonzero(dark & inside))
-            light_ink = (2 * dark_covered) > covered_cnt
+        bubble_crop = None
+        if (
+            bubble_mask is not None
+            and getattr(bubble_mask, "ndim", 0) >= 2
+            and bubble_mask.shape[0] >= bottom
+            and bubble_mask.shape[1] >= right
+        ):
+            bubble_crop = bubble_mask[top:bottom, left:right] > 0
+
+        light_ink = cls._determine_light_ink(
+            dark=dark,
+            inside=inside,
+            bx0_c=bx0 - left,
+            by0_c=by0 - top,
+            bx1_c=bx1 - left,
+            by1_c=by1 - top,
+            reach=reach,
+            scale_ref=scale_ref,
+            bubble_crop=bubble_crop,
+        )
 
         all_ink_bool = (~dark) if light_ink else dark
         all_ink_u8 = np.where(all_ink_bool, np.uint8(255), np.uint8(0))
 
         # 1. 拉回 block 边缘被截断且在 reach 内终止的字形末端
-        inside_u8 = np.where(inside, np.uint8(255), np.uint8(0))
         near = cls._rect_dilate_bin(inside_u8, reach)
         ring_u8 = np.where(near & (~inside) & all_ink_bool, np.uint8(255), np.uint8(0))
 
@@ -880,7 +964,12 @@ class KoharuLayoutHighresDetector(OfflineDetector):
         return np.where(ink_bool, np.uint8(255), np.uint8(0)), left, top, held_extent
 
     @classmethod
-    def _clean_lettering_mask(cls, item: _DetItem, image_rgb: np.ndarray) -> None:
+    def _clean_lettering_mask(
+        cls,
+        item: _DetItem,
+        image_rgb: np.ndarray,
+        bubble_mask: Optional[np.ndarray] = None,
+    ) -> None:
         """原图像素级字形掩码精修：
         1. 丢弃 RF-DETR 预测到远处其他区域的杂散 mask 噪点（仅保留贴近 bbox 的连通域）；
         2. 回到原图像素做 Otsu 自适应字形拟合，拉回截断的笔画末端与纯底漏检细笔画，
@@ -942,7 +1031,15 @@ class KoharuLayoutHighresDetector(OfflineDetector):
 
         # 原图像素级字形拟合（失败或无墨迹对比时回退纯几何清洗）
         block_mask, blk_x, blk_y = cls._build_closed_block(sub, sub_x, sub_y, img_h, img_w, reach)
-        ink_res = cls._extract_page_ink(block_mask, blk_x, blk_y, item.bbox, image_rgb, reach)
+        ink_res = cls._extract_page_ink(
+            block_mask,
+            blk_x,
+            blk_y,
+            item.bbox,
+            image_rgb,
+            reach,
+            bubble_mask=bubble_mask,
+        )
 
         if ink_res is not None:
             ink_mask, ink_x, ink_y, held_extent = ink_res
@@ -2085,14 +2182,35 @@ class KoharuLayoutHighresDetector(OfflineDetector):
         # 1. 同类 NMS + text 嵌套抑制
         items = self._suppress_duplicates(items, iou_thr=nms_iou)
 
+        # 预先合成气泡掩码，供字形拟合在气泡内部限定背景采样（避免暗色分镜背景触发极性反相）
+        bubble_items = [it for it in items if it.label == "bubble"]
+        own_bubble_mask = self._compose_bubble_mask(bubble_items, orig_h, orig_w) if need_bubbles else None
+        clean_bubble_mask = own_bubble_mask
+        if external_bubble_mask is not None and getattr(external_bubble_mask, "ndim", 0) >= 2:
+            eh, ew = external_bubble_mask.shape[:2]
+            if 0 < eh <= orig_h and 0 < ew <= orig_w:
+                ext_bin = (external_bubble_mask > 0).astype(np.uint8) * 255
+                if clean_bubble_mask is None:
+                    if (eh, ew) == (orig_h, orig_w):
+                        clean_bubble_mask = ext_bin
+                    else:
+                        clean_bubble_mask = np.zeros((orig_h, orig_w), dtype=np.uint8)
+                        clean_bubble_mask[:eh, :ew] = ext_bin
+                else:
+                    clean_bubble_mask = clean_bubble_mask.copy()
+                    clean_bubble_mask[:eh, :ew] = cv2.bitwise_or(
+                        clean_bubble_mask[:eh, :ew],
+                        ext_bin,
+                    )
+
         # 2. 对所有文字/拟声词掩码做原图像素级字形拟合、去噪补洞与防切字扩框（多线程并行）
         lettering_to_clean = [it for it in items if it.label in ("text", "onomatopoeia")]
         if len(lettering_to_clean) > 1:
             workers = min(8, len(lettering_to_clean), os.cpu_count() or 4)
             with ThreadPoolExecutor(max_workers=workers) as pool:
-                list(pool.map(lambda it: self._clean_lettering_mask(it, image), lettering_to_clean))
+                list(pool.map(lambda it: self._clean_lettering_mask(it, image, clean_bubble_mask), lettering_to_clean))
         elif lettering_to_clean:
-            self._clean_lettering_mask(lettering_to_clean[0], image)
+            self._clean_lettering_mask(lettering_to_clean[0], image, clean_bubble_mask)
 
         # 3. 拟声词共享字形合并 + 跨类去重（优先 text）+ 像素级重叠字形互斥切分
         items = self._merge_onomatopoeia(items, iou_thr=nms_iou)
@@ -2114,32 +2232,13 @@ class KoharuLayoutHighresDetector(OfflineDetector):
                 and float(it.bbox[3]) - float(it.bbox[1]) >= 1.0
             ]
 
-        bubble_items = [it for it in items if it.label == "bubble"]
         lettering_items = [it for it in items if it.label in ("text", "onomatopoeia")]
-
-        own_bubble_mask = self._compose_bubble_mask(bubble_items, orig_h, orig_w) if need_bubbles else None
 
         sfx_filtered_count = 0
         if use_sfx_filter and lettering_items:
             combined_bubble_mask = None
-            if not sfx_include_bubble:
-                if own_bubble_mask is not None and np.any(own_bubble_mask):
-                    combined_bubble_mask = own_bubble_mask
-                if external_bubble_mask is not None and getattr(external_bubble_mask, "ndim", 0) >= 2:
-                    eh, ew = external_bubble_mask.shape[:2]
-                    if 0 < eh <= orig_h and 0 < ew <= orig_w:
-                        ext_bin = (external_bubble_mask > 0).astype(np.uint8) * 255
-                        if combined_bubble_mask is None:
-                            if (eh, ew) == (orig_h, orig_w):
-                                combined_bubble_mask = ext_bin
-                            else:
-                                combined_bubble_mask = np.zeros((orig_h, orig_w), dtype=np.uint8)
-                                combined_bubble_mask[:eh, :ew] = ext_bin
-                        else:
-                            combined_bubble_mask[:eh, :ew] = cv2.bitwise_or(
-                                combined_bubble_mask[:eh, :ew],
-                                ext_bin,
-                            )
+            if not sfx_include_bubble and clean_bubble_mask is not None and np.any(clean_bubble_mask):
+                combined_bubble_mask = clean_bubble_mask
 
             tolerant_bubble_mask = None
             if (

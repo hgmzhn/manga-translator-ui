@@ -1,4 +1,6 @@
 import itertools
+import math
+import unicodedata
 from collections import Counter
 from typing import List, Optional, Set, Tuple
 
@@ -7,11 +9,133 @@ import numpy as np
 from shapely.geometry import Polygon
 
 from ..utils import Quadrilateral, TextBlock, quadrilateral_can_merge_region
+from ..utils.log import get_logger
+
+logger = get_logger('textline_merge')
 
 GROUP_BUBBLE_LABELS = {'balloon', 'qipao', 'other'}
 GROUP_STRIP_LABELS = {'changfangtiao'}
 WRAP_ONLY_LABELS = {'other'}
 MODEL_ASSISTED_MIN_FONT_SIZE_RATIO = 0.5
+
+_SMALL_KANA_CHARS = frozenset('ぁぃぅぇぉっゃゅょゎァィゥェォッャュョヮヵヶ')
+_CJK_PUNCT_EXTRA = frozenset('…―—～〜・ー')
+
+
+def _effective_char_units(text: str) -> float:
+    """估算文本沿阅读方向的有效字符单元数（全角方块字≈1.0，半角拉丁≈0.55）。"""
+    if not text:
+        return 0.0
+    total = 0.0
+    for ch in text:
+        if ch in ('\r', '\n', '\t'):
+            continue
+        if ch == ' ':
+            total += 0.30
+        elif ch == '\u3000':
+            total += 0.50
+        elif ch in _SMALL_KANA_CHARS:
+            total += 0.90
+        elif ch in _CJK_PUNCT_EXTRA or ('\u3001' <= ch <= '\u303f') or ('\uff01' <= ch <= '\uff0f') or ('\uff1a' <= ch <= '\uff20') or ('\uff3b' <= ch <= '\uff40') or ('\uff5b' <= ch <= '\uff65'):
+            total += 0.75
+        elif unicodedata.east_asian_width(ch) in ('W', 'F'):
+            total += 1.0
+        elif ch.isalnum():
+            total += 0.55
+        else:
+            total += 0.45
+    return total
+
+
+def estimate_block_line_count_from_text_geometry(
+    txtln: Quadrilateral,
+    region: Optional[TextBlock],
+    proj_est_lines: int,
+) -> Tuple[int, Optional[int]]:
+    """OCR 完成后对整块检测框（is_block_box）用「文本长度 × 框宽高比」做行/列数几何下限校核。
+
+    即使检测阶段因振假名粘连、轻微倾斜或低对比度导致像素投影把多列气泡错估成 1 行，
+    只要 OCR 文本长度与框几何比例在物理上不可能排成单行，即可兜底修正行数与虚高字号。
+    返回 (refined_line_count, refined_font_size_or_None)。
+    """
+    base_est = max(1, int(proj_est_lines or 1))
+    text = getattr(txtln, 'text', None) or (getattr(region, 'text', None) if region is not None else '') or ''
+    if not isinstance(text, str) or not text.strip():
+        return base_est, None
+
+    explicit_lines = len([ln for ln in text.splitlines() if ln.strip()])
+    base_est = max(base_est, explicit_lines)
+
+    # 拟声词（SFX）常为大角度倾斜手写体，轴对齐外接框宽高比失真大，不做几何下限抬升
+    if _get_det_label(txtln) == 'onomatopoeia':
+        return base_est, None
+
+    pts = np.asarray(txtln.pts, dtype=np.float64).reshape(-1, 2)
+    if pts.shape[0] < 3:
+        return base_est, None
+    bw = float(np.max(pts[:, 0]) - np.min(pts[:, 0]))
+    bh = float(np.max(pts[:, 1]) - np.min(pts[:, 1]))
+    if bw < 4.0 or bh < 4.0:
+        return base_est, None
+
+    direction = None
+    for candidate in (
+        getattr(region, 'detected_direction', None) if region is not None else None,
+        getattr(txtln, 'detected_direction', None),
+        getattr(txtln, 'assigned_direction', None),
+        getattr(txtln, 'direction', None),
+    ):
+        if isinstance(candidate, str) and candidate.lower() in ('h', 'v', 'horizontal', 'vertical'):
+            direction = 'h' if candidate.lower().startswith('h') else 'v'
+            break
+    if direction is None:
+        direction = 'v' if bh >= bw else 'h'
+
+    cross_side, along_side = (bw, bh) if direction == 'v' else (bh, bw)
+    l_eff = _effective_char_units(text)
+    if l_eff < 3.5:
+        return base_est, None
+
+    # 无量纲排布比 r = L_eff * (跨行边 / 行进边)：
+    # 真单行（含单侧振假名）r 通常在 0.7~1.75；>= 2.15 在几何上必然为多行/多列。
+    geom_ratio = l_eff * (cross_side / along_side)
+    if geom_ratio < 2.15:
+        return base_est, None
+
+    geom_est = max(2, int(round(math.sqrt(geom_ratio / 1.05))))
+    max_by_box = max(2, int(cross_side // 8.0))
+    max_by_text = max(2, int(math.floor(l_eff / 1.5)))
+    geom_est = min(geom_est, max_by_box, max_by_text, 12)
+    if geom_est <= base_est:
+        return base_est, None
+
+    current_fs = int(getattr(region, 'font_size', 0) or 0) if region is not None else int(round(getattr(txtln, 'font_size', 0) or 0))
+    if base_est <= 1:
+        refined_lines = geom_est
+        refined_fs: Optional[int] = None
+        # 当像素投影坍塌为 1 行时，估计字号常被粘连多列撑大；若明显超出合理单列宽度则回调至几何估算值
+        if current_fs > int(round((cross_side / float(refined_lines)) * 1.05)):
+            refined_fs = max(8, int(round(cross_side / ((refined_lines - 1) * 1.15 + 1.0))))
+        logger.info(
+            f"[Block Line Count] Refined estimated_line_count: {base_est} -> {refined_lines} "
+            f"(dir={direction}, geom_ratio={geom_ratio:.2f}, l_eff={l_eff:.1f}"
+            + (f", font_size={current_fs}->{refined_fs}" if refined_fs is not None else "")
+            + ")"
+        )
+        return refined_lines, refined_fs
+
+    # 投影已检出 >=2 行但局部列粘连偏少时，结合已测字号做受控抬升
+    if current_fs > 0:
+        max_by_fs = max(base_est, int(round(cross_side / max(0.85 * float(current_fs), 1.0))))
+        refined_lines = max(base_est, min(geom_est, max_by_fs))
+    else:
+        refined_lines = geom_est
+    if refined_lines > base_est:
+        logger.info(
+            f"[Block Line Count] Upgraded estimated_line_count: {base_est} -> {refined_lines} "
+            f"(dir={direction}, geom_ratio={geom_ratio:.2f}, l_eff={l_eff:.1f})"
+        )
+    return refined_lines, None
 
 def _get_det_label(txtln: Quadrilateral) -> Optional[str]:
     label = getattr(txtln, 'det_label', None)
@@ -601,8 +725,11 @@ async def dispatch(
                 if detected_dir in ('h', 'v'):
                     region.detected_direction = detected_dir
                 est_lines = getattr(txtln, 'estimated_line_count', None)
-                if isinstance(est_lines, (int, float)) and int(est_lines) >= 1:
-                    region.estimated_line_count = int(est_lines)
+                proj_est = int(est_lines) if isinstance(est_lines, (int, float)) and int(est_lines) >= 1 else 1
+                refined_lines, refined_fs = estimate_block_line_count_from_text_geometry(txtln, region, proj_est)
+                region.estimated_line_count = int(refined_lines)
+                if refined_fs is not None and refined_fs > 0:
+                    region.font_size = int(refined_fs)
                 text_regions.append(region)
             continue
         remaining_textlines.append(txtln)
