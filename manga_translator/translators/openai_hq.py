@@ -4,7 +4,7 @@ import logging
 import os
 import re
 from io import BytesIO
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 import openai
 from PIL import Image
@@ -276,9 +276,9 @@ class OpenAIHighQualityTranslator(CommonTranslator):
                 pass  # 忽略所有清理错误
 
 
-    def _build_user_prompt(self, batch_data: List[Dict], ctx: Any, retry_attempt: int = 0, retry_reason: str = "") -> str:
+    def _build_user_prompt(self, batch_data: List[Dict], ctx: Any, retry_attempt: int = 0, retry_reason: str = "", images_attached: Optional[bool] = None) -> str:
         """构建用户提示词（高质量版）- 使用统一方法，只包含当前待翻译文本"""
-        return self._build_user_prompt_for_hq(batch_data, ctx, "", retry_attempt=retry_attempt, retry_reason=retry_reason)
+        return self._build_user_prompt_for_hq(batch_data, ctx, "", retry_attempt=retry_attempt, retry_reason=retry_reason, images_attached=images_attached)
     
     def _get_system_prompt(self, source_lang: str, target_lang: str, custom_prompt_json: Dict[str, Any] = None, line_break_prompt_json: Dict[str, Any] = None, retry_attempt: int = 0, retry_reason: str = "", extract_glossary: bool = False) -> str:
         """获取完整的系统提示词（包含断句提示词、自定义提示词和基础系统提示词）"""
@@ -364,7 +364,7 @@ class OpenAIHighQualityTranslator(CommonTranslator):
 
             # 构建系统提示词和用户提示词（包含重试信息以避免缓存）
             system_prompt = self._get_system_prompt(source_lang, target_lang, custom_prompt_json=custom_prompt_json, line_break_prompt_json=line_break_prompt_json, retry_attempt=retry_attempt, retry_reason=retry_reason, extract_glossary=extract_glossary)
-            user_prompt = self._build_user_prompt(batch_data, ctx, retry_attempt=retry_attempt, retry_reason=retry_reason)
+            user_prompt = self._build_user_prompt(batch_data, ctx, retry_attempt=retry_attempt, retry_reason=retry_reason, images_attached=send_images)
             user_content = [{"type": "text", "text": user_prompt}]
             
             # 降级检查：如果 send_images 为 True，则发送图片
@@ -578,7 +578,7 @@ class OpenAIHighQualityTranslator(CommonTranslator):
 
                     # BR检查：检查翻译结果是否包含必要的[BR]标记
                     # BR check: Check if translations contain necessary [BR] markers
-                    if not self._validate_br_markers(translations, batch_data=batch_data, ctx=ctx):
+                    if not self._validate_br_markers(translations, batch_data=batch_data, ctx=ctx, allow_visual_block_br=send_images):
                         retry_attempt += 1
                         retry_reason = "BR markers missing in translations"
                         log_attempt = f"{attempt}/{max_retries}" if not is_infinite else f"Attempt {attempt}"

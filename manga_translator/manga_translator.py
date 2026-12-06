@@ -27,6 +27,7 @@ from .utils import (
     TextBlock,
     build_bubble_mask_from_mangalens_result,
     build_det_rearrange_plan,
+    count_explicit_break_segments,
     detect_bubbles_with_mangalens,
     dump_image,
     erode_bubble_mask,
@@ -34,6 +35,7 @@ from .utils import (
     is_valuable_text,
     load_image,
     open_pil_image,
+    resolve_effective_region_line_count,
     save_pil_image,
     sort_regions,
     visualize_textblocks,
@@ -3251,14 +3253,18 @@ class MangaTranslator:
 
     @staticmethod
     def _get_context_region_count(region: Any) -> int:
-        lines = getattr(region, 'lines', None)
-        if lines is None:
-            return 1
+        return resolve_effective_region_line_count(region)
 
-        try:
-            return max(int(len(lines)), 1)
-        except TypeError:
-            return 1
+    @staticmethod
+    def _sync_block_estimated_line_count_from_translation(region: Any) -> None:
+        if region is None or not getattr(region, 'is_block_box', False):
+            return
+        est_lines = getattr(region, 'estimated_line_count', None)
+        if isinstance(est_lines, (int, float)) and int(est_lines) > 1:
+            return
+        break_segments = count_explicit_break_segments(getattr(region, 'translation', ''))
+        if break_segments >= 2:
+            region.estimated_line_count = break_segments
 
     def _build_page_context_entries(self, ctx: Context) -> List[dict]:
         entries = []
@@ -5769,6 +5775,7 @@ class MangaTranslator:
                     region.translation,
                     bool(getattr(config.translator, 'remove_trailing_period', False)),
                 )
+            self._sync_block_estimated_line_count_from_translation(region)
         
         return ctx.text_regions
 

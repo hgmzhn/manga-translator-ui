@@ -23,6 +23,7 @@ from .text_render import (
 )
 from .chinese_linebreak import append_chinese_linebreak_debug_record, layout_chinese_cjk
 from ..utils.log import get_logger
+from ..utils.textblock import resolve_effective_region_line_count
 from ..config import Config
 
 logger = get_logger('render')
@@ -285,8 +286,7 @@ def _current_region_direction_mismatch(region: Any) -> bool:
 def should_force_no_wrap_single_region(region: Any) -> bool:
     if region is None or not hasattr(region, "lines") or len(region.lines) != 1:
         return False
-    est_lines = getattr(region, "estimated_line_count", None)
-    if isinstance(est_lines, (int, float)) and int(est_lines) > 1:
+    if resolve_effective_region_line_count(region) > 1:
         return False
     return not _current_region_direction_mismatch(region)
 

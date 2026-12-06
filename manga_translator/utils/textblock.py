@@ -93,6 +93,44 @@ def _translation_plain_text(value: Any) -> str:
     return plain_text_of(value)
 
 
+_EXPLICIT_BREAK_SPLIT_RE = re.compile(r'\s*(?:\[BR\]|【BR】|<br\s*/?>|\r?\n)\s*', re.IGNORECASE)
+
+
+def count_explicit_break_segments(text: Any) -> int:
+    """Count non-empty segments split by explicit [BR]/<br>/newline markers."""
+    if not text:
+        return 0
+    plain = text if isinstance(text, str) else _translation_plain_text(text)
+    if not plain:
+        return 0
+    return len([seg for seg in _EXPLICIT_BREAK_SPLIT_RE.split(plain) if seg.strip()])
+
+
+def resolve_effective_region_line_count(region: Any) -> int:
+    """Resolve effective line/column count from lines, estimated_line_count, and block-box [BR] markers."""
+    if region is None:
+        return 1
+    lines = region.get('lines') if isinstance(region, dict) else getattr(region, 'lines', None)
+    line_count = 1
+    if lines is not None:
+        try:
+            line_count = max(int(len(lines)), 1)
+        except TypeError:
+            line_count = 1
+    if line_count <= 1:
+        est = region.get('estimated_line_count') if isinstance(region, dict) else getattr(region, 'estimated_line_count', None)
+        if isinstance(est, (int, float)) and int(est) > line_count:
+            line_count = int(est)
+    if line_count <= 1:
+        is_block = region.get('is_block_box', False) if isinstance(region, dict) else getattr(region, 'is_block_box', False)
+        if is_block:
+            translation = region.get('translation', '') if isinstance(region, dict) else getattr(region, 'translation', '')
+            break_segments = count_explicit_break_segments(translation)
+            if break_segments > line_count:
+                line_count = break_segments
+    return max(1, int(line_count))
+
+
 class TextBlock(object):
     """
     Object that stores a block of text made up of textlines.
@@ -645,11 +683,7 @@ class TextBlock(object):
         """Render alignment(/gravity) determined through used language."""
         if self._alignment in ('left', 'center', 'right'):
             return self._alignment
-        effective_line_count = len(self.lines)
-        if effective_line_count <= 1:
-            est_lines = getattr(self, 'estimated_line_count', None)
-            if isinstance(est_lines, (int, float)) and int(est_lines) > effective_line_count:
-                effective_line_count = int(est_lines)
+        effective_line_count = resolve_effective_region_line_count(self)
         if effective_line_count == 1:
             return 'center'
 

@@ -596,6 +596,7 @@ async def dispatch(
                 config,
             )
             if region is not None:
+                region.is_block_box = True
                 detected_dir = getattr(txtln, 'detected_direction', None)
                 if detected_dir in ('h', 'v'):
                     region.detected_direction = detected_dir
