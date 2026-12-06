@@ -1813,19 +1813,40 @@ class KoharuLayoutHighresDetector(OfflineDetector):
 
             runs: List[Tuple[int, int, float, int]] = []
             for seg_s, seg_e in raw_segments:
-                seg_peak = int(profile[seg_s:seg_e].max())
+                seg_slice = profile[seg_s:seg_e]
+                seg_peak = int(seg_slice.max())
                 if seg_peak <= 0:
                     continue
-                seg_gap = seg_peak // 8
+                # 用第 90 百分位抑制「ー/――/！」等细长竖笔造成的针状尖峰，
+                # 防止单列短字（如「ふっー」）被过高的 seg_gap 拦腰切成 2 列并拉崩字号。
+                seg_ref = int(np.percentile(seg_slice, 90)) if seg_slice.size >= 10 else seg_peak
+                seg_gap = seg_ref // 8
+                sub_spans: List[Tuple[int, int]] = []
                 sub_start: Optional[int] = None
                 for offset, val in enumerate(prof_list[seg_s:seg_e] + [0]):
                     if val > seg_gap and sub_start is None:
                         sub_start = seg_s + offset
                     elif val <= seg_gap and sub_start is not None:
-                        run = _make_run(profile, axis_is_col, sub_start, seg_s + offset)
-                        if run is not None:
-                            runs.append(run)
+                        sub_spans.append((sub_start, seg_s + offset))
                         sub_start = None
+                # 同一连通段内若切出多个子段，仅在谷底明显低于两侧较小峰值（<= 1/6）时保留切分，
+                # 避免宽竖杠尖峰把单字连续笔画的浅谷误切为多列。
+                if len(sub_spans) >= 2:
+                    merged_spans: List[Tuple[int, int]] = [sub_spans[0]]
+                    for cs, ce in sub_spans[1:]:
+                        ps, pe = merged_spans[-1]
+                        left_pk = int(profile[ps:pe].max())
+                        right_pk = int(profile[cs:ce].max())
+                        valley_min = int(profile[pe:cs].min()) if cs > pe else 0
+                        if valley_min > min(left_pk, right_pk) // 6:
+                            merged_spans[-1] = (ps, ce)
+                        else:
+                            merged_spans.append((cs, ce))
+                    sub_spans = merged_spans
+                for ss, se in sub_spans:
+                    run = _make_run(profile, axis_is_col, ss, se)
+                    if run is not None:
+                        runs.append(run)
             return profile, runs
 
         def _split_wide_runs(
