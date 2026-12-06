@@ -1225,9 +1225,103 @@ class KoharuLayoutHighresDetector(OfflineDetector):
         return result
 
     @classmethod
-    def _disjoint_lettering_masks(cls, items: List[_DetItem]) -> None:
+    def _tighten_trimmed_bbox(
+        cls,
+        item: _DetItem,
+        competing_bboxes: List[np.ndarray],
+        img_h: int = 0,
+        img_w: int = 0,
+    ) -> None:
+        """对在 _disjoint_lettering_masks 中被剥离掉大块重叠像素的框，
+        按剩余有效字形范围只缩不扩地收紧 bbox，避免后续 OCR 串读相邻气泡及渲染压字。
+        """
+        ob = item.bbox
+        ox1, oy1, ox2, oy2 = float(ob[0]), float(ob[1]), float(ob[2]), float(ob[3])
+
+        # 优先复用投影切出的干净主行子框并集（天然滤除了互斥切分边缘的 1px 抗锯齿碎屑）
+        _, _, _, sub_quads = cls._estimate_typography_metrics(item, img_h, img_w)
+        ux1: Optional[float] = None
+        uy1: Optional[float] = None
+        ux2: Optional[float] = None
+        uy2: Optional[float] = None
+        if sub_quads:
+            ux1 = min(float(sq.pts[:, 0].min()) for sq in sub_quads)
+            uy1 = min(float(sq.pts[:, 1].min()) for sq in sub_quads)
+            ux2 = max(float(sq.pts[:, 0].max()) for sq in sub_quads)
+            uy2 = max(float(sq.pts[:, 1].max()) for sq in sub_quads)
+        else:
+            # 单行框兜底：取剩余有效掩码（优先与 ink_mask 求交）中显著连通域的包络
+            src_mask = item.mask
+            src_x0, src_y0 = item.mask_x, item.mask_y
+            if item.ink_mask is not None and item.ink_mask.size > 0:
+                ix0, iy0 = item.ink_x, item.ink_y
+                ix1, iy1 = ix0 + item.ink_mask.shape[1], iy0 + item.ink_mask.shape[0]
+                mx0, my0 = item.mask_x, item.mask_y
+                mx1, my1 = mx0 + item.mask.shape[1], my0 + item.mask.shape[0]
+                ax0, ay0 = max(ix0, mx0), max(iy0, my0)
+                ax1, ay1 = min(ix1, mx1), min(iy1, my1)
+                if ax1 > ax0 and ay1 > ay0:
+                    inter = (
+                        (item.ink_mask[ay0 - iy0 : ay1 - iy0, ax0 - ix0 : ax1 - ix0] > 0)
+                        & (item.mask[ay0 - my0 : ay1 - my0, ax0 - mx0 : ax1 - mx0] > 0)
+                    )
+                    if np.any(inter):
+                        src_mask = np.where(inter, np.uint8(255), np.uint8(0))
+                        src_x0, src_y0 = ax0, ay0
+
+            total_px = int(np.count_nonzero(src_mask))
+            if total_px > 0:
+                n_cc, _, stats, _ = cv2.connectedComponentsWithStats((src_mask > 0).astype(np.uint8) * 255, connectivity=8)
+                min_cc_area = max(16, int(0.01 * total_px))
+                xs0: List[float] = []
+                ys0: List[float] = []
+                xs1: List[float] = []
+                ys1: List[float] = []
+                for cid in range(1, n_cc):
+                    area = int(stats[cid, cv2.CC_STAT_AREA])
+                    if area < min_cc_area:
+                        continue
+                    gx0 = float(src_x0 + int(stats[cid, cv2.CC_STAT_LEFT]))
+                    gy0 = float(src_y0 + int(stats[cid, cv2.CC_STAT_TOP]))
+                    gx1 = gx0 + float(int(stats[cid, cv2.CC_STAT_WIDTH]))
+                    gy1 = gy0 + float(int(stats[cid, cv2.CC_STAT_HEIGHT]))
+                    gcx, gcy = 0.5 * (gx0 + gx1), 0.5 * (gy0 + gy1)
+                    if area < int(0.15 * total_px) and any(
+                        float(cb[0]) <= gcx <= float(cb[2]) and float(cb[1]) <= gcy <= float(cb[3])
+                        for cb in competing_bboxes
+                    ):
+                        continue
+                    xs0.append(gx0)
+                    ys0.append(gy0)
+                    xs1.append(gx1)
+                    ys1.append(gy1)
+                if xs0:
+                    scale_ref = (float(max(img_h, img_w)) / 1024.0) if (img_h > 0 and img_w > 0) else 1.0
+                    pad = float(max(2, min(8, int(round(2.0 * scale_ref)))))
+                    ux1 = min(xs0) - pad
+                    uy1 = min(ys0) - pad
+                    ux2 = max(xs1) + pad
+                    uy2 = max(ys1) + pad
+
+        if ux1 is None or uy1 is None or ux2 is None or uy2 is None:
+            return
+        nx1 = max(ox1, ux1)
+        ny1 = max(oy1, uy1)
+        nx2 = min(ox2, ux2)
+        ny2 = min(oy2, uy2)
+        if nx2 - nx1 >= 4.0 and ny2 - ny1 >= 4.0:
+            item.bbox = np.array([nx1, ny1, nx2, ny2], dtype=np.float32)
+
+    @classmethod
+    def _disjoint_lettering_masks(
+        cls,
+        items: List[_DetItem],
+        img_h: int = 0,
+        img_w: int = 0,
+    ) -> None:
         """相邻字块掩码若有像素重叠，按像素中心到各自 bbox 的距离归属更近的框；
         若同时位于两框内部（距离均为 0），归属面积更小的框，避免大框抢占旁边小注脚笔画。
+        若某框与邻框 bbox 存在明显重叠且因此被剥离掉大块重叠像素，同步将其 bbox 收紧到剩余有效字形范围。
         """
         lettering = [
             it for it in items
@@ -1236,6 +1330,8 @@ class KoharuLayoutHighresDetector(OfflineDetector):
         if len(lettering) <= 1:
             return
         lettering.sort(key=lambda it: cls._box_area(it.bbox))
+        before_counts = [int(np.count_nonzero(it.mask)) for it in lettering]
+        orig_bboxes = [it.bbox.copy() for it in lettering]
 
         for rank, small in enumerate(lettering):
             sx0, sy0 = small.mask_x, small.mask_y
@@ -1272,6 +1368,30 @@ class KoharuLayoutHighresDetector(OfflineDetector):
                     sub_s[large_closer] = 0
                 if np.any(small_wins):
                     sub_l[small_wins] = 0
+
+        for idx, it in enumerate(lettering):
+            bcnt = before_counts[idx]
+            if bcnt <= 0:
+                continue
+            acnt = int(np.count_nonzero(it.mask))
+            removed = bcnt - acnt
+            if acnt <= 0 or removed < max(64, int(0.05 * bcnt)):
+                continue
+            ob = orig_bboxes[idx]
+            area = max(1.0, cls._box_area(ob))
+            competing: List[np.ndarray] = []
+            max_ov = 0.0
+            for o_idx, other_b in enumerate(orig_bboxes):
+                if o_idx == idx:
+                    continue
+                iw = max(0.0, float(min(ob[2], other_b[2]) - max(ob[0], other_b[0])))
+                ih = max(0.0, float(min(ob[3], other_b[3]) - max(ob[1], other_b[1])))
+                ov = (iw * ih) / area
+                if ov >= 0.05:
+                    max_ov = max(max_ov, ov)
+                    competing.append(other_b)
+            if max_ov >= 0.05:
+                cls._tighten_trimmed_bbox(it, competing, img_h=img_h, img_w=img_w)
 
     @staticmethod
     def _compose_union_mask(items: List[_DetItem], img_h: int, img_w: int) -> np.ndarray:
@@ -2417,10 +2537,10 @@ class KoharuLayoutHighresDetector(OfflineDetector):
         elif lettering_to_clean:
             self._clean_lettering_mask(lettering_to_clean[0], image, clean_bubble_mask)
 
-        # 3. 拟声词共享字形合并 + 跨类去重（优先 text）+ 像素级重叠字形互斥切分
+        # 3. 拟声词共享字形合并 + 跨类去重（优先 text）+ 像素级重叠字形互斥切分与重叠框收缩
         items = self._merge_onomatopoeia(items, iou_thr=nms_iou)
         items = self._filter_cross_class_text_sfx(items, iou_thr=nms_iou)
-        self._disjoint_lettering_masks(items)
+        self._disjoint_lettering_masks(items, orig_h, orig_w)
 
         # 4. 收集自带分镜框与气泡掩码（供下游跳过 Kumiko / MangaLens 及原生拟声词过滤保护气泡）
         if want_panels:
