@@ -2,7 +2,7 @@ import itertools
 import os
 from abc import abstractmethod
 from collections import Counter
-from typing import List, Union
+from typing import List, Optional, Tuple, Union
 
 import networkx as nx
 import numpy as np
@@ -155,6 +155,44 @@ class CommonOCR(InfererModule):
             start = (region.shape[1] - max_width) // 2
             region = region[:, start : start + max_width].copy()
         return region
+
+    @staticmethod
+    def _is_achromatic_region(
+        region: Optional[np.ndarray],
+        p99_thr: float = 10.0,
+        max_thr: int = 24,
+    ) -> bool:
+        """判断送入测色的图像裁片本身是否为纯黑白/灰度区（无彩色像素）。
+        同时要求 99% 分位通道色差 <= p99_thr 且最大色差 <= max_thr，
+        既能过滤黑白漫轻微压缩色噪，又确保哪怕只有个别彩色字符也不会误判为灰度。
+        """
+        if region is None or not isinstance(region, np.ndarray) or region.size == 0:
+            return False
+        if region.ndim == 2 or (region.ndim == 3 and region.shape[2] == 1):
+            return True
+        if region.ndim != 3 or region.shape[2] < 3:
+            return False
+        rgb = region[:, :, :3]
+        chroma = rgb.max(axis=-1).astype(np.int16) - rgb.min(axis=-1).astype(np.int16)
+        if int(chroma.max()) > max_thr:
+            return False
+        return float(np.percentile(chroma, 99)) <= p99_thr
+
+    @classmethod
+    def _sanitize_48px_colors(
+        cls,
+        region: Optional[np.ndarray],
+        fg_rgb: Tuple[int, int, int],
+        bg_rgb: Tuple[int, int, int],
+    ) -> Tuple[Tuple[int, int, int], Tuple[int, int, int]]:
+        """若输入图像裁片本身为纯黑白/灰度区，则将 48px 神经网络回归出的轻微偏色
+        去色归回中性灰（R=G=B），避免在黑白漫上幻觉出黄绿/米褐描边绕过 fg_bg_compare。
+        """
+        if not cls._is_achromatic_region(region):
+            return fg_rgb, bg_rgb
+        fg_luma = min(max(int(round(0.299 * fg_rgb[0] + 0.587 * fg_rgb[1] + 0.114 * fg_rgb[2])), 0), 255)
+        bg_luma = min(max(int(round(0.299 * bg_rgb[0] + 0.587 * bg_rgb[1] + 0.114 * bg_rgb[2])), 0), 255)
+        return (fg_luma, fg_luma, fg_luma), (bg_luma, bg_luma, bg_luma)
 
     async def recognize(self, image: np.ndarray, textlines: List[Quadrilateral], config: OcrConfig, verbose: bool = False, bubble_mask: np.ndarray = None) -> List[Quadrilateral]:
         '''

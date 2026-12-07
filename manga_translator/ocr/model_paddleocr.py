@@ -655,12 +655,23 @@ class ModelPaddleOCR(OfflineOCR):
                             bg(int(c_fg[1] * 255))
                             bb(int(c_fg[2] * 255))
                     
-                    fr = min(max(int(fr()), 0), 255)
-                    fg = min(max(int(fg()), 0), 255)
-                    fb = min(max(int(fb()), 0), 255)
-                    br = min(max(int(br()), 0), 255)
-                    bg = min(max(int(bg()), 0), 255)
-                    bb = min(max(int(bb()), 0), 255)
+                    if fr.count == 0 and br.count == 0:
+                        fr, fg, fb = 0, 0, 0
+                        br, bg, bb = 255, 255, 255
+                    else:
+                        (fr, fg, fb), (br, bg, bb) = self._sanitize_48px_colors(
+                            resized_regions[i],
+                            (
+                                min(max(int(fr()), 0), 255),
+                                min(max(int(fg()), 0), 255),
+                                min(max(int(fb()), 0), 255),
+                            ),
+                            (
+                                min(max(int(br()), 0), 255),
+                                min(max(int(bg()), 0), 255),
+                                min(max(int(bb()), 0), 255),
+                            ),
+                        )
                     
                     results[indices[i]] = (fr, fg, fb, br, bg, bb)
             
@@ -749,12 +760,26 @@ class ModelPaddleOCR(OfflineOCR):
                         bg(int(c_fg[1] * 255))
                         bb(int(c_fg[2] * 255))
                 
-                textline.fg_r = min(max(int(fr()), 0), 255)
-                textline.fg_g = min(max(int(fg()), 0), 255)
-                textline.fg_b = min(max(int(fb()), 0), 255)
-                textline.bg_r = min(max(int(br()), 0), 255)
-                textline.bg_g = min(max(int(bg()), 0), 255)
-                textline.bg_b = min(max(int(bb()), 0), 255)
+                if fr.count == 0 and br.count == 0:
+                    textline.fg_r = textline.fg_g = textline.fg_b = 0
+                    textline.bg_r = textline.bg_g = textline.bg_b = 255
+                    return
+
+                fg_rgb, bg_rgb = self._sanitize_48px_colors(
+                    region_resized,
+                    (
+                        min(max(int(fr()), 0), 255),
+                        min(max(int(fg()), 0), 255),
+                        min(max(int(fb()), 0), 255),
+                    ),
+                    (
+                        min(max(int(br()), 0), 255),
+                        min(max(int(bg()), 0), 255),
+                        min(max(int(bb()), 0), 255),
+                    ),
+                )
+                textline.fg_r, textline.fg_g, textline.fg_b = fg_rgb
+                textline.bg_r, textline.bg_g, textline.bg_b = bg_rgb
             else:
                 # 如果推理失败，设置默认颜色
                 textline.fg_r = textline.fg_g = textline.fg_b = 0

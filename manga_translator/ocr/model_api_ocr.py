@@ -311,12 +311,21 @@ class BaseAPIOCR(OfflineOCR):
                 textline.bg_r = textline.bg_g = textline.bg_b = 255
                 return
 
-            textline.fg_r = min(max(int(fr()), 0), 255)
-            textline.fg_g = min(max(int(fg()), 0), 255)
-            textline.fg_b = min(max(int(fb()), 0), 255)
-            textline.bg_r = min(max(int(br()), 0), 255)
-            textline.bg_g = min(max(int(bg()), 0), 255)
-            textline.bg_b = min(max(int(bb()), 0), 255)
+            fg_rgb, bg_rgb = self._sanitize_48px_colors(
+                region_resized,
+                (
+                    min(max(int(fr()), 0), 255),
+                    min(max(int(fg()), 0), 255),
+                    min(max(int(fb()), 0), 255),
+                ),
+                (
+                    min(max(int(br()), 0), 255),
+                    min(max(int(bg()), 0), 255),
+                    min(max(int(bb()), 0), 255),
+                ),
+            )
+            textline.fg_r, textline.fg_g, textline.fg_b = fg_rgb
+            textline.bg_r, textline.bg_g, textline.bg_b = bg_rgb
         except Exception as e:
             textline.fg_r = textline.fg_g = textline.fg_b = 0
             textline.bg_r = textline.bg_g = textline.bg_b = 255

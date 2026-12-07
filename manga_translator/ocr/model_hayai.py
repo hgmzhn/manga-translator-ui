@@ -300,7 +300,12 @@ class ModelHayaiOCR(ModelPaddleOCRVL):
         textline.fg_r = textline.fg_g = textline.fg_b = 0
         textline.bg_r = textline.bg_g = textline.bg_b = 255
 
-    def _apply_48px_color_prediction(self, textline: Quadrilateral, prediction: tuple[Any, ...]) -> None:
+    def _apply_48px_color_prediction(
+        self,
+        textline: Quadrilateral,
+        prediction: tuple[Any, ...],
+        region: np.ndarray | None = None,
+    ) -> None:
         pred_chars_index, _prob, fg_pred, bg_pred, fg_ind_pred, bg_ind_pred = prediction
         has_fg = fg_ind_pred[:, 1] > fg_ind_pred[:, 0]
         has_bg = bg_ind_pred[:, 1] > bg_ind_pred[:, 0]
@@ -333,12 +338,21 @@ class ModelHayaiOCR(ModelPaddleOCRVL):
             self._set_default_colors(textline)
             return
 
-        textline.fg_r = min(max(int(fr()), 0), 255)
-        textline.fg_g = min(max(int(fg()), 0), 255)
-        textline.fg_b = min(max(int(fb()), 0), 255)
-        textline.bg_r = min(max(int(br()), 0), 255)
-        textline.bg_g = min(max(int(bg()), 0), 255)
-        textline.bg_b = min(max(int(bb()), 0), 255)
+        fg_rgb, bg_rgb = self._sanitize_48px_colors(
+            region,
+            (
+                min(max(int(fr()), 0), 255),
+                min(max(int(fg()), 0), 255),
+                min(max(int(fb()), 0), 255),
+            ),
+            (
+                min(max(int(br()), 0), 255),
+                min(max(int(bg()), 0), 255),
+                min(max(int(bb()), 0), 255),
+            ),
+        )
+        textline.fg_r, textline.fg_g, textline.fg_b = fg_rgb
+        textline.bg_r, textline.bg_g, textline.bg_b = bg_rgb
 
     def _run_48px_color_batch(
         self,
@@ -404,8 +418,8 @@ class ModelHayaiOCR(ModelPaddleOCRVL):
                 chunk_failed = True
 
             if not chunk_failed and ret and len(ret) == len(chunk):
-                for (q, _direction, _region, _width), pred in zip(chunk, ret):
-                    self._apply_48px_color_prediction(q, pred)
+                for (q, _direction, region_crop, _width), pred in zip(chunk, ret):
+                    self._apply_48px_color_prediction(q, pred, region_crop)
                 continue
 
             if chunk_failed and self.device == "cuda" and torch.cuda.is_available():
