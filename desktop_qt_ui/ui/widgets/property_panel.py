@@ -34,7 +34,7 @@ from qfluentwidgets import (
     FluentIcon as FIF,
 )
 
-from editor.rich_text_editing import (
+from core.rich_text_editing import (
     plain_text_to_storage_text,
     storage_text_to_editor_text,
 )
@@ -43,9 +43,9 @@ from services import get_config_service, get_i18n_manager
 
 # from .collapsible_frame import CollapsibleFrame  # 不再使用折叠框
 from ui.secondary_pages.themed_text_input_dialog import themed_get_text
-from utils.font_list import FontComboBox
 
 from .color_picker import ColorPickerWidget
+from .font_combo_box import FontComboBox
 from .hover_hint import set_hover_hint
 from .quick_symbol_button import QuickSymbolButton
 from .sidebar import FluentScrollArea
