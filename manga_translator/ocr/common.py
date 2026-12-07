@@ -93,6 +93,69 @@ class CommonOCR(InfererModule):
         # 否则使用简单方法
         return is_ignore(region_img, ignore_bubble)
 
+    @staticmethod
+    def _select_48px_color_quad(textline: Quadrilateral, direction: str) -> Quadrilateral:
+        """为 48px 单行测色模型挑选代表性单行子框：
+        当整块检测器（如 koharu_layout_highres）附带了与当前方向一致的 sub_textlines 时，
+        选面积最大（字数最完整）的一条单行子框，避免多列整块压扁进 48px 高度导致彩字/描边色失真。
+        单行气泡与非整块检测器原样返回 textline。
+        """
+        subs = getattr(textline, "sub_textlines", None)
+        if not isinstance(subs, (list, tuple)) or len(subs) < 2:
+            return textline
+        pts = getattr(textline, "pts", None)
+        if pts is None or getattr(pts, "size", 0) == 0:
+            return textline
+        px1 = float(pts[:, 0].min())
+        py1 = float(pts[:, 1].min())
+        px2 = float(pts[:, 0].max())
+        py2 = float(pts[:, 1].max())
+
+        best_sq = None
+        best_area = 0.0
+        for sq in subs:
+            sq_pts = getattr(sq, "pts", None)
+            if sq_pts is None or getattr(sq_pts, "size", 0) == 0:
+                continue
+            sq_dir = getattr(sq, "direction", None) or getattr(sq, "assigned_direction", None)
+            if sq_dir in ("h", "v") and sq_dir != direction:
+                continue
+            sx1 = float(sq_pts[:, 0].min())
+            sy1 = float(sq_pts[:, 1].min())
+            sx2 = float(sq_pts[:, 0].max())
+            sy2 = float(sq_pts[:, 1].max())
+            if sx2 - sx1 < 2.0 or sy2 - sy1 < 2.0:
+                continue
+            scx = 0.5 * (sx1 + sx2)
+            scy = 0.5 * (sy1 + sy2)
+            if scx < px1 or scx > px2 or scy < py1 or scy > py2:
+                continue
+            area = (sx2 - sx1) * (sy2 - sy1)
+            if area > best_area:
+                best_area = area
+                best_sq = sq
+
+        return best_sq if best_sq is not None else textline
+
+    @classmethod
+    def _get_48px_color_region(
+        cls,
+        image: np.ndarray,
+        textline: Quadrilateral,
+        direction: str,
+        text_height: int = 48,
+        max_width: int = 768,
+    ) -> np.ndarray:
+        """提取专供 48px 测色模型使用的单行 48px 高图像条；超长单行裁取中段 <= max_width。"""
+        target_q = cls._select_48px_color_quad(textline, direction)
+        region = target_q.get_transformed_region(image, direction, text_height)
+        if region is None or region.size == 0 or (region.ndim >= 2 and region.shape[1] <= 0):
+            region = textline.get_transformed_region(image, direction, text_height)
+        if region is not None and region.ndim >= 2 and max_width > 0 and region.shape[1] > max_width:
+            start = (region.shape[1] - max_width) // 2
+            region = region[:, start : start + max_width].copy()
+        return region
+
     async def recognize(self, image: np.ndarray, textlines: List[Quadrilateral], config: OcrConfig, verbose: bool = False, bubble_mask: np.ndarray = None) -> List[Quadrilateral]:
         '''
         Performs the optical character recognition, using the `textlines` as areas of interests.

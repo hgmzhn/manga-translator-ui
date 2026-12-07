@@ -306,6 +306,11 @@ class BaseAPIOCR(OfflineOCR):
                     bg(int(c_fg[1] * 255))
                     bb(int(c_fg[2] * 255))
 
+            if fr.count == 0 and br.count == 0:
+                textline.fg_r = textline.fg_g = textline.fg_b = 0
+                textline.bg_r = textline.bg_g = textline.bg_b = 255
+                return
+
             textline.fg_r = min(max(int(fr()), 0), 255)
             textline.fg_g = min(max(int(fg()), 0), 255)
             textline.fg_b = min(max(int(fb()), 0), 255)
@@ -400,9 +405,9 @@ class BaseAPIOCR(OfflineOCR):
                         self._cleanup_ocr_memory(region_img)
                         continue
 
-                pending_regions.append((idx, q, region_img))
+                pending_regions.append((idx, q, direction, region_img))
         except BaseException:
-            for _, _, region_img in pending_regions:
+            for _, _, _, region_img in pending_regions:
                 self._cleanup_ocr_memory(region_img)
             raise
 
@@ -411,7 +416,7 @@ class BaseAPIOCR(OfflineOCR):
 
         semaphore = asyncio.Semaphore(self._get_ai_ocr_concurrency(config))
 
-        async def _process_region(idx: int, q: Quadrilateral, region_img: np.ndarray) -> Quadrilateral:
+        async def _process_region(idx: int, q: Quadrilateral, direction: str, region_img: np.ndarray) -> Quadrilateral:
             try:
                 self._check_cancelled(cancel_check)
                 async with semaphore:
@@ -430,7 +435,11 @@ class BaseAPIOCR(OfflineOCR):
                         self.logger.info(f"[OCR] Region {idx}: {text}")
                         q.text = text
                         q.prob = 0.9
-                        self._estimate_colors_48px(region_img, q)
+                        color_region = self._get_48px_color_region(image, q, direction, text_height)
+                        try:
+                            self._estimate_colors_48px(color_region, q)
+                        finally:
+                            self._cleanup_ocr_memory(color_region)
                     else:
                         self.logger.info(f"[OCR] Region {idx}: (empty)")
                         q.text = ""
@@ -451,8 +460,8 @@ class BaseAPIOCR(OfflineOCR):
             return q
 
         tasks = [
-            asyncio.create_task(_process_region(idx, q, region_img))
-            for idx, q, region_img in pending_regions
+            asyncio.create_task(_process_region(idx, q, direction, region_img))
+            for idx, q, direction, region_img in pending_regions
         ]
         try:
             output_regions.extend(await asyncio.gather(*tasks))

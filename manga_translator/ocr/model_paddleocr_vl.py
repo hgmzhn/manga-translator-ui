@@ -415,7 +415,7 @@ class ModelPaddleOCRVL(OfflineOCR):
                 return
 
             text_height = 48
-            region_resized = textline.get_transformed_region(image, direction, text_height)
+            region_resized = self._get_48px_color_region(image, textline, direction, text_height)
             new_w = region_resized.shape[1]
 
             canvas_w = self._get_ocr_canvas_width([new_w], base_align=4)
@@ -467,6 +467,11 @@ class ModelPaddleOCRVL(OfflineOCR):
                         br(int(c_fg[0] * 255))
                         bg(int(c_fg[1] * 255))
                         bb(int(c_fg[2] * 255))
+
+                if fr.count == 0 and br.count == 0:
+                    textline.fg_r = textline.fg_g = textline.fg_b = 0
+                    textline.bg_r = textline.bg_g = textline.bg_b = 255
+                    return
 
                 textline.fg_r = min(max(int(fr()), 0), 255)
                 textline.fg_g = min(max(int(fg()), 0), 255)

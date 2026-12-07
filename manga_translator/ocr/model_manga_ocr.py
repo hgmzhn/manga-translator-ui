@@ -244,7 +244,12 @@ class ModelMangaOCR(OfflineOCR):
         use_model_bubble_filter = bool(getattr(config, 'use_model_bubble_filter', False))
 
         quadrilaterals = list(self._generate_text_direction(textlines))
-        region_imgs = [q.get_transformed_region(image, d, text_height) for q, d in quadrilaterals]
+        region_imgs = [
+            self._get_48px_color_region(image, q, d, text_height)
+            if isinstance(q, Quadrilateral)
+            else q.get_transformed_region(image, d, text_height)
+            for q, d in quadrilaterals
+        ]
 
         perm = range(len(region_imgs))
         is_quadrilaterals = False
