@@ -21,6 +21,7 @@ from .config import Colorizer, Config, Inpainter, Ocr, Renderer, Translator
 from .server_paths import normalize_server_resource_path
 from .utils import (
     BASE_PATH,
+    BubbleDetectionResult,
     Context,
     ModelWrapper,
     Quadrilateral,
@@ -50,6 +51,7 @@ from .colorization import dispatch as dispatch_colorization
 from .colorization import prepare as prepare_colorization
 from .colorization import unload as unload_colorization
 from .detection import (
+    detect_sfx_bubble_mask,
     detector_skips_yolo_obb,
     detector_supports_native_bubble_mask,
     detector_supports_native_panels,
@@ -1970,8 +1972,9 @@ class MangaTranslator:
             and detector_supports_native_panels(config.detector.detector)
             and not bool(getattr(config, 'force_simple_sort', False))
         )
+        bubble_result = None
         if not detector_provides_bubble_mask:
-            self._prime_bubble_detection_cache(config, ctx)
+            bubble_result = self._prime_bubble_detection_cache(config, ctx)
 
         if should_use_imported_labels_only:
             logger.info(
@@ -1989,6 +1992,12 @@ class MangaTranslator:
                     "skipping YOLO OBB auxiliary detection."
                 )
                 use_yolo_obb = False
+            use_sfx_filter = bool(getattr(config.detector, 'use_sfx_filter', False))
+            include_bubble_text = bool(getattr(config.detector, 'sfx_filter_include_bubble_text', False))
+            bubble_mask = ctx.bubble_mask
+            if bubble_result is not None and use_yolo_obb and use_sfx_filter and not include_bubble_text:
+                bubble_mask = detect_sfx_bubble_mask(ctx.img_rgb, result=bubble_result, bubble_mask=bubble_mask)
+            del bubble_result
             result = await dispatch_detection(
                 config.detector.detector,
                 ctx.img_rgb,
@@ -2004,9 +2013,9 @@ class MangaTranslator:
                 config.detector.min_box_area_ratio,
                 self._result_path,
                 config.detector.det_rearrange_min_effective_short_side,
-                use_sfx_filter=bool(getattr(config.detector, 'use_sfx_filter', False)),
-                sfx_filter_include_bubble_text=bool(getattr(config.detector, 'sfx_filter_include_bubble_text', False)),
-                bubble_mask=ctx.bubble_mask,
+                use_sfx_filter=use_sfx_filter,
+                sfx_filter_include_bubble_text=include_bubble_text,
+                bubble_mask=bubble_mask,
                 want_bubble_mask=want_native_bubble_mask,
                 want_panels=want_native_panels,
             )
@@ -2186,23 +2195,25 @@ class MangaTranslator:
             )
         )
 
-    def _prime_bubble_detection_cache(self, config: Config, ctx: Context) -> None:
+    def _prime_bubble_detection_cache(self, config: Config, ctx: Context) -> Optional[BubbleDetectionResult]:
         # Keep the mask beside img_rgb in the existing per-image context.
         if ctx.bubble_mask is not None:
-            return
+            return None
         image = getattr(ctx, 'img_rgb', None)
         if image is None or getattr(image, 'size', 0) == 0:
-            return
+            return None
         if not self._should_prime_bubble_cache(config):
-            return
+            return None
         try:
             result = detect_bubbles_with_mangalens(image, return_annotated=False, verbose=False)
             ctx.bubble_mask = build_bubble_mask_from_mangalens_result(result, image.shape[:2])
             detected = len(result.detections) if result is not None else 0
             logger.info(f"Bubble mask prepared in image context: detections={detected}")
+            return result
         except Exception as exc:
             ctx.bubble_mask = np.zeros(image.shape[:2], dtype=np.uint8)
             logger.warning(f"Bubble mask preparation failed: {exc}")
+            return None
 
     def _save_labeled_textline_debug_image(self, img_rgb: np.ndarray, textlines: List, filename: str = 'bboxes_unfiltered_labeled.png'):
         """

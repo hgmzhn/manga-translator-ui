@@ -5,6 +5,7 @@ import numpy as np
 
 from ..config import Detector
 from ..utils import (
+    BubbleDetectionResult,
     Quadrilateral,
     build_bubble_mask_from_mangalens_result,
     calc_bbox_mask_overlap_ratio,
@@ -20,6 +21,7 @@ from .koharu_layout_highres import KoharuLayoutHighresDetector
 
 # from .paddle_rust import PaddleDetector  # 已移除
 from .none import NoneDetector
+from .sfx import bubble_protects_detection
 from .yolo_obb import YOLOOBBDetector
 
 DETECTORS = {
@@ -167,6 +169,7 @@ async def dispatch(detector_key: Detector, image: np.ndarray, detect_size: int, 
             sfx_filter_include_bubble_text=sfx_filter_include_bubble_text,
             image=image,
             bubble_mask=effective_bubble_mask,
+            text_mask=mask,
         )
         
         replaced_count = len(main_textlines) + len(yolo_textlines) - len(combined_textlines)
@@ -329,15 +332,33 @@ def _aabb_overlap_ratio(box_a: Quadrilateral, box_b: Quadrilateral) -> float:
     return (inter_w * inter_h) / min_area
 
 
-def _detect_sfx_bubble_mask(image: np.ndarray) -> Optional[np.ndarray]:
-    """用 MangaLens 生成全图气泡掩码；失败时返回 None，此时不做气泡豁免。"""
+def detect_sfx_bubble_mask(
+    image: np.ndarray,
+    result: Optional[BubbleDetectionResult] = None,
+    bubble_mask: Optional[np.ndarray] = None,
+) -> Optional[np.ndarray]:
+    """Confirm the edge when MangaLens only finds weak bubble candidates."""
     try:
-        result = detect_bubbles_with_mangalens(image, return_annotated=False, verbose=False)
-        return build_bubble_mask_from_mangalens_result(result, image.shape[:2])
+        if result is None:
+            result = detect_bubbles_with_mangalens(image, return_annotated=False, verbose=False)
+        if bubble_mask is None:
+            bubble_mask = build_bubble_mask_from_mangalens_result(result, image.shape[:2])
     except Exception as exc:
         get_logger('sfx_filter').warning(
             f'MangaLens bubble detection failed, no bubble exemption for this image: {exc}')
         return None
+
+    detections = getattr(result, 'detections', ())
+    if detections and all(det.confidence < 0.4 for det in detections):
+        try:
+            # At its default scale MangaLens can mistake oversized lettering in a crop for a bubble.
+            check = detect_bubbles_with_mangalens(image, imgsz=1216, return_annotated=False, verbose=False)
+            if any(det.confidence >= 0.4 for det in check.detections):
+                confirmed_mask = build_bubble_mask_from_mangalens_result(check, image.shape[:2])
+                return cv2.bitwise_and(bubble_mask, confirmed_mask)
+        except Exception as exc:
+            get_logger('sfx_filter').warning(f'MangaLens SFX bubble verification failed: {exc}')
+    return bubble_mask
 
 
 def _get_sfx_filtered_main_indices(
@@ -349,12 +370,13 @@ def _get_sfx_filtered_main_indices(
     model_bubble_overlap_threshold: float = 0.1,
     sfx_filter_include_bubble_text: bool = False,
     bubble_mask: Optional[np.ndarray] = None,
+    text_mask: Optional[np.ndarray] = None,
 ) -> set[int]:
     """
     找出缺少 YOLO 支持的主检测框：
     - YOLO `other` 必须完整包裹主框；或
     - 任一非 `other` YOLO 框与主框的重叠率达到阈值。
-    两项均不满足时，再用 MangaLens 模型掩码判定是否在气泡内；气泡内文本仍保留。
+    两项均不满足时，再用气泡掩码检查普通气泡文本的豁免。彩色或明显越界的笔画不受此豁免。
     sfx_filter_include_bubble_text=True 时跳过气泡保护。
     """
     # 即使用户把合并阈值设为 0，也仍要求存在真实交集，避免任意 YOLO 框
@@ -380,7 +402,7 @@ def _get_sfx_filtered_main_indices(
 
         if not supported and not sfx_filter_include_bubble_text and image is not None:
             if not bubble_mask_ready:
-                bubble_mask = _detect_sfx_bubble_mask(image)
+                bubble_mask = detect_sfx_bubble_mask(image)
                 bubble_mask_ready = True
             if bubble_mask is not None:
                 min_x, max_x, min_y, max_y = main_aabb
@@ -390,9 +412,12 @@ def _get_sfx_filtered_main_indices(
                 x2 = min(image_w, int(np.ceil(max_x)))
                 y2 = min(image_h, int(np.ceil(max_y)))
                 if x2 > x1 and y2 > y1:
-                    supported = calc_bbox_mask_overlap_ratio(
+                    overlaps_bubble = calc_bbox_mask_overlap_ratio(
                         (x1, y1, x2 - x1, y2 - y1), bubble_mask
                     ) >= model_bubble_overlap_threshold
+                    supported = overlaps_bubble and bubble_protects_detection(
+                        image, bubble_mask, main_box.pts, (x1, y1, x2, y2), text_mask
+                    )
 
         if not supported:
             filtered_indices.add(main_idx)
@@ -408,6 +433,7 @@ def merge_detection_boxes(
     image: Optional[np.ndarray] = None,
     sfx_filter_include_bubble_text: bool = False,
     bubble_mask: Optional[np.ndarray] = None,
+    text_mask: Optional[np.ndarray] = None,
 ) -> List[Quadrilateral]:
     """
     合并主检测器和YOLO检测器的框，智能替换逻辑：
@@ -429,6 +455,7 @@ def merge_detection_boxes(
         use_sfx_filter: 过滤既未被 YOLO other 框包裹、也未与其他 YOLO 框达到重叠阈值的主检测框。
         image: 原图，供 MangaLens 气泡掩码判断未获 YOLO 支持的主框；模型失败时不做气泡豁免。
         sfx_filter_include_bubble_text: 让气泡内文本也参与拟声词过滤。
+        text_mask: 主检测器掩码，供气泡豁免判断字形。
     
     Returns:
         合并后的检测框列表
@@ -449,6 +476,7 @@ def merge_detection_boxes(
             image=image,
             sfx_filter_include_bubble_text=sfx_filter_include_bubble_text,
             bubble_mask=bubble_mask,
+            text_mask=text_mask,
         )
         if use_sfx_filter
         else set()

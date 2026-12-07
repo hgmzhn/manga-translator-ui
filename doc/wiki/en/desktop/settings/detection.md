@@ -76,7 +76,7 @@ When “SFX Filter” is off, no text or onomatopoeia is filtered. When enabled:
 
 #### Include Bubble Text in SFX Filter {#detector-sfx-filter-include-bubble-text}
 
-Takes effect only when “SFX Filter” is enabled. For other detectors: when disabled, text inside bubbles is exempt from SFX filtering; when enabled, bubble text also participates (which can remove bubble dialogue). For `koharu_layout_highres`: regular dialogue text is always preserved, and this option only controls detections classified as `onomatopoeia`—when disabled, onomatopoeia fully inside bubbles is exempt while onomatopoeia visibly protruding outside bubble boundaries is still filtered; when enabled, in-bubble onomatopoeia is filtered as well. Default: `false`.
+Takes effect only when “SFX Filter” is enabled. This option is off by default, so ordinary bubble text is protected. Colored lettering and strokes that visibly extend outside a bubble still go through the filter. Turn this option on to include bubble text in SFX filtering. `koharu_layout_highres` filters according to the model’s `onomatopoeia` class and preserves regular dialogue.
 
 #### Min Box Area Ratio {#detector-min-box-area-ratio}
 
