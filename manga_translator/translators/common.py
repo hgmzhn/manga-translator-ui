@@ -2,13 +2,18 @@ import asyncio
 import contextlib
 import inspect
 import json
+import os
 import re
 import shutil
+import stat
 import sys
+import tempfile
 import textwrap
+import threading
 import time
+import unicodedata
 from abc import abstractmethod
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
@@ -1406,6 +1411,153 @@ def _flatten_prompt_data(data, indent: int = 0) -> str:
     return "\n".join(prompt_parts)
 
 
+_GLOSSARY_INJECT_DESC_MAX_CHARS = 200
+_GLOSSARY_COMPACT_ALL_LIMIT = 15
+
+
+def _is_empty_glossary_template(entry: Any) -> bool:
+    if not isinstance(entry, dict):
+        return True
+    if str(entry.get("original") or "").strip():
+        return False
+    aliases = entry.get("aliases")
+    if isinstance(aliases, list):
+        for alias in aliases:
+            if not isinstance(alias, dict):
+                continue
+            if str(alias.get("original") or "").strip():
+                return False
+            for trans in alias.get("translations") or []:
+                if isinstance(trans, dict) and str(trans.get("text") or "").strip():
+                    return False
+    return True
+
+
+def _glossary_entry_matches_corpus(entry: Dict[str, Any], corpus: str) -> bool:
+    if not corpus:
+        return False
+    from ..search import mentions_term
+
+    candidates: List[str] = []
+    orig = re.sub(r"\s+", " ", str(entry.get("original") or "")).strip()
+    if orig:
+        candidates.append(orig)
+    aliases = entry.get("aliases")
+    if isinstance(aliases, list):
+        for alias in aliases:
+            if isinstance(alias, dict):
+                alias_orig = re.sub(r"\s+", " ", str(alias.get("original") or "")).strip()
+                if alias_orig:
+                    candidates.append(alias_orig)
+    return any(mentions_term(corpus, cand) for cand in candidates)
+
+
+def _compact_glossary_entry(entry: Dict[str, Any], *, keep_description: bool) -> Dict[str, Any]:
+    copied = dict(entry)
+    if keep_description:
+        desc = str(copied.get("description") or "").strip()
+        if desc:
+            if len(desc) > _GLOSSARY_INJECT_DESC_MAX_CHARS:
+                desc = desc[:_GLOSSARY_INJECT_DESC_MAX_CHARS].rstrip() + "..."
+            copied["description"] = desc
+        else:
+            copied.pop("description", None)
+    else:
+        copied.pop("description", None)
+    return copied
+
+
+def _parse_prev_context_turns_list(prev_context: str) -> List[Dict[str, str]]:
+    """解析历史上下文，只接受新的 user/assistant JSON 轮次。"""
+    payload = (prev_context or "").strip()
+    if not payload:
+        return []
+
+    try:
+        data = json.loads(payload)
+    except json.JSONDecodeError:
+        return []
+
+    if not isinstance(data, list):
+        return []
+
+    turns: List[Dict[str, str]] = []
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        user_content = item.get("user")
+        assistant_content = item.get("assistant")
+        if isinstance(user_content, str) and isinstance(assistant_content, str):
+            turns.append({"user": user_content, "assistant": assistant_content})
+    return turns
+
+
+def _filter_custom_prompt_for_texts(
+    custom_prompt_json: Optional[Dict[str, Any]],
+    source_texts: Optional[Sequence[str]] = None,
+    *,
+    prev_context: str = "",
+    extract_glossary: bool = False,
+) -> Optional[Dict[str, Any]]:
+    """按当前批次待译文本按需裁剪 glossary，避免全量网页说明污染提示词。"""
+    if not isinstance(custom_prompt_json, dict):
+        return custom_prompt_json
+
+    glossary = custom_prompt_json.get("glossary")
+    if not isinstance(glossary, dict):
+        return custom_prompt_json
+
+    filtered_prompt = dict(custom_prompt_json)
+    corpus = ""
+    if source_texts is not None:
+        parts = [re.sub(r"\s+", " ", str(t or "")).strip() for t in source_texts if t]
+        if prev_context:
+            parsed_turns = _parse_prev_context_turns_list(str(prev_context))
+            if parsed_turns:
+                for turn in parsed_turns:
+                    for role_key in ("user", "assistant"):
+                        msg_text = re.sub(r"\s+", " ", str(turn.get(role_key) or "")).strip()
+                        if msg_text:
+                            parts.append(msg_text)
+            else:
+                parts.append(re.sub(r"\s+", " ", str(prev_context)).strip())
+        corpus = "\n".join(p for p in parts if p)
+
+    total_entries = sum(
+        1
+        for entries in glossary.values()
+        if isinstance(entries, list)
+        for entry in entries
+        if not _is_empty_glossary_template(entry)
+    )
+
+    filtered_glossary: Dict[str, List[Dict[str, Any]]] = {}
+    for category, entries in glossary.items():
+        if not isinstance(entries, list):
+            continue
+        kept: List[Dict[str, Any]] = []
+        for entry in entries:
+            if _is_empty_glossary_template(entry):
+                continue
+            if source_texts is None:
+                kept.append(_compact_glossary_entry(entry, keep_description=True))
+                continue
+            if _glossary_entry_matches_corpus(entry, corpus):
+                kept.append(_compact_glossary_entry(entry, keep_description=True))
+            elif extract_glossary and (
+                entry.get("overwrite") is True or total_entries <= _GLOSSARY_COMPACT_ALL_LIMIT
+            ):
+                kept.append(_compact_glossary_entry(entry, keep_description=False))
+        if kept:
+            filtered_glossary[category] = kept
+
+    if filtered_glossary:
+        filtered_prompt["glossary"] = filtered_glossary
+    else:
+        filtered_prompt.pop("glossary", None)
+    return filtered_prompt
+
+
 class CommonTranslator(InfererModule):
     # Translator has to support all languages listed in here. The language codes will be resolved into
     # _LANGUAGE_CODE_MAP[lang_code] automatically if _LANGUAGE_CODE_MAP is a dict.
@@ -1693,27 +1845,7 @@ class CommonTranslator(InfererModule):
 **FINAL INSTRUCTION:** Translate the provided text regions faithfully and follow the separate output-format requirements appended below."""
     def _parse_prev_context_turns(self, prev_context: str) -> List[Dict[str, str]]:
         """解析历史上下文，只接受新的 user/assistant JSON 轮次。"""
-        payload = (prev_context or "").strip()
-        if not payload:
-            return []
-
-        try:
-            data = json.loads(payload)
-        except json.JSONDecodeError:
-            return []
-
-        if not isinstance(data, list):
-            return []
-
-        turns: List[Dict[str, str]] = []
-        for item in data:
-            if not isinstance(item, dict):
-                continue
-            user_content = item.get("user")
-            assistant_content = item.get("assistant")
-            if isinstance(user_content, str) and isinstance(assistant_content, str):
-                turns.append({"user": user_content, "assistant": assistant_content})
-        return turns
+        return _parse_prev_context_turns_list(prev_context)
 
     def _build_openai_context_messages(self, prev_context: str) -> List[Dict[str, Any]]:
         """将历史上下文转换为 OpenAI 多轮消息，不附带图片。"""
@@ -1810,6 +1942,8 @@ class CommonTranslator(InfererModule):
         retry_attempt: int = 0,
         retry_reason: str = "",
         extract_glossary: bool = False,
+        source_texts: Optional[Sequence[str]] = None,
+        prev_context: str = "",
     ) -> str:
         """
         构建完整的系统提示词（统一实现，所有翻译器共享）。
@@ -1822,10 +1956,17 @@ class CommonTranslator(InfererModule):
         """
         target_lang_full = VALID_LANGUAGES.get(target_lang, target_lang)
 
-        # --- 处理自定义提示词 ---
+        # --- 处理自定义提示词（按需过滤 glossary，减少无关词条与网页摘要噪音） ---
         custom_prompt_str = ""
         if custom_prompt_json:
-            custom_prompt_str = _flatten_prompt_data(custom_prompt_json)
+            filtered_custom_prompt = _filter_custom_prompt_for_texts(
+                custom_prompt_json,
+                source_texts,
+                prev_context=prev_context,
+                extract_glossary=extract_glossary,
+            )
+            if filtered_custom_prompt:
+                custom_prompt_str = _flatten_prompt_data(filtered_custom_prompt)
 
         # --- 处理断句提示词 ---
         line_break_prompt_str = ""
@@ -2334,6 +2475,71 @@ class CommonTranslator(InfererModule):
             self._stream_result_pairs_printed = True
 
         self.logger.info("---------------------------")
+
+    async def _enrich_new_terms(
+        self,
+        new_terms: List[Dict[str, Any]],
+        ctx,
+        *,
+        source_texts: Optional[Sequence[str]] = None,
+    ) -> List[Dict[str, Any]]:
+        """用联网搜索为提取的新词条补充 description；失败不影响翻译。"""
+        if not new_terms:
+            return new_terms
+        from .term_search import enrich_terms_with_search
+
+        runtime_config = getattr(ctx, 'config', None) if ctx else None
+        translator_config = getattr(runtime_config, 'translator', None)
+        if translator_config is None:
+            return new_terms
+        custom_prompt_json = getattr(ctx, 'custom_prompt_json', None) if ctx else None
+        try:
+            coro = enrich_terms_with_search(
+                new_terms,
+                translator_config,
+                self.logger,
+                custom_prompt_json=custom_prompt_json,
+                source_texts=source_texts,
+                runtime_config=runtime_config,
+            )
+            if callable(getattr(self, '_await_with_cancel_polling', None)):
+                return await self._await_with_cancel_polling(coro)
+            return await coro
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self.logger.warning(f"Term search enrichment failed: {exc}")
+            return new_terms
+
+    async def _finalize_extracted_terms(
+        self,
+        new_terms: List[Dict[str, Any]],
+        ctx,
+        *,
+        source_texts: Optional[Sequence[str]] = None,
+    ) -> List[Dict[str, Any]]:
+        """在翻译校验通过后统一完成术语联网检索、日志输出与安全落盘。"""
+        if not new_terms:
+            return new_terms
+
+        new_terms = await self._enrich_new_terms(new_terms, ctx, source_texts=source_texts)
+        if callable(getattr(self, '_check_cancelled', None)):
+            self._check_cancelled()
+        self._emit_terms_from_list(new_terms)
+
+        prompt_path = getattr(ctx, 'custom_prompt_path', None) if ctx else None
+        if not prompt_path and ctx and hasattr(ctx, 'config') and hasattr(ctx.config, 'translator'):
+            raw_prompt_path = getattr(ctx.config.translator, 'high_quality_prompt_path', None)
+            if raw_prompt_path:
+                from .prompt_loader import resolve_custom_prompt_path
+
+                prompt_path = resolve_custom_prompt_path(raw_prompt_path) or raw_prompt_path
+
+        if prompt_path:
+            merge_glossary_to_file(prompt_path, new_terms)
+        else:
+            self.logger.warning("Extracted new terms but prompt path not found in context.")
+        return new_terms
 
     def _emit_terms_from_list(self, new_terms: List[Dict[str, Any]]) -> None:
         """统一输出术语提取结果；按正式名称、叫法和译文去重。"""
@@ -3377,6 +3583,21 @@ def _merge_auto_glossary_aliases(
     return modified
 
 
+_GLOSSARY_LOCKS_GUARD = threading.Lock()
+_GLOSSARY_FILE_LOCKS: Dict[str, threading.RLock] = {}
+
+
+def _get_glossary_file_lock(file_path: str) -> threading.RLock:
+    """按规范化路径返回词典文件锁，防止并发流水线覆盖彼此新提取的词条。"""
+    key = os.path.normcase(os.path.abspath(str(file_path)))
+    with _GLOSSARY_LOCKS_GUARD:
+        lock = _GLOSSARY_FILE_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _GLOSSARY_FILE_LOCKS[key] = lock
+        return lock
+
+
 def merge_glossary_to_file(file_path: str, new_terms: List[Dict[str, Any]]) -> bool:
     """
     将新提取的术语合并到提示词文件中
@@ -3388,9 +3609,6 @@ def merge_glossary_to_file(file_path: str, new_terms: List[Dict[str, Any]]) -> b
         file_path: 提示词文件路径
         new_terms: 统一别名结构的新增或追加增量
     """
-    import json
-    import os
-
     from .prompt_loader import load_prompt_file
     
     if not new_terms:
@@ -3399,111 +3617,146 @@ def merge_glossary_to_file(file_path: str, new_terms: List[Dict[str, Any]]) -> b
     ext = os.path.splitext(file_path)[1].lower()
     is_yaml = ext in ('.yaml', '.yml')
 
-    try:
-        # 读取现有文件（统一使用 prompt_loader，自动支持 JSON/YAML）
-        data = {}
-        if os.path.exists(file_path):
-            loaded = load_prompt_file(file_path)
-            if loaded is not None:
+    with _get_glossary_file_lock(file_path):
+        try:
+            # 读取现有文件（统一使用 prompt_loader，自动支持 JSON/YAML）
+            if os.path.exists(file_path):
+                loaded = load_prompt_file(file_path)
+                if loaded is None:
+                    # 已有文件读取或解析失败时中止写回，禁止用空词典覆盖原文件
+                    return False
                 data = loaded
-        
-        # 确保结构完整
-        if "glossary" not in data or not isinstance(data["glossary"], dict):
-            # 如果旧格式是列表，或者没有 glossary，初始化为新的分类结构
-            data["glossary"] = {
-                "Person": [], "Location": [], "Org": [], "Item": [], "Skill": [], "Creature": []
+            else:
+                data = {}
+            
+            # 确保结构完整
+            if "glossary" not in data or not isinstance(data["glossary"], dict):
+                # 如果旧格式是列表，或者没有 glossary，初始化为新的分类结构
+                data["glossary"] = {
+                    "Person": [], "Location": [], "Org": [], "Item": [], "Skill": [], "Creature": []
+                }
+            
+            glossary = data["glossary"]
+            # 确保所有标准分类键都存在
+            valid_keys_map = {
+                "person": "Person", 
+                "location": "Location", 
+                "org": "Org", 
+                "organization": "Org",
+                "item": "Item", 
+                "skill": "Skill", 
+                "creature": "Creature"
             }
-        
-        glossary = data["glossary"]
-        # 确保所有标准分类键都存在
-        valid_keys_map = {
-            "person": "Person", 
-            "location": "Location", 
-            "org": "Org", 
-            "organization": "Org",
-            "item": "Item", 
-            "skill": "Skill", 
-            "creature": "Creature"
-        }
-        
-        # 确保标准键存在于 glossary 中
-        for key in set(valid_keys_map.values()):
-            if key not in glossary:
-                glossary[key] = []
-
-        modified = False
-        
-        for term in new_terms:
-            if not isinstance(term, dict):
-                continue
-            raw_category = term.get("category")
-            original = str(term.get("original") or "").strip()
-            incoming_aliases = _auto_alias_deltas(term)
             
-            if not original or not incoming_aliases:
-                continue
+            # 确保标准键存在于 glossary 中
+            for key in set(valid_keys_map.values()):
+                if key not in glossary:
+                    glossary[key] = []
 
-            # 映射 Category 到标准 Key
-            normalized_cat = str(raw_category or "").strip().lower()
-            target_key = valid_keys_map.get(normalized_cat)
-            if target_key is None:
-                continue
+            modified = False
             
-            if not isinstance(glossary.get(target_key), list):
-                glossary[target_key] = []
+            for term in new_terms:
+                if not isinstance(term, dict):
+                    continue
+                raw_category = term.get("category")
+                original = str(term.get("original") or "").strip()
+                incoming_aliases = _auto_alias_deltas(term)
+                
+                if not original or not incoming_aliases:
+                    continue
 
-            original_key = _glossary_match_key(original)
-            target_entry = next(
-                (
-                    entry
-                    for entry in glossary[target_key]
-                    if isinstance(entry, dict)
-                    and _glossary_match_key(entry.get("original")) == original_key
-                ),
-                None,
-            )
-            if target_entry is not None:
-                if target_entry.get("overwrite") is True:
-                    modified = (
-                        _merge_auto_glossary_aliases(target_entry, incoming_aliases)
-                        or modified
-                    )
-                continue
+                # 映射 Category 到标准 Key
+                normalized_cat = str(raw_category or "").strip().lower()
+                target_key = valid_keys_map.get(normalized_cat)
+                if target_key is None:
+                    continue
+                
+                if not isinstance(glossary.get(target_key), list):
+                    glossary[target_key] = []
 
-            # A newly created entry must contain its canonical source form.
-            if (
-                _glossary_match_key(incoming_aliases[0]["original"])
-                != _glossary_match_key(original)
-            ):
-                continue
+                original_key = _glossary_match_key(original)
+                target_entry = next(
+                    (
+                        entry
+                        for entry in glossary[target_key]
+                        if isinstance(entry, dict)
+                        and _glossary_match_key(entry.get("original")) == original_key
+                    ),
+                    None,
+                )
+                if target_entry is not None:
+                    if target_entry.get("overwrite") is True:
+                        modified = (
+                            _merge_auto_glossary_aliases(target_entry, incoming_aliases)
+                            or modified
+                        )
+                    continue
 
-            new_entry: Dict[str, Any] = {
-                "original": original,
-                "aliases": incoming_aliases,
-                "overwrite": False,
-            }
-            glossary[target_key].append(new_entry)
-            modified = True
-        
-        if modified:
-            # 确保存储目录存在
-            os.makedirs(os.path.dirname(os.path.abspath(file_path)), exist_ok=True)
-            with open(file_path, 'w', encoding='utf-8') as f:
-                if is_yaml:
-                    from .prompt_loader import _get_yaml
-                    yaml = _get_yaml()
-                    if yaml is not None:
-                        yaml.dump(data, f, allow_unicode=True, default_flow_style=False, sort_keys=False)
-                    else:
-                        # YAML 不可用，回退到 JSON
-                        json.dump(data, f, indent=2, ensure_ascii=False)
-                else:
-                    json.dump(data, f, indent=2, ensure_ascii=False)
-            return True
+                # A newly created entry must contain its canonical source form.
+                if (
+                    _glossary_match_key(incoming_aliases[0]["original"])
+                    != _glossary_match_key(original)
+                ):
+                    continue
+
+                new_entry: Dict[str, Any] = {
+                    "original": original,
+                    "aliases": incoming_aliases,
+                    "overwrite": False,
+                }
+                description = str(term.get("description") or "").strip()
+                # 仅持久化联网检索补充的说明；AI 自带的 description 或 search_hint 一律忽略。
+                if description and str(term.get("description_source") or "").strip() == "search":
+                    new_entry["description"] = description
+                glossary[target_key].append(new_entry)
+                modified = True
             
-    except Exception as e:
-        print(f"Error merging glossary: {e}")
-        return False
+            if modified:
+                abs_path = os.path.abspath(file_path)
+                parent_dir = os.path.dirname(abs_path)
+                os.makedirs(parent_dir, exist_ok=True)
+                tmp_path = None
+                try:
+                    with tempfile.NamedTemporaryFile(
+                        mode='w',
+                        encoding='utf-8',
+                        dir=parent_dir,
+                        prefix=f".{os.path.basename(abs_path)}.",
+                        suffix='.tmp',
+                        delete=False,
+                    ) as f:
+                        tmp_path = f.name
+                        if is_yaml:
+                            from .prompt_loader import _get_yaml
+                            yaml = _get_yaml()
+                            if yaml is not None:
+                                yaml.dump(data, f, allow_unicode=True, default_flow_style=False, sort_keys=False)
+                            else:
+                                # YAML 不可用，回退到 JSON
+                                json.dump(data, f, indent=2, ensure_ascii=False)
+                        else:
+                            json.dump(data, f, indent=2, ensure_ascii=False)
+                        f.flush()
+                        os.fsync(f.fileno())
+                    try:
+                        existing_stat = os.stat(abs_path)
+                    except FileNotFoundError:
+                        existing_stat = None
+                    if existing_stat is not None:
+                        os.chmod(tmp_path, stat.S_IMODE(existing_stat.st_mode))
+                    os.replace(tmp_path, abs_path)
+                    tmp_path = None
+                finally:
+                    if tmp_path and os.path.exists(tmp_path):
+                        try:
+                            os.remove(tmp_path)
+                        except OSError:
+                            pass
+                return True
+                
+        except Exception as e:
+            print(f"Error merging glossary: {e}")
+            return False
     
     return False
 

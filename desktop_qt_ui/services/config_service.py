@@ -28,6 +28,11 @@ from manga_translator.custom_api_params import (
 from manga_translator.ocr.prompt_loader import ensure_ai_ocr_prompt_file
 from manga_translator.rendering.prompt_loader import ensure_ai_renderer_prompt_file
 from manga_translator.runtime_paths import get_config_path
+from manga_translator.search import (
+    DEFAULT_SEARCH_PROVIDER,
+    list_search_provider_specs,
+    normalize_term_search_app_data,
+)
 from manga_translator.utils.dotenv_utils import (
     APP_DOTENV_PATH_ENV,
     format_env_line,
@@ -59,6 +64,12 @@ PRESET_SPECIAL_ENV_VARS = [
     "RENDER_GEMINI_API_KEY",
     "RENDER_GEMINI_MODEL",
     "RENDER_GEMINI_API_BASE",
+    *[
+        env_name
+        for _spec in list_search_provider_specs()
+        for env_name in (_spec.api_key_env, _spec.api_base_env)
+        if env_name
+    ],
 ]
 
 API_ROTATION_ENV_GROUPS = [
@@ -402,8 +413,8 @@ class ConfigService(QObject):
 
             with open(config_path, "r", encoding="utf-8") as f:
                 content = f.read()
-                loaded_data = migrate_legacy_custom_api_params_config(
-                    json.loads(content)
+                loaded_data = normalize_term_search_app_data(
+                    migrate_legacy_custom_api_params_config(json.loads(content))
                 )
 
             # 获取默认配置作为基础
@@ -528,8 +539,13 @@ class ConfigService(QObject):
                     "balloon_fill_mask_layout": False,
                 }
             )
-            config_dict.setdefault("translator", {})["high_quality_prompt_path"] = (
-                "dict/prompt_example.yaml"
+            config_dict.setdefault("translator", {}).update(
+                {
+                    "high_quality_prompt_path": "dict/prompt_example.yaml",
+                    "extract_glossary": False,
+                    "term_search_enabled": False,
+                    "term_search_provider": DEFAULT_SEARCH_PROVIDER,
+                }
             )
             config_dict.setdefault("ocr", {})["use_hybrid_ocr"] = False
         return config_dict
@@ -1035,11 +1051,15 @@ class ConfigService(QObject):
         try:
             # 读取默认配置（作为模板）
             with open(self.default_config_path, "r", encoding="utf-8") as f:
-                default_data = migrate_legacy_custom_api_params_config(json.load(f))
+                default_data = normalize_term_search_app_data(
+                    migrate_legacy_custom_api_params_config(json.load(f))
+                )
 
             # 读取用户配置
             with open(self.user_config_path, "r", encoding="utf-8") as f:
-                user_data = migrate_legacy_custom_api_params_config(json.load(f))
+                user_data = normalize_term_search_app_data(
+                    migrate_legacy_custom_api_params_config(json.load(f))
+                )
 
             # 同步配置（递归处理嵌套字典）
             synced_data = self._sync_dict(default_data, user_data)

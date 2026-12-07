@@ -193,6 +193,7 @@ class TranslationService:
 
             # ADDED: Logic to load High-Quality prompt, mimicking manga_translator.py
             translator_args.custom_prompt_json = None
+            translator_args.custom_prompt_path = None
             if final_config.translator.high_quality_prompt_path:
                 try:
                     prompt_path = final_config.translator.high_quality_prompt_path
@@ -201,13 +202,17 @@ class TranslationService:
                         # Assuming root_dir is accessible or using a known base path
                         prompt_path = os.path.join(self.config_service.root_dir, prompt_path)
                     
-                    if os.path.exists(prompt_path):
-                        with open(prompt_path, 'r', encoding='utf-8') as f:
-                            import json
-                            translator_args.custom_prompt_json = json.load(f)
-                        self.logger.info(f"Successfully loaded custom HQ prompt from: {prompt_path}")
-                    else:
-                        self.logger.warning(f"Custom HQ prompt file not found at: {prompt_path}")
+                    from manga_translator.translators.prompt_loader import (
+                        load_custom_prompt_with_path,
+                    )
+
+                    loaded_prompt, resolved_prompt_path = load_custom_prompt_with_path(prompt_path)
+                    translator_args.custom_prompt_json = loaded_prompt
+                    translator_args.custom_prompt_path = resolved_prompt_path
+                    if translator_args.custom_prompt_json is not None:
+                        self.logger.info(
+                            f"Successfully loaded custom HQ prompt from: {resolved_prompt_path or prompt_path}"
+                        )
                 except Exception as e:
                     self.logger.error(f"Error loading custom HQ prompt: {e}")
 

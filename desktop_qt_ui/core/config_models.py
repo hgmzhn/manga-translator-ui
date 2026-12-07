@@ -1,6 +1,10 @@
 from typing import Any, Dict, List, Optional, Union
 
 from manga_translator.custom_api_params import migrate_legacy_custom_api_params_config
+from manga_translator.search import (
+    DEFAULT_SEARCH_PROVIDER,
+    normalize_term_search_translator_data,
+)
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from theme_registry import VALID_THEME_PREFERENCES as REGISTERED_THEME_PREFERENCES
@@ -18,10 +22,21 @@ class TranslatorSettings(BaseModel):
     # 相对路径，后端会用 BASE_PATH 拼接（打包后=app.exe 同级，开发时=项目根目录）
     high_quality_prompt_path: Optional[str] = "dict/prompt_example.yaml"
     extract_glossary: bool = False
+    term_search_enabled: bool = False
+    term_search_provider: str = DEFAULT_SEARCH_PROVIDER
+    term_search_type: str = "auto"
+    term_search_max_terms: Optional[int] = 5
+    term_search_max_results: Optional[int] = 3
+    term_search_timeout: Optional[float] = 15.0
     max_requests_per_minute: int = 0
     remove_trailing_period: bool = False
     convert_to_traditional: bool = False
     convert_to_simplified: bool = False
+
+    @model_validator(mode="before")
+    @classmethod
+    def _migrate_term_search_settings(cls, data: Any):
+        return normalize_term_search_translator_data(data)
 
 
 class OcrSettings(BaseModel):

@@ -24,6 +24,12 @@ from manga_translator.image_formats import (
     IMAGE_FILE_DIALOG_FILTER,
     IMAGE_FILE_DIALOG_PATTERNS,
 )
+from manga_translator.search import (
+    get_search_provider_by_env_prefix,
+    get_search_provider_env_prefixes,
+    get_search_provider_spec,
+    list_search_provider_specs,
+)
 from manga_translator.utils.openai_compat import resolve_openai_compatible_api_key
 from PyQt6.QtCore import QByteArray, QMimeData, QPoint, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QAction, QDrag, QIcon, QPainter, QPen
@@ -49,6 +55,7 @@ from qfluentwidgets import FluentIcon as FIF
 from qfluentwidgets import LineEdit as FluentLineEdit
 
 from ui.fluent_icon import themed_fluent_svg_icon
+from ui.widgets.toggle_switch import ToggleSwitch
 from ui.widgets.wheel_filter import NoWheelComboBox as QComboBox
 
 API_ROTATION_UI_MAX_SLOTS = min(10, MAX_ROTATION_SLOTS)
@@ -821,6 +828,16 @@ def get_env_default_placeholder(self, key: str) -> str:
         "DEEPL_AUTH_KEY": key_placeholder,
         "CAIYUN_TOKEN": token_placeholder,
     }
+    for spec in list_search_provider_specs():
+        if spec.api_key_env:
+            default_placeholders[spec.api_key_env] = key_placeholder
+        if spec.api_base_env:
+            placeholder_key = f"placeholder_{spec.name}_api_base"
+            translated_placeholder = self._t(placeholder_key)
+            if translated_placeholder and translated_placeholder != placeholder_key:
+                default_placeholders[spec.api_base_env] = translated_placeholder
+            else:
+                default_placeholders[spec.api_base_env] = spec.default_api_base
     exact_placeholder = default_placeholders.get(normalized_key)
     if exact_placeholder is not None:
         return exact_placeholder
@@ -863,12 +880,14 @@ API_FEATURE_SELECTOR_SPECS = [
     ("env_ocr_feature_label", "env_ocr_feature_combo", "label_ocr", "ocr.ocr", "ocr"),
     ("env_color_feature_label", "env_color_feature_combo", "label_colorizer", "colorizer.colorizer", "colorizer"),
     ("env_render_feature_label", "env_render_feature_combo", "label_renderer", "render.renderer", "renderer"),
+    ("env_search_feature_label", "env_search_feature_combo", "label_term_search_provider", "translator.term_search_provider", "term_search_provider"),
 ]
 API_FEATURE_SELECTOR_BY_SECTION = {
     "translation": API_FEATURE_SELECTOR_SPECS[0],
     "ocr": API_FEATURE_SELECTOR_SPECS[1],
     "color": API_FEATURE_SELECTOR_SPECS[2],
     "render": API_FEATURE_SELECTOR_SPECS[3],
+    "search": API_FEATURE_SELECTOR_SPECS[4],
 }
 
 
@@ -904,6 +923,23 @@ def _populate_api_feature_selector(self, label, combo, label_key: str, setting_k
         combo.blockSignals(False)
 
 
+def _populate_search_enabled_switch(self):
+    label = getattr(self, "env_search_enabled_label", None)
+    switch = getattr(self, "env_search_enabled_switch", None)
+    if label is not None:
+        label.setText(f"{self._t('label_term_search_enabled')}:")
+    if switch is not None:
+        config = self.controller.config_service.get_config()
+        enabled = bool(getattr(getattr(config, "translator", None), "term_search_enabled", False))
+        switch.setCheckedSilently(enabled)
+
+
+def on_api_search_enabled_changed(self, checked: bool):
+    """Handle term search enable toggle inside API Management search tab."""
+    self.setting_changed.emit("translator.term_search_enabled", bool(checked))
+    _schedule_api_feature_refresh(self)
+
+
 def create_api_feature_selector_row(self, section_key: str):
     """Create the feature selector row inside an API Management tab form."""
     spec = API_FEATURE_SELECTOR_BY_SECTION.get(section_key)
@@ -911,6 +947,19 @@ def create_api_feature_selector_row(self, section_key: str):
         return
     label_attr, combo_attr, label_key, setting_key, options_key = spec
     row = self.env_layout.rowCount()
+
+    if section_key == "search":
+        enabled_label = BodyLabel(f"{self._t('label_term_search_enabled')}:")
+        enabled_switch = ToggleSwitch()
+        enabled_switch.checkedChanged.connect(
+            lambda checked, view=self: on_api_search_enabled_changed(view, bool(checked))
+        )
+        self.env_search_enabled_label = enabled_label
+        self.env_search_enabled_switch = enabled_switch
+        self.env_layout.addWidget(enabled_label, row, 0, Qt.AlignmentFlag.AlignLeft)
+        self.env_layout.addWidget(enabled_switch, row, 1, Qt.AlignmentFlag.AlignLeft)
+        _populate_search_enabled_switch(self)
+        row = self.env_layout.rowCount()
 
     label = BodyLabel(f"{self._t(label_key)}:")
     combo = QComboBox()
@@ -932,6 +981,7 @@ def create_api_feature_selector_row(self, section_key: str):
 
 def refresh_api_feature_selectors(self):
     """Refresh API Management page feature selectors from the current config."""
+    _populate_search_enabled_switch(self)
     for label_attr, combo_attr, label_key, setting_key, options_key in API_FEATURE_SELECTOR_SPECS:
         label = getattr(self, label_attr, None)
         combo = getattr(self, combo_attr, None)
@@ -996,6 +1046,10 @@ def _detect_test_target(env_key: str, translator_key: str) -> str:
     if target:
         return target
 
+    search_spec = get_search_provider_by_env_prefix(provider)
+    if search_spec is not None:
+        return search_spec.name
+
     normalized_translator_key = (translator_key or "").strip().lower()
     return normalized_translator_key or "openai"
 
@@ -1010,6 +1064,12 @@ def _get_api_address_example(api_type: str) -> str:
         return "https://api.groq.com/openai/v1"
     if "sakura" in normalized:
         return "http://127.0.0.1:8080/v1"
+    search_spec = get_search_provider_spec(normalized)
+    if search_spec is not None and search_spec.default_api_base:
+        return search_spec.default_api_base
+    for spec in list_search_provider_specs():
+        if spec.name in normalized and spec.default_api_base:
+            return spec.default_api_base
     return "https://api.openai.com/v1"
 
 
@@ -1130,7 +1190,7 @@ def _split_env_key(env_key: str) -> tuple[str, str, str]:
             normalized_key = normalized_key[len(prefix):]
             break
 
-    for provider in ("CUSTOM_OPENAI", "OPENAI", "GEMINI", "DEEPSEEK", "GROQ", "SAKURA"):
+    for provider in ("CUSTOM_OPENAI", "OPENAI", "GEMINI", "DEEPSEEK", "GROQ", "SAKURA", *get_search_provider_env_prefixes()):
         provider_prefix = f"{provider}_"
         if normalized_key.startswith(provider_prefix):
             field = normalized_key[len(provider_prefix):]
@@ -1249,7 +1309,12 @@ def _test_target_status_identity(test_target: str) -> tuple[str, str] | None:
         "openai_renderer": ("renderer", "openai"),
         "gemini_renderer": ("renderer", "gemini"),
     }
-    return target_map.get(normalized)
+    if normalized in target_map:
+        return target_map[normalized]
+    search_spec = get_search_provider_spec(normalized)
+    if search_spec is not None:
+        return ("search", search_spec.name)
+    return None
 
 
 def _build_test_status_endpoint(
@@ -1320,6 +1385,7 @@ def _collect_api_test_items(self, section_key: str) -> list[dict]:
         "ocr": "OCR_",
         "color": "COLOR_",
         "render": "RENDER_",
+        "search": "",
     }
     expected_scope = section_scopes.get(section_key)
     translator_key = _get_current_translator_key(self)
@@ -1346,6 +1412,9 @@ def _collect_api_test_items(self, section_key: str) -> list[dict]:
         if base_field not in ("API_KEY", "AUTH_KEY", "TOKEN"):
             continue
         if scope != expected_scope:
+            continue
+        is_search_provider = get_search_provider_by_env_prefix(provider) is not None
+        if is_search_provider != (section_key == "search"):
             continue
 
         test_target, api_key, api_base, model = _resolve_api_context(self, key, translator_key)
@@ -1386,6 +1455,8 @@ def _collect_required_api_candidate_groups(self, section_key: str) -> dict[tuple
         scope, provider, field = _split_env_key(key)
         base_field, slot_index = _split_slot_field(field)
         if scope != expected_scope or base_field not in ("API_KEY", "AUTH_KEY", "TOKEN"):
+            continue
+        if get_search_provider_by_env_prefix(provider) is not None:
             continue
         identity = _test_target_status_identity(_detect_test_target(key, translator_key))
         if identity is None:

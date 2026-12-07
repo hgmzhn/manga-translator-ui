@@ -96,3 +96,6 @@ glossary_extraction_prompt: |
   ```
 
   If a source form cannot be linked to an existing canonical entry with certainty, treat it as a separate new entry by using that source form for both the top-level `original` and its first alias. If an existing entry has `overwrite: false` or omits `overwrite`, do not return additions for it.
+
+  ## Optional Disambiguation Hint
+  *   **`search_hint` (optional)**: For a short or ambiguous new entry, you may optionally add `"search_hint": "<1-4 concise series/domain keywords>"` on the new entry object (only when reliably grounded in the scene, glossary, or context) to help disambiguate web dictionary lookup. Omit `"search_hint"` for unambiguous terms or when uncertain.

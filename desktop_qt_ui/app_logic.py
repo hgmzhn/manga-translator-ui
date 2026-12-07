@@ -30,6 +30,14 @@ from manga_translator.config import (
 from manga_translator.image_formats import (
     OUTPUT_IMAGE_FORMATS,
 )
+from manga_translator.search import (
+    SEARCH_TYPES,
+    get_search_provider,
+    get_search_provider_spec,
+    list_search_provider_specs,
+    list_search_providers,
+    normalize_term_search_app_data,
+)
 from manga_translator.utils.curl_cffi_transport import (
     GEMINI_CURL_HEADERS,
     OPENAI_CURL_HEADERS,
@@ -752,6 +760,35 @@ class MainAppLogic(QObject):
 
             return await asyncio.get_running_loop().run_in_executor(None, sync_test)
 
+    async def _test_search_provider_api(
+        self, provider_name: str, api_key: str, api_base: str | None
+    ) -> tuple[bool, str]:
+        spec = get_search_provider_spec(provider_name)
+        if spec is None:
+            return False, f"Unknown search provider: {provider_name}"
+        if spec.requires_api_key and not str(api_key or "").strip():
+            key_err = f"api_test_error_{spec.name}_key"
+            msg = self._t(key_err)
+            if msg == key_err:
+                msg = self._t("api_test_error_search_key", env_key=spec.api_key_env or "API_KEY")
+            return False, msg
+
+        provider = get_search_provider(
+            spec.name,
+            api_key=api_key,
+            api_base=api_base or spec.default_api_base,
+        )
+        if provider is None:
+            return False, f"Unknown search provider: {provider_name}"
+        try:
+            results = await provider.search("manga", num_results=1, timeout=30.0)
+        except Exception as exc:
+            return False, self._t("api_test_error_connection_failed", error=str(exc))
+        return True, self._t("api_test_success_search", count=len(results))
+
+    async def _test_exa_search_api(self, api_key: str, api_base: str | None) -> tuple[bool, str]:
+        return await self._test_search_provider_api("exa", api_key, api_base)
+
     async def _test_gemini_ocr_api(self, api_key: str, api_base: str | None, model: str | None) -> tuple[bool, str]:
         model_name = (model or "").strip() or self._get_default_model_for_test("gemini_ocr")
         base_url = api_base.strip() if api_base and api_base.strip() else "https://generativelanguage.googleapis.com"
@@ -883,6 +920,8 @@ class MainAppLogic(QObject):
                 return await self._test_gemini_ocr_api(api_key, api_base, model)
             if normalized_key in {"gemini_colorizer", "gemini_renderer"}:
                 return await self._test_gemini_image_api(api_key, api_base, model, normalized_key)
+            if get_search_provider_spec(normalized_key) is not None:
+                return await self._test_search_provider_api(normalized_key, api_key, api_base)
             if self._is_openai_compatible_target(normalized_key):
                 return await self._test_openai_text_api(api_key, api_base, model)
             if "gemini" in normalized_key:
@@ -1164,6 +1203,14 @@ class MainAppLogic(QObject):
                 'strict': self._t("layout_mode_strict"),
                 'balloon_fill': self._t("layout_mode_balloon_fill")
             },
+            "term_search_provider": {
+                spec.name: (
+                    self._t(f"term_search_provider_{spec.name}")
+                    if self._t(f"term_search_provider_{spec.name}") != f"term_search_provider_{spec.name}"
+                    else spec.display_name
+                )
+                for spec in list_search_provider_specs()
+            },
                 "realcugan_model": {
                     "2x-conservative": self._t("realcugan_2x_conservative"),
                     "2x-conservative-pro": self._t("realcugan_2x_conservative_pro"),
@@ -1229,6 +1276,12 @@ class MainAppLogic(QObject):
                     "no_text_lang_skip": self._t("label_no_text_lang_skip"),
                     "high_quality_prompt_path": self._t("label_high_quality_prompt_path"),
                     "extract_glossary": self._t("label_extract_glossary"),
+                    "term_search_enabled": self._t("label_term_search_enabled"),
+                    "term_search_provider": self._t("label_term_search_provider"),
+                    "term_search_type": self._t("label_term_search_type"),
+                    "term_search_max_terms": self._t("label_term_search_max_terms"),
+                    "term_search_max_results": self._t("label_term_search_max_results"),
+                    "term_search_timeout": self._t("label_term_search_timeout"),
                     "remove_trailing_period": self._t("label_remove_trailing_period"),
                     "convert_to_traditional": self._t("label_convert_to_traditional"),
                     "convert_to_simplified": self._t("label_convert_to_simplified"),
@@ -1365,7 +1418,13 @@ class MainAppLogic(QObject):
                     "CUSTOM_OPENAI_API_BASE": self._t("label_CUSTOM_OPENAI_API_BASE"),
                     "CUSTOM_OPENAI_MODEL": self._t("label_CUSTOM_OPENAI_MODEL"),
                     "CUSTOM_OPENAI_API_KEY": self._t("label_CUSTOM_OPENAI_API_KEY"),
-                    "CUSTOM_OPENAI_MODEL_CONF": self._t("label_CUSTOM_OPENAI_MODEL_CONF")
+                    "CUSTOM_OPENAI_MODEL_CONF": self._t("label_CUSTOM_OPENAI_MODEL_CONF"),
+                    **{
+                        env_name: self._t(f"label_{env_name}")
+                        for spec in list_search_provider_specs()
+                        for env_name in (spec.api_key_env, spec.api_base_env)
+                        if env_name
+                    },
                 }
             }
         return display_name_maps.get(key)
@@ -1426,6 +1485,8 @@ class MainAppLogic(QObject):
                 "Polish",
                 "Ukrainian",
             ],
+            "term_search_provider": list_search_providers(),
+            "term_search_type": list(SEARCH_TYPES),
         }
         return options_map.get(key)
     @pyqtSlot()
@@ -1521,6 +1582,10 @@ class MainAppLogic(QObject):
                     else:
                         target[key] = value
             
+            # 先对导入配置执行旧版搜索字段向后兼容归一化，再合并当前配置
+            if isinstance(imported_config, dict):
+                imported_config = normalize_term_search_app_data(imported_config)
+
             # 合并导入的配置到当前配置
             deep_update(current_dict, imported_config)
             
