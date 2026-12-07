@@ -40,6 +40,7 @@ from .utils import (
     visualize_textblocks,
 )
 from .utils.batch_skip import BatchInputPlan, input_path, plan_batch_inputs, slice_batch_indices
+from .utils.generic import clean_text_for_langid, is_non_linguistic_symbol_char
 from .utils.onnx_runtime import set_onnx_gpu_disabled
 from .utils.text_filter import match_filter
 
@@ -123,10 +124,11 @@ _KEEP_LANG_NONE_VALUES = {'', 'NONE', 'OFF', 'DISABLED'}
 _DETECTED_KEEP_LANG_CODES = set(KEEP_LANGUAGES.keys())
 _KEEP_LANG_CJK_SHARED = 'CJK_SHARED'
 _KEEP_LANG_SHARED_CJK_TARGETS = frozenset({'CHS', 'CHT', 'JPN'})
-_ENGLISH_KEEP_FILTER_PUNCTUATION = frozenset(
-    ".,!?;:'\"-()[]{}<>/&@#%+*=~_|`$^\\"
-    "…“”‘’–—"
-)
+_KEEP_LANG_OTHER_LATIN_TARGETS = frozenset({
+    'VIN', 'CSY', 'NLD', 'FRA', 'DEU', 'HUN', 'ITA', 'POL',
+    'PTB', 'ROM', 'ESP', 'TRK', 'CNR', 'HRV', 'IND', 'FIL',
+    'SWE', 'DAN', 'NOR', 'FIN', 'MSA', 'CAT',
+})
 
 
 class FileTranslationFailure(Exception):
@@ -177,14 +179,14 @@ def _is_likely_english_text_for_keep_filter(text: str) -> bool:
 
     has_latin_letter = False
     for char in normalized:
-        if char.isspace() or char.isdigit():
-            continue
-        if char in _ENGLISH_KEEP_FILTER_PUNCTUATION:
+        if is_non_linguistic_symbol_char(char) or char == '\u30fc':
             continue
 
         category = unicodedata.category(char)
         if category.startswith('L') and 'LATIN' in unicodedata.name(char, ''):
             has_latin_letter = True
+            continue
+        if category == 'Mn' and 0x0300 <= ord(char) <= 0x036F and has_latin_letter:
             continue
 
         return False
@@ -224,8 +226,7 @@ def _detect_script_based_keep_language(text: str) -> Optional[str]:
 
     meaningful_chars = []
     for char in candidate:
-        category = unicodedata.category(char)
-        if char.isspace() or char.isdigit() or category.startswith(('P', 'S')):
+        if is_non_linguistic_symbol_char(char) or char == '\u30fc':
             continue
         meaningful_chars.append(char)
 
@@ -243,20 +244,26 @@ def _detect_script_based_keep_language(text: str) -> Optional[str]:
     return None
 
 
-def _detect_region_keep_language(text: str) -> str:
+def _detect_region_keep_language(text: str, keep_lang: Optional[str] = None) -> str:
     text = str(text or '').strip()
     if not text:
         return 'UNKNOWN'
 
-    if _is_likely_english_text_for_keep_filter(text):
-        return 'ENG'
+    target_keep_lang = str(keep_lang or '').strip().upper()
+    if target_keep_lang not in _KEEP_LANG_OTHER_LATIN_TARGETS:
+        if _is_likely_english_text_for_keep_filter(text):
+            return 'ENG'
 
     detected_by_script = _detect_script_based_keep_language(text)
     if detected_by_script:
         return detected_by_script
 
+    cleaned_text = clean_text_for_langid(text)
+    if not cleaned_text:
+        return 'UNKNOWN'
+
     try:
-        detected_lang, _ = langid.classify(text)
+        detected_lang, _ = langid.classify(cleaned_text)
     except Exception:
         return 'UNKNOWN'
 
@@ -2966,10 +2973,14 @@ class MangaTranslator:
             filtered_textlines = []  
             for txtln in ctx.textlines:  
                 try:  
-                    detected_lang, confidence = langid.classify(txtln.text)
-                    source_language = ISO_639_1_TO_VALID_LANGUAGES.get(detected_lang, 'UNKNOWN')
-                    if source_language != 'UNKNOWN':
-                        source_language = source_language.upper()
+                    cleaned_txt = clean_text_for_langid(txtln.text)
+                    if cleaned_txt:
+                        detected_lang, confidence = langid.classify(cleaned_txt)
+                        source_language = ISO_639_1_TO_VALID_LANGUAGES.get(detected_lang, 'UNKNOWN')
+                        if source_language != 'UNKNOWN':
+                            source_language = source_language.upper()
+                    else:
+                        source_language = 'UNKNOWN'
                 except Exception:  
                     source_language = 'UNKNOWN'  
     
@@ -3180,7 +3191,7 @@ class MangaTranslator:
             region.text = stripped_text.strip()
 
             if keep_lang_enabled and region.text:
-                detected_keep_lang = _detect_region_keep_language(region.text)
+                detected_keep_lang = _detect_region_keep_language(region.text, keep_lang=keep_lang)
                 if not _keep_language_matches(detected_keep_lang, keep_lang):
                     keep_lang_filtered_count += 1
                     logger.info(f'Filtered out: {region.text}')

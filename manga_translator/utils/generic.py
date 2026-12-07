@@ -170,6 +170,52 @@ def is_valuable_text(text):
 def count_valuable_text(text: str) -> int:
     return sum([1 for ch in text if is_valuable_char(ch)])
 
+
+_KANA_LETTER_RE = re.compile(r'[\u3041-\u3096\u309d-\u309f\u30a1-\u30fa\u30fd-\u30ff\u31f0-\u31ff]')
+
+
+def is_non_linguistic_symbol_char(ch: str) -> bool:
+    """判断字符是否为与语种无关的装饰/符号/标点/数字/emoji 控制符。"""
+    if not ch:
+        return True
+    if ch.isspace() or ch.isdigit():
+        return True
+    cp = ord(ch)
+    if cp in (0xFE0E, 0xFE0F, 0x20E3) or 0xE0100 <= cp <= 0xE01EF:
+        return True
+    cat = unicodedata.category(ch)
+    return cat.startswith(('P', 'S', 'Z', 'C', 'N')) or cat == 'Me'
+
+
+def clean_text_for_langid(text: str) -> str:
+    """在喂给 py3langid 之前剥离 emoji、特殊符号、波浪号及变体选择符，
+    避免多字节 UTF-8 符号（如 ❤️、♡、♪、～、〜）在字节 n-gram 模型中被误判成中/日文。
+    """
+    normalized = unicodedata.normalize('NFKC', str(text or ''))
+    if not normalized:
+        return ''
+    has_kana = bool(_KANA_LETTER_RE.search(normalized))
+    out: List[str] = []
+    for ch in normalized:
+        cp = ord(ch)
+        if cp in (0xFE0E, 0xFE0F, 0x200D, 0x20E3) or 0xE0100 <= cp <= 0xE01EF:
+            continue
+        if ch == '\u30fc' and not has_kana:
+            out.append(' ')
+            continue
+        cat = unicodedata.category(ch)
+        if cat.startswith(('S', 'C', 'N')) or cat == 'Me':
+            out.append(' ')
+            continue
+        if cat.startswith('P'):
+            if ch in ("'", "-", "\u2019"):
+                out.append(ch)
+            else:
+                out.append(' ')
+            continue
+        out.append(ch)
+    return re.sub(r'\s+', ' ', ''.join(out)).strip()
+
 def is_right_to_left_char(ch):
     """Checks whether the char belongs to a right to left alphabet."""
     # Arabic (from https://stackoverflow.com/a/49346768)

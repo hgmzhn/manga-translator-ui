@@ -10,7 +10,7 @@ import numpy as np
 import py3langid as langid
 from shapely.geometry import MultiPoint, Polygon
 
-from .generic import color_difference, fg_bg_compare
+from .generic import clean_text_for_langid, color_difference, fg_bg_compare
 from .log import get_logger
 from .panel import get_panels_from_array
 
@@ -600,7 +600,8 @@ class TextBlock(object):
     @property
     def source_lang(self):
         if not self._source_lang:
-            self._source_lang = langid.classify(self.text)[0]
+            cleaned = clean_text_for_langid(self.text)
+            self._source_lang = langid.classify(cleaned or self.text)[0]
         return self._source_lang
 
     def get_translation_for_rendering(self):
