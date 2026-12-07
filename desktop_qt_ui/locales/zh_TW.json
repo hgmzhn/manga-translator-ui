@@ -628,6 +628,8 @@
   "Redo last undone operation": "重做上一個復原的操作",
   "OCR Selected Regions": "OCR 辨識選取項目",
   "Translate Selected Regions": "翻譯選取項目",
+  "Erase Text in Region": "抹字（擦除原文文字）",
+  "Mask Whole Region Box": "整個框塗抹遮罩",
   "Copy Region": "複製區域",
   "Paste Style": "貼上樣式",
   "Delete Selected Regions": "刪除選取的 {count} 個區域",

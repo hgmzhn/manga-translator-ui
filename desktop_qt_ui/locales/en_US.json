@@ -633,6 +633,8 @@
   "Redo last undone operation": "Redo last undone operation",
   "OCR Selected Regions": "OCR Selected Regions",
   "Translate Selected Regions": "Translate Selected Regions",
+  "Erase Text in Region": "Erase Text in Region",
+  "Mask Whole Region Box": "Mask Whole Region Box",
   "Copy Region": "Copy Region",
   "Paste Style": "Paste Style",
   "Delete Selected Regions": "Delete Selected Regions ({count})",
