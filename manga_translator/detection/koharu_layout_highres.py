@@ -6,6 +6,7 @@ Koharu Layout HighRes (RF-DETR Seg 2XL, 1920px) 漫画版面与文本实例分�
 """
 
 import json
+import math
 import os
 import warnings
 from concurrent.futures import ThreadPoolExecutor
@@ -19,6 +20,7 @@ import torch.nn.functional as F
 from safetensors.torch import load_file
 
 from ..utils import Quadrilateral, build_det_rearrange_plan, det_rearrange_patch_array
+from .block_typography import analyze_block_typography
 from .common import OfflineDetector
 
 
@@ -1479,7 +1481,7 @@ class KoharuLayoutHighresDetector(OfflineDetector):
                 continue
             box_ink = surv_ink[in_y0 - oy0 : in_y1 - oy0, in_x0 - ox0 : in_x1 - ox0]
             box_ink_cnt = int(np.count_nonzero(box_ink))
-            if box_ink_cnt == 0:
+            if box_ink_cnt == 0 or int(np.count_nonzero(surv_ink)) <= box_ink_cnt:
                 continue
             if has_bmask and float(np.count_nonzero(box_ink & (bubble_mask[in_y0:in_y1, in_x0:in_x1] > 0))) < 0.70 * float(box_ink_cnt):
                 continue
@@ -2009,404 +2011,42 @@ class KoharuLayoutHighresDetector(OfflineDetector):
         return tol_share >= cls._SFX_EXEMPT_TOL_IN_BUBBLE_RATIO
 
     @classmethod
+    def _analyze_typography(
+        cls,
+        item: _DetItem,
+        img_h: int = 0,
+        img_w: int = 0,
+    ) -> Tuple[float, str, int, Optional[List[Quadrilateral]], float, Optional[np.ndarray]]:
+        """委托通用排版模块 block_typography 估算字号、方向、行列数、单行子框、倾角与旋转框。"""
+        res = analyze_block_typography(
+            item.bbox,
+            item.mask,
+            item.mask_x,
+            item.mask_y,
+            ink_mask=item.ink_mask,
+            ink_x=item.ink_x,
+            ink_y=item.ink_y,
+            score=float(item.score),
+            img_h=img_h,
+            img_w=img_w,
+        )
+        return (
+            res.font_size,
+            res.direction,
+            res.line_count,
+            res.sub_textlines,
+            res.tilt_deg,
+            res.rotated_pts,
+        )
+
+    @classmethod
     def _estimate_typography_metrics(
         cls,
         item: _DetItem,
         img_h: int = 0,
         img_w: int = 0,
     ) -> Tuple[float, str, int, Optional[List[Quadrilateral]]]:
-        """基于字形掩码的跨行投影轮廓同时估算：
-        1. 真实单字字号（取不小于中位宽度行的加权中位数，避免整块多行框字号虚高）；
-        2. 文本排版方向（'v' / 'h'），可准确识别“宽大于高的多列短竖排气泡”；
-        3. 估算的原始列数/行数（过滤窄注音/振假名），供下游 AI 断句与竖排顶格对齐；
-        4. 按主列/主行切出的单行子框列表（按阅读顺序排列），仅在下游选用 48px/32px/paddleocr
-           等单行 OCR 时按需启用，块级 OCR 保持整块输入不变。
-        """
-        bw = max(1.0, float(item.bbox[2] - item.bbox[0]))
-        bh = max(1.0, float(item.bbox[3] - item.bbox[1]))
-        fallback = min(bw, bh)
-        default_dir = "v" if bh >= bw else "h"
-        if item.mask.size == 0:
-            return fallback, default_dir, 1, None
-
-        # 优先使用未膨胀的原图字形墨迹掩码（并与 disjoint 清洗后的 item.mask 求交），
-        # 这样振假名与正文字列之间保留清晰缝隙，不会被膨胀粘连成单列。
-        source_mask = item.mask
-        src_x0, src_y0 = item.mask_x, item.mask_y
-        if item.ink_mask is not None and item.ink_mask.size > 0:
-            ix0, iy0 = item.ink_x, item.ink_y
-            ix1, iy1 = ix0 + item.ink_mask.shape[1], iy0 + item.ink_mask.shape[0]
-            mx0, my0 = item.mask_x, item.mask_y
-            mx1, my1 = mx0 + item.mask.shape[1], my0 + item.mask.shape[0]
-            ox0, oy0 = max(ix0, mx0), max(iy0, my0)
-            ox1, oy1 = min(ix1, mx1), min(iy1, my1)
-            if ox1 > ox0 and oy1 > oy0:
-                inter = (
-                    (item.ink_mask[oy0 - iy0 : oy1 - iy0, ox0 - ix0 : ox1 - ix0] > 0)
-                    & (item.mask[oy0 - my0 : oy1 - my0, ox0 - mx0 : ox1 - mx0] > 0)
-                )
-                if np.any(inter):
-                    source_mask = np.where(inter, np.uint8(255), np.uint8(0))
-                    src_x0, src_y0 = ox0, oy0
-
-        # 将投影统计与单行切分严格限定在当前 bbox（含少量边缘容差）范围内，
-        # 防止大块纯白底页面上 _extract_page_ink 沿 plain_line 误吸入的远处其他段落污染行数与 sub_quads。
-        scale_clip = (float(max(img_h, img_w)) / 1024.0) if (img_h > 0 and img_w > 0) else 1.0
-        bbox_pad = max(4, min(24, int(round(4.0 * scale_clip))))
-        bx0_clip = int(np.floor(float(item.bbox[0]))) - bbox_pad
-        by0_clip = int(np.floor(float(item.bbox[1]))) - bbox_pad
-        bx1_clip = int(np.ceil(float(item.bbox[2]))) + bbox_pad
-        by1_clip = int(np.ceil(float(item.bbox[3]))) + bbox_pad
-        cx0 = max(src_x0, bx0_clip)
-        cy0 = max(src_y0, by0_clip)
-        cx1 = min(src_x0 + source_mask.shape[1], bx1_clip)
-        cy1 = min(src_y0 + source_mask.shape[0], by1_clip)
-        if cx1 > cx0 and cy1 > cy0 and (
-            cx0 > src_x0
-            or cy0 > src_y0
-            or cx1 < src_x0 + source_mask.shape[1]
-            or cy1 < src_y0 + source_mask.shape[0]
-        ):
-            clipped = source_mask[cy0 - src_y0 : cy1 - src_y0, cx0 - src_x0 : cx1 - src_x0]
-            if np.any(clipped):
-                source_mask = clipped
-                src_x0, src_y0 = cx0, cy0
-
-        mask_bin = (source_mask > 0).astype(np.uint32)
-        mh, mw = mask_bin.shape[:2]
-        if mh < 4 or mw < 4:
-            return fallback, default_dir, 1, None
-
-        def _make_run(profile: np.ndarray, axis_is_col: bool, s: int, e: int) -> Optional[Tuple[int, int, float, int]]:
-            if e <= s:
-                return None
-            breadth = e - s
-            ink = int(profile[s:e].sum())
-            if ink <= 0:
-                return None
-            slice_any = mask_bin[:, s:e].any(axis=1) if axis_is_col else mask_bin[s:e, :].any(axis=0)
-            nz = np.flatnonzero(slice_any)
-            length_along = float(int(nz[-1]) - int(nz[0]) + 1) if nz.size > 0 else 0.0
-            return (s, breadth, length_along, ink)
-
-        def _extract_runs(axis_is_col: bool) -> Tuple[np.ndarray, List[Tuple[int, int, float, int]]]:
-            """两阶段局部峰值切分，返回 (profile, [(start, breadth, length_along, ink_count), ...])：
-            1. 先按低噪声门限切出彼此分离的候选段，避免长列的高 peak 削薄或吞掉 1~2 字短列；
-            2. 再在每个候选段内部按自身局部峰值 seg_peak // 8 切开微弱粘连桥，保持振假名与噪点抑制能力。
-            """
-            profile = mask_bin.sum(axis=0) if axis_is_col else mask_bin.sum(axis=1)
-            peak = int(profile.max()) if profile.size else 0
-            if peak <= 0:
-                return profile, []
-
-            low_gap = min(2, peak // 32)
-            raw_segments: List[Tuple[int, int]] = []
-            seg_start: Optional[int] = None
-            prof_list = profile.tolist()
-            for i, val in enumerate(prof_list + [0]):
-                if val > low_gap and seg_start is None:
-                    seg_start = i
-                elif val <= low_gap and seg_start is not None:
-                    raw_segments.append((seg_start, i))
-                    seg_start = None
-
-            runs: List[Tuple[int, int, float, int]] = []
-            for seg_s, seg_e in raw_segments:
-                seg_slice = profile[seg_s:seg_e]
-                seg_peak = int(seg_slice.max())
-                if seg_peak <= 0:
-                    continue
-                # 用第 90 百分位抑制「ー/――/！」等细长竖笔造成的针状尖峰，
-                # 防止单列短字（如「ふっー」）被过高的 seg_gap 拦腰切成 2 列并拉崩字号。
-                seg_ref = int(np.percentile(seg_slice, 90)) if seg_slice.size >= 10 else seg_peak
-                seg_gap = seg_ref // 8
-                sub_spans: List[Tuple[int, int]] = []
-                sub_start: Optional[int] = None
-                for offset, val in enumerate(prof_list[seg_s:seg_e] + [0]):
-                    if val > seg_gap and sub_start is None:
-                        sub_start = seg_s + offset
-                    elif val <= seg_gap and sub_start is not None:
-                        sub_spans.append((sub_start, seg_s + offset))
-                        sub_start = None
-                # 同一连通段内若切出多个子段，仅在谷底明显低于两侧较小峰值（<= 1/6）时保留切分，
-                # 避免宽竖杠尖峰把单字连续笔画的浅谷误切为多列。
-                if len(sub_spans) >= 2:
-                    merged_spans: List[Tuple[int, int]] = [sub_spans[0]]
-                    for cs, ce in sub_spans[1:]:
-                        ps, pe = merged_spans[-1]
-                        left_pk = int(profile[ps:pe].max())
-                        right_pk = int(profile[cs:ce].max())
-                        valley_min = int(profile[pe:cs].min()) if cs > pe else 0
-                        if valley_min > min(left_pk, right_pk) // 6:
-                            merged_spans[-1] = (ps, ce)
-                        else:
-                            merged_spans.append((cs, ce))
-                    sub_spans = merged_spans
-                for ss, se in sub_spans:
-                    run = _make_run(profile, axis_is_col, ss, se)
-                    if run is not None:
-                        runs.append(run)
-            return profile, runs
-
-        def _split_wide_runs(
-            runs: List[Tuple[int, int, float, int]],
-            profile: np.ndarray,
-            axis_is_col: bool,
-            ref_size: float,
-            depth: int = 0,
-        ) -> List[Tuple[int, int, float, int]]:
-            """当多列气泡中已有正常列宽参考 ref_size，但局部两列被振假名/微斜粘连成 >= 1.9x 宽 run 时，
-            在内部深谷处切开；单 run（无可靠参考列宽）不调用，避免误切「川/門/い」等双竖笔单列。
-            """
-            if depth >= 4 or ref_size < 6.0:
-                return runs
-            out: List[Tuple[int, int, float, int]] = []
-            margin = max(2, int(round(0.45 * ref_size)))
-            min_half_breadth = max(2.0, 0.55 * ref_size)
-            for run in runs:
-                s, b, _, _ = run
-                if float(b) < 1.90 * ref_size or b <= 2 * margin + 1:
-                    out.append(run)
-                    continue
-                seg = profile[s : s + b].astype(np.float32)
-                if seg.size >= 5:
-                    smooth = np.convolve(seg, np.array([0.25, 0.5, 0.25], dtype=np.float32), mode="same")
-                else:
-                    smooth = seg
-                search = smooth[margin : b - margin]
-                if search.size == 0:
-                    out.append(run)
-                    continue
-                v_rel = margin + int(np.argmin(search))
-                v_val = float(smooth[v_rel])
-                left_peak = float(smooth[:v_rel].max()) if v_rel > 0 else 0.0
-                right_peak = float(smooth[v_rel + 1 :].max()) if v_rel + 1 < b else 0.0
-                side_min_peak = min(left_peak, right_peak)
-                if side_min_peak <= 0.0 or v_val > 0.35 * side_min_peak:
-                    out.append(run)
-                    continue
-
-                cut_gap = max(v_val, 0.125 * side_min_peak)
-                l_end = v_rel
-                while l_end > 0 and float(smooth[l_end - 1]) <= cut_gap:
-                    l_end -= 1
-                r_start = v_rel + 1
-                while r_start < b and float(smooth[r_start]) <= cut_gap:
-                    r_start += 1
-
-                left_run = _make_run(profile, axis_is_col, s, s + l_end)
-                right_run = _make_run(profile, axis_is_col, s + r_start, s + b)
-                if (
-                    left_run is None
-                    or right_run is None
-                    or float(left_run[1]) < min_half_breadth
-                    or float(right_run[1]) < min_half_breadth
-                ):
-                    out.append(run)
-                    continue
-                out.extend(_split_wide_runs([left_run, right_run], profile, axis_is_col, ref_size, depth + 1))
-            return out
-
-        def _weighted_median_run(runs: List[Tuple[int, int, float, int]]) -> Optional[Tuple[int, int, float, int]]:
-            if not runs:
-                return None
-            ordered = sorted(runs, key=lambda r: (r[1], r[3]))
-            total = sum(r[3] for r in ordered)
-            seen = 0
-            for run in ordered:
-                seen += run[3]
-                if 2 * seen >= total:
-                    return run
-            return ordered[-1]
-
-        def _median_gap(runs: List[Tuple[int, int, float, int]]) -> float:
-            if len(runs) < 2:
-                return 0.0
-            gaps = sorted(float(runs[i + 1][0] - (runs[i][0] + runs[i][1])) for i in range(len(runs) - 1))
-            n = len(gaps)
-            return gaps[n // 2] if n % 2 == 1 else 0.5 * (gaps[n // 2 - 1] + gaps[n // 2])
-
-        col_profile, col_runs = _extract_runs(axis_is_col=True)
-        row_profile, row_runs = _extract_runs(axis_is_col=False)
-
-        mid_col_run = _weighted_median_run(col_runs)
-        mid_row_run = _weighted_median_run(row_runs)
-        broad_cols = [r for r in col_runs if mid_col_run is not None and 2 * r[1] > mid_col_run[1]]
-        broad_rows = [r for r in row_runs if mid_row_run is not None and 2 * r[1] > mid_row_run[1]]
-        col_gap = _median_gap(broad_cols)
-        row_gap = _median_gap(broad_rows)
-        med_broad_col = _weighted_median_run(broad_cols)
-        med_broad_row = _weighted_median_run(broad_rows)
-
-        def _count_col_v_segments(col_run: Tuple[int, int, float, int]) -> int:
-            s, b, _, _ = col_run
-            if b <= 0:
-                return 0
-            row_any = mask_bin[:, s : s + b].any(axis=1).tolist()
-            min_seg_h = max(2, int(round(0.30 * float(b))))
-            cnt = 0
-            seg_len = 0
-            for v in row_any + [False]:
-                if v:
-                    seg_len += 1
-                elif seg_len > 0:
-                    if seg_len >= min_seg_h:
-                        cnt += 1
-                    seg_len = 0
-            return cnt
-
-        # 方向判定：默认按高宽比；
-        # 1. 对“宽大于高的多列短竖排气泡”（列长 >= 3 字、列间距 >= 1.5x 行距，且半数以上宽列内
-        #    确有 >=2 段垂直字符分段，排除单行窄体英文/汉字大标题如 "Twilight Obscura"）纠正为竖排；
-        # 2. 对“高大于宽的密集多行横排块”（>=5 条清晰水平行、列投影糊成 >=4 倍行高的宽块、
-        #    每行宽度 >= 5 字且行长宽比 > 列长宽比）纠正为横排，避免误伤正常日漫竖排气泡与 2~3 列白描边竖排独白。
-        vertical = bh >= bw
-        if (
-            not vertical
-            and med_broad_col is not None
-            and len(broad_cols) >= 2
-            and med_broad_col[2] >= 3.0 * float(med_broad_col[1])
-            and col_gap > row_gap
-            and col_gap >= 1.5 * row_gap
-        ):
-            stacked_cols = sum(1 for r in broad_cols if _count_col_v_segments(r) >= 2)
-            if stacked_cols >= max(2, (len(broad_cols) + 1) // 2):
-                vertical = True
-        elif (
-            vertical
-            and med_broad_row is not None
-            and med_broad_col is not None
-            and len(broad_rows) >= 5
-            and med_broad_row[1] > 0
-            and med_broad_col[1] > 0
-        ):
-            row_h = float(med_broad_row[1])
-            col_w = float(med_broad_col[1])
-            row_aspect = float(med_broad_row[2]) / row_h
-            col_aspect = float(med_broad_col[2]) / col_w
-            if (
-                row_gap >= max(2.0, 0.15 * row_h)
-                and row_gap > col_gap
-                and row_gap >= 1.5 * col_gap
-                and col_w >= 4.0 * row_h
-                and row_aspect >= 5.0
-                and row_aspect > col_aspect
-            ):
-                vertical = False
-
-        direction = "v" if vertical else "h"
-        active_profile = col_profile if vertical else row_profile
-        active_runs = col_runs if vertical else row_runs
-        mid_run = _weighted_median_run(active_runs)
-        if mid_run is None or mid_run[1] <= 0:
-            return fallback, direction, 1, None
-        broad = [r for r in active_runs if r[1] >= mid_run[1]]
-        est_run = _weighted_median_run(broad) or mid_run
-        est_f = float(np.clip(float(est_run[1]), min(10.0, fallback), fallback))
-
-        # 多列气泡中若有局部两列被振假名/紧凑列距粘连成 >=1.9x 宽 run，借助其他正常列宽在深谷处拆回单列
-        if len(active_runs) >= 2:
-            full_along_pre = float(mh if vertical else mw)
-            widest_run = max(active_runs, key=lambda r: (r[1], r[3]))
-            widest_ink = max(1, widest_run[3])
-            widest_density = float(widest_run[3]) / float(max(1, widest_run[1]))
-            split_ref = est_f
-            # 若 3/4/5 列中有 2 列粘连导致 est_f 虚高，选墨量与密度接近完整实列的独立列宽作为参考，
-            # 同时避免把窄振假名误当参考列宽
-            substantial = [
-                float(r[1])
-                for r in active_runs
-                if r[1] >= 8
-                and r[2] >= 0.50 * full_along_pre
-                and float(r[3]) >= 0.25 * float(widest_ink)
-                and (float(r[3]) / float(max(1, r[1]))) >= 0.65 * widest_density
-            ]
-            if substantial:
-                min_sub = min(substantial)
-                if min_sub < split_ref:
-                    split_ref = min_sub
-            split_runs = _split_wide_runs(active_runs, active_profile, vertical, split_ref)
-            if len(split_runs) > len(active_runs):
-                active_runs = split_runs
-                mid_run = _weighted_median_run(active_runs) or mid_run
-                broad = [r for r in active_runs if r[1] >= mid_run[1]]
-                est_run = _weighted_median_run(broad) or mid_run
-                est_f = float(np.clip(float(est_run[1]), min(10.0, fallback), fallback))
-
-        # 先合并同列内被极窄间隙断开的并排符号（如竖排 “!?”、“川”），前提是合并后总宽度不超过单字字号 est_f，
-        # 避免误把振假名并入正文字列。
-        merged_active: List[Tuple[int, int, float, int]] = []
-        max_intra_gap = max(4.0, 0.25 * est_f)
-        for run in active_runs:
-            if merged_active:
-                prev = merged_active[-1]
-                gap_px = float(run[0] - (prev[0] + prev[1]))
-                combined_breadth = (run[0] + run[1]) - prev[0]
-                if gap_px <= max_intra_gap and float(combined_breadth) <= est_f * 1.05:
-                    merged_active[-1] = (
-                        prev[0],
-                        combined_breadth,
-                        max(prev[2], run[2]),
-                        prev[3] + run[3],
-                    )
-                    continue
-            merged_active.append(run)
-
-        # 估算有效主行/列数：过滤窄注音/振假名，同时保留全高细标点列（如纯 “ー…!” 列）
-        full_along = float(mh if vertical else mw)
-        peak_run_ink = max((r[3] for r in merged_active), default=1)
-        main_lines = [
-            r for r in merged_active
-            if float(r[1]) > 0.55 * est_f
-            or (
-                float(r[1]) > 0.35 * est_f
-                and r[2] >= 0.70 * full_along
-                and float(r[3]) >= 0.25 * float(peak_run_ink)
-            )
-        ]
-        line_count = max(1, len(main_lines))
-
-        # 构造按阅读顺序排列的单行子框（竖排从右到左，横排从上到下），供单行 OCR 自动切行复用
-        sub_quads: Optional[List[Quadrilateral]] = None
-        if len(main_lines) >= 2:
-            ordered_lines = sorted(main_lines, key=lambda r: r[0], reverse=vertical)
-            pad_across = min(max(2, int(round(0.08 * est_f))), 5)
-            pad_along = max(2, int(round(0.14 * est_f)))
-            max_x = float(img_w) if img_w > 0 else float(src_x0 + mw + pad_along)
-            max_y = float(img_h) if img_h > 0 else float(src_y0 + mh + pad_along)
-            built: List[Quadrilateral] = []
-            for start, breadth, _, _ in ordered_lines:
-                if vertical:
-                    col_slice = mask_bin[:, start : start + breadth]
-                    nz_y = np.flatnonzero(col_slice.any(axis=1))
-                    if nz_y.size == 0:
-                        continue
-                    sx0 = max(0.0, float(src_x0 + start - pad_across))
-                    sx1 = min(max_x, float(src_x0 + start + breadth + pad_across))
-                    sy0 = max(0.0, float(src_y0 + int(nz_y[0]) - pad_along))
-                    sy1 = min(max_y, float(src_y0 + int(nz_y[-1]) + 1 + pad_along))
-                else:
-                    row_slice = mask_bin[start : start + breadth, :]
-                    nz_x = np.flatnonzero(row_slice.any(axis=0))
-                    if nz_x.size == 0:
-                        continue
-                    sx0 = max(0.0, float(src_x0 + int(nz_x[0]) - pad_along))
-                    sx1 = min(max_x, float(src_x0 + int(nz_x[-1]) + 1 + pad_along))
-                    sy0 = max(0.0, float(src_y0 + start - pad_across))
-                    sy1 = min(max_y, float(src_y0 + start + breadth + pad_across))
-                if sx1 - sx0 < 2.0 or sy1 - sy0 < 2.0:
-                    continue
-                spts = np.round(
-                    np.array([[sx0, sy0], [sx1, sy0], [sx1, sy1], [sx0, sy1]], dtype=np.float32)
-                ).astype(np.int32)
-                sq = Quadrilateral(spts, "", float(item.score))
-                sq.font_size = float(est_f)
-                sq.direction = direction
-                sq.assigned_direction = direction
-                built.append(sq)
-            if len(built) >= 2:
-                sub_quads = built
-
+        est_f, direction, line_count, sub_quads, _, _ = cls._analyze_typography(item, img_h, img_w)
         return est_f, direction, line_count, sub_quads
 
     @classmethod
@@ -2551,7 +2191,9 @@ class KoharuLayoutHighresDetector(OfflineDetector):
             color = color_map.get(label, (0, 200, 255))
             pts = quad.pts.astype(np.int32)
             cv2.polylines(debug_img, [pts], True, color, 2)
-            tag = f"{label}:{quad.prob:.2f} (fs={int(round(quad.font_size))})"
+            ang_deg = math.degrees(float(quad.angle)) - 90.0
+            ang_tag = f" a={ang_deg:+.1f}" if abs(ang_deg) >= 3.0 else ""
+            tag = f"{label}:{quad.prob:.2f} (fs={int(round(quad.font_size))}{ang_tag})"
             origin = (int(pts[0][0]), max(15, int(pts[0][1]) - 4))
             cv2.putText(debug_img, tag, origin, cv2.FONT_HERSHEY_SIMPLEX, 0.48, color, 1, cv2.LINE_AA)
 
@@ -2777,14 +2419,17 @@ class KoharuLayoutHighresDetector(OfflineDetector):
 
         textlines: List[Quadrilateral] = []
         for it in lettering_items:
-            x1, y1, x2, y2 = [float(v) for v in it.bbox]
-            pts = np.round(
-                np.array([[x1, y1], [x2, y1], [x2, y2], [x1, y2]], dtype=np.float32)
-            ).astype(np.int32)
+            est_fs, est_dir, est_lines, sub_quads, _, rot_pts = self._analyze_typography(it, orig_h, orig_w)
+            if rot_pts is not None:
+                pts = rot_pts
+            else:
+                x1, y1, x2, y2 = [float(v) for v in it.bbox]
+                pts = np.round(
+                    np.array([[x1, y1], [x2, y1], [x2, y2], [x1, y2]], dtype=np.float32)
+                ).astype(np.int32)
             if cv2.contourArea(pts) <= 1.0:
                 continue
             quad = Quadrilateral(pts, "", float(it.score))
-            est_fs, est_dir, est_lines, sub_quads = self._estimate_typography_metrics(it, orig_h, orig_w)
             quad.font_size = float(est_fs)
             quad.estimated_font_size = float(est_fs)
             quad.estimated_line_count = int(est_lines)

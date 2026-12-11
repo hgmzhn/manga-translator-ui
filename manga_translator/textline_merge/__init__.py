@@ -73,8 +73,17 @@ def estimate_block_line_count_from_text_geometry(
     pts = np.asarray(txtln.pts, dtype=np.float64).reshape(-1, 2)
     if pts.shape[0] < 3:
         return base_est, None
-    bw = float(np.max(pts[:, 0]) - np.min(pts[:, 0]))
-    bh = float(np.max(pts[:, 1]) - np.min(pts[:, 1]))
+    if pts.shape[0] == 4:
+        # 优先使用旋转框未旋转边长（对轴对齐框与 AABB 等价），防止倾斜单列/单行框的 AABB 膨胀误判为多列
+        p_top = 0.5 * (pts[0] + pts[1])
+        p_bot = 0.5 * (pts[2] + pts[3])
+        p_right = 0.5 * (pts[1] + pts[2])
+        p_left = 0.5 * (pts[3] + pts[0])
+        bw = float(np.linalg.norm(p_right - p_left))
+        bh = float(np.linalg.norm(p_bot - p_top))
+    else:
+        bw = float(np.max(pts[:, 0]) - np.min(pts[:, 0]))
+        bh = float(np.max(pts[:, 1]) - np.min(pts[:, 1]))
     if bw < 4.0 or bh < 4.0:
         return base_est, None
 
