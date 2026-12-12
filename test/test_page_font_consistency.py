@@ -7,7 +7,7 @@ import numpy as np
 from manga_translator import rendering
 from manga_translator.config import Config
 from manga_translator.manga_translator import MangaTranslator
-from manga_translator.rendering import rich_text
+from manga_translator.rendering import rich_text, text_render
 from manga_translator.rendering.page_font_layout import BubbleMaskCrop, extract_bubble_mask_crop
 from manga_translator.utils import TextBlock
 
@@ -227,11 +227,16 @@ def test_page_font_consistency_respects_skip_scaling_fixed_size_and_rich_text():
     )
     assert r_fixed.font_size == 33
 
-    # Styled RichTextDocument should lay out cleanly without error
+    # Styled RichTextDocument should flow through translation_rich and lay out cleanly
     r_rich = _make_block(340, 240, 460, 560, "第一行富文本[BR]第二行测试", fs=44)
     doc = rich_text.legacy_line_breaks_to_document("第一行富文本[BR]第二行测试")
-    doc.paragraphs[0].spans[0].style.bold = True
-    r_rich.rich_text = doc.to_dict()
+    doc.paragraphs[0].inlines[0].style.bold = True
+    r_rich.set_translation_rich(doc)
+    render_val = rendering._region_render_value(r_rich)
+    assert rich_text.is_rich_text_document(render_val)
+    parsed_doc = rich_text.ensure_rich_text_document(render_val)
+    assert parsed_doc.paragraphs[0].inlines[0].style.bold is True
+
     points = rendering.resize_regions_to_font_size(
         image,
         [r_rich],
@@ -241,6 +246,17 @@ def test_page_font_consistency_respects_skip_scaling_fixed_size_and_rich_text():
         bubble_mask=mask,
     )
     assert len(points) == 1 and points[0] is not None and r_rich.font_size > 0
+
+    # Vertical column line_boxes must include right-side annotation extent (emphasis/ruby)
+    plain_doc = rich_text.legacy_line_breaks_to_document("着重号测试")
+    emph_doc = rich_text.legacy_line_breaks_to_document("着重号测试")
+    emph_doc.paragraphs[0].inlines[0].style.emphasis = True
+    plain_metrics = text_render.measure_rich_text_line_boxes(40, plain_doc, False, 1.0)
+    emph_metrics = text_render.measure_rich_text_line_boxes(40, emph_doc, False, 1.0)
+    plain_box = plain_metrics["line_boxes"][0]
+    emph_box = emph_metrics["line_boxes"][0]
+    assert (emph_box[2] - emph_box[0]) > (plain_box[2] - plain_box[0])
+    assert emph_box[2] >= plain_box[2]
 
 
 def test_page_font_consistency_stores_detached_mask_crops_only_when_enabled(monkeypatch):

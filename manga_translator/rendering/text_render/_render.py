@@ -1035,7 +1035,11 @@ def measure_rich_text_line_boxes(
         )
         pb = layout.content_paint_bounds
         x0 = float(col_left) + min(0.0, float(pb.left))
-        x1 = float(col_right) + max(0.0, float(pb.right) - float(layout.thickness))
+        x1 = float(col_right) + max(
+            0.0,
+            float(pb.right) - float(layout.thickness),
+            float(layout.annotation_cross_extent),
+        )
         y0 = line_origin_y + min(0.0, float(pb.top))
         y1 = line_origin_y + max(float(layout.height), float(pb.bottom))
         if x1 > x0 and y1 > y0:

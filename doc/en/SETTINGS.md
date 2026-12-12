@@ -551,7 +551,7 @@ Older versions grouped the interface into broad settings tabs. In the current de
 - **`Page Font Size Consistency` (`page_font_consistency`)**: unify dialogue font sizes around a page-level baseline (off by default).
   - Current UI location: `Settings` -> `Typesetting` -> `Page Font Size Consistency`
   - Prevents short translations from blowing up and avoids oval-bubble over-shrinking via per-line bubble distance-field checks
-  - Preserves oversized titles and small notes, aligns conjoined bubbles, keeps text strictly inside bubble boundaries, and avoids overlaps
+  - Preserves oversized titles and small notes, aligns conjoined bubbles, keeps text strictly inside bubble boundaries, and makes a best-effort pass to avoid cross-region overlaps and out-of-bounds text (shrinking down to 1px when possible; extreme overlapping anchors may still overlap if no smaller font separates them)
   - Works with any detector (reusing the bubble mask cache) while leaving editor authored sizes (`skip_font_scaling`) and fixed `render.font_size` untouched
 
 - **`Enable Direct Paste Mode` (`enable_template_alignment`)**: enable direct paste mode for `Replace Translation`.
