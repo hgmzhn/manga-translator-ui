@@ -405,6 +405,11 @@ def _line_polygons_bubble_stats(
     return min_dist, float(inside_px) / float(total_px)
 
 
+def _polys_in_bubble_strict(line_polys: List[np.ndarray], field: _BubbleDistanceField) -> bool:
+    min_dist, inside_share = _line_polygons_bubble_stats(line_polys, field)
+    return inside_share >= 0.9999 and min_dist > 0.0
+
+
 def _lines_fit_bubble(
     plan: _RegionPlan,
     font_size: int,
@@ -415,10 +420,10 @@ def _lines_fit_bubble(
     dst_points, line_polys, _, _ = _measure_world_geometry(plan, font_size, config, resolve_center_fn)
     if dst_points is None or plan.bubble_field is None:
         return False, dst_points, line_polys
-    min_dist, inside_share = _line_polygons_bubble_stats(line_polys, plan.bubble_field)
     req_dist = max(0.0, float(margin_em) * float(font_size))
     if req_dist <= 0.0:
-        return inside_share >= 0.9999 and min_dist > 0.0, dst_points, line_polys
+        return _polys_in_bubble_strict(line_polys, plan.bubble_field), dst_points, line_polys
+    min_dist, _ = _line_polygons_bubble_stats(line_polys, plan.bubble_field)
     return min_dist >= req_dist, dst_points, line_polys
 
 
@@ -812,9 +817,16 @@ def plan_page_font_layout(
         if not p.line_polygons:
             continue
         pad = float(p.chosen_font_size) * _COLLISION_INFLATE_EM
+        require_bubble_fit = (
+            p.in_bubble
+            and p.bubble_field is not None
+            and _polys_in_bubble_strict(p.line_polygons, p.bubble_field)
+        )
 
         def _is_clear(polys: List[np.ndarray], cur_pad: float) -> bool:
             if not _polys_within_page(polys, img_w, img_h):
+                return False
+            if require_bubble_fit and p.bubble_field is not None and not _polys_in_bubble_strict(polys, p.bubble_field):
                 return False
             for oi, other in enumerate(plans):
                 if oi == pi or not other.line_polygons:
@@ -877,7 +889,9 @@ def plan_page_font_layout(
             target_align_fs = max(least_fs, min(p.chosen_font_size, together_floor))
             if p.chosen_font_size > target_align_fs:
                 new_dst, new_polys, _, _ = _measure_world_geometry(p, target_align_fs, config, resolve_center_fn)
-                if new_dst is not None:
+                if new_dst is not None and (
+                    p.bubble_field is None or _polys_in_bubble_strict(new_polys, p.bubble_field)
+                ):
                     logger.debug(
                         f"[PAGE_FONT] together group={gid} region={p.index}: {p.chosen_font_size} -> {target_align_fs}"
                     )
