@@ -49,6 +49,42 @@ _FREE_TEXT_ALIKE_HIGH = 1.15  # 自由文字源字号与 page_size 接近区间�
 _FREE_TEXT_BOX_SLACK = 1.08  # 自由文字允许略微超出 OCR 框 8% 避免压碎
 _COLLISION_INFLATE_EM = 0.08  # 碰撞检测给每行外扩 0.08em 描边呼吸空间
 _MIN_FONT_SIZE = 8
+_HARD_MIN_FONT_SIZE = 1
+
+
+@dataclass
+class BubbleMaskCrop:
+    """单个气泡的紧凑局部蒙版（脱离整页缓冲区的独立副本），避免按块保留整页蒙版占用大量内存。"""
+
+    x0: int
+    y0: int
+    mask: np.ndarray  # uint8 (h, w), 非零像素为气泡内部
+
+
+def extract_bubble_mask_crop(mask: Optional[np.ndarray]) -> Optional[BubbleMaskCrop]:
+    """将整页单块气泡蒙版裁剪为脱离原数组的最小外接局部副本。"""
+    if mask is None or mask.size == 0:
+        return None
+    nz = cv2.findNonZero(mask)
+    if nz is None:
+        return None
+    x0, y0, w, h = cv2.boundingRect(nz)
+    if w <= 0 or h <= 0:
+        return None
+    crop = np.ascontiguousarray(mask[y0 : y0 + h, x0 : x0 + w], dtype=np.uint8).copy()
+    return BubbleMaskCrop(x0=int(x0), y0=int(y0), mask=crop)
+
+
+def _coerce_bubble_crop(region_mask: Optional[object]) -> Optional[BubbleMaskCrop]:
+    if region_mask is None:
+        return None
+    if isinstance(region_mask, BubbleMaskCrop):
+        if region_mask.mask is None or region_mask.mask.size == 0:
+            return None
+        return region_mask
+    if isinstance(region_mask, np.ndarray):
+        return extract_bubble_mask_crop(region_mask)
+    return None
 
 
 @dataclass
@@ -82,7 +118,6 @@ class _RegionPlan:
     bubble_field: Optional[_BubbleDistanceField]
     anchor_mode: str
     chosen_font_size: int = 12
-    floor_font_size: int = 8
     chosen_dst_points: Optional[np.ndarray] = None
     line_polygons: List[np.ndarray] = field(default_factory=list)
 
@@ -99,20 +134,19 @@ def _median(values: List[float]) -> Optional[float]:
     return 0.5 * (valid[mid - 1] + valid[mid])
 
 
-def _build_bubble_distance_field(mask: Optional[np.ndarray]) -> Optional[_BubbleDistanceField]:
-    if mask is None or mask.size == 0:
+def _build_bubble_distance_field(crop: Optional[BubbleMaskCrop]) -> Optional[_BubbleDistanceField]:
+    if crop is None or crop.mask is None or crop.mask.size == 0:
         return None
-    nz = cv2.findNonZero(mask)
-    if nz is None:
-        return None
-    x0, y0, w, h = cv2.boundingRect(nz)
+    h, w = crop.mask.shape[:2]
     if w <= 0 or h <= 0:
         return None
-    crop = (mask[y0 : y0 + h, x0 : x0 + w] > 0).astype(np.uint8)
+    bin_crop = (crop.mask > 0).astype(np.uint8)
+    if not np.any(bin_crop):
+        return None
     # 四周补 1px 零边，确保触及画幅边缘的气泡也能正确测距（画面边缘本身也算边界）
-    padded = cv2.copyMakeBorder(crop, 1, 1, 1, 1, cv2.BORDER_CONSTANT, value=0)
+    padded = cv2.copyMakeBorder(bin_crop, 1, 1, 1, 1, cv2.BORDER_CONSTANT, value=0)
     dist = cv2.distanceTransform(padded, cv2.DIST_L2, 5)[1:-1, 1:-1]
-    return _BubbleDistanceField(x0=int(x0), y0=int(y0), w=int(w), h=int(h), dist=dist)
+    return _BubbleDistanceField(x0=int(crop.x0), y0=int(crop.y0), w=int(w), h=int(h), dist=dist)
 
 
 def _build_conjoined_balloon_groups(bubble_mask: Optional[np.ndarray]) -> Optional[np.ndarray]:
@@ -138,19 +172,22 @@ def _build_conjoined_balloon_groups(bubble_mask: Optional[np.ndarray]) -> Option
 
 
 def _lookup_balloon_group_id(
-    region_mask: Optional[np.ndarray],
+    crop: Optional[BubbleMaskCrop],
     group_labels: Optional[np.ndarray],
     region: TextBlock,
 ) -> int:
     if group_labels is None:
         return 0
     img_h, img_w = group_labels.shape[:2]
-    if region_mask is not None and region_mask.shape == group_labels.shape:
-        nz = cv2.findNonZero(region_mask)
-        if nz is not None:
-            x0, y0, w, h = cv2.boundingRect(nz)
-            sub_mask = region_mask[y0 : y0 + h, x0 : x0 + w] > 0
-            vals = group_labels[y0 : y0 + h, x0 : x0 + w][sub_mask]
+    if crop is not None and crop.mask is not None and crop.mask.size > 0:
+        ch, cw = crop.mask.shape[:2]
+        ix0 = max(0, int(crop.x0))
+        iy0 = max(0, int(crop.y0))
+        ix1 = min(img_w, int(crop.x0) + cw)
+        iy1 = min(img_h, int(crop.y0) + ch)
+        if ix1 > ix0 and iy1 > iy0:
+            sub_mask = crop.mask[iy0 - crop.y0 : iy1 - crop.y0, ix0 - crop.x0 : ix1 - crop.x0] > 0
+            vals = group_labels[iy0:iy1, ix0:ix1][sub_mask]
             vals = vals[vals > 0]
             if vals.size > 0:
                 return int(np.bincount(vals).argmax())
@@ -159,11 +196,17 @@ def _lookup_balloon_group_id(
     return int(group_labels[cy, cx])
 
 
-def _ocr_box_bubble_coverage(region: TextBlock, region_mask: Optional[np.ndarray]) -> float:
-    if region_mask is None or region_mask.size == 0:
+def _ocr_box_bubble_coverage(
+    region: TextBlock,
+    crop: Optional[BubbleMaskCrop],
+    img_shape: Tuple[int, int],
+) -> float:
+    if crop is None or crop.mask is None or crop.mask.size == 0:
         return 0.0
-    img_h, img_w = region_mask.shape[:2]
-    pts = np.asarray(region.min_rect, dtype=np.int32).reshape(-1, 2)
+    img_h, img_w = int(img_shape[0]), int(img_shape[1])
+    if img_h <= 0 or img_w <= 0:
+        return 0.0
+    pts = np.asarray(region.min_rect, dtype=np.int32).reshape(-1, 2).copy()
     if pts.shape[0] < 3:
         return 0.0
     pts[:, 0] = np.clip(pts[:, 0], 0, max(img_w - 1, 0))
@@ -177,7 +220,16 @@ def _ocr_box_bubble_coverage(region: TextBlock, region_mask: Optional[np.ndarray
     total = int(np.count_nonzero(mask_poly))
     if total <= 0:
         return 0.0
-    inside = int(np.count_nonzero((region_mask[y : y + h, x : x + w] > 0) & mask_poly))
+    ch, cw = crop.mask.shape[:2]
+    ix0 = max(x, int(crop.x0))
+    iy0 = max(y, int(crop.y0))
+    ix1 = min(x + w, int(crop.x0) + cw)
+    iy1 = min(y + h, int(crop.y0) + ch)
+    if ix1 <= ix0 or iy1 <= iy0:
+        return 0.0
+    sub_poly = mask_poly[iy0 - y : iy1 - y, ix0 - x : ix1 - x]
+    sub_mask = crop.mask[iy0 - crop.y0 : iy1 - crop.y0, ix0 - crop.x0 : ix1 - crop.x0] > 0
+    inside = int(np.count_nonzero(sub_mask & sub_poly))
     return float(inside) / float(total)
 
 
@@ -379,7 +431,9 @@ def _binary_search_bubble_font(
     resolve_center_fn: Callable[..., tuple],
 ) -> Tuple[Optional[int], Optional[np.ndarray], List[np.ndarray]]:
     lo = max(1, int(lo_fs))
-    hi = max(lo, int(hi_fs))
+    hi = int(hi_fs)
+    if hi < lo:
+        return None, None, []
     best_fs: Optional[int] = None
     best_dst: Optional[np.ndarray] = None
     best_polys: List[np.ndarray] = []
@@ -493,7 +547,7 @@ def plan_page_font_layout(
     *,
     img_shape: Tuple[int, int],
     text_regions: List[Optional[TextBlock]],
-    region_bubble_masks: List[Optional[np.ndarray]],
+    region_bubble_masks: List[Optional[object]],
     global_bubble_mask: Optional[np.ndarray],
     anchor_modes: List[Optional[str]],
     dst_points_list: list,
@@ -533,11 +587,12 @@ def plan_page_font_layout(
         if not (isinstance(box_h, (int, float)) and math.isfinite(float(box_h)) and float(box_h) > 0.0):
             box_h = float(max(region.xywh[3], 1))
 
-        rmask = region_bubble_masks[idx] if idx < len(region_bubble_masks) else None
-        coverage = _ocr_box_bubble_coverage(region, rmask)
-        bfield = _build_bubble_distance_field(rmask) if coverage >= _IN_BUBBLE_OCR_SHARE else None
+        rmask_raw = region_bubble_masks[idx] if idx < len(region_bubble_masks) else None
+        rcrop = _coerce_bubble_crop(rmask_raw)
+        coverage = _ocr_box_bubble_coverage(region, rcrop, (img_h, img_w))
+        bfield = _build_bubble_distance_field(rcrop) if coverage >= _IN_BUBBLE_OCR_SHARE else None
         in_bubble = bfield is not None
-        group_id = _lookup_balloon_group_id(rmask, group_labels, region) if in_bubble else 0
+        group_id = _lookup_balloon_group_id(rcrop, group_labels, region) if in_bubble else 0
         is_sfx = str(getattr(region, "det_label", "") or "").lower() == "onomatopoeia"
 
         # 气泡内统一居中锚点（对齐 Koharu Anchor::Center，避免顶对齐在椭圆气泡上角撞墙缩字）
@@ -582,13 +637,13 @@ def plan_page_font_layout(
     if source_median is None:
         source_median = max(12.0, float(round((img_h + img_w) / 200.0)))
 
-    probe_cap = max(_MIN_FONT_SIZE, int(round(source_median * 1.25)))
+    probe_cap = max(_HARD_MIN_FONT_SIZE, int(round(source_median * 1.25)))
     held_sizes: List[float] = []
     for p in dialogue:
         if p.in_bubble and p.bubble_field is not None:
             best_fs, _, _ = _binary_search_bubble_font(
                 p,
-                _MIN_FONT_SIZE,
+                _HARD_MIN_FONT_SIZE,
                 probe_cap,
                 _COMFORT_MARGINS_EM[1],
                 config,
@@ -599,7 +654,7 @@ def plan_page_font_layout(
         else:
             fit_fs, _, _ = _binary_search_box_font(
                 p,
-                _MIN_FONT_SIZE,
+                _HARD_MIN_FONT_SIZE,
                 probe_cap,
                 p.box_w * _FREE_TEXT_BOX_SLACK,
                 p.box_h * _FREE_TEXT_BOX_SLACK,
@@ -616,7 +671,7 @@ def plan_page_font_layout(
         )
     else:
         page_size_f = source_median
-    page_size = max(_MIN_FONT_SIZE, int(round(page_size_f)))
+    page_size = max(_HARD_MIN_FONT_SIZE, int(round(page_size_f)))
 
     logger.debug(
         f"[PAGE_FONT] source_median={source_median:.1f}, held_median={held_median}, "
@@ -633,7 +688,7 @@ def plan_page_font_layout(
 
             # 拟声词（气泡内免过滤 SFX）或显著偏小的气泡内旁注：尊重其自身小字号，不强行拉大到 page_size
             if p.is_sfx or p.own_font_size < float(page_size) * _UNDERSIZE_IN_BUBBLE_RATIO:
-                target_fs = max(_MIN_FONT_SIZE, int(round(min(p.own_font_size, float(page_size)))))
+                target_fs = max(_HARD_MIN_FONT_SIZE, int(round(min(p.own_font_size, float(page_size)))))
 
             # 常规对白先按 page_size 逐级收紧留白试排
             fitted_fs: Optional[int] = None
@@ -664,7 +719,6 @@ def plan_page_font_layout(
                     fitted_fs = lifted_fs
                     fitted_dst = lifted_dst
                     fitted_polys = lifted_polys
-                    p.floor_font_size = page_size
             # 宽敞独立气泡温和补满（对齐 Koharu PathFit::Best + inset 约束）：
             # 在保持宽裕留白（0.45em）下允许最多上浮至 1.08 * page_size，消除大椭圆发空感
             elif (
@@ -686,33 +740,37 @@ def plan_page_font_layout(
                 p.chosen_font_size = int(fitted_fs)
                 p.chosen_dst_points = fitted_dst
                 p.line_polygons = fitted_polys
-                p.floor_font_size = min(p.chosen_font_size, page_size)
                 continue
 
-            # 放不下 target_fs：严格守住 bubble_mask 外轮廓（绝不越出气泡压到人物画面上）
+            # 放不下 target_fs：严格守住 bubble_mask 外轮廓，搜索下探至 1px（对齐旧版气泡最小字号）
             held_fs, held_dst, held_polys = _binary_search_bubble_font(
-                p, _MIN_FONT_SIZE, target_fs, 0.0, config, resolve_center_fn
+                p, _HARD_MIN_FONT_SIZE, target_fs, 0.0, config, resolve_center_fn
             )
-            if held_fs is None or held_dst is None:
-                held_fs = _MIN_FONT_SIZE
-                held_dst, held_polys, _, _ = _measure_world_geometry(p, held_fs, config, resolve_center_fn)
+            fitted_in_bubble = held_fs is not None and held_dst is not None
 
-            # 若气泡下缘被遮挡/不对称（居中时远低于 0.9 * target_fs），尝试切换 top 锚点在气泡内寻优
-            near_floor = max(_MIN_FONT_SIZE, int(round(float(target_fs) * _NEAR_PAGE_RATIO)))
-            if held_fs < near_floor and p.anchor_mode == "center":
+            # 若气泡下缘被遮挡/不对称（居中放不下或远低于 0.9 * target_fs），尝试切换 top 锚点在气泡内寻优
+            near_floor = max(_HARD_MIN_FONT_SIZE, int(round(float(target_fs) * _NEAR_PAGE_RATIO)))
+            if p.anchor_mode == "center" and (not fitted_in_bubble or int(held_fs) < near_floor):
                 p.anchor_mode = "top"
+                top_lo = (int(held_fs) + 1) if fitted_in_bubble else _HARD_MIN_FONT_SIZE
                 top_fs, top_dst, top_polys = _binary_search_bubble_font(
-                    p, held_fs + 1, target_fs, 0.0, config, resolve_center_fn
+                    p, top_lo, target_fs, 0.0, config, resolve_center_fn
                 )
-                if top_fs is not None and top_dst is not None and top_fs > held_fs + 2:
+                min_gain = 0 if (not fitted_in_bubble or int(held_fs) < _MIN_FONT_SIZE) else 2
+                if top_fs is not None and top_dst is not None and (not fitted_in_bubble or top_fs > int(held_fs) + min_gain):
                     held_fs, held_dst, held_polys = top_fs, top_dst, top_polys
+                    fitted_in_bubble = True
                 else:
                     p.anchor_mode = "center"
+
+            if not fitted_in_bubble or held_fs is None or held_dst is None:
+                # 极端退化情况（例如气泡掩码极端狭窄或锚点偏移出掩码）：以 1px 最小化越界
+                held_fs = _HARD_MIN_FONT_SIZE
+                held_dst, held_polys, _, _ = _measure_world_geometry(p, held_fs, config, resolve_center_fn)
 
             p.chosen_font_size = int(held_fs)
             p.chosen_dst_points = held_dst
             p.line_polygons = held_polys
-            p.floor_font_size = int(held_fs)
         else:
             # 自由文字 / 拟声词（气泡外）：
             # 源字号接近 page_size 时向 page_size 靠拢，否则尊重自身源字号（绝不把短词吹到撑爆）
@@ -722,11 +780,11 @@ def plan_page_font_layout(
             ):
                 desired_fs = page_size
             else:
-                desired_fs = max(_MIN_FONT_SIZE, int(round(p.own_font_size)))
+                desired_fs = max(_HARD_MIN_FONT_SIZE, int(round(p.own_font_size)))
 
             fit_fs, fit_dst, fit_polys = _binary_search_box_font(
                 p,
-                _MIN_FONT_SIZE,
+                _HARD_MIN_FONT_SIZE,
                 desired_fs,
                 p.box_w * _FREE_TEXT_BOX_SLACK,
                 p.box_h * _FREE_TEXT_BOX_SLACK,
@@ -736,7 +794,6 @@ def plan_page_font_layout(
             p.chosen_font_size = int(fit_fs)
             p.chosen_dst_points = fit_dst
             p.line_polygons = fit_polys
-            p.floor_font_size = max(_MIN_FONT_SIZE, int(round(fit_fs * 0.5)))
 
     # ------------------------------------------------------------------
     # Step 3: 全页逐行防重叠与防出界 clear()（先清碰撞再做 together 齐平，对齐 Koharu placement/mod.rs）
@@ -769,7 +826,8 @@ def plan_page_font_layout(
         if _is_clear(p.line_polygons, pad):
             continue
 
-        lo = max(_MIN_FONT_SIZE, min(p.floor_font_size, int(round(p.chosen_font_size * 0.5))))
+        # 二分下限放开至 1px：始终找到最大的无重叠/不出界字号，避免卡在半字号导致直接保留越界原字号
+        lo = _HARD_MIN_FONT_SIZE
         hi = p.chosen_font_size - 1
         if hi < lo:
             continue
@@ -815,7 +873,7 @@ def plan_page_font_layout(
                 continue
             least_fs = min(alike_sizes)
             # 防止同组中某侧因异常死板断行被压到极小而把旁边正常主气泡一起拖垮
-            together_floor = max(_MIN_FONT_SIZE, int(round(float(page_size) * _TOGETHER_MIN_PAGE_RATIO)))
+            together_floor = max(_HARD_MIN_FONT_SIZE, int(round(float(page_size) * _TOGETHER_MIN_PAGE_RATIO)))
             target_align_fs = max(least_fs, min(p.chosen_font_size, together_floor))
             if p.chosen_font_size > target_align_fs:
                 new_dst, new_polys, _, _ = _measure_world_geometry(p, target_align_fs, config, resolve_center_fn)
@@ -826,7 +884,6 @@ def plan_page_font_layout(
                     p.chosen_font_size = int(target_align_fs)
                     p.chosen_dst_points = new_dst
                     p.line_polygons = new_polys
-                    p.floor_font_size = min(p.floor_font_size, p.chosen_font_size)
 
     # ------------------------------------------------------------------
     # Step 5: 写回 region.font_size / anchor_modes / dst_points_list

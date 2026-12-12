@@ -39,7 +39,7 @@ from .chinese_linebreak import (
     download_chinese_linebreak_models_if_enabled,
 )
 from .text_replacement_layout import prepare_text_replacements_for_layout, sync_translation_raw_from_layout
-from .page_font_layout import plan_page_font_layout
+from .page_font_layout import extract_bubble_mask_crop, plan_page_font_layout
 from .text_render_eng import apply_manga2eng_line_breaks
 from .rich_text import (
     ensure_rich_text_document,
@@ -1485,7 +1485,9 @@ def _layout_regions_to_font_size(
 
     dst_points_list = []
     anchor_modes: List[Optional[str]] = [None] * len(text_regions)
-    region_bubble_masks: List[Optional[np.ndarray]] = [None] * len(text_regions)
+    region_bubble_masks: List[Optional[object]] = (
+        [None] * len(text_regions) if page_font_consistency_active else []
+    )
     placed_regions: list[tuple[np.ndarray, Optional[np.ndarray]]] = []
     for region_idx, region in enumerate(text_regions):
         if region is None:
@@ -1641,7 +1643,8 @@ def _layout_regions_to_font_size(
                         region_bubble_mask = _build_region_reference_mask(
                             region, balloon_fill_mask, balloon_fill_label_map, balloon_fill_label_count
                         )
-                        region_bubble_masks[region_idx] = region_bubble_mask
+                        if page_font_consistency_active:
+                            region_bubble_masks[region_idx] = extract_bubble_mask_crop(region_bubble_mask)
                     lines_fully_enclosed = (
                         region_bubble_mask is not None
                         and np.count_nonzero(region_bubble_mask) > 0

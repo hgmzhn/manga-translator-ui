@@ -8,6 +8,7 @@ from manga_translator import rendering
 from manga_translator.config import Config
 from manga_translator.manga_translator import MangaTranslator
 from manga_translator.rendering import rich_text
+from manga_translator.rendering.page_font_layout import BubbleMaskCrop, extract_bubble_mask_crop
 from manga_translator.utils import TextBlock
 
 from core.config_models import RenderSettings
@@ -240,3 +241,106 @@ def test_page_font_consistency_respects_skip_scaling_fixed_size_and_rich_text():
         bubble_mask=mask,
     )
     assert len(points) == 1 and points[0] is not None and r_rich.font_size > 0
+
+
+def test_page_font_consistency_stores_detached_mask_crops_only_when_enabled(monkeypatch):
+    big_mask = np.zeros((1600, 1600), dtype=np.uint8)
+    cv2.ellipse(big_mask, (400, 500), (80, 120), 0, 0, 360, 255, -1)
+    crop = extract_bubble_mask_crop(big_mask)
+    assert isinstance(crop, BubbleMaskCrop)
+    assert crop.mask.base is None
+    assert crop.mask.nbytes < big_mask.nbytes // 20
+
+    calls = []
+    real_extract = rendering.extract_bubble_mask_crop
+
+    def tracking_extract(mask_arr):
+        calls.append(True)
+        return real_extract(mask_arr)
+
+    monkeypatch.setattr(rendering, "extract_bubble_mask_crop", tracking_extract)
+
+    image = np.full((800, 800, 3), 255, dtype=np.uint8)
+    mask = np.zeros((800, 800), dtype=np.uint8)
+    cv2.ellipse(mask, (400, 400), (140, 200), 0, 0, 360, 255, -1)
+
+    cfg_off = Config()
+    cfg_off.render.layout_mode = "balloon_fill"
+    cfg_off.render.page_font_consistency = False
+    r_off = _make_block(340, 280, 460, 520, "关闭时不裁剪缓存", fs=40)
+    rendering.resize_regions_to_font_size(
+        image,
+        [r_off],
+        cfg_off,
+        original_img=image.copy(),
+        skip_text_replacements=True,
+        bubble_mask=mask,
+    )
+    assert len(calls) == 0
+
+    cfg_on = Config()
+    cfg_on.render.layout_mode = "balloon_fill"
+    cfg_on.render.page_font_consistency = True
+    r_on = _make_block(340, 280, 460, 520, "开启时只存局部裁剪", fs=40)
+    rendering.resize_regions_to_font_size(
+        image,
+        [r_on],
+        cfg_on,
+        original_img=image.copy(),
+        skip_text_replacements=True,
+        bubble_mask=mask,
+    )
+    assert len(calls) == 1
+
+
+def test_page_font_consistency_shrinks_tiny_bubble_below_8px_to_fit():
+    image = np.full((400, 400, 3), 255, dtype=np.uint8)
+    mask = np.zeros((400, 400), dtype=np.uint8)
+    mask[170:230, 175:225] = 255  # 50x60 tiny bubble
+
+    # 10 vertical chars require ~80px at 8px (> 60px bubble height); must descend below 8px
+    r_tiny = _make_block(180, 175, 220, 225, "一二三四五六七八九十", fs=20, direction="v")
+    config = Config()
+    config.render.layout_mode = "balloon_fill"
+    config.render.disable_auto_wrap = True
+    config.render.page_font_consistency = True
+
+    points = rendering.resize_regions_to_font_size(
+        image,
+        [r_tiny],
+        config,
+        original_img=image.copy(),
+        skip_text_replacements=True,
+        bubble_mask=mask,
+    )
+    poly = np.asarray(points[0]).reshape(-1, 2)
+    assert 1 <= r_tiny.font_size < 8
+    assert poly[:, 1].min() >= 169.0 and poly[:, 1].max() <= 231.0
+
+
+def test_page_font_consistency_clear_shrinks_below_half_to_stay_in_page():
+    image = np.full((600, 600, 3), 255, dtype=np.uint8)
+    mask = np.zeros((600, 600), dtype=np.uint8)
+    cv2.ellipse(mask, (260, 260), (140, 180), 0, 0, 360, 255, -1)
+
+    r_dlg = _make_block(200, 160, 320, 360, "主气泡[BR]正常对白", fs=40, direction="v")
+    # Top anchor at y=520 leaves 80px to bottom edge y=600; fs=40 and fs=20 both overflow,
+    # so clear() must keep searching below 50% (<20px) instead of retaining 40px.
+    r_free_edge = _make_block(480, 520, 560, 780, "边缘自由文字", fs=40, direction="v")
+
+    config = Config()
+    config.render.layout_mode = "balloon_fill"
+    config.render.disable_auto_wrap = True
+    config.render.page_font_consistency = True
+
+    points = rendering.resize_regions_to_font_size(
+        image,
+        [r_dlg, r_free_edge],
+        config,
+        original_img=image.copy(),
+        skip_text_replacements=True,
+        bubble_mask=mask,
+    )
+    poly = np.asarray(points[1]).reshape(-1, 2)
+    assert 1 <= r_free_edge.font_size < 20
+    assert poly[:, 1].min() >= 0.0 and poly[:, 1].max() <= 600.0
