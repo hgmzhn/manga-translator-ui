@@ -216,6 +216,8 @@ class RenderConfig(BaseModel):
     """The layout mode to use for rendering. Options: 'smart_scaling', 'strict', 'balloon_fill'"""
     balloon_fill_mask_layout: bool = False
     """Lay out balloon-fill text against the bubble mask while preserving explicit line breaks."""
+    page_font_consistency: bool = False
+    """Unify dialogue font sizes across a page (Koharu-style page median anchor, per-line bubble fit, conjoined-bubble alignment, and collision guard)."""
     stroke_width: float = 0.07
     """Stroke/border width ratio relative to font size. Default is 0.07 (7%). Set to 0 to disable stroke."""
     enable_template_alignment: bool = False
