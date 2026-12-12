@@ -55,6 +55,7 @@ class RenderParameters:
     letter_spacing: float = 1.0  # 字间距倍数
     layout_mode: str = "smart_scaling"  # 布局模式
     balloon_fill_mask_layout: bool = False  # 按气泡蒙版断句、扩大字号并避免跨气泡碰撞
+    page_font_consistency: bool = False  # 页级字号一致性排版（统一基准字号、逐行气泡适配与防重叠）
     disable_auto_wrap: bool = False  # 禁用自动换行（AI断句）
     font_size_offset: int = 0  # 字体大小偏移
     font_size_minimum: int = 0  # 最小字体大小
@@ -388,6 +389,7 @@ class RenderParameterService:
             'disable_auto_wrap': params.disable_auto_wrap,
             'layout_mode': params.layout_mode,
             'balloon_fill_mask_layout': params.balloon_fill_mask_layout,
+            'page_font_consistency': params.page_font_consistency,
             'font_size_offset': params.font_size_offset,
             'font_size_minimum': params.font_size_minimum,
             'max_font_size': params.max_font_size,

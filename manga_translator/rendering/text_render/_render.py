@@ -931,6 +931,131 @@ def measure_rich_text_metrics(
     }
 
 
+def measure_rich_text_line_boxes(
+    font_size: int,
+    text,
+    is_horizontal: bool,
+    line_spacing: float,
+    alignment: str = "left",
+    config=None,
+    stroke_width: float | None = None,
+    letter_spacing: float = 1.0,
+) -> dict:
+    """测量 richtext.v1 文档，额外返回各行/各列在渲染框内的精确包围盒 [(x0, y0, x1, y1), ...]。
+
+    坐标与 put_text_horizontal / put_text_vertical 的实际绘制位置完全一致，
+    供气泡逐行蒙版适配与逐行防重叠检测使用。
+    """
+    document = _coerce_render_document(text)
+    base_font = max(1, int(font_size))
+    stroke_ratio = _resolve_stroke_ratio(config, stroke_width)
+    measure_bg = (0, 0, 0) if stroke_ratio > 0 else None
+
+    if is_horizontal:
+        layouts = _build_rich_horizontal_layout(
+            document,
+            base_font,
+            stroke_ratio,
+            measure_bg,
+            False,
+            letter_spacing,
+        )
+        if not layouts:
+            return {
+                "width": 0,
+                "height": 0,
+                "n_lines": 0,
+                "body_center": (0.0, 0.0),
+                "line_boxes": [],
+            }
+        max_font = max(
+            [base_font]
+            + [run.font_size for layout in layouts for run in layout.runs]
+        )
+        blur_pad = _document_max_blur_pad(document, max_font)
+        geometry = _rich_horizontal_layout_geometry(
+            layouts, base_font, line_spacing, blur_pad
+        )
+        body_left = float(geometry["left_extra"])
+        body_width = float(geometry["body_width"])
+        line_boxes: list[tuple[float, float, float, float]] = []
+        for normalized_baseline, layout in zip(geometry["baselines"], layouts):
+            line_width = float(layout.logical_width)
+            if alignment == "left":
+                line_left = body_left
+            elif alignment == "center":
+                line_left = body_left + (body_width - line_width) / 2.0
+            else:
+                line_left = body_left + body_width - line_width
+            x0 = line_left + float(layout.paint_bounds.left)
+            x1 = line_left + float(layout.paint_bounds.right)
+            y0 = float(normalized_baseline) + float(layout.paint_bounds.top)
+            y1 = float(normalized_baseline) + float(layout.paint_bounds.bottom)
+            if x1 > x0 and y1 > y0:
+                line_boxes.append((x0, y0, x1, y1))
+        return {
+            "width": int(geometry["paint_width"]),
+            "height": int(geometry["paint_height"]),
+            "n_lines": max(1, len(layouts)),
+            "body_center": geometry["body_center"],
+            "line_boxes": line_boxes,
+        }
+
+    layouts = _build_rich_vertical_layout(
+        document, base_font, stroke_ratio, (0, 0, 0), measure_bg, letter_spacing
+    )
+    if not layouts:
+        return {
+            "width": 0,
+            "height": 0,
+            "n_lines": 0,
+            "body_center": (0.0, 0.0),
+            "line_boxes": [],
+        }
+    max_font = max(
+        [base_font]
+        + [
+            getattr(item, "font_size", 0)
+            for layout in layouts
+            for item in layout.items
+        ]
+    )
+    blur_pad = _document_max_blur_pad(document, max_font)
+    geometry = _rich_vertical_layout_geometry(
+        layouts, base_font, line_spacing, blur_pad
+    )
+    columns = _rich_vertical_column_positions(layouts, geometry, 0.0)
+    body_height = geometry["body_height"]
+    top_extra = float(geometry["top_extra"])
+    line_boxes = []
+    for idx, layout in enumerate(layouts):
+        col_left, col_right, _ = columns[idx]
+        line_origin_y = float(
+            _vertical_line_origin_y(top_extra, alignment, body_height, layout.height)
+        )
+        pb = layout.content_paint_bounds
+        x0 = float(col_left) + min(0.0, float(pb.left))
+        x1 = float(col_right) + max(
+            0.0,
+            float(pb.right) - float(layout.thickness),
+            float(layout.annotation_cross_extent),
+        )
+        y0 = line_origin_y + min(0.0, float(pb.top))
+        y1 = line_origin_y + max(float(layout.height), float(pb.bottom))
+        if x1 > x0 and y1 > y0:
+            line_boxes.append((x0, y0, x1, y1))
+    return {
+        "width": int(geometry["paint_width"]),
+        "height": int(geometry["paint_height"]),
+        "n_lines": len(layouts),
+        "body_center": (
+            float(geometry["body_center_x"]),
+            float(geometry["body_center_y"]),
+        ),
+        "line_boxes": line_boxes,
+    }
+
+
 def measure_rich_text_horizontal(
     font_size: int,
     text,

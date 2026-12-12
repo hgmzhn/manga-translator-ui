@@ -1289,6 +1289,7 @@ class MainAppLogic(QObject):
                     "check_br_and_retry": self._t("label_check_br_and_retry"),
                     "strict_smart_scaling": self._t("label_strict_smart_scaling"),
                     "balloon_fill_mask_layout": self._t("label_balloon_fill_mask_layout"),
+                    "page_font_consistency": self._t("label_page_font_consistency"),
                     "enable_template_alignment": self._t("label_enable_template_alignment"),
                     "paste_mask_dilation_pixels": self._t("label_paste_mask_dilation_pixels"),
                     "ai_renderer_concurrency": self._t("label_ai_renderer_concurrency"),

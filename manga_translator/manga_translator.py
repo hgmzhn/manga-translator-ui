@@ -2171,6 +2171,7 @@ class MangaTranslator:
         return any(
             (
                 getattr(render_cfg, 'layout_mode', None) == 'balloon_fill',
+                bool(getattr(render_cfg, 'page_font_consistency', False)),
                 bool(getattr(render_cfg, 'center_text_in_bubble', False)),
                 bool(getattr(ocr_cfg, 'use_model_bubble_filter', False)),
                 bool(getattr(ocr_cfg, 'use_model_bubble_repair_intersection', False)),
@@ -4206,6 +4207,7 @@ class MangaTranslator:
                                     not skip_font_scaling
                                     and (
                                         getattr(config.render, 'layout_mode', None) == 'balloon_fill'
+                                        or bool(getattr(config.render, 'page_font_consistency', False))
                                         or bool(getattr(config.render, 'center_text_in_bubble', False))
                                     )
                                 )

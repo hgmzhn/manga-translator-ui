@@ -39,6 +39,7 @@ from .chinese_linebreak import (
     download_chinese_linebreak_models_if_enabled,
 )
 from .text_replacement_layout import prepare_text_replacements_for_layout, sync_translation_raw_from_layout
+from .page_font_layout import extract_bubble_mask_crop, plan_page_font_layout
 from .text_render_eng import apply_manga2eng_line_breaks
 from .rich_text import (
     ensure_rich_text_document,
@@ -1408,12 +1409,22 @@ def _layout_regions_to_font_size(
         debug_img = cv2.cvtColor(original_img, cv2.COLOR_RGB2BGR)
         logger.debug("Created debug image for balloon_fill visualization")
 
+    page_font_consistency_active = (
+        bool(getattr(config.render, 'page_font_consistency', False))
+        and not skip_font_scaling
+        and _resolve_configured_fixed_font_size(config) <= 0
+    )
+
     balloon_fill_mask = None
     balloon_fill_label_map = None
     balloon_fill_label_count = None
     # skip_font_scaling（编辑器授权布局）恒用 center_box 锚点，气泡蒙版不参与摆放；
     # 仅 verbose 调试图仍需要蒙版做可视化
-    if mode == 'balloon_fill' and original_img is not None and (not skip_font_scaling or return_debug_img):
+    if (
+        (mode == 'balloon_fill' or page_font_consistency_active)
+        and original_img is not None
+        and (not skip_font_scaling or return_debug_img)
+    ):
         try:
             if bubble_mask is None:
                 logger.warning("balloon_fill image context has no bubble mask, skip global bubble mask")
@@ -1474,6 +1485,9 @@ def _layout_regions_to_font_size(
 
     dst_points_list = []
     anchor_modes: List[Optional[str]] = [None] * len(text_regions)
+    region_bubble_masks: List[Optional[object]] = (
+        [None] * len(text_regions) if page_font_consistency_active else []
+    )
     placed_regions: list[tuple[np.ndarray, Optional[np.ndarray]]] = []
     for region_idx, region in enumerate(text_regions):
         if region is None:
@@ -1623,14 +1637,17 @@ def _layout_regions_to_font_size(
             bubble_layout_rect = None
 
             lines_fully_enclosed = False
-            if mode == 'balloon_fill' and original_img is not None:
+            if (mode == 'balloon_fill' or page_font_consistency_active) and original_img is not None:
                 try:
                     if balloon_fill_mask is not None and np.count_nonzero(balloon_fill_mask) > 0:
                         region_bubble_mask = _build_region_reference_mask(
                             region, balloon_fill_mask, balloon_fill_label_map, balloon_fill_label_count
                         )
+                        if page_font_consistency_active:
+                            region_bubble_masks[region_idx] = extract_bubble_mask_crop(region_bubble_mask)
                     lines_fully_enclosed = (
-                        np.count_nonzero(region_bubble_mask) > 0
+                        region_bubble_mask is not None
+                        and np.count_nonzero(region_bubble_mask) > 0
                         and _region_lines_fully_inside_mask(region, region_bubble_mask)
                     )
                 except Exception as exc:
@@ -1788,6 +1805,29 @@ def _layout_regions_to_font_size(
                     )
 
 
+
+            # 页级字号一致性模式：断句已完成，交由整页统一规划字号与逐行气泡适配，
+            # 跳过单块独立缩放；若开启调试图，仅绘制 OCR 红框与单块气泡黄框，
+            # 最终绿色渲染框由 _finalize_region_font_sizes 统一绘制。
+            if page_font_consistency_active:
+                if debug_img is not None:
+                    try:
+                        ocr_poly = np.asarray(region.min_rect).reshape(-1, 2).astype(np.int32)
+                        if ocr_poly.shape[0] >= 4:
+                            cv2.polylines(debug_img, [ocr_poly], True, (0, 0, 255), 2)
+                        if region_bubble_mask is not None and np.count_nonzero(region_bubble_mask) > 0:
+                            contours, _ = cv2.findContours(
+                                np.where(region_bubble_mask > 0, 255, 0).astype(np.uint8),
+                                cv2.RETR_EXTERNAL,
+                                cv2.CHAIN_APPROX_SIMPLE,
+                            )
+                            if contours:
+                                cv2.drawContours(debug_img, contours, -1, (0, 255, 255), 2)
+                    except Exception:
+                        pass
+                region.font_size = int(max(target_font_size, layout_min_font_size))
+                dst_points_list.append(region.min_rect)
+                continue
 
             # 断句完成后不再按 BR 二次分支：统一用最终文本计算按框适配字号
             # （strict 的布局上限）与候选字号/候选尺寸（smart_scaling、
@@ -2427,7 +2467,25 @@ def _layout_regions_to_font_size(
                 )
         except Exception:
             raise
-        
+
+    if page_font_consistency_active and img is not None and hasattr(img, 'shape') and len(img.shape) >= 2:
+        plan_page_font_layout(
+            img_shape=(int(img.shape[0]), int(img.shape[1])),
+            text_regions=text_regions,
+            region_bubble_masks=region_bubble_masks,
+            global_bubble_mask=balloon_fill_mask,
+            anchor_modes=anchor_modes,
+            dst_points_list=dst_points_list,
+            config=config,
+            render_value_fn=_region_render_value,
+            resolve_horizontal_fn=_resolve_region_render_horizontal,
+            resolve_line_spacing_fn=_resolve_line_spacing_multiplier,
+            resolve_letter_spacing_fn=_resolve_letter_spacing_multiplier,
+            resolve_stroke_width_fn=_resolve_region_stroke_width,
+            effect_padding_fn=_estimate_effect_padding,
+            resolve_center_fn=_resolve_region_layout_center,
+        )
+
     # Add legend to debug image
     if return_debug_img and debug_img is not None:
         # Add legend in top-left corner
