@@ -252,8 +252,11 @@ def analyze_mask_2d(
         return cnt
 
     # 方向判定：默认按高宽比；
-    # 1. 对“宽大于高的多列短竖排气泡”（列长 >= 3 字、列间距 >= 1.5x 行距，且半数以上宽列内
-    #    确有 >=2 段垂直字符分段，排除单行窄体英文/汉字大标题如 "Twilight Obscura"）纠正为竖排；
+    # 1. 对“宽大于高的多列短竖排气泡”纠正为竖排：
+    #    - 常规清晰网格：列长 >= 3 字、列间距 >= 1.5x 行距；
+    #    - 纵列错位粘连：行投影糊成粗块（row_h >= 1.5 * col_w，且列细长度显著高于行细长度）时，
+    #      不再被 broad_rows 漏掉中间单行产生的假行距或偶发横缝误判为横排；
+    #    同时要求半数以上宽列内确有 >=2 段垂直字符分段，排除单行窄体英文/汉字大标题如 "Twilight Obscura"；
     # 2. 对“高大于宽的密集多行横排块”（>=5 条清晰水平行、列投影糊成 >=4 倍行高的宽块、
     #    每行宽度 >= 5 字且行长宽比 > 列长宽比）纠正为横排，避免误伤正常日漫竖排气泡与 2~3 列白描边竖排独白。
     vertical = float(bh_ref) >= float(bw_ref)
@@ -261,13 +264,33 @@ def analyze_mask_2d(
         not vertical
         and med_broad_col is not None
         and len(broad_cols) >= 2
-        and med_broad_col[2] >= 3.0 * float(med_broad_col[1])
-        and col_gap > row_gap
-        and col_gap >= 1.5 * row_gap
+        and med_broad_col[1] > 0
     ):
-        stacked_cols = sum(1 for r in broad_cols if _count_segments_along(r, True, 0.30) >= 2)
-        if stacked_cols >= max(2, (len(broad_cols) + 1) // 2):
-            vertical = True
+        col_w = float(med_broad_col[1])
+        col_aspect = float(med_broad_col[2]) / col_w
+        row_h = float(med_broad_row[1]) if (med_broad_row is not None and med_broad_row[1] > 0) else float(mh)
+        row_aspect = (
+            float(med_broad_row[2]) / row_h
+            if (med_broad_row is not None and row_h > 0.0)
+            else float(mw) / max(1.0, row_h)
+        )
+        if row_h >= 1.4 * col_w:
+            row_runs_eff = [r for r in row_runs if r[1] >= max(2, int(0.25 * row_h))]
+            row_gap_eff = _median_gap(row_runs_eff)
+        else:
+            row_gap_eff = row_gap
+        gap_favors_vertical = col_gap > row_gap_eff and col_gap >= 1.5 * row_gap_eff
+        rows_smeared_vertical = (
+            col_gap >= max(2.0, 0.10 * col_w)
+            and col_gap >= row_gap_eff
+            and row_h >= 1.5 * col_w
+            and col_aspect >= 2.5
+            and col_aspect > 1.2 * row_aspect
+        )
+        if (col_aspect >= 3.0 and gap_favors_vertical) or rows_smeared_vertical:
+            stacked_cols = sum(1 for r in broad_cols if _count_segments_along(r, True, 0.30) >= 2)
+            if stacked_cols >= max(2, (len(broad_cols) + 1) // 2):
+                vertical = True
     elif (
         vertical
         and med_broad_row is not None
