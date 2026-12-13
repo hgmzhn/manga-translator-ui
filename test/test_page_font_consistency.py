@@ -424,3 +424,70 @@ def test_page_font_consistency_does_not_fill_real_narrow_bubble_notch():
     )
     poly = np.asarray(points[0]).reshape(-1, 2)
     assert poly[:, 1].max() <= 609.0
+
+
+def test_page_font_consistency_caches_distance_field_for_shared_unseamed_bubble(monkeypatch):
+    from manga_translator.rendering import page_font_layout
+
+    image = np.full((1200, 1200, 3), 255, dtype=np.uint8)
+    mask = np.zeros((1200, 1200), dtype=np.uint8)
+    # Bubble 1: one large bubble containing three text blocks (no bubble_seams)
+    cv2.ellipse(mask, (420, 600), (260, 420), 0, 0, 360, 255, -1)
+    # Bubble 2: separate single-block bubble
+    cv2.ellipse(mask, (940, 600), (160, 240), 0, 0, 360, 255, -1)
+
+    r1 = _make_block(250, 420, 340, 760, "第一段[BR]共享气泡", fs=42, direction="v")
+    r2 = _make_block(380, 420, 470, 760, "第二段[BR]同一气泡", fs=42, direction="v")
+    r3 = _make_block(510, 420, 600, 760, "第三段[BR]复用距离场", fs=42, direction="v")
+    r4 = _make_block(880, 460, 1000, 740, "独立气泡[BR]单独计算", fs=42, direction="v")
+
+    orig_build = page_font_layout._build_bubble_distance_field
+    build_calls = []
+
+    def _spy_build(crop):
+        res = orig_build(crop)
+        build_calls.append((crop.x0, crop.y0, crop.mask.shape, res))
+        return res
+
+    monkeypatch.setattr(page_font_layout, "_build_bubble_distance_field", _spy_build)
+
+    config = Config()
+    config.render.layout_mode = "balloon_fill"
+    config.render.disable_auto_wrap = True
+    config.render.page_font_consistency = True
+
+    rendering.resize_regions_to_font_size(
+        image,
+        [r1, r2, r3, r4],
+        config,
+        original_img=image.copy(),
+        skip_text_replacements=True,
+        bubble_mask=mask,
+    )
+
+    # 3 blocks in bubble 1 + 1 block in bubble 2 => only 2 distance transforms total
+    assert len(build_calls) == 2
+
+
+def test_crop_distance_field_cache_distinguishes_different_masks_with_same_bbox():
+    from manga_translator.rendering import page_font_layout
+
+    cache = {}
+    m1 = np.full((60, 60), 255, dtype=np.uint8)
+    m2 = np.full((60, 60), 1, dtype=np.uint8)  # same binary mask, different non-zero value
+    m3 = np.full((60, 60), 255, dtype=np.uint8)
+    m3[25:35, :] = 0  # same bbox (x0, y0, 60, 60), different interior boundary
+
+    c1 = page_font_layout.BubbleMaskCrop(x0=10, y0=20, mask=m1)
+    c2 = page_font_layout.BubbleMaskCrop(x0=10, y0=20, mask=m2)
+    c3 = page_font_layout.BubbleMaskCrop(x0=10, y0=20, mask=m3)
+
+    f1 = page_font_layout._get_or_build_crop_distance_field(c1, cache)
+    f2 = page_font_layout._get_or_build_crop_distance_field(c2, cache)
+    f3 = page_font_layout._get_or_build_crop_distance_field(c3, cache)
+
+    assert f1 is not None
+    assert f2 is f1
+    assert f3 is not None and f3 is not f1
+    assert float(f3.dist[30, 30]) == 0.0
+    assert float(f1.dist[30, 30]) > 0.0

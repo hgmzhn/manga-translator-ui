@@ -150,6 +150,40 @@ def _build_bubble_distance_field(crop: Optional[BubbleMaskCrop]) -> Optional[_Bu
     return _BubbleDistanceField(x0=int(crop.x0), y0=int(crop.y0), w=int(w), h=int(h), dist=dist)
 
 
+def _masks_same_binary(a: np.ndarray, b: np.ndarray) -> bool:
+    if a is b:
+        return True
+    if a.shape != b.shape:
+        return False
+    if a.dtype == b.dtype and np.array_equal(a, b):
+        return True
+    return bool(np.array_equal(a > 0, b > 0))
+
+
+def _get_or_build_crop_distance_field(
+    crop: Optional[BubbleMaskCrop],
+    cache: Dict[Tuple[int, int, int, int], List[Tuple[np.ndarray, Optional[_BubbleDistanceField]]]],
+) -> Optional[_BubbleDistanceField]:
+    """按裁剪框范围与二值掩码复用距离场，避免同一原始气泡内多个文字块重复测距与拷贝数组。"""
+    if crop is None or crop.mask is None or crop.mask.size == 0:
+        return None
+    h, w = crop.mask.shape[:2]
+    if w <= 0 or h <= 0:
+        return None
+    key = (int(crop.x0), int(crop.y0), int(h), int(w))
+    bucket = cache.get(key)
+    if bucket is not None:
+        for cached_mask, cached_field in bucket:
+            if _masks_same_binary(cached_mask, crop.mask):
+                return cached_field
+    field = _build_bubble_distance_field(crop)
+    if bucket is None:
+        cache[key] = [(crop.mask, field)]
+    else:
+        bucket.append((crop.mask, field))
+    return field
+
+
 def _build_conjoined_balloon_groups(bubble_mask: Optional[np.ndarray]) -> Optional[np.ndarray]:
     """仅用于无显式切缝记录时的连体兄弟归属 ID 识别（together 向下齐平），绝不放宽气泡安全边界。"""
     if bubble_mask is None or bubble_mask.size == 0:
@@ -622,7 +656,11 @@ def plan_page_font_layout(
 
     unsplit_labels, unsplit_stats = _build_unsplit_bubble_components(global_bubble_mask, bubble_seams)
     group_labels = unsplit_labels if unsplit_labels is not None else _build_conjoined_balloon_groups(global_bubble_mask)
+    unsplit_crop_cache: Dict[int, Optional[BubbleMaskCrop]] = {}
     unsplit_field_cache: Dict[int, Optional[_BubbleDistanceField]] = {}
+    crop_field_cache: Dict[
+        Tuple[int, int, int, int], List[Tuple[np.ndarray, Optional[_BubbleDistanceField]]]
+    ] = {}
     plans: List[_RegionPlan] = []
 
     for idx, region in enumerate(text_regions):
@@ -648,21 +686,30 @@ def plan_page_font_layout(
         rcrop = _coerce_bubble_crop(rmask_raw)
         if unsplit_labels is not None and unsplit_stats is not None and rcrop is not None:
             uid = _lookup_balloon_group_id(rcrop, unsplit_labels, region)
-            ucrop = _extract_group_bubble_crop(uid, unsplit_labels, unsplit_stats) if uid > 0 else None
+            if uid > 0:
+                if uid not in unsplit_crop_cache:
+                    unsplit_crop_cache[uid] = _extract_group_bubble_crop(uid, unsplit_labels, unsplit_stats)
+                ucrop = unsplit_crop_cache[uid]
+            else:
+                ucrop = None
             effective_crop = ucrop or rcrop
             coverage = _ocr_box_bubble_coverage(region, effective_crop, (img_h, img_w))
             if coverage >= _IN_BUBBLE_OCR_SHARE:
-                if uid > 0:
+                if uid > 0 and ucrop is not None:
                     if uid not in unsplit_field_cache:
-                        unsplit_field_cache[uid] = _build_bubble_distance_field(effective_crop)
+                        unsplit_field_cache[uid] = _build_bubble_distance_field(ucrop)
                     bfield = unsplit_field_cache[uid]
                 else:
-                    bfield = _build_bubble_distance_field(effective_crop)
+                    bfield = _get_or_build_crop_distance_field(effective_crop, crop_field_cache)
             else:
                 bfield = None
         else:
             coverage = _ocr_box_bubble_coverage(region, rcrop, (img_h, img_w))
-            bfield = _build_bubble_distance_field(rcrop) if coverage >= _IN_BUBBLE_OCR_SHARE else None
+            bfield = (
+                _get_or_build_crop_distance_field(rcrop, crop_field_cache)
+                if coverage >= _IN_BUBBLE_OCR_SHARE
+                else None
+            )
         in_bubble = bfield is not None
         group_id = _lookup_balloon_group_id(rcrop, group_labels, region) if in_bubble else 0
         is_sfx = str(getattr(region, "det_label", "") or "").lower() == "onomatopoeia"
@@ -695,6 +742,10 @@ def plan_page_font_layout(
                 anchor_mode=eff_anchor,
             )
         )
+
+    unsplit_crop_cache.clear()
+    unsplit_field_cache.clear()
+    crop_field_cache.clear()
 
     if not plans:
         return
