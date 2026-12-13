@@ -6,8 +6,8 @@
    并锚定在检测原文字号中位数附近，避免短译文反向吹大或超大标题拉偏整页；
 2. 逐行/逐列气泡蒙版适配：用每行/每列的实际绘制框（而非整块外接大矩形四顶点）结合气泡距离场
    检验留白，彻底消除椭圆气泡因短尾列空白角撞墙导致的无端缩字；
-3. 大字强调/标题保护（EMPTY）与小字旁注保护：原文字号显著大于页级基准且气泡显得空荡时保留大字感，
-   显著小于基准的气泡内旁注/拟声词不强行拉大；
+3. 大字强调/标题保护（EMPTY）与气泡内 SFX 保护：原文字号显著大于页级基准且气泡显得空荡时保留大字感，
+   气泡内免过滤拟声词（SFX）尊重自身较小字号不强行拉大，常规气泡对白统一向页级基准靠拢；
 4. 严格气泡外边界与不对称气泡锚点回退：所有行严格守在 bubble_mask 内（不压出人物画面）；
    气泡下缘遮挡导致居中字号低于 0.9 * page_size 时尝试切换 top 锚点在气泡内寻优；宽敞独立气泡在保留
    0.45em 留白下温和补满至最多 1.08 * page_size；
@@ -35,11 +35,12 @@ logger = get_logger("render")
 _NEAR_PAGE_RATIO = 0.90  # 气泡内低于 0.9 * page_size 时尝试切换锚点（center/top）以贴合不对称气泡
 _ALIKE_SOURCE_RATIO = 0.85  # 同连体气泡内源字号比值 >= 0.85 视为同类对白需齐平
 _OVERSIZE_SOURCE_RATIO = 1.22  # 原文字号 > 1.22 * page_size 视为潜在大字/标题
-_UNDERSIZE_IN_BUBBLE_RATIO = 0.78  # 气泡内原文字号 < 0.78 * page_size 视为小字旁注/气泡内拟声词，不强行拉大
 _EMPTY_FILL_RATIO = 0.52  # 按 page_size 排布后横向/纵向占比 < 0.52 视为气泡空荡，豁免抬回原字号
 _IN_BUBBLE_OCR_SHARE = 0.65  # OCR 框落入气泡蒙版占比 >= 65% 视为气泡内对白
 _PAGE_SIZE_MIN_MULT = 0.85  # page_size 相对原文字号中位数的下限倍率
-_PAGE_SIZE_MAX_MULT = 1.10  # page_size 相对原文字号中位数的上限倍率
+_PAGE_SIZE_MAX_MULT = 1.25  # page_size 相对原文字号中位数的上限倍率（补齐墨水宽→em 偏差，防止宽敞气泡页整体虚高）
+_PAGE_SIZE_PROBE_MULT = 2.0  # 统计页级舒适容量中位数时的二分探测上限倍率
+_PAGE_SIZE_PROBE_MARGIN_EM = 0.85  # 统计页级基准时的宽裕留白（对齐 Koharu MARGINS=[1.0,0.875,0.75]，防大气泡虚高）
 _ROOMY_MAX_MULT = 1.08  # 宽敞独立气泡在保留宽裕留白下允许温和上浮上限（避免大椭圆显空）
 _ROOMY_MARGIN_EM = 0.45  # 允许温和上浮时必须保持的宽裕留白（em）
 _COMFORT_MARGINS_EM = (0.35, 0.18, 0.0)  # 气泡逐级收紧的安全留白（em），严格不越出 bubble_mask 外轮廓
@@ -149,26 +150,50 @@ def _build_bubble_distance_field(crop: Optional[BubbleMaskCrop]) -> Optional[_Bu
     return _BubbleDistanceField(x0=int(crop.x0), y0=int(crop.y0), w=int(w), h=int(h), dist=dist)
 
 
-def _build_conjoined_balloon_groups(bubble_mask: Optional[np.ndarray]) -> Optional[np.ndarray]:
-    """将 _split_conjoined_bubbles_in_mask 刻出的细缝桥接回去，还原连体气泡归属 ID。"""
+def _build_healed_balloon_components(
+    bubble_mask: Optional[np.ndarray],
+) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
+    """使用形态学闭运算弥合 _split_conjoined_bubbles_in_mask 刻出的细分隔缝，同时严格保持外轮廓不外扩。
+
+    返回 (group_labels, group_stats)：
+    - 同时用于识别连体气泡归属 ID（together 齐平）；
+    - 并允许连体气泡内各块按真实外轮廓而非人工切缝测距（块间避让由 clear() 逐行保障）。
+    """
     if bubble_mask is None or bubble_mask.size == 0:
-        return None
+        return None, None
     img_h, img_w = bubble_mask.shape[:2]
     if img_h <= 0 or img_w <= 0:
-        return None
+        return None, None
     bin_u8 = (bubble_mask > 0).astype(np.uint8)
     if not np.any(bin_u8):
-        return None
+        return None, None
     # koharu_layout_highres._split_conjoined_bubbles_in_mask 的 seam_px = round(max(h,w)/1024 * 2)
-    # 膨胀半径取 seam_px // 2 + 3，足以桥接连体切缝但不会误合并隔开的独立气泡
+    # 闭运算半径取 seam_px // 2 + 3，足以弥合斜向连体切缝且不会外扩气泡外边界
     seam_px = max(2, int(round(float(max(img_h, img_w)) / 1024.0 * 2.0)))
-    bridge_r = max(2, seam_px // 2 + 3)
-    ksize = 2 * bridge_r + 1
-    bridged = (
-        cv2.boxFilter(bin_u8, cv2.CV_32S, (ksize, ksize), normalize=False, borderType=cv2.BORDER_CONSTANT) > 0
-    ).astype(np.uint8)
-    _, group_labels = cv2.connectedComponents(bridged, connectivity=8)
-    return group_labels
+    r_close = max(2, seam_px // 2 + 3)
+    ksize = 2 * r_close + 1
+    kern = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ksize, ksize))
+    healed = cv2.morphologyEx(bin_u8, cv2.MORPH_CLOSE, kern)
+    _, group_labels, group_stats, _ = cv2.connectedComponentsWithStats(healed, connectivity=8)
+    return group_labels, group_stats
+
+
+def _extract_group_bubble_crop(
+    group_id: int,
+    group_labels: np.ndarray,
+    group_stats: np.ndarray,
+) -> Optional[BubbleMaskCrop]:
+    """按连通域统计框 O(1) 局部切片提取单个弥合气泡蒙版，避免按块分配整页数组。"""
+    if group_id <= 0 or group_id >= len(group_stats):
+        return None
+    x0 = int(group_stats[group_id, cv2.CC_STAT_LEFT])
+    y0 = int(group_stats[group_id, cv2.CC_STAT_TOP])
+    w = int(group_stats[group_id, cv2.CC_STAT_WIDTH])
+    h = int(group_stats[group_id, cv2.CC_STAT_HEIGHT])
+    if w <= 0 or h <= 0:
+        return None
+    sub = np.where(group_labels[y0 : y0 + h, x0 : x0 + w] == group_id, np.uint8(255), np.uint8(0))
+    return BubbleMaskCrop(x0=x0, y0=y0, mask=np.ascontiguousarray(sub))
 
 
 def _lookup_balloon_group_id(
@@ -570,7 +595,8 @@ def plan_page_font_layout(
     if img_h <= 0 or img_w <= 0 or not text_regions:
         return
 
-    group_labels = _build_conjoined_balloon_groups(global_bubble_mask)
+    group_labels, group_stats = _build_healed_balloon_components(global_bubble_mask)
+    group_field_cache: Dict[int, Optional[_BubbleDistanceField]] = {}
     plans: List[_RegionPlan] = []
 
     for idx, region in enumerate(text_regions):
@@ -595,9 +621,19 @@ def plan_page_font_layout(
         rmask_raw = region_bubble_masks[idx] if idx < len(region_bubble_masks) else None
         rcrop = _coerce_bubble_crop(rmask_raw)
         coverage = _ocr_box_bubble_coverage(region, rcrop, (img_h, img_w))
-        bfield = _build_bubble_distance_field(rcrop) if coverage >= _IN_BUBBLE_OCR_SHARE else None
+        in_bubble_raw = rcrop is not None and coverage >= _IN_BUBBLE_OCR_SHARE
+        group_id = _lookup_balloon_group_id(rcrop, group_labels, region) if in_bubble_raw else 0
+        if in_bubble_raw:
+            if group_id > 0 and group_labels is not None and group_stats is not None:
+                if group_id not in group_field_cache:
+                    hcrop = _extract_group_bubble_crop(group_id, group_labels, group_stats)
+                    group_field_cache[group_id] = _build_bubble_distance_field(hcrop or rcrop)
+                bfield = group_field_cache[group_id]
+            else:
+                bfield = _build_bubble_distance_field(rcrop)
+        else:
+            bfield = None
         in_bubble = bfield is not None
-        group_id = _lookup_balloon_group_id(rcrop, group_labels, region) if in_bubble else 0
         is_sfx = str(getattr(region, "det_label", "") or "").lower() == "onomatopoeia"
 
         # 气泡内统一居中锚点（对齐 Koharu Anchor::Center，避免顶对齐在椭圆气泡上角撞墙缩字）
@@ -642,7 +678,7 @@ def plan_page_font_layout(
     if source_median is None:
         source_median = max(12.0, float(round((img_h + img_w) / 200.0)))
 
-    probe_cap = max(_HARD_MIN_FONT_SIZE, int(round(source_median * 1.25)))
+    probe_cap = max(_HARD_MIN_FONT_SIZE, int(round(source_median * _PAGE_SIZE_PROBE_MULT)))
     held_sizes: List[float] = []
     for p in dialogue:
         if p.in_bubble and p.bubble_field is not None:
@@ -650,7 +686,7 @@ def plan_page_font_layout(
                 p,
                 _HARD_MIN_FONT_SIZE,
                 probe_cap,
-                _COMFORT_MARGINS_EM[1],
+                _PAGE_SIZE_PROBE_MARGIN_EM,
                 config,
                 resolve_center_fn,
             )
@@ -691,8 +727,10 @@ def plan_page_font_layout(
             target_fs = page_size
             margins = _COMFORT_MARGINS_EM
 
-            # 拟声词（气泡内免过滤 SFX）或显著偏小的气泡内旁注：尊重其自身小字号，不强行拉大到 page_size
-            if p.is_sfx or p.own_font_size < float(page_size) * _UNDERSIZE_IN_BUBBLE_RATIO:
+            # 拟声词（气泡内免过滤 SFX）：尊重其自身小字号，不强行拉大到 page_size；
+            # 气泡内常规对白一律向 page_size 对齐（对齐 Koharu placement/mod.rs），避免省略号/窄假名
+            # 检测字号偏低时把整格正常对白压成蚂蚁字。
+            if p.is_sfx:
                 target_fs = max(_HARD_MIN_FONT_SIZE, int(round(min(p.own_font_size, float(page_size)))))
 
             # 常规对白先按 page_size 逐级收紧留白试排
@@ -728,7 +766,6 @@ def plan_page_font_layout(
             # 在保持宽裕留白（0.45em）下允许最多上浮至 1.08 * page_size，消除大椭圆发空感
             elif (
                 not p.is_sfx
-                and p.own_font_size >= float(page_size) * _UNDERSIZE_IN_BUBBLE_RATIO
                 and fitted_fs is not None
             ):
                 roomy_cap = max(target_fs, int(round(float(page_size) * _ROOMY_MAX_MULT)))

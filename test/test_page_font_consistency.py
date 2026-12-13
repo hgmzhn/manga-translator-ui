@@ -132,11 +132,15 @@ def test_page_font_consistency_preserves_oversized_title_and_tiny_remark():
     cv2.ellipse(mask, (620, 300), (150, 220), 0, 0, 360, 255, -1)
     cv2.ellipse(mask, (980, 300), (170, 250), 0, 0, 360, 255, -1)
     cv2.ellipse(mask, (260, 820), (140, 200), 0, 0, 360, 255, -1)
+    cv2.ellipse(mask, (680, 820), (140, 200), 0, 0, 360, 255, -1)
 
     r_norm1 = _make_block(180, 160, 340, 440, "正常对白[BR]第一段文字", fs=42)
     r_norm2 = _make_block(540, 160, 700, 440, "正常对白[BR]第二段文字", fs=42)
     r_title = _make_block(900, 140, 1060, 460, "大标题！", fs=86)
-    r_tiny = _make_block(220, 760, 300, 880, "扑通♡", fs=24)
+    r_tiny_sfx = _make_block(220, 760, 300, 880, "扑通♡", fs=24)
+    r_tiny_sfx.det_label = "onomatopoeia"
+    # Regular dialogue bubble whose detector ink-breadth estimate is noisy/low (e.g. kana/ellipsis)
+    r_noisy_dlg = _make_block(630, 740, 730, 900, "哦吼", fs=22)
 
     config = Config()
     config.render.layout_mode = "balloon_fill"
@@ -145,7 +149,7 @@ def test_page_font_consistency_preserves_oversized_title_and_tiny_remark():
 
     rendering.resize_regions_to_font_size(
         image,
-        [r_norm1, r_norm2, r_title, r_tiny],
+        [r_norm1, r_norm2, r_title, r_tiny_sfx, r_noisy_dlg],
         config,
         original_img=image.copy(),
         skip_text_replacements=True,
@@ -153,7 +157,8 @@ def test_page_font_consistency_preserves_oversized_title_and_tiny_remark():
     )
 
     assert r_title.font_size > r_norm1.font_size + 15
-    assert r_tiny.font_size <= 26
+    assert r_tiny_sfx.font_size <= 26
+    assert r_noisy_dlg.font_size >= r_norm1.font_size - 4
 
 
 def test_page_font_consistency_respects_strict_notched_bubble_and_debug_img():
@@ -360,3 +365,33 @@ def test_page_font_consistency_clear_shrinks_below_half_to_stay_in_page():
     poly = np.asarray(points[1]).reshape(-1, 2)
     assert 1 <= r_free_edge.font_size < 20
     assert poly[:, 1].min() >= 0.0 and poly[:, 1].max() <= 600.0
+
+
+def test_page_font_consistency_heals_conjoined_seam_without_over_shrinking():
+    image = np.full((1200, 1200, 3), 255, dtype=np.uint8)
+    mask = np.zeros((1200, 1200), dtype=np.uint8)
+
+    # Large conjoined bubble with a thin 4px synthetic seam grazing r_left's right edge
+    cv2.ellipse(mask, (420, 600), (220, 320), 0, 0, 360, 255, -1)
+    cv2.ellipse(mask, (760, 600), (220, 320), 0, 0, 360, 255, -1)
+    mask[280:920, 560:564] = 0
+
+    r_left = _make_block(455, 430, 575, 770, "左边对白[BR]顺滑排版", fs=44, direction="v")
+    r_right = _make_block(700, 430, 820, 770, "右边对白[BR]正常对齐", fs=44, direction="v")
+
+    config = Config()
+    config.render.layout_mode = "balloon_fill"
+    config.render.disable_auto_wrap = True
+    config.render.page_font_consistency = True
+
+    rendering.resize_regions_to_font_size(
+        image,
+        [r_left, r_right],
+        config,
+        original_img=image.copy(),
+        skip_text_replacements=True,
+        bubble_mask=mask,
+    )
+
+    assert r_left.font_size >= 40
+    assert r_left.font_size == r_right.font_size
