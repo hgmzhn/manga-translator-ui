@@ -2,7 +2,7 @@ import itertools
 import math
 import unicodedata
 from collections import Counter
-from typing import List, Optional, Set, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 import networkx as nx
 import numpy as np
@@ -156,6 +156,29 @@ def _get_det_label(txtln: Quadrilateral) -> Optional[str]:
             return label
     return None
 
+def _resolve_block_det_label(txtlns: List[Quadrilateral]) -> Optional[str]:
+    """聚合文本块内各检测框的 det_label，供后续排版区分拟声词（onomatopoeia）等类别。"""
+    labels = [_get_det_label(txtln) for txtln in txtlns]
+    non_empty = [lbl for lbl in labels if lbl]
+    if not non_empty:
+        return None
+    unique_labels = set(non_empty)
+    if len(unique_labels) == 1:
+        only_label = next(iter(unique_labels))
+        # 仅当构成该文本块的全部检测框均为 onomatopoeia 时才标为拟声词，避免混入未标正文的块被误判
+        if only_label == 'onomatopoeia' and any(lbl is None for lbl in labels):
+            return None
+        return only_label
+    # 混合标签时按非拟声词面积加权取主标签，避免对话混入 SFX 框后被当作拟声词限制字号
+    area_by_label: Dict[str, float] = {}
+    for txtln, lbl in zip(txtlns, labels):
+        if lbl and lbl != 'onomatopoeia':
+            area_by_label[lbl] = area_by_label.get(lbl, 0.0) + max(float(getattr(txtln, 'area', 0.0) or 0.0), 1.0)
+    if area_by_label:
+        return max(area_by_label.items(), key=lambda kv: kv[1])[0]
+    return None
+
+
 def _build_text_block_from_txtlns(txtlns: List[Quadrilateral], fg_color: Tuple[int, int, int], bg_color: Tuple[int, int, int], config) -> Optional[TextBlock]:
     unique_txtlns = []
     seen_coords = set()
@@ -201,6 +224,7 @@ def _build_text_block_from_txtlns(txtlns: List[Quadrilateral], fg_color: Tuple[i
         if letter_spacing_val is not None:
             letter_spacing = float(letter_spacing_val)
 
+    det_label = _resolve_block_det_label(unique_txtlns)
     return TextBlock(
         lines,
         texts,
@@ -211,7 +235,8 @@ def _build_text_block_from_txtlns(txtlns: List[Quadrilateral], fg_color: Tuple[i
         bg_color=bg_color,
         line_spacing=line_spacing,
         letter_spacing=letter_spacing,
-        default_stroke_width=stroke_width
+        default_stroke_width=stroke_width,
+        det_label=det_label,
     )
 
 def _filter_model_assisted_small_font_payload(txtlns: List[Quadrilateral]) -> List[Quadrilateral]:

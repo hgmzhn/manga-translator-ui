@@ -491,3 +491,93 @@ def test_crop_distance_field_cache_distinguishes_different_masks_with_same_bbox(
     assert f3 is not None and f3 is not f1
     assert float(f3.dist[30, 30]) == 0.0
     assert float(f1.dist[30, 30]) > 0.0
+
+
+def test_textline_merge_preserves_det_label_for_page_font_consistency_sfx():
+    import asyncio
+    from manga_translator import textline_merge
+    from manga_translator.utils import Quadrilateral
+
+    def _make_quad(x1, y1, x2, y2, text, label, is_block_box=False):
+        pts = np.array([[x1, y1], [x2, y1], [x2, y2], [x1, y2]], dtype=np.int32)
+        q = Quadrilateral(pts, text, 0.95)
+        q.det_label = label
+        if is_block_box:
+            q.is_block_box = True
+            q.detected_direction = "v"
+        return q
+
+    image = np.full((1200, 1200, 3), 255, dtype=np.uint8)
+    mask = np.zeros((1200, 1200), dtype=np.uint8)
+    # Bubble 1: normal dialogue
+    cv2.ellipse(mask, (260, 420), (160, 260), 0, 0, 360, 255, -1)
+    # Bubble 2: normal dialogue
+    cv2.ellipse(mask, (640, 420), (160, 260), 0, 0, 360, 255, -1)
+    # Bubble 3: roomy bubble containing a tiny SFX block (block-box path)
+    cv2.ellipse(mask, (980, 420), (150, 240), 0, 0, 360, 255, -1)
+    # Bubble 4: roomy bubble containing a tiny SFX line (regular merge path)
+    cv2.ellipse(mask, (600, 920), (160, 220), 0, 0, 360, 255, -1)
+
+    q_dlg1 = _make_quad(238, 300, 282, 540, "正常对白甲", "text", is_block_box=True)
+    q_dlg2 = _make_quad(618, 300, 662, 540, "正常对白乙", "text", is_block_box=True)
+    q_sfx_block = _make_quad(972, 390, 988, 450, "ドキ", "onomatopoeia", is_block_box=True)
+    q_sfx_merge = _make_quad(592, 890, 608, 950, "パチ", "onomatopoeia", is_block_box=False)
+
+    config = Config()
+    config.render.layout_mode = "balloon_fill"
+    config.render.disable_auto_wrap = True
+    config.render.page_font_consistency = True
+
+    regions = asyncio.run(
+        textline_merge.dispatch(
+            [q_dlg1, q_dlg2, q_sfx_block, q_sfx_merge],
+            width=1200,
+            height=1200,
+            config=config,
+        )
+    )
+    assert len(regions) == 4
+    by_text = {r.text: r for r in regions}
+    assert by_text["正常对白甲"].det_label == "text"
+    assert by_text["ドキ"].det_label == "onomatopoeia"
+    assert by_text["パチ"].det_label == "onomatopoeia"
+
+    # JSON / TextBlock(**to_dict()) round-trip preserves det_label
+    sfx_roundtrip = TextBlock(**by_text["ドキ"].to_dict())
+    assert sfx_roundtrip.det_label == "onomatopoeia"
+
+    # Mixed onomatopoeia + text merge must NOT misclassify as onomatopoeia
+    mixed_block = textline_merge._build_text_block_from_txtlns(
+        [
+            _make_quad(100, 100, 140, 220, "正文", "text"),
+            _make_quad(150, 100, 170, 160, "效果音", "onomatopoeia"),
+        ],
+        (0, 0, 0),
+        (255, 255, 255),
+        config,
+    )
+    assert mixed_block is not None and mixed_block.det_label == "text"
+
+    # Production conversion chain into resize_regions_to_font_size:
+    # do NOT manually assign region.det_label here; verify is_sfx protection activates naturally.
+    by_text["正常对白甲"].translation = "普通对白一"
+    by_text["正常对白乙"].translation = "普通对白二"
+    by_text["ドキ"].translation = "扑通♡"
+    by_text["パチ"].translation = "啪嗒"
+    for r in regions:
+        r.target_lang = "CHS"
+        r._direction = "v"
+
+    rendering.resize_regions_to_font_size(
+        image,
+        regions,
+        config,
+        original_img=image.copy(),
+        skip_text_replacements=True,
+        bubble_mask=mask,
+    )
+
+    assert by_text["正常对白甲"].font_size >= 38
+    assert by_text["正常对白乙"].font_size >= 38
+    assert by_text["ドキ"].font_size <= 20
+    assert by_text["パチ"].font_size <= 20

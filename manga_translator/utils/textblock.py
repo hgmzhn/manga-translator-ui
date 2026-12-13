@@ -278,6 +278,12 @@ class TextBlock(object):
             self.estimated_line_count = None
         raw_detected_dir = _normalize_direction_token(kwargs.get('detected_direction'))
         self.detected_direction: Optional[str] = raw_detected_dir if raw_detected_dir in ('h', 'v') else None
+        raw_det_label = kwargs.get('det_label')
+        self.det_label: Optional[str] = (
+            raw_det_label.strip().lower()
+            if isinstance(raw_det_label, str) and raw_det_label.strip()
+            else None
+        )
 
         # 可选：从 JSON 读取的渲染中心（优先于 lines 自动计算中心）
         center_override = kwargs.get('center', None)
@@ -533,6 +539,9 @@ class TextBlock(object):
         detected_dir = _normalize_direction_token(getattr(self, 'detected_direction', None))
         if detected_dir in ('h', 'v'):
             result['detected_direction'] = detected_dir
+        det_label = getattr(self, 'det_label', None)
+        if isinstance(det_label, str) and det_label.strip():
+            result['det_label'] = det_label.strip().lower()
         result.update(render_box_extra)
         return result
 
