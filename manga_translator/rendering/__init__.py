@@ -1350,6 +1350,7 @@ def resize_regions_to_font_size(
     skip_font_scaling: bool = False,
     skip_text_replacements: bool = False,
     bubble_mask: Optional[np.ndarray] = None,
+    bubble_seams: Optional[List[Tuple[int, int, np.ndarray]]] = None,
 ):
     """Finish automatic layout before applying global font-size settings."""
     dst_points_list, anchor_modes, debug_img = _layout_regions_to_font_size(
@@ -1361,6 +1362,7 @@ def resize_regions_to_font_size(
         skip_font_scaling=skip_font_scaling,
         skip_text_replacements=skip_text_replacements,
         bubble_mask=bubble_mask,
+        bubble_seams=bubble_seams,
     )
     _finalize_region_font_sizes(
         text_regions,
@@ -1384,6 +1386,7 @@ def _layout_regions_to_font_size(
     skip_font_scaling: bool = False,
     skip_text_replacements: bool = False,
     bubble_mask: Optional[np.ndarray] = None,
+    bubble_seams: Optional[List[Tuple[int, int, np.ndarray]]] = None,
 ):
     """
     Calculate automatic layout without applying global font-size settings.
@@ -2474,6 +2477,7 @@ def _layout_regions_to_font_size(
             text_regions=text_regions,
             region_bubble_masks=region_bubble_masks,
             global_bubble_mask=balloon_fill_mask,
+            bubble_seams=bubble_seams,
             anchor_modes=anchor_modes,
             dst_points_list=dst_points_list,
             config=config,
@@ -2509,6 +2513,7 @@ async def dispatch(
     skip_text_replacements: bool = False,
     render_alpha: Optional[np.ndarray] = None,
     bubble_mask: Optional[np.ndarray] = None,
+    bubble_seams: Optional[List[Tuple[int, int, np.ndarray]]] = None,
     ):
 
     if config is None:
@@ -2549,6 +2554,7 @@ async def dispatch(
         skip_font_scaling=skip_font_scaling,
         skip_text_replacements=skip_text_replacements,
         bubble_mask=bubble_mask,
+        bubble_seams=bubble_seams,
     )
     sync_translation_raw_from_layout(
         text_regions,

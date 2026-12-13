@@ -54,6 +54,7 @@ from .detection import (
     detector_supports_native_bubble_mask,
     detector_supports_native_panels,
     take_detector_bubble_mask,
+    take_detector_bubble_seams,
     take_detector_panels,
 )
 from .detection import dispatch as dispatch_detection
@@ -360,6 +361,7 @@ class MangaTranslator:
     _CONTEXT_INTERMEDIATE_FIELDS = (
         'img_rgb',
         'bubble_mask',
+        'bubble_seams',
         'detected_panels',
         'img_colorized',
         'upscaled',
@@ -2013,17 +2015,20 @@ class MangaTranslator:
 
             if want_native_bubble_mask and ctx.bubble_mask is None:
                 native_bubble_mask = take_detector_bubble_mask(config.detector.detector)
+                native_bubble_seams = take_detector_bubble_seams(config.detector.detector)
                 if (
                     native_bubble_mask is not None
                     and getattr(ctx, 'img_rgb', None) is not None
                     and native_bubble_mask.shape[:2] == ctx.img_rgb.shape[:2]
                 ):
                     ctx.bubble_mask = native_bubble_mask
+                    ctx.bubble_seams = native_bubble_seams
                     logger.info(
                         f"Bubble mask reused from detector '{config.detector.detector.value}' "
                         f"(skipped MangaLens, nonzero={int(np.count_nonzero(native_bubble_mask))})"
                     )
                 else:
+                    ctx.bubble_seams = None
                     self._prime_bubble_detection_cache(config, ctx)
 
             if want_native_panels:
@@ -2199,10 +2204,12 @@ class MangaTranslator:
         try:
             result = detect_bubbles_with_mangalens(image, return_annotated=False, verbose=False)
             ctx.bubble_mask = build_bubble_mask_from_mangalens_result(result, image.shape[:2])
+            ctx.bubble_seams = None
             detected = len(result.detections) if result is not None else 0
             logger.info(f"Bubble mask prepared in image context: detections={detected}")
         except Exception as exc:
             ctx.bubble_mask = np.zeros(image.shape[:2], dtype=np.uint8)
+            ctx.bubble_seams = None
             logger.warning(f"Bubble mask preparation failed: {exc}")
 
     def _save_labeled_textline_debug_image(self, img_rgb: np.ndarray, textlines: List, filename: str = 'bboxes_unfiltered_labeled.png'):
@@ -3657,6 +3664,7 @@ class MangaTranslator:
                 skip_text_replacements=skip_text_replacements or bool(getattr(ctx, 'skip_text_replacements', False)),
                 render_alpha=render_alpha,
                 bubble_mask=ctx.bubble_mask,
+                bubble_seams=getattr(ctx, 'bubble_seams', None),
             )
             
             # Handle debug image if returned
@@ -3696,6 +3704,7 @@ class MangaTranslator:
             del ctx.img_rgb
             ctx.img_rgb = None
         ctx.bubble_mask = None
+        ctx.bubble_seams = None
         if hasattr(ctx, 'img_inpainted') and ctx.img_inpainted is not None:
             del ctx.img_inpainted
             ctx.img_inpainted = None
@@ -4185,6 +4194,7 @@ class MangaTranslator:
                             
                             ctx.img_rgb, ctx.img_alpha = load_image(ctx.upscaled)
                             ctx.bubble_mask = None
+                            ctx.bubble_seams = None
                             
                             # 验证加载的图片
                             if ctx.img_rgb is None or ctx.img_rgb.size == 0:
@@ -4237,9 +4247,11 @@ class MangaTranslator:
                                         # array so the bubble mask stays with the same context.
                                         mask_ctx.img_rgb = ctx.img_rgb
                                         mask_ctx.bubble_mask = ctx.bubble_mask
+                                        mask_ctx.bubble_seams = getattr(ctx, 'bubble_seams', None)
                                         mask_ctx.image_name = image_name
                                         _, generated_mask_raw, generated_mask = await self._run_detection(config, mask_ctx)
                                         ctx.bubble_mask = mask_ctx.bubble_mask
+                                        ctx.bubble_seams = getattr(mask_ctx, 'bubble_seams', None)
                                         if generated_mask_raw is not None:
                                             ctx.mask_raw = generated_mask_raw
                                         if generated_mask is not None:
@@ -4940,6 +4952,7 @@ class MangaTranslator:
             
             ctx.img_rgb, ctx.img_alpha = load_image(ctx.upscaled)
             ctx.bubble_mask = None
+            ctx.bubble_seams = None
             
             # 验证加载的图片
             if ctx.img_rgb is None or ctx.img_rgb.size == 0:
@@ -5091,6 +5104,7 @@ class MangaTranslator:
 
         ctx.img_rgb, ctx.img_alpha = load_image(ctx.upscaled)
         ctx.bubble_mask = None
+        ctx.bubble_seams = None
         
         # 验证加载的图片
         if ctx.img_rgb is None or ctx.img_rgb.size == 0:

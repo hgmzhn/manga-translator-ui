@@ -127,6 +127,7 @@ class KoharuLayoutHighresDetector(OfflineDetector):
         self._mean_tensor: Optional[torch.Tensor] = None
         self._std_tensor: Optional[torch.Tensor] = None
         self._last_bubble_mask: Optional[np.ndarray] = None
+        self._last_bubble_seams: Optional[List[Tuple[int, int, np.ndarray]]] = None
         self._last_panels: Optional[List[Tuple[float, float, float, float]]] = None
 
     def take_last_bubble_mask(self) -> Optional[np.ndarray]:
@@ -134,6 +135,12 @@ class KoharuLayoutHighresDetector(OfflineDetector):
         mask = self._last_bubble_mask
         self._last_bubble_mask = None
         return mask
+
+    def take_last_bubble_seams(self) -> Optional[List[Tuple[int, int, np.ndarray]]]:
+        """取出最近一次连体气泡切分显式刻出的人工切缝裁剪列表 [(x0, y0, uint8_mask), ...] 并清空缓存。"""
+        seams = self._last_bubble_seams
+        self._last_bubble_seams = None
+        return seams
 
     def take_last_panels(self) -> Optional[List[Tuple[float, float, float, float]]]:
         """取出最近一次检测产出的分镜框列表 [(x1, y1, x2, y2), ...] 并清空缓存。"""
@@ -290,6 +297,7 @@ class KoharuLayoutHighresDetector(OfflineDetector):
         self._mean_tensor = None
         self._std_tensor = None
         self._last_bubble_mask = None
+        self._last_bubble_seams = None
         self._last_panels = None
         if torch.cuda.is_available():
             try:
@@ -2046,17 +2054,19 @@ class KoharuLayoutHighresDetector(OfflineDetector):
         cls,
         bubble_mask: np.ndarray,
         text_items: List[_DetItem],
-    ) -> None:
+    ) -> List[Tuple[int, int, np.ndarray]]:
         """检测并切分包含多个独立对白块的连体气泡：
         在 own_bubble_mask 内部于窄腰处刻出 2px 级细分隔缝（保护字形像素），
-        让下游 balloon_fill 与蒙版膨胀限制自动将连体双气泡按独立空间处理。
+        让下游 balloon_fill 与蒙版膨胀限制自动将连体双气泡按独立空间处理，
+        同时返回显式刻出的人工切缝紧凑裁剪列表 [(x0, y0, uint8_mask), ...] 供页级排版精准还原真实气泡轮廓。
         """
+        seams: List[Tuple[int, int, np.ndarray]] = []
         if bubble_mask is None or bubble_mask.size == 0 or len(text_items) < 2:
-            return
+            return seams
         img_h, img_w = bubble_mask.shape[:2]
         cc_n, cc_labels, cc_stats, _ = cv2.connectedComponentsWithStats(bubble_mask, connectivity=4)
         if cc_n <= 1:
-            return
+            return seams
 
         # 将每个 text 归属到覆盖其最多字形像素（>= 50%）的气泡连通域
         groups: Dict[int, List[_DetItem]] = {}
@@ -2146,11 +2156,19 @@ class KoharuLayoutHighresDetector(OfflineDetector):
                         cls._watershed_split_component(sub_m, grp, glyph_protect, seam_px)
                         work_mask[(sub_labels == scid) & (sub_m == 0)] = 0
 
-            # 回写刻缝结果到全局 bubble_mask（仅修改当前连通域像素）
+            # 回写刻缝结果到全局 bubble_mask（仅修改当前连通域像素），并记录紧凑切缝裁剪
             carved = comp_bool & (work_mask == 0)
             if np.any(carved):
                 roi_dst = bubble_mask[ry : ry + rh, rx : rx + rw]
                 roi_dst[carved] = 0
+                nz = cv2.findNonZero(carved.astype(np.uint8))
+                if nz is not None:
+                    cx0, cy0, cw, ch = cv2.boundingRect(nz)
+                    seam_crop = np.ascontiguousarray(
+                        np.where(carved[cy0 : cy0 + ch, cx0 : cx0 + cw], np.uint8(255), np.uint8(0))
+                    )
+                    seams.append((int(rx + cx0), int(ry + cy0), seam_crop))
+        return seams
 
     @classmethod
     def _glyph_share_in_mask(cls, item: _DetItem, target_mask: np.ndarray) -> float:
@@ -2414,6 +2432,7 @@ class KoharuLayoutHighresDetector(OfflineDetector):
     ):
         orig_h, orig_w = image.shape[:2] if (image is not None and getattr(image, "ndim", 0) >= 2) else (0, 0)
         self._last_bubble_mask = None
+        self._last_bubble_seams = None
         self._last_panels = None
         self._pending_sfx_filter = bool(use_sfx_filter)
         self._pending_sfx_include_bubble = bool(sfx_filter_include_bubble_text)
@@ -2440,6 +2459,21 @@ class KoharuLayoutHighresDetector(OfflineDetector):
                 and self._last_bubble_mask.shape[:2] != (orig_h, orig_w)
             ):
                 self._last_bubble_mask = self._last_bubble_mask[:orig_h, :orig_w].copy()
+                if self._last_bubble_seams:
+                    clamped_seams: List[Tuple[int, int, np.ndarray]] = []
+                    for sx, sy, smask in self._last_bubble_seams:
+                        sh, sw = smask.shape[:2]
+                        ix0 = max(0, int(sx))
+                        iy0 = max(0, int(sy))
+                        ix1 = min(orig_w, int(sx) + sw)
+                        iy1 = min(orig_h, int(sy) + sh)
+                        if ix1 > ix0 and iy1 > iy0:
+                            sub = np.ascontiguousarray(
+                                smask[iy0 - sy : iy1 - sy, ix0 - sx : ix1 - sx], dtype=np.uint8
+                            ).copy()
+                            if np.any(sub):
+                                clamped_seams.append((ix0, iy0, sub))
+                    self._last_bubble_seams = clamped_seams or None
             if self._last_panels is not None and orig_h > 0 and orig_w > 0:
                 clamped_panels: List[Tuple[float, float, float, float]] = []
                 for px1, py1, px2, py2 in self._last_panels:
@@ -2614,10 +2648,12 @@ class KoharuLayoutHighresDetector(OfflineDetector):
             lettering_items = kept_lettering
 
         if want_bubble_mask:
+            seams: List[Tuple[int, int, np.ndarray]] = []
             if own_bubble_mask is not None:
                 text_only_items = [it for it in lettering_items if it.label == "text"]
-                self._split_conjoined_bubbles_in_mask(own_bubble_mask, text_only_items)
+                seams = self._split_conjoined_bubbles_in_mask(own_bubble_mask, text_only_items)
             self._last_bubble_mask = own_bubble_mask
+            self._last_bubble_seams = seams or None
 
         raw_mask = self._compose_union_mask(lettering_items, orig_h, orig_w)
 

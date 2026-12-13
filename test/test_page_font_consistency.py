@@ -374,6 +374,7 @@ def test_page_font_consistency_heals_conjoined_seam_without_over_shrinking():
     # Large conjoined bubble with a thin 4px synthetic seam grazing r_left's right edge
     cv2.ellipse(mask, (420, 600), (220, 320), 0, 0, 360, 255, -1)
     cv2.ellipse(mask, (760, 600), (220, 320), 0, 0, 360, 255, -1)
+    seam_crop = np.where(mask[280:920, 560:564] > 0, np.uint8(255), np.uint8(0))
     mask[280:920, 560:564] = 0
 
     r_left = _make_block(455, 430, 575, 770, "左边对白[BR]顺滑排版", fs=44, direction="v")
@@ -391,7 +392,35 @@ def test_page_font_consistency_heals_conjoined_seam_without_over_shrinking():
         original_img=image.copy(),
         skip_text_replacements=True,
         bubble_mask=mask,
+        bubble_seams=[(560, 280, seam_crop)],
     )
 
     assert r_left.font_size >= 40
     assert r_left.font_size == r_right.font_size
+
+
+def test_page_font_consistency_does_not_fill_real_narrow_bubble_notch():
+    image = np.full((1000, 1000, 3), 255, dtype=np.uint8)
+    mask = np.zeros((1000, 1000), dtype=np.uint8)
+
+    # Single bubble with a real 4px narrow dark intrusion (e.g. hair/border) near y=610
+    cv2.ellipse(mask, (500, 500), (180, 260), 0, 0, 360, 255, -1)
+    mask[608:612, 320:680] = 0
+
+    r_top = _make_block(440, 350, 560, 580, "上段对白[BR]不能压线", fs=44, direction="v")
+    config = Config()
+    config.render.layout_mode = "balloon_fill"
+    config.render.disable_auto_wrap = True
+    config.render.page_font_consistency = True
+
+    # No bubble_seams passed: the 4px gap is a real boundary and must NOT be bridged by morphology
+    points = rendering.resize_regions_to_font_size(
+        image,
+        [r_top],
+        config,
+        original_img=image.copy(),
+        skip_text_replacements=True,
+        bubble_mask=mask,
+    )
+    poly = np.asarray(points[0]).reshape(-1, 2)
+    assert poly[:, 1].max() <= 609.0

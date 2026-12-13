@@ -150,32 +150,56 @@ def _build_bubble_distance_field(crop: Optional[BubbleMaskCrop]) -> Optional[_Bu
     return _BubbleDistanceField(x0=int(crop.x0), y0=int(crop.y0), w=int(w), h=int(h), dist=dist)
 
 
-def _build_healed_balloon_components(
-    bubble_mask: Optional[np.ndarray],
-) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
-    """使用形态学闭运算弥合 _split_conjoined_bubbles_in_mask 刻出的细分隔缝，同时严格保持外轮廓不外扩。
-
-    返回 (group_labels, group_stats)：
-    - 同时用于识别连体气泡归属 ID（together 齐平）；
-    - 并允许连体气泡内各块按真实外轮廓而非人工切缝测距（块间避让由 clear() 逐行保障）。
-    """
+def _build_conjoined_balloon_groups(bubble_mask: Optional[np.ndarray]) -> Optional[np.ndarray]:
+    """仅用于无显式切缝记录时的连体兄弟归属 ID 识别（together 向下齐平），绝不放宽气泡安全边界。"""
     if bubble_mask is None or bubble_mask.size == 0:
+        return None
+    img_h, img_w = bubble_mask.shape[:2]
+    if img_h <= 0 or img_w <= 0:
+        return None
+    bin_u8 = (bubble_mask > 0).astype(np.uint8)
+    if not np.any(bin_u8):
+        return None
+    seam_px = max(2, int(round(float(max(img_h, img_w)) / 1024.0 * 2.0)))
+    bridge_r = max(2, seam_px // 2 + 3)
+    ksize = 2 * bridge_r + 1
+    bridged = (
+        cv2.boxFilter(bin_u8, cv2.CV_32S, (ksize, ksize), normalize=False, borderType=cv2.BORDER_CONSTANT) > 0
+    ).astype(np.uint8)
+    _, group_labels = cv2.connectedComponents(bridged, connectivity=8)
+    return group_labels
+
+
+def _build_unsplit_bubble_components(
+    bubble_mask: Optional[np.ndarray],
+    bubble_seams: Optional[List[Tuple[int, int, np.ndarray]]],
+) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
+    """仅恢复检测器显式记录的连体人工切缝像素，还原未切缝前的真实气泡轮廓，绝不填平真实缺口或边框。"""
+    if bubble_mask is None or bubble_mask.size == 0 or not bubble_seams:
         return None, None
     img_h, img_w = bubble_mask.shape[:2]
     if img_h <= 0 or img_w <= 0:
         return None, None
-    bin_u8 = (bubble_mask > 0).astype(np.uint8)
-    if not np.any(bin_u8):
+    unsplit = (bubble_mask > 0).astype(np.uint8)
+    restored_any = False
+    for sx, sy, smask in bubble_seams:
+        if smask is None or smask.size == 0:
+            continue
+        sh, sw = smask.shape[:2]
+        ix0 = max(0, int(sx))
+        iy0 = max(0, int(sy))
+        ix1 = min(img_w, int(sx) + sw)
+        iy1 = min(img_h, int(sy) + sh)
+        if ix1 <= ix0 or iy1 <= iy0:
+            continue
+        sub = smask[iy0 - int(sy) : iy1 - int(sy), ix0 - int(sx) : ix1 - int(sx)] > 0
+        if np.any(sub):
+            unsplit[iy0:iy1, ix0:ix1][sub] = 1
+            restored_any = True
+    if not restored_any or not np.any(unsplit):
         return None, None
-    # koharu_layout_highres._split_conjoined_bubbles_in_mask 的 seam_px = round(max(h,w)/1024 * 2)
-    # 闭运算半径取 seam_px // 2 + 3，足以弥合斜向连体切缝且不会外扩气泡外边界
-    seam_px = max(2, int(round(float(max(img_h, img_w)) / 1024.0 * 2.0)))
-    r_close = max(2, seam_px // 2 + 3)
-    ksize = 2 * r_close + 1
-    kern = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ksize, ksize))
-    healed = cv2.morphologyEx(bin_u8, cv2.MORPH_CLOSE, kern)
-    _, group_labels, group_stats, _ = cv2.connectedComponentsWithStats(healed, connectivity=8)
-    return group_labels, group_stats
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(unsplit, connectivity=8)
+    return labels, stats
 
 
 def _extract_group_bubble_crop(
@@ -183,7 +207,7 @@ def _extract_group_bubble_crop(
     group_labels: np.ndarray,
     group_stats: np.ndarray,
 ) -> Optional[BubbleMaskCrop]:
-    """按连通域统计框 O(1) 局部切片提取单个弥合气泡蒙版，避免按块分配整页数组。"""
+    """按连通域统计框 O(1) 局部切片提取单个还原后的真实气泡蒙版，避免按块分配整页数组。"""
     if group_id <= 0 or group_id >= len(group_stats):
         return None
     x0 = int(group_stats[group_id, cv2.CC_STAT_LEFT])
@@ -579,6 +603,7 @@ def plan_page_font_layout(
     text_regions: List[Optional[TextBlock]],
     region_bubble_masks: List[Optional[object]],
     global_bubble_mask: Optional[np.ndarray],
+    bubble_seams: Optional[List[Tuple[int, int, np.ndarray]]] = None,
     anchor_modes: List[Optional[str]],
     dst_points_list: list,
     config: Config,
@@ -595,8 +620,9 @@ def plan_page_font_layout(
     if img_h <= 0 or img_w <= 0 or not text_regions:
         return
 
-    group_labels, group_stats = _build_healed_balloon_components(global_bubble_mask)
-    group_field_cache: Dict[int, Optional[_BubbleDistanceField]] = {}
+    unsplit_labels, unsplit_stats = _build_unsplit_bubble_components(global_bubble_mask, bubble_seams)
+    group_labels = unsplit_labels if unsplit_labels is not None else _build_conjoined_balloon_groups(global_bubble_mask)
+    unsplit_field_cache: Dict[int, Optional[_BubbleDistanceField]] = {}
     plans: List[_RegionPlan] = []
 
     for idx, region in enumerate(text_regions):
@@ -620,20 +646,25 @@ def plan_page_font_layout(
 
         rmask_raw = region_bubble_masks[idx] if idx < len(region_bubble_masks) else None
         rcrop = _coerce_bubble_crop(rmask_raw)
-        coverage = _ocr_box_bubble_coverage(region, rcrop, (img_h, img_w))
-        in_bubble_raw = rcrop is not None and coverage >= _IN_BUBBLE_OCR_SHARE
-        group_id = _lookup_balloon_group_id(rcrop, group_labels, region) if in_bubble_raw else 0
-        if in_bubble_raw:
-            if group_id > 0 and group_labels is not None and group_stats is not None:
-                if group_id not in group_field_cache:
-                    hcrop = _extract_group_bubble_crop(group_id, group_labels, group_stats)
-                    group_field_cache[group_id] = _build_bubble_distance_field(hcrop or rcrop)
-                bfield = group_field_cache[group_id]
+        if unsplit_labels is not None and unsplit_stats is not None and rcrop is not None:
+            uid = _lookup_balloon_group_id(rcrop, unsplit_labels, region)
+            ucrop = _extract_group_bubble_crop(uid, unsplit_labels, unsplit_stats) if uid > 0 else None
+            effective_crop = ucrop or rcrop
+            coverage = _ocr_box_bubble_coverage(region, effective_crop, (img_h, img_w))
+            if coverage >= _IN_BUBBLE_OCR_SHARE:
+                if uid > 0:
+                    if uid not in unsplit_field_cache:
+                        unsplit_field_cache[uid] = _build_bubble_distance_field(effective_crop)
+                    bfield = unsplit_field_cache[uid]
+                else:
+                    bfield = _build_bubble_distance_field(effective_crop)
             else:
-                bfield = _build_bubble_distance_field(rcrop)
+                bfield = None
         else:
-            bfield = None
+            coverage = _ocr_box_bubble_coverage(region, rcrop, (img_h, img_w))
+            bfield = _build_bubble_distance_field(rcrop) if coverage >= _IN_BUBBLE_OCR_SHARE else None
         in_bubble = bfield is not None
+        group_id = _lookup_balloon_group_id(rcrop, group_labels, region) if in_bubble else 0
         is_sfx = str(getattr(region, "det_label", "") or "").lower() == "onomatopoeia"
 
         # 气泡内统一居中锚点（对齐 Koharu Anchor::Center，避免顶对齐在椭圆气泡上角撞墙缩字）
