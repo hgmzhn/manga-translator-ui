@@ -346,6 +346,30 @@ def _should_use_per_block_canvas_buckets(device: Optional[str]) -> bool:
         and bool(getattr(torch.version, "hip", None))
     )
 
+
+def _clear_cuda_per_block_caches(device: Optional[Any]) -> None:
+    """在非 ROCm 的 NVIDIA CUDA 逐块修复变尺寸或收尾时清理 cuFFT 计划与显存碎片。"""
+    device_str = str(device) if device is not None else ""
+    if (
+        not device_str.startswith("cuda")
+        or bool(getattr(torch.version, "hip", None))
+        or not torch.cuda.is_available()
+    ):
+        return
+    try:
+        dev = torch.device(device_str)
+        device_index = dev.index if dev.index is not None else torch.cuda.current_device()
+        cufft_cache = getattr(torch.backends.cuda, "cufft_plan_cache", None)
+        if cufft_cache is not None:
+            try:
+                cufft_cache[device_index].clear()
+            except Exception:
+                cufft_cache.clear()
+        with torch.cuda.device(device_index):
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+
 class MangaTranslator:
     verbose: bool
     ignore_errors: bool
@@ -3549,23 +3573,32 @@ class MangaTranslator:
                         remaining_mask = ctx.mask.copy()
 
                     block_dispatch_time = 0.0
+                    prev_block_shape = None
 
                     async def _inpaint_block(crop, msk):
-                        nonlocal block_dispatch_time
+                        nonlocal block_dispatch_time, prev_block_shape
                         self._check_cancelled()
+                        block_shape = tuple(crop.shape[:2]) if getattr(crop, 'ndim', 0) >= 2 else None
+                        if prev_block_shape is not None and block_shape != prev_block_shape:
+                            _clear_cuda_per_block_caches(self.device)
                         t0 = time.perf_counter()
                         try:
                             return await dispatch_inpainting(
                                 config.inpainter.inpainter, crop, msk, config.inpainter,
                                 config.inpainter.inpainting_size, self.device, self.verbose)
                         finally:
+                            prev_block_shape = block_shape
                             block_dispatch_time += time.perf_counter() - t0
 
                     use_canvas_buckets = _should_use_per_block_canvas_buckets(self.device)
-                    result, block_count = await inpaint_regions_per_block(
-                        filled_img, remaining_mask, _inpaint_block, text_regions,
-                        config.inpainter.inpainting_size,
-                        use_canvas_buckets=use_canvas_buckets)
+                    try:
+                        result, block_count = await inpaint_regions_per_block(
+                            filled_img, remaining_mask, _inpaint_block, text_regions,
+                            config.inpainter.inpainting_size,
+                            use_canvas_buckets=use_canvas_buckets)
+                    finally:
+                        if prev_block_shape is not None:
+                            _clear_cuda_per_block_caches(self.device)
                     # dispatch 含按需下载/加载模型，首次调用会明显偏大，故不称 model time
                     logger.info(
                         f"[Inpainting] Per-block inpainting completed: {block_count} blocks, "

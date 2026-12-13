@@ -471,3 +471,141 @@ def test_pad_to_square_keeps_single_pixel_when_downscaling():
 
     assert (ch, cw) == (64, 64)
     assert np.count_nonzero(msk_sq) == 1
+
+
+def test_clear_cuda_per_block_caches_guards_and_order(monkeypatch):
+    from contextlib import nullcontext
+
+    events = []
+
+    class _FakePlanCacheSlot:
+        def __init__(self, idx):
+            self.idx = idx
+
+        def clear(self):
+            events.append(("cufft", self.idx))
+
+    class _FakePlanCacheManager:
+        def __getitem__(self, idx):
+            return _FakePlanCacheSlot(idx)
+
+        def clear(self):
+            events.append(("cufft", "default"))
+
+    monkeypatch.setattr(translator_module.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(translator_module.torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(translator_module.torch.cuda, "device", lambda idx: nullcontext())
+    monkeypatch.setattr(
+        translator_module.torch.cuda,
+        "empty_cache",
+        lambda: events.append(("empty_cache", None)),
+    )
+    monkeypatch.setattr(
+        translator_module.torch.backends.cuda,
+        "cufft_plan_cache",
+        _FakePlanCacheManager(),
+        raising=False,
+    )
+    monkeypatch.setattr(translator_module.torch.version, "hip", None, raising=False)
+
+    # Non-CUDA devices are skipped
+    for dev in (None, "cpu", "mps", translator_module.torch.device("cpu")):
+        translator_module._clear_cuda_per_block_caches(dev)
+    assert events == []
+
+    # ROCm (HIP) is skipped
+    monkeypatch.setattr(translator_module.torch.version, "hip", "6.2.0", raising=False)
+    translator_module._clear_cuda_per_block_caches("cuda:0")
+    assert events == []
+
+    # NVIDIA CUDA (str and torch.device) clears cufft plan cache before empty_cache
+    monkeypatch.setattr(translator_module.torch.version, "hip", None, raising=False)
+    translator_module._clear_cuda_per_block_caches("cuda")
+    translator_module._clear_cuda_per_block_caches(translator_module.torch.device("cuda:1"))
+    assert events == [
+        ("cufft", 0),
+        ("empty_cache", None),
+        ("cufft", 1),
+        ("empty_cache", None),
+    ]
+
+
+def test_per_block_inpainting_clears_cuda_caches_on_shape_change_and_exit(monkeypatch):
+    translator = _translator_for_inpainting()
+    translator.device = "cuda"
+    config = _per_block_config(solid_fill=False)
+
+    async def fake_dispatch(inpainter, crop, crop_mask, *args, **kwargs):
+        return crop.copy()
+
+    monkeypatch.setattr(translator_module, "dispatch_inpainting", fake_dispatch)
+    monkeypatch.setattr(translator_module.torch.version, "hip", None, raising=False)
+
+    clear_calls = []
+    monkeypatch.setattr(
+        translator_module,
+        "_clear_cuda_per_block_caches",
+        lambda device: clear_calls.append(device),
+    )
+
+    image = np.full((600, 600, 3), 255, dtype=np.uint8)
+
+    # 3 blocks with distinct sizes -> 2 shape transitions + 1 finally cleanup
+    mask_varied = np.zeros((600, 600), dtype=np.uint8)
+    mask_varied[20:40, 20:40] = 255
+    mask_varied[150:210, 150:210] = 255
+    mask_varied[350:470, 350:470] = 255
+    asyncio.run(
+        translator._run_inpainting(
+            config,
+            Context(img_rgb=image, mask=mask_varied, text_regions=[]),
+        )
+    )
+    assert len(clear_calls) == 3
+
+    # 2 blocks with identical sizes -> 0 mid-loop transitions + 1 finally cleanup
+    clear_calls.clear()
+    mask_same = np.zeros((600, 600), dtype=np.uint8)
+    mask_same[100:140, 100:140] = 255
+    mask_same[400:440, 400:440] = 255
+    asyncio.run(
+        translator._run_inpainting(
+            config,
+            Context(img_rgb=image, mask=mask_same, text_regions=[]),
+        )
+    )
+    assert len(clear_calls) == 1
+
+    # 0 blocks -> 0 cleanups
+    clear_calls.clear()
+    asyncio.run(
+        translator._run_inpainting(
+            config,
+            Context(img_rgb=image, mask=np.zeros((600, 600), dtype=np.uint8), text_regions=[]),
+        )
+    )
+    assert len(clear_calls) == 0
+
+    # Cancellation mid-page still runs finally cleanup
+    clear_calls.clear()
+    calls = 0
+
+    async def cancel_on_second(inpainter, crop, crop_mask, *args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise asyncio.CancelledError()
+        return crop.copy()
+
+    monkeypatch.setattr(translator_module, "dispatch_inpainting", cancel_on_second)
+    try:
+        asyncio.run(
+            translator._run_inpainting(
+                config,
+                Context(img_rgb=image, mask=mask_varied.copy(), text_regions=[]),
+            )
+        )
+        assert False, "expected CancelledError"
+    except asyncio.CancelledError:
+        pass
+    assert len(clear_calls) == 2
