@@ -39,16 +39,15 @@ Older versions grouped the interface into broad settings tabs. In the current de
   - Current UI location: `Settings` -> `Translation` -> `Target Language`
   - Common choices include `Simplified Chinese`, `Traditional Chinese`, `English`, `Japanese`, `Korean`, and more.
 
-- **`Keep Source Language` (`keep_lang`)**: after text-box merging, filter which regions continue through later processing by detected source language. Non-matching regions stay unchanged and are not inpainted, translated, or rendered.
+- **`Keep Source Language` (`keep_lang`)**: after text-box merging, filter which regions continue through later processing by the source language's writing system. Non-matching regions stay unchanged and are not inpainted, translated, or rendered.
   - Current UI location: `Settings` -> `Translation` -> `Keep Source Language`
   - Default: `none` / `No Filter`
-  - Use case: when translating English-release Japanese manga, keep only English text and try to skip Japanese titles, sound effects, or decorative text that should stay unchanged.
+  - Use case: when translating English/Spanish/Russian/etc. releases of Japanese manga or Korean manhwa, keep dialogue in the target writing system and skip untranslated Japanese/Korean/Chinese titles, sound effects, or decorative text.
   - Pipeline stage: this only affects the normal `OCR -> text-box merge -> inpaint / translation / render` main flow, and runs after region merging.
-  - English rule: pure Latin letters, numbers, spaces, and common English punctuation are prioritized as `ENG`.
-  - Japanese rule: text containing hiragana or katakana is prioritized as `JPN`.
-  - Shared CJK rule: if text contains only Han characters and no kana, the app does not force a strict Chinese-vs-Japanese split. It treats it as shared CJK text, so `CHS`, `CHT`, and `JPN` all keep it. This avoids accidental filtering of short terms such as `開始` or `決戦`.
+  - Script-family rule: matching is deterministic by Unicode writing system (for example, Latin languages such as `ENG`/`ESP`/`FRA`/`DEU` share the Latin group, `RUS`/`UKR` share Cyrillic, `ARA`/`PER` share Arabic, while Thai, Korean Hangul, and Japanese kana are distinct). Same-script languages are not separated from each other so short or ALL-CAPS comic bubbles are not mistakenly dropped.
+  - Japanese and shared CJK rule: text containing hiragana or katakana is classified as `JPN`. If text contains Han characters without kana or Hangul, it is treated as shared CJK text so `CHS`, `CHT`, and `JPN` all keep it (avoiding accidental filtering of short terms such as `開始` or `決戦`).
   - Usage suggestions:
-    - for English comics, `paddleocr_latin` is recommended, together with `Keep Source Language = ENG`
+    - for English, Spanish, or other Latin-script comics, select the corresponding source language (e.g. `ENG`, `ESP`) together with `paddleocr_latin` or `hayai_ocr`
     - if you do not want to filter any text, keep it at `none`
 
 - **`Enable Streaming` (`enable_streaming`)**: control whether supported translators prefer streaming responses.

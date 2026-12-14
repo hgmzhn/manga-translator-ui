@@ -88,9 +88,16 @@ from .translators import (
     unload as unload_translation,
 )
 from .translators.common import (
-    ISO_639_1_TO_KEEP_LANGUAGES,
     ISO_639_1_TO_VALID_LANGUAGES,
-    KEEP_LANGUAGES,
+    KEEP_LANG_SCRIPT_ARABIC,
+    KEEP_LANG_SCRIPT_BOPOMOFO,
+    KEEP_LANG_SCRIPT_CJK_SHARED,
+    KEEP_LANG_SCRIPT_CYRILLIC,
+    KEEP_LANG_SCRIPT_HANGUL,
+    KEEP_LANG_SCRIPT_KANA,
+    KEEP_LANG_SCRIPT_LATIN,
+    KEEP_LANG_SCRIPT_THAI,
+    KEEP_LANGUAGE_SCRIPT_FAMILIES,
 )
 from .upscaling import dispatch as dispatch_upscaling
 from .upscaling import prepare as prepare_upscaling
@@ -121,14 +128,21 @@ def _has_translation_text(value) -> bool:
 ARCHIVE_EXTRACT_IMAGE_DIRNAME = 'original_images'
 ARCHIVE_EXTRACT_META_FILENAME = '.extract_meta.json'
 _KEEP_LANG_NONE_VALUES = {'', 'NONE', 'OFF', 'DISABLED'}
-_DETECTED_KEEP_LANG_CODES = set(KEEP_LANGUAGES.keys())
-_KEEP_LANG_CJK_SHARED = 'CJK_SHARED'
-_KEEP_LANG_SHARED_CJK_TARGETS = frozenset({'CHS', 'CHT', 'JPN'})
-_KEEP_LANG_OTHER_LATIN_TARGETS = frozenset({
-    'VIN', 'CSY', 'NLD', 'FRA', 'DEU', 'HUN', 'ITA', 'POL',
-    'PTB', 'ROM', 'ESP', 'TRK', 'CNR', 'HRV', 'IND', 'FIL',
-    'SWE', 'DAN', 'NOR', 'FIN', 'MSA', 'CAT',
-})
+_KEEP_LANG_SCRIPT_PATTERNS = (
+    (KEEP_LANG_SCRIPT_KANA, re.compile(r'[\p{Hiragana}\p{Katakana}]')),
+    (KEEP_LANG_SCRIPT_HANGUL, re.compile(r'\p{Hangul}')),
+    (KEEP_LANG_SCRIPT_BOPOMOFO, re.compile(r'\p{Bopomofo}')),
+    (KEEP_LANG_SCRIPT_CJK_SHARED, re.compile(r'\p{Han}')),
+    (KEEP_LANG_SCRIPT_CYRILLIC, re.compile(r'\p{Cyrillic}')),
+    (KEEP_LANG_SCRIPT_ARABIC, re.compile(r'\p{Arabic}')),
+    (KEEP_LANG_SCRIPT_THAI, re.compile(r'\p{Thai}')),
+    (KEEP_LANG_SCRIPT_LATIN, re.compile(r'\p{Latin}')),
+)
+# Each CJK/Kana/Hangul/Bopomofo glyph carries roughly a syllable/morpheme (~5
+# alphabetic letters), so scoring all scripts on one weighted scale preserves
+# CJK bubbles with embedded Latin acronyms (e.g. "VIP会员", "BOSS战", "HPが100回復")
+# while keeping long Latin/Cyrillic sentences resilient to a stray OCR glyph.
+_KEEP_LANG_CJK_CHAR_WEIGHT = 5
 
 
 class FileTranslationFailure(Exception):
@@ -172,110 +186,102 @@ def _resolve_archive_output_dir_from_extracted_image(image_path: str, output_fol
     return archive_output_dir
 
 
-def _is_likely_english_text_for_keep_filter(text: str) -> bool:
+def _count_keep_language_scripts(text: str) -> dict[str, int]:
     normalized = unicodedata.normalize('NFKC', str(text or '').strip())
     if not normalized:
-        return False
+        return {}
 
-    has_latin_letter = False
+    counts: dict[str, int] = {}
     for char in normalized:
         if is_non_linguistic_symbol_char(char) or char == '\u30fc':
             continue
 
+        matched_script = None
+        for script_name, pattern in _KEEP_LANG_SCRIPT_PATTERNS:
+            if pattern.match(char):
+                matched_script = script_name
+                break
+
+        if matched_script is not None:
+            counts[matched_script] = counts.get(matched_script, 0) + 1
+            continue
+
         category = unicodedata.category(char)
-        if category.startswith('L') and 'LATIN' in unicodedata.name(char, ''):
-            has_latin_letter = True
+        # Ignore script-neutral combining marks (e.g. NFD Latin accents) and
+        # script-neutral modifier letters (e.g. U+02BC modifier apostrophe).
+        if category in ('Mn', 'Lm'):
             continue
-        if category == 'Mn' and 0x0300 <= ord(char) <= 0x036F and has_latin_letter:
-            continue
 
-        return False
+        counts['OTHER'] = counts.get('OTHER', 0) + 1
 
-    return has_latin_letter
-
-
-def _normalize_detected_keep_language(lang_code: Optional[str]) -> str:
-    value = str(lang_code or '').strip()
-    if not value:
-        return 'UNKNOWN'
-
-    upper_value = value.upper()
-    if upper_value in _DETECTED_KEEP_LANG_CODES:
-        return upper_value
-
-    mapped = ISO_639_1_TO_KEEP_LANGUAGES.get(value.lower())
-    if mapped:
-        return mapped.upper()
-
-    return 'UNKNOWN'
-
-
-def _normalize_keep_filter_script_candidate(text: str) -> str:
-    normalized = unicodedata.normalize('NFKC', str(text or '').strip())
-    if not normalized:
-        return ''
-
-    normalized = re.sub(r'^[\p{P}\p{S}\s]+|[\p{P}\p{S}\s]+$', '', normalized)
-    return normalized
-
-
-def _detect_script_based_keep_language(text: str) -> Optional[str]:
-    candidate = _normalize_keep_filter_script_candidate(text)
-    if not candidate:
-        return None
-
-    meaningful_chars = []
-    for char in candidate:
-        if is_non_linguistic_symbol_char(char) or char == '\u30fc':
-            continue
-        meaningful_chars.append(char)
-
-    if not meaningful_chars:
-        return None
-
-    meaningful_text = ''.join(meaningful_chars)
-    if re.search(r'[\p{Hiragana}\p{Katakana}]', meaningful_text):
-        return 'JPN'
-    if re.search(r'\p{Hangul}', meaningful_text):
-        return 'KOR'
-    if re.fullmatch(r'\p{Han}+', meaningful_text):
-        return _KEEP_LANG_CJK_SHARED
-
-    return None
+    return counts
 
 
 def _detect_region_keep_language(text: str, keep_lang: Optional[str] = None) -> str:
-    text = str(text or '').strip()
-    if not text:
+    """Detect a region's Unicode writing-system family for keep_lang filtering.
+
+    The optional ``keep_lang`` argument is retained for API compatibility;
+    detection is deterministic by script family rather than statistical langid.
+    """
+    del keep_lang
+    counts = _count_keep_language_scripts(text)
+    if not counts:
         return 'UNKNOWN'
 
-    target_keep_lang = str(keep_lang or '').strip().upper()
-    if target_keep_lang not in _KEEP_LANG_OTHER_LATIN_TARGETS:
-        if _is_likely_english_text_for_keep_filter(text):
-            return 'ENG'
+    scores: dict[str, int] = {}
+    kana_count = counts.get(KEEP_LANG_SCRIPT_KANA, 0)
+    hangul_count = counts.get(KEEP_LANG_SCRIPT_HANGUL, 0)
+    bopomofo_count = counts.get(KEEP_LANG_SCRIPT_BOPOMOFO, 0)
+    han_count = counts.get(KEEP_LANG_SCRIPT_CJK_SHARED, 0)
 
-    detected_by_script = _detect_script_based_keep_language(text)
-    if detected_by_script:
-        return detected_by_script
+    cjk_marker_count = int(kana_count > 0) + int(hangul_count > 0) + int(bopomofo_count > 0)
+    if cjk_marker_count > 0:
+        if kana_count > 0:
+            scores[KEEP_LANG_SCRIPT_KANA] = (
+                kana_count + (han_count if cjk_marker_count == 1 else 0)
+            ) * _KEEP_LANG_CJK_CHAR_WEIGHT
+        if hangul_count > 0:
+            scores[KEEP_LANG_SCRIPT_HANGUL] = (
+                hangul_count + (han_count if cjk_marker_count == 1 else 0)
+            ) * _KEEP_LANG_CJK_CHAR_WEIGHT
+        if bopomofo_count > 0:
+            scores[KEEP_LANG_SCRIPT_BOPOMOFO] = (
+                bopomofo_count + (han_count if cjk_marker_count == 1 else 0)
+            ) * _KEEP_LANG_CJK_CHAR_WEIGHT
+    elif han_count > 0:
+        scores[KEEP_LANG_SCRIPT_CJK_SHARED] = han_count * _KEEP_LANG_CJK_CHAR_WEIGHT
 
-    cleaned_text = clean_text_for_langid(text)
-    if not cleaned_text:
+    for script_name in (
+        KEEP_LANG_SCRIPT_CYRILLIC,
+        KEEP_LANG_SCRIPT_ARABIC,
+        KEEP_LANG_SCRIPT_THAI,
+        KEEP_LANG_SCRIPT_LATIN,
+    ):
+        script_count = counts.get(script_name, 0)
+        if script_count > 0:
+            scores[script_name] = script_count
+
+    other_count = counts.get('OTHER', 0)
+    if other_count > 0:
+        scores['UNKNOWN'] = other_count
+
+    if not scores:
         return 'UNKNOWN'
 
-    try:
-        detected_lang, _ = langid.classify(cleaned_text)
-    except Exception:
-        return 'UNKNOWN'
-
-    return _normalize_detected_keep_language(detected_lang)
+    return max(scores.items(), key=lambda item: item[1])[0]
 
 
 def _keep_language_matches(detected_lang: str, keep_lang: str) -> bool:
-    if detected_lang == keep_lang:
+    detected = str(detected_lang or '').strip().upper()
+    target = str(keep_lang or '').strip().upper()
+    if not detected or detected == 'UNKNOWN' or not target:
+        return False
+    if detected == target:
         return True
-    if keep_lang in {'CHS', 'CHT'} and detected_lang in {'CHS', 'CHT'}:
+    if target in {'CHS', 'CHT'} and detected in {'CHS', 'CHT'}:
         return True
-    if detected_lang == _KEEP_LANG_CJK_SHARED and keep_lang in _KEEP_LANG_SHARED_CJK_TARGETS:
+    allowed_families = KEEP_LANGUAGE_SCRIPT_FAMILIES.get(target)
+    if allowed_families and detected in allowed_families:
         return True
     return False
 
@@ -6020,7 +6026,8 @@ class MangaTranslator:
             return True
             
         # 将所有翻译合并为一个文本进行检测
-        merged_text = ''.join(all_translations)
+        merged_text = ' '.join(all_translations)
+        langid_text = clean_text_for_langid(merged_text) or merged_text
         
         # logger.info(f'Target language check - Merged text preview (first 200 chars): "{merged_text[:200]}"')
         # logger.info(f'Target language check - Total merged text length: {len(merged_text)} characters')
@@ -6028,7 +6035,7 @@ class MangaTranslator:
         
         # 使用py3langid进行语言检测
         try:
-            detected_lang, confidence = langid.classify(merged_text)
+            detected_lang, confidence = langid.classify(langid_text)
             detected_language = ISO_639_1_TO_VALID_LANGUAGES.get(detected_lang, 'UNKNOWN')
             if detected_language != 'UNKNOWN':
                 detected_language = detected_language.upper()

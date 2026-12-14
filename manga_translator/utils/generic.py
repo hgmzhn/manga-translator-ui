@@ -187,9 +187,31 @@ def is_non_linguistic_symbol_char(ch: str) -> bool:
     return cat.startswith(('P', 'S', 'Z', 'C', 'N')) or cat == 'Me'
 
 
+def _fold_all_caps_for_langid(cleaned: str) -> str:
+    """将全大写或大写占主导的漫画文本/词块转为小写，同时保留正常首字母大写文本。"""
+    upper_count = sum(1 for ch in cleaned if ch.isupper())
+    if upper_count == 0:
+        return cleaned
+
+    lower_count = sum(1 for ch in cleaned if ch.islower())
+    if lower_count == 0 or (upper_count >= 2 and upper_count >= lower_count * 3):
+        return cleaned.lower()
+
+    def _fold_token(match: re.Match) -> str:
+        token = match.group(0)
+        token_upper = sum(1 for ch in token if ch.isupper())
+        token_lower = sum(1 for ch in token if ch.islower())
+        if token_upper >= 2 and token_upper > token_lower:
+            return token.lower()
+        return token
+
+    return re.sub(r'\S+', _fold_token, cleaned)
+
+
 def clean_text_for_langid(text: str) -> str:
     """在喂给 py3langid 之前剥离 emoji、特殊符号、波浪号及变体选择符，
-    避免多字节 UTF-8 符号（如 ❤️、♡、♪、～、〜）在字节 n-gram 模型中被误判成中/日文。
+    避免多字节 UTF-8 符号（如 ❤️、♡、♪、～、〜）在字节 n-gram 模型中被误判成中/日文；
+    同时将全大写文本/词块（常见于拉丁/西里尔漫画字体）转为小写，避免 py3langid 因大小写敏感而误判。
     """
     normalized = unicodedata.normalize('NFKC', str(text or ''))
     if not normalized:
@@ -214,7 +236,8 @@ def clean_text_for_langid(text: str) -> str:
                 out.append(' ')
             continue
         out.append(ch)
-    return re.sub(r'\s+', ' ', ''.join(out)).strip()
+    cleaned = re.sub(r'\s+', ' ', ''.join(out)).strip()
+    return _fold_all_caps_for_langid(cleaned)
 
 def is_right_to_left_char(ch):
     """Checks whether the char belongs to a right to left alphabet."""

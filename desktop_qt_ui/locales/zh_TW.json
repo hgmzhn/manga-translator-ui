@@ -1162,7 +1162,7 @@
   "desc_detector_yolo_obb_overlap_threshold": "YOLO 框重疊閾值，用於去除重疊的偵測框。",
   "desc_translator_translator": "選擇翻譯引擎。目前 Qt UI 可選翻譯器包括 OpenAI、Google Gemini、Sakura、高品質翻譯 OpenAI、高品質翻譯 Gemini，以及「不翻譯」「保留原文」。推薦高品質翻譯 OpenAI。",
   "desc_translator_target_lang": "翻譯的目標語言。支援簡體中文、繁體中文、英語、日語、韓語等。",
-  "desc_translator_keep_lang": "文字框合併完成後，依辨識出的來源語言過濾後續處理區域；不符合的區域會保持原圖，不擦除、不翻譯、不渲染。設為「不過濾」即可停用。",
+  "desc_translator_keep_lang": "文字框合併完成後，依來源語言所屬文字體系過濾後續處理區域（同文字體系語種如英/西/法/德或俄/烏不互相區分，純漢字在中日文間共用）；不符合的區域會保持原圖，不擦除、不翻譯、不渲染。設為「不過濾」即可停用。",
   "desc_translator_enable_streaming": "啟用後，OpenAI/Gemini（含高品質模式）會優先使用統一流式傳輸層即時接收增量回應；關閉後一律使用普通非流式請求。",
   "desc_translator_no_text_lang_skip": "不跳過已是目標語言的文字，強制進行翻譯。",
   "desc_translator_extract_glossary": "自動從翻譯結果中提取人名、地名等專有名詞，確保長篇漫畫翻譯一致性。",

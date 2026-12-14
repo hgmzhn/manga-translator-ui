@@ -75,6 +75,56 @@ KEEP_LANGUAGES = {
     'CAT': 'Catalan',
 }
 
+# Script-family tokens used by post-merge keep_lang filtering.
+# Comic text is often short and ALL-CAPS, so filtering by Unicode writing
+# system is deterministic and avoids same-script misclassification (e.g.
+# Spanish/French/Italian/Russian bubbles dropped by py3langid).
+KEEP_LANG_SCRIPT_LATIN = 'LATIN'
+KEEP_LANG_SCRIPT_CYRILLIC = 'CYRILLIC'
+KEEP_LANG_SCRIPT_ARABIC = 'ARABIC'
+KEEP_LANG_SCRIPT_THAI = 'THAI'
+KEEP_LANG_SCRIPT_HANGUL = 'KOR'
+KEEP_LANG_SCRIPT_KANA = 'JPN'
+KEEP_LANG_SCRIPT_BOPOMOFO = 'BOPOMOFO'
+KEEP_LANG_SCRIPT_CJK_SHARED = 'CJK_SHARED'
+
+KEEP_LANGUAGE_SCRIPT_FAMILIES = {
+    'CHS': frozenset({KEEP_LANG_SCRIPT_CJK_SHARED, KEEP_LANG_SCRIPT_BOPOMOFO}),
+    'CHT': frozenset({KEEP_LANG_SCRIPT_CJK_SHARED, KEEP_LANG_SCRIPT_BOPOMOFO}),
+    'JPN': frozenset({KEEP_LANG_SCRIPT_KANA, KEEP_LANG_SCRIPT_CJK_SHARED}),
+    'KOR': frozenset({KEEP_LANG_SCRIPT_HANGUL}),
+    'THA': frozenset({KEEP_LANG_SCRIPT_THAI}),
+    'ARA': frozenset({KEEP_LANG_SCRIPT_ARABIC}),
+    'PER': frozenset({KEEP_LANG_SCRIPT_ARABIC}),
+    'RUS': frozenset({KEEP_LANG_SCRIPT_CYRILLIC}),
+    'UKR': frozenset({KEEP_LANG_SCRIPT_CYRILLIC}),
+    # Serbian and Montenegrin officially use both Cyrillic and Latin scripts.
+    'SRP': frozenset({KEEP_LANG_SCRIPT_CYRILLIC, KEEP_LANG_SCRIPT_LATIN}),
+    'CNR': frozenset({KEEP_LANG_SCRIPT_CYRILLIC, KEEP_LANG_SCRIPT_LATIN}),
+    'CSY': frozenset({KEEP_LANG_SCRIPT_LATIN}),
+    'NLD': frozenset({KEEP_LANG_SCRIPT_LATIN}),
+    'ENG': frozenset({KEEP_LANG_SCRIPT_LATIN}),
+    'FRA': frozenset({KEEP_LANG_SCRIPT_LATIN}),
+    'DEU': frozenset({KEEP_LANG_SCRIPT_LATIN}),
+    'HUN': frozenset({KEEP_LANG_SCRIPT_LATIN}),
+    'ITA': frozenset({KEEP_LANG_SCRIPT_LATIN}),
+    'POL': frozenset({KEEP_LANG_SCRIPT_LATIN}),
+    'PTB': frozenset({KEEP_LANG_SCRIPT_LATIN}),
+    'ROM': frozenset({KEEP_LANG_SCRIPT_LATIN}),
+    'ESP': frozenset({KEEP_LANG_SCRIPT_LATIN}),
+    'TRK': frozenset({KEEP_LANG_SCRIPT_LATIN}),
+    'VIN': frozenset({KEEP_LANG_SCRIPT_LATIN}),
+    'HRV': frozenset({KEEP_LANG_SCRIPT_LATIN}),
+    'IND': frozenset({KEEP_LANG_SCRIPT_LATIN}),
+    'FIL': frozenset({KEEP_LANG_SCRIPT_LATIN}),
+    'SWE': frozenset({KEEP_LANG_SCRIPT_LATIN}),
+    'DAN': frozenset({KEEP_LANG_SCRIPT_LATIN}),
+    'NOR': frozenset({KEEP_LANG_SCRIPT_LATIN}),
+    'FIN': frozenset({KEEP_LANG_SCRIPT_LATIN}),
+    'MSA': frozenset({KEEP_LANG_SCRIPT_LATIN}),
+    'CAT': frozenset({KEEP_LANG_SCRIPT_LATIN}),
+}
+
 ISO_639_1_TO_VALID_LANGUAGES = {
     'zh': 'CHS',
     'ja': 'JPN',
