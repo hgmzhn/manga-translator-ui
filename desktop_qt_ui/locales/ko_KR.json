@@ -1149,7 +1149,7 @@
   "desc_detector_detector": "텍스트 감지 알고리즘. default는 DBNet+ResNet34 사용; ctd는 만화 텍스트 전용; craft는 범용 텍스트 감지.",
   "desc_detector_use_yolo_obb": "YOLO 방향성 바운딩 박스로 보조 감지를 하여 텍스트 감지 정확도를 향상시킵니다.",
   "desc_detector_use_sfx_filter": "YOLO other 상자에 포함되지 않고 다른 YOLO OBB 상자와 설정된 임계값 이상 겹치지도 않는 주 감지 상자를 제거합니다. YOLO 보조 감지를 함께 활성화해야 합니다.",
-  "desc_detector_sfx_filter_include_bubble_text": "활성화하면 말풍선 안의 텍스트도 의성어 필터 대상이 됩니다. 비활성화하면 말풍선 안의 텍스트는 항상 유지됩니다.",
+  "desc_detector_sfx_filter_include_bubble_text": "의성어 필터가 켜져 있을 때 적용됩니다. 이 옵션을 끄면 말풍선 안의 일반적인 흑백 글자는 보호되며, 색이 있는 글자나 획이 말풍선 밖으로 뚜렷하게 나온 글자는 계속 필터 대상이 됩니다. 켜면 말풍선 안의 글자도 필터 대상이 됩니다. koharu_layout_highres는 의성어로 분류한 글자를 필터링하고 일반 대사를 유지합니다.",
   "desc_detector_min_box_area_ratio": "최소 감지 박스 면적 비율 (전체 이미지 픽셀 대비). 너무 작은 박스를 필터링합니다. 권장 0.0005-0.002.",
   "desc_detector_detection_size": "감지 시 이미지 스케일링 크기. 기본값 2048, 클수록 정확하지만 느려집니다.",
   "desc_detector_det_rearrange_min_effective_short_side": "긴 이미지 감지 재배치 후 유지할 최소 유효 짧은 변 해상도입니다. 기본값은 341입니다. 값이 높을수록 텍스트가 선명하지만 감지가 느려질 수 있습니다.",

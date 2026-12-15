@@ -28,6 +28,7 @@ from ..utils import (
 )
 from .block_typography import analyze_block_typography, analyze_mask_2d
 from .common import OfflineDetector
+from .sfx import has_colored_glyphs
 
 
 @dataclass
@@ -2645,10 +2646,14 @@ class KoharuLayoutHighresDetector(OfflineDetector):
                 if it.label != "onomatopoeia":
                     kept_lettering.append(it)
                     continue
-                if not sfx_include_bubble and combined_bubble_mask is not None:
-                    if self._is_onomatopoeia_in_bubble(it, combined_bubble_mask, tolerant_bubble_mask):
-                        kept_lettering.append(it)
-                        continue
+                if (
+                    not sfx_include_bubble
+                    and combined_bubble_mask is not None
+                    and self._is_onomatopoeia_in_bubble(it, combined_bubble_mask, tolerant_bubble_mask)
+                    and not has_colored_glyphs(image, it.mask, it.mask_x, it.mask_y)
+                ):
+                    kept_lettering.append(it)
+                    continue
                 sfx_filtered_count += 1
             lettering_items = kept_lettering
 

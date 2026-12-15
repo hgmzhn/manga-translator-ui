@@ -1151,7 +1151,7 @@
   "desc_detector_detector": "文字偵測演算法。default 使用 DBNet+ResNet34；ctd 專門針對漫畫文字；craft 通用文字偵測；koharu_layout_highres 為高解析度版面實例分割模型（輸出整塊對白+擬聲詞，原生內建擬聲詞過濾、氣泡遮罩複用與分鏡排序，無需開啟 YOLO 輔助偵測；建議搭配塊級/多行 OCR：hayai_ocr、mocr、paddleocr_vl、openai_ocr、gemini_ocr；選用 48px/48px_ctc/32px/paddleocr 等單行 OCR 時也會自動依字形投影切行辨識；文字閾值建議設為 0.25~0.35）。",
   "desc_detector_use_yolo_obb": "使用 YOLO 有向邊界框輔助偵測，提高文字偵測準確率（使用 koharu_layout_highres 時會自動略過）。",
   "desc_detector_use_sfx_filter": "過濾擬聲詞偵測框。使用 koharu_layout_highres 時可直接依模型原生擬聲詞類別與內建氣泡遮罩過濾（無需開啟 YOLO 輔助偵測）；其他偵測器需同時啟用 YOLO 輔助偵測。",
-  "desc_detector_sfx_filter_include_bubble_text": "僅在開啟「擬聲詞過濾」時生效。\n\n• 其他偵測器：關閉本項時，氣泡內文字免於擬聲詞過濾；開啟後，氣泡內文字也參與擬聲詞過濾。\n• koharu_layout_highres：一般對白文字始終保留，本項僅控制模型識別為擬聲詞的內容——關閉本項時，完整在氣泡內的擬聲詞免於過濾，明顯突出氣泡邊界的擬聲詞仍會被過濾；開啟本項後，氣泡內的擬聲詞也會被過濾。",
+  "desc_detector_sfx_filter_include_bubble_text": "僅在開啟「擬聲詞過濾」時生效。關閉本項時，氣泡內的一般黑白文字受到保護，彩色字形與筆畫明顯伸出氣泡的文字仍會參與擬聲詞過濾。開啟本項後，氣泡內的文字也會參與過濾。koharu_layout_highres 依照模型的擬聲詞類別篩選，一般對白直接保留。",
   "desc_detector_min_box_area_ratio": "最小偵測框面積佔比 (相對於圖片總像素)。過濾掉面積過小的偵測框。建議 0.0005-0.002。",
   "desc_detector_detection_size": "偵測時的影像縮放尺寸。預設 2048，越大越準確但越慢。",
   "desc_detector_det_rearrange_min_effective_short_side": "長圖偵測重排後保留的最低有效短邊解析度。預設 341，值越高文字越清晰但偵測越慢。",

@@ -362,7 +362,7 @@ class DetectorConfig(BaseModel):
     use_sfx_filter: bool = False
     """Filter main-detector boxes that are neither wrapped by YOLO 'other' boxes nor overlapping YOLO text boxes"""
     sfx_filter_include_bubble_text: bool = False
-    """Include text inside bubbles in SFX filtering instead of preserving it unconditionally"""
+    """Apply SFX filtering without bubble protection. Colored or protruding lettering can be filtered either way."""
     yolo_obb_conf: float = 0.4
     """Confidence threshold for YOLO OBB detector"""
     yolo_obb_overlap_threshold: float = 0.1
