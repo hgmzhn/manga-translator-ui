@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import concurrent.futures
-import copy
 import math
 import os
 import threading
@@ -11,9 +10,8 @@ from typing import TYPE_CHECKING, Optional
 import numpy as np
 
 from services import get_render_parameter_service
+from services.export_service import ExportJob
 
-from .document_state import ExportBase
-from .image_utils import image_like_to_pil, image_like_to_rgb_array
 from .inpaint_state import InpaintArtifact
 from .region_geometry_state import (
     RegionGeometryState,
@@ -23,118 +21,6 @@ from .region_geometry_state import (
 
 if TYPE_CHECKING:
     from .editor_controller import EditorController
-
-
-def _close_images(*images: object) -> None:
-    closed: set[int] = set()
-    for image in images:
-        identity = id(image)
-        if identity in closed:
-            continue
-        closed.add(identity)
-        close = getattr(image, "close", None)
-        if callable(close):
-            try:
-                close()
-            except Exception:
-                pass
-
-
-@dataclass(frozen=True, slots=True)
-class ExportJob:
-    automatic: bool
-    source_path: str
-    output_path: str
-    export_base: ExportBase
-    regions: list[dict]
-    config: dict
-    paint_overlay: Optional[np.ndarray] = None
-    stamp_overlay: Optional[np.ndarray] = None
-    # 可编辑贴片记录：整页预合成放到导出 worker（execute_export_job）内进行，
-    # 避免在 GUI 线程分配整页大缓冲
-    paste_overlays: tuple = ()
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.automatic, bool):
-            raise TypeError("automatic export flag must be bool")
-        if not self.source_path or not self.output_path:
-            raise ValueError("export source and output paths are required")
-        if not isinstance(self.export_base, ExportBase):
-            raise TypeError("export_base must be an ExportBase")
-        if not isinstance(self.regions, list) or not all(
-            isinstance(region, dict) for region in self.regions
-        ):
-            raise TypeError("export regions must be a list of dictionaries")
-        if not isinstance(self.config, dict):
-            raise TypeError("export config must be a dictionary")
-
-        regions = copy.deepcopy(self.regions)
-        config = copy.deepcopy(self.config)
-        config.setdefault("render", {})["disable_auto_wrap"] = True
-        config.setdefault("upscale", {})["upscale_ratio"] = None
-        config.setdefault("colorizer", {})["colorizer"] = "none"
-        overlays = {}
-        for field_name in ("paint_overlay", "stamp_overlay"):
-            overlay = getattr(self, field_name)
-            if overlay is None:
-                overlays[field_name] = None
-                continue
-            array = np.asarray(overlay)
-            if array.ndim != 3 or array.shape[2] != 4:
-                overlays[field_name] = None
-                continue
-            if not np.any(array[..., 3]):
-                overlays[field_name] = None
-                continue
-            owned = np.array(array, copy=True)
-            owned.setflags(write=False)
-            overlays[field_name] = owned
-
-        paste_overlays = tuple(
-            copy.deepcopy(item)
-            for item in self.paste_overlays
-            if isinstance(item, dict)
-        )
-        object.__setattr__(self, "paste_overlays", paste_overlays)
-
-        source_image = image_like_to_pil(self.export_base.source_image)
-        if source_image is None:
-            raise ValueError("export source image is empty")
-        render_image = source_image
-        try:
-            if self.export_base.kind == "paired":
-                render_image = image_like_to_rgb_array(
-                    self.export_base.render_image,
-                    copy=True,
-                )
-                if render_image is None:
-                    raise ValueError("paired export render image is empty")
-            export_base = ExportBase(
-                self.export_base.kind,
-                source_image,
-                render_image,
-                self.export_base.mask,
-                self.export_base.inpaint_key,
-            )
-        except Exception:
-            _close_images(source_image, render_image)
-            raise
-
-        object.__setattr__(self, "export_base", export_base)
-        object.__setattr__(self, "regions", regions)
-        object.__setattr__(self, "config", config)
-        for field_name, overlay in overlays.items():
-            object.__setattr__(self, field_name, overlay)
-
-    @property
-    def source_key(self) -> str:
-        return os.path.normcase(os.path.abspath(self.source_path))
-
-    def release_resources(self) -> None:
-        _close_images(
-            self.export_base.source_image,
-            self.export_base.render_image,
-        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -533,3 +419,10 @@ class EditorControllerExportService:
             generated_artifact=generated_artifact,
             inpainted_persisted=inpainted_persisted,
         )
+
+
+__all__ = [
+    "EditorControllerExportService",
+    "ExportJob",
+    "ExportOutcome",
+]

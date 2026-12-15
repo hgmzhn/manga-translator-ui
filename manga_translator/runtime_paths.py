@@ -6,7 +6,10 @@ import os
 import sys
 
 
+from typing import Optional
+
 CONFIG_DIR_NAME = "config"
+LOCALES_DIR_ENV = "MANGA_TRANSLATOR_LOCALES_DIR"
 
 
 def get_application_dir() -> str:
@@ -29,3 +32,21 @@ def get_config_dir() -> str:
 def get_config_path(*parts: str) -> str:
     """Build an absolute path below the external configuration directory."""
     return os.path.join(get_config_dir(), *parts)
+
+
+def get_locales_dir() -> Optional[str]:
+    """Resolve the shared i18n JSON directory without importing any UI module."""
+    env_dir = os.environ.get(LOCALES_DIR_ENV, "").strip()
+    candidates = []
+    if env_dir:
+        candidates.append(os.path.abspath(env_dir))
+
+    app_dir = get_application_dir()
+    candidates.append(os.path.join(app_dir, "locales"))
+    # Compatible fallback when desktop assets sit alongside the engine repo/bundle.
+    candidates.append(os.path.join(app_dir, "desktop_qt_ui", "locales"))
+
+    for candidate in candidates:
+        if os.path.isdir(candidate):
+            return os.path.abspath(candidate)
+    return None

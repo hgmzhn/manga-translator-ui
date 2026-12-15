@@ -288,9 +288,11 @@ async def favicon():
     raise HTTPException(status_code=404)
 
 
-# Mount Qt UI locales for i18n (共享翻译文件)
-locales_dir = os.path.join(get_application_dir(), "desktop_qt_ui", "locales")
-if os.path.exists(locales_dir):
+# Mount shared locales for i18n if available
+from manga_translator.runtime_paths import get_locales_dir
+
+locales_dir = get_locales_dir()
+if locales_dir and os.path.exists(locales_dir):
     app.mount("/locales", StaticFiles(directory=locales_dir), name="locales")
 
 # Register route modules

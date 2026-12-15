@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 
 from manga_translator.rendering.rich_text import plain_text_of
 
-from .rich_text_editing import (
+from core.rich_text_editing import (
     apply_qt_text_change,
     apply_ruby_to_range,
     document_from_region,

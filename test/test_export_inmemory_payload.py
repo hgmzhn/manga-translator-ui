@@ -362,10 +362,10 @@ def test_preloaded_editor_export_skips_txt_to_json_preprocess(monkeypatch, tmp_p
     """编辑器内存直通导出时不应触发 TXT->JSON 预处理写盘，避免与保存竞争或覆盖编辑。"""
     import json as jsonlib
 
-    import desktop_qt_ui.services.workflow_service as workflow_service
     from editor.controller_export_service import ExportJob
     from manga_translator.config import Config, TranslatorConfig
     from manga_translator.manga_translator import MangaTranslator
+    from manga_translator.utils import text_workflow
     from manga_translator.utils.path_manager import (
         get_json_path,
         get_original_txt_path,
@@ -396,7 +396,7 @@ def test_preloaded_editor_export_skips_txt_to_json_preprocess(monkeypatch, tmp_p
         return "ok"
 
     monkeypatch.setattr(
-        workflow_service, "safe_update_large_json_from_text", _fake_update
+        text_workflow, "safe_update_large_json_from_text", _fake_update
     )
 
     translator = MangaTranslator(params={"load_text": True, "translator": "none"})

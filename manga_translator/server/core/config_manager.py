@@ -11,7 +11,7 @@ from typing import Optional
 
 from manga_translator import Config
 from manga_translator.custom_api_params import migrate_legacy_custom_api_params_config
-from manga_translator.runtime_paths import get_config_path
+from manga_translator.runtime_paths import get_config_path, get_locales_dir
 from manga_translator.server_paths import ADMIN_CONFIG_FILE, ensure_server_data_layout
 from manga_translator.utils import BASE_PATH
 
@@ -30,14 +30,13 @@ os.makedirs(FONTS_DIR, exist_ok=True)
 os.makedirs(PROMPTS_DIR, exist_ok=True)
 ensure_server_data_layout()
 
-# i18n 相关路径
-desktop_locales_dir = os.path.join(BASE_PATH, 'desktop_qt_ui', 'locales')
-desktop_locales_dir = os.path.abspath(desktop_locales_dir)
+# i18n 相关路径（通过 runtime_paths 解析，不直接耦合桌面 UI 模块）
+desktop_locales_dir = get_locales_dir() or ""
 
 # 全局翻译字典缓存
 translations_cache = {}
 
-print(f"[INFO] i18n locales directory: {desktop_locales_dir}")
+print(f"[INFO] i18n locales directory: {desktop_locales_dir or '<unavailable>'}")
 print(f"[INFO] Fonts directory: {FONTS_DIR}")
 print(f"[INFO] Prompts directory: {PROMPTS_DIR}")
 
@@ -345,7 +344,10 @@ def load_translation(locale: str) -> dict:
     """加载指定语言的翻译文件"""
     if locale in translations_cache:
         return translations_cache[locale]
-    
+
+    if not desktop_locales_dir:
+        return {}
+
     locales_dir = os.path.realpath(desktop_locales_dir)
     locale_file = os.path.realpath(os.path.join(locales_dir, f"{locale}.json"))
     if not locale_file.startswith(locales_dir + os.sep):
@@ -372,7 +374,7 @@ def load_translation(locale: str) -> dict:
 def get_available_locales() -> dict:
     """获取可用的语言列表"""
     locales = {}
-    if os.path.exists(desktop_locales_dir):
+    if desktop_locales_dir and os.path.exists(desktop_locales_dir):
         for filename in os.listdir(desktop_locales_dir):
             if filename.endswith('.json'):
                 locale_code = filename[:-5]  # 移除 .json

@@ -4,7 +4,7 @@ from PyQt6.QtCore import QRectF, Qt
 from PyQt6.QtGui import QPixmap, QTransform
 from PyQt6.QtWidgets import QGraphicsPixmapItem
 
-from editor.image_utils import image_like_to_qimage
+from utils.image_conversion import image_like_to_qimage
 
 from .graphics_items import RegionTextItem
 

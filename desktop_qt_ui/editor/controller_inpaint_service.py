@@ -7,11 +7,10 @@ from typing import TYPE_CHECKING, Any, Optional
 import numpy as np
 import torch
 
+from core.export_models import normalize_binary_mask
 from editor.commands import MaskEditCommand
 from services import get_config_service
-
-from .document_state import normalize_binary_mask
-from .image_utils import image_like_to_rgb_array
+from utils.image_conversion import image_like_to_rgb_array
 from .inpaint_state import (
     InpaintArtifact,
     InpaintConfigSnapshot,

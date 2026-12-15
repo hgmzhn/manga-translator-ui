@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from desktop_qt_ui.services import workflow_service
+from manga_translator.utils import text_workflow
 from desktop_qt_ui.core.config_models import CliSettings
 from manga_translator.config import Config, TranslatorConfig
 from desktop_qt_ui.app_logic import MainAppLogic
@@ -78,7 +78,7 @@ def test_local_json_export_reads_text_without_processing_or_json_writeback(
         encoding="utf-8",
     )
     monkeypatch.setattr(
-        workflow_service,
+        text_workflow,
         "get_template_path_from_config",
         lambda: str(template_path),
     )

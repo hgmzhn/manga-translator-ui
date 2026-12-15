@@ -2,42 +2,23 @@ from __future__ import annotations
 
 import copy
 from dataclasses import dataclass, field
-from typing import Any, Literal, Optional
+from typing import Any, Optional
 
 import cv2
 import numpy as np
 
-from .core.types import MaskType
-from .image_utils import image_like_to_rgb_array
+from core.export_models import (
+    ExportBase,
+    _arrays_equal,
+    normalize_binary_mask,
+)
+from core.types import MaskType
+from utils.image_conversion import image_like_to_rgb_array
+
 from .inpaint_state import InpaintArtifact, InpaintKey, InpaintState, MaskDelta
 from .region_geometry_state import normalize_region_geometry_data
 
 _UNSET = object()
-
-
-def normalize_binary_mask(mask: Any) -> Optional[np.ndarray]:
-    if mask is None:
-        return None
-    array = np.asarray(mask)
-    if array.ndim == 3:
-        array = array[..., 0]
-    if array.ndim != 2:
-        raise ValueError(f"mask must be 2D, got shape {array.shape}")
-    if array.dtype == np.uint8 and np.all((array == 0) | (array == 255)):
-        normalized = array
-        if normalized.flags.writeable or not normalized.flags.owndata:
-            normalized = np.array(normalized, copy=True)
-    else:
-        normalized = np.where(array > 0, 255, 0).astype(np.uint8)
-    normalized.setflags(write=False)
-    return normalized
-
-
-def _arrays_equal(left: Optional[np.ndarray], right: Optional[np.ndarray]) -> bool:
-
-    if left is None or right is None:
-        return left is right
-    return left.shape == right.shape and np.array_equal(left, right)
 
 
 def _normalize_opacity(value: float) -> float:
@@ -247,36 +228,6 @@ class DisplayLayers:
     @property
     def identity(self) -> tuple[int, str]:
         return self.document_id, self.source_path
-
-
-@dataclass(frozen=True, slots=True)
-class ExportBase:
-    kind: Literal["source", "paired", "backend_inpaint"]
-    source_image: Any
-    render_image: Any
-    mask: Optional[np.ndarray]
-    inpaint_key: Optional[InpaintKey] = None
-
-    def __post_init__(self) -> None:
-        if self.source_image is None or self.render_image is None:
-            raise ValueError("export source and render images are required")
-        has_mask = self.mask is not None and bool(np.any(self.mask))
-        if self.kind == "source":
-            if has_mask or self.inpaint_key is not None:
-                raise ValueError("source export cannot carry a mask or inpaint key")
-            if self.render_image is not self.source_image:
-                raise ValueError("source export must render the current source image")
-            return
-        if self.kind not in {"paired", "backend_inpaint"}:
-            raise ValueError(f"unsupported export base kind: {self.kind}")
-        if not has_mask or self.inpaint_key is None:
-            raise ValueError(f"{self.kind} export requires a non-empty mask and key")
-        object.__setattr__(self, "mask", normalize_binary_mask(self.mask))
-        if (
-            self.kind == "backend_inpaint"
-            and self.render_image is not self.source_image
-        ):
-            raise ValueError("backend inpaint must start from the current source image")
 
 
 @dataclass(slots=True)

@@ -2,7 +2,7 @@ from PyQt6.QtCore import QMargins, QPointF, QRectF, Qt
 from PyQt6.QtGui import QPainter, QPalette, QPixmap, QTransform
 from PyQt6.QtWidgets import QFrame, QGraphicsPixmapItem, QGraphicsScene, QGraphicsView
 
-from editor.image_utils import build_display_image_frame
+from utils.image_conversion import build_display_image_frame
 
 from .graphics_view import canvas_background_color
 

@@ -15,7 +15,7 @@ from PyQt6.QtWidgets import (
 )
 from qfluentwidgets import SimpleCardWidget, VerticalSeparator, isDarkTheme, themeColor
 
-from editor.rich_text_editing import (
+from core.rich_text_editing import (
     apply_ruby_to_range,
     apply_style_to_range,
     apply_tcy_to_range,
@@ -28,7 +28,7 @@ from editor.rich_text_editing import (
     utf16_range_to_python_range,
 )
 from editor.rich_text_editor_state import RichTextEditorState
-from editor.rich_text_presets import RichTextPresetStore, normalize_rich_text_preset
+from core.rich_text_presets import RichTextPresetStore, normalize_rich_text_preset
 from services import get_config_service, get_i18n_manager
 from ui.secondary_pages.themed_message_box import (
     themed_critical,
@@ -36,9 +36,9 @@ from ui.secondary_pages.themed_message_box import (
     themed_warning,
 )
 from ui.secondary_pages.themed_text_input_dialog import themed_get_text
-from utils.font_list import FontComboBox
 
 from .color_picker import ColorPickerWidget
+from .font_combo_box import FontComboBox
 from .rich_text_editor_components import (
     STYLE_KEYS,
     RichTextBodyEdit,

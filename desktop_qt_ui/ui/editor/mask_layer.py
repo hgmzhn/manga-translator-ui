@@ -4,7 +4,7 @@ from typing import TYPE_CHECKING, Any
 
 from PyQt6.QtGui import QPixmap
 
-from editor.image_utils import build_mask_display_frame
+from utils.image_conversion import build_mask_display_frame
 
 from .graphics_items import TransparentPixmapItem
 

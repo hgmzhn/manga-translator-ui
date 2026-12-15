@@ -9,11 +9,11 @@ from types import SimpleNamespace
 
 from PIL import Image
 
+from core.resource_manager import ResourceManager
 from editor.controller_document_service import EditorControllerDocumentService
 from editor.document_load_worker import DocumentLoadWorker
 from editor.document_state import DocumentSnapshot
 from editor.editor_logic import EditorLogic
-from editor.core.resource_manager import ResourceManager
 
 
 def test_neighbor_range_prefers_forward_then_backward_with_radius_two(tmp_path):

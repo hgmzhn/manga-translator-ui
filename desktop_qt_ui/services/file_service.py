@@ -19,6 +19,10 @@ from PIL import Image
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..')))
 from manga_translator.image_formats import SUPPORTED_IMAGE_EXTENSIONS
 from manga_translator.utils import open_pil_image
+from manga_translator.utils.file_discovery import (
+    collect_supported_files_from_folder,
+    natural_sort_key,
+)
 from manga_translator.utils.path_manager import find_json_path
 
 
@@ -130,7 +134,9 @@ class FileService:
             paste_raw = image_data.get('paste_overlays')
             if isinstance(paste_raw, list) and paste_raw:
                 try:
-                    from editor.paste_overlay_state import parse_page_paste_overlays
+                    from manga_translator.utils.paste_overlay_state import (
+                        parse_page_paste_overlays,
+                    )
 
                     overlays['paste_overlays'] = parse_page_paste_overlays(image_data)
                 except Exception as e:
@@ -195,64 +201,20 @@ class FileService:
             return False
     
     def _natural_sort_key(self, path: str):
-        """
-        生成自然排序的键，支持数字排序
-        例如: file1.jpg, file2.jpg, file10.jpg 会按 1, 2, 10 排序
-        而不是按字符串 1, 10, 2 排序
-        
-        对于包含路径的文件，会对整个路径进行自然排序，确保子文件夹也能正确排序
-        例如: 第1话/001.jpg, 第2话/001.jpg, 第10话/001.jpg 会按 1, 2, 10 排序
-        """
-        import re
-        
-        # 规范化路径分隔符
-        normalized_path = path.replace('\\', '/')
-        
-        # 将整个路径分割成文本和数字部分
-        # 使用元组确保类型安全：(是否为数字, 排序值)
-        # 数字用整数排序，文本用字符串排序，通过第一个元素区分类型避免跨类型比较
-        parts = []
-        for part in re.split(r'(\d+)', normalized_path):
-            if part.isdigit():
-                # 数字部分：(False, 整数值) - False 排在 True 前面
-                parts.append((False, int(part)))
-            elif part:  # 忽略空字符串
-                # 文本部分：(True, 小写文本) - True 排在 False 后面
-                parts.append((True, part.lower()))
-        
-        return parts
-    
+        """生成自然排序键，复用引擎层共享实现。"""
+        return natural_sort_key(path)
+
     def get_supported_files_from_folder(
         self, folder_path: str, recursive: bool = True
     ) -> tuple[List[str], List[str]]:
         """一次遍历返回图片与压缩包，忽略 manga_translator_work。"""
-        image_files: List[str] = []
-        archive_files: List[str] = []
-        try:
-            if not os.path.isdir(folder_path):
-                return image_files, archive_files
-
-            entries = os.walk(folder_path) if recursive else [(folder_path, [], os.listdir(folder_path))]
-            for root, dirs, files in entries:
-                if 'manga_translator_work' in dirs:
-                    dirs.remove('manga_translator_work')
-                dirs.sort(key=self._natural_sort_key)
-                current_images: List[str] = []
-                current_archives: List[str] = []
-                for file in files:
-                    file_path = os.path.join(root, file)
-                    ext = os.path.splitext(file)[1].lower()
-                    if ext in self.supported_image_extensions and os.path.isfile(file_path):
-                        current_images.append(file_path)
-                    elif ext in self.supported_archive_extensions and os.path.isfile(file_path):
-                        current_archives.append(file_path)
-                current_images.sort(key=self._natural_sort_key)
-                current_archives.sort(key=self._natural_sort_key)
-                image_files.extend(current_images)
-                archive_files.extend(current_archives)
-        except Exception as e:
-            self.logger.error(f"Failed to list supported files in folder {folder_path}: {e}")
-        return image_files, archive_files
+        return collect_supported_files_from_folder(
+            folder_path,
+            image_extensions=self.supported_image_extensions,
+            archive_extensions=self.supported_archive_extensions,
+            recursive=recursive,
+            logger_instance=self.logger,
+        )
 
     def get_image_files_from_folder(self, folder_path: str, recursive: bool = True) -> List[str]:
         return self.get_supported_files_from_folder(folder_path, recursive)[0]
