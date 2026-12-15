@@ -19,7 +19,13 @@ import torch
 import torch.nn.functional as F
 from safetensors.torch import load_file
 
-from ..utils import Quadrilateral, build_det_rearrange_plan, det_rearrange_patch_array
+from ..utils import (
+    Quadrilateral,
+    build_det_rearrange_plan,
+    calc_conjoined_bubble_seam_px,
+    det_rearrange_patch_array,
+    get_page_resolution_scale,
+)
 from .block_typography import analyze_block_typography, analyze_mask_2d
 from .common import OfflineDetector
 
@@ -768,7 +774,7 @@ class KoharuLayoutHighresDetector(OfflineDetector):
             return None
 
         # 仅沿文字行进方向外扩 lined，跨行方向保持适度留白，避免宽多列气泡无谓吃进远处暗背景
-        scale_ref = float(max(img_h, img_w)) / 1024.0
+        scale_ref = get_page_resolution_scale(img_h, img_w)
         pad_reach = reach + 1
         side_pad = max(pad_reach, min(line, int(round(36.0 * scale_ref))))
         is_vertical = (by1 - by0) >= (bx1 - bx0)
@@ -1024,6 +1030,7 @@ class KoharuLayoutHighresDetector(OfflineDetector):
         img_w: int,
         bubble_mask: Optional[np.ndarray],
         all_lettering_boxes: List[Tuple[int, str, np.ndarray]],
+        mask_scale: Optional[float] = None,
     ) -> None:
         """在 _clean_lettering_mask 裁切侧边掩码前，挽救「RF-DETR 掩码头已完整分割出气泡内侧列、
         但回归 bbox 偏短一列」的情况（如 5K 图右上黑气泡被漏框的短首列「ほら…」）。
@@ -1041,9 +1048,10 @@ class KoharuLayoutHighresDetector(OfflineDetector):
             or img_w <= 0
         ):
             return
-        scale_ref = float(max(img_h, img_w)) / 1024.0
-        reach = max(1, min(127, int(round(6.0 * scale_ref))))
-        exp_pad = max(1, min(8, int(round(2.0 * scale_ref))))
+        page_scale = get_page_resolution_scale(img_h, img_w)
+        reach_scale = float(mask_scale) if (mask_scale is not None and mask_scale > 0.0) else page_scale
+        reach = max(1, min(127, int(round(6.0 * reach_scale))))
+        exp_pad = max(1, min(8, int(round(2.0 * page_scale))))
 
         def _sq_dist(b: np.ndarray, cx: float, cy: float) -> float:
             dx = max(float(b[0]) - cx, cx - float(b[2]), 0.0)
@@ -1199,19 +1207,23 @@ class KoharuLayoutHighresDetector(OfflineDetector):
         item: _DetItem,
         image_rgb: np.ndarray,
         bubble_mask: Optional[np.ndarray] = None,
+        mask_scale: Optional[float] = None,
     ) -> None:
         """原图像素级字形掩码精修：
         1. 丢弃 RF-DETR 预测到远处其他区域的杂散 mask 噪点（仅保留贴近 bbox 的连通域）；
         2. 回到原图像素做 Otsu 自适应字形拟合，拉回截断的笔画末端与纯底漏检细笔画，
            并按完整字形反向微扩 bbox 防止切字；
-        3. 仅在 bbox 内部填充封闭字心/描边内部洞，最后做 2px/1024px 轻量抗锯齿膨胀。
+        3. 仅在 bbox 内部填充封闭字心/描边内部洞，最后按单页分辨率做 2px/1024px 轻量抗锯齿膨胀。
         """
         if item.mask.size == 0:
             return
         img_h, img_w = image_rgb.shape[:2]
-        scale_ref = float(max(img_h, img_w)) / 1024.0
-        reach = max(1, min(127, int(round(6.0 * scale_ref))))
-        margin = max(1, min(127, int(round(2.0 * scale_ref))))
+        page_scale = get_page_resolution_scale(img_h, img_w)
+        # reach 用于闭合 RF-DETR 480x480 掩码头量化空洞并拉回被截断的笔画末端，应匹配实际推理画布粒度；
+        # margin 仅用于原图墨迹提取后的轻量抗锯齿收边，严格按单页像素密度缩放，避免长条漫过度膨胀。
+        reach_scale = float(mask_scale) if (mask_scale is not None and mask_scale > 0.0) else page_scale
+        reach = max(1, min(127, int(round(6.0 * reach_scale))))
+        margin = max(1, min(127, int(round(2.0 * page_scale))))
 
         x1, y1, x2, y2 = [float(v) for v in item.bbox]
         bw, bh = max(1.0, x2 - x1), max(1.0, y2 - y1)
@@ -1526,7 +1538,7 @@ class KoharuLayoutHighresDetector(OfflineDetector):
                     xs1.append(gx1)
                     ys1.append(gy1)
                 if xs0:
-                    scale_ref = (float(max(img_h, img_w)) / 1024.0) if (img_h > 0 and img_w > 0) else 1.0
+                    scale_ref = get_page_resolution_scale(img_h, img_w) if (img_h > 0 and img_w > 0) else 1.0
                     pad = float(max(2, min(8, int(round(2.0 * scale_ref)))))
                     ux1 = min(xs0) - pad
                     uy1 = min(ys0) - pad
@@ -1645,7 +1657,7 @@ class KoharuLayoutHighresDetector(OfflineDetector):
             and bubble_mask.shape[1] >= img_w
         )
         orig_bboxes = [it.bbox.copy() for it in lettering]
-        exp_pad = max(1, min(4, int(round(2.0 * float(max(img_h, img_w)) / 1024.0))))
+        exp_pad = max(1, min(4, int(round(2.0 * get_page_resolution_scale(img_h, img_w)))))
 
         def _sq_dist(b: np.ndarray, cx: float, cy: float) -> float:
             dx = max(float(b[0]) - cx, cx - float(b[2]), 0.0)
@@ -2081,7 +2093,7 @@ class KoharuLayoutHighresDetector(OfflineDetector):
             if float(counts[best_cid]) / float(total) >= cls._IN_BUBBLE_RATIO:
                 groups.setdefault(best_cid, []).append(it)
 
-        seam_px = max(2, int(round(float(max(img_h, img_w)) / 1024.0 * 2.0)))
+        seam_px = calc_conjoined_bubble_seam_px(img_h, img_w)
 
         for cid, members in groups.items():
             if len(members) < 2:
@@ -2185,8 +2197,9 @@ class KoharuLayoutHighresDetector(OfflineDetector):
         return float(inside) / float(total)
 
     @classmethod
-    def _calc_bubble_edge_tol_px(cls, img_h: int, img_w: int) -> int:
-        return max(1, min(16, int(round(cls._SFX_BUBBLE_EDGE_TOL_PX_1024 * float(max(img_h, img_w)) / 1024.0))))
+    def _calc_bubble_edge_tol_px(cls, img_h: int, img_w: int, mask_scale: Optional[float] = None) -> int:
+        scale = float(mask_scale) if (mask_scale is not None and mask_scale > 0.0) else get_page_resolution_scale(img_h, img_w)
+        return max(1, min(16, int(round(cls._SFX_BUBBLE_EDGE_TOL_PX_1024 * scale))))
 
     @classmethod
     def _is_onomatopoeia_in_bubble(
@@ -2301,8 +2314,11 @@ class KoharuLayoutHighresDetector(OfflineDetector):
 
             for item in patch_items:
                 x_min, y_min, x_max, y_max = [float(v) for v in item.bbox]
+                box_w = max(1.0, x_max - x_min)
                 jj_start = max(0, int(np.floor(x_min / _pw)))
                 jj_end = min(pw_num - 1, int(np.floor(max(x_max - 1e-6, x_min) / _pw)))
+                crosses_seam = jj_end > jj_start
+                total_mask_px = int(np.count_nonzero(item.mask)) if (crosses_seam and item.mask.size > 0) else 0
 
                 for jj in range(jj_start, jj_end + 1):
                     pidx = patch_idx * pw_num + jj
@@ -2319,6 +2335,11 @@ class KoharuLayoutHighresDetector(OfflineDetector):
                     my1 = max(0.0, min(float(h), y_min + t))
                     my2 = max(0.0, min(float(h), y_max + t))
                     if mx2 - mx1 < 1.0 or my2 - my1 < 1.0:
+                        continue
+
+                    # 重排拼接的相邻条带来自长图不同纵段，跨缝溢出的窄边/空掩码残片不归属邻条带
+                    width_share = (mx2 - mx1) / box_w
+                    if crosses_seam and item.label == "panel" and width_share < 0.20:
                         continue
 
                     # 映射实例掩码到条带局部坐标
@@ -2339,6 +2360,13 @@ class KoharuLayoutHighresDetector(OfflineDetector):
                     else:
                         dst_x0, dst_y0 = int(round(mx1)), int(round(my1))
                         sub_m = np.zeros((0, 0), dtype=np.uint8)
+
+                    if crosses_seam and item.label != "panel":
+                        sub_px = int(np.count_nonzero(sub_m)) if sub_m.size > 0 else 0
+                        if sub_px == 0:
+                            continue
+                        if total_mask_px > 0 and width_share < 0.15 and float(sub_px) < 0.10 * float(total_mask_px):
+                            continue
 
                     if transpose:
                         mapped_bbox = np.array([my1, mx1, my2, mx2], dtype=np.float32)
@@ -2547,18 +2575,29 @@ class KoharuLayoutHighresDetector(OfflineDetector):
                         ext_bin,
                     )
 
+        # RF-DETR 480x480 掩码头的实际插值画布尺寸：重排切片时为单张 patch_size，非重排时为整图长边。
+        infer_square = float(rearrange_plan["patch_size"]) if rearrange_plan is not None else float(max(orig_h, orig_w))
+        mask_head_scale = max(get_page_resolution_scale(orig_h, orig_w), infer_square / 1024.0)
+
         # 1.5 在裁切侧边掩码前，补回 RF-DETR 自身掩码头已分割但 bbox 漏框的气泡内紧邻侧列
         if clean_bubble_mask is not None:
-            self._expand_bbox_from_own_bubble_mask(items, orig_h, orig_w, clean_bubble_mask, all_lettering_boxes)
+            self._expand_bbox_from_own_bubble_mask(
+                items, orig_h, orig_w, clean_bubble_mask, all_lettering_boxes, mask_scale=mask_head_scale
+            )
 
         # 2. 对所有文字/拟声词掩码做原图像素级字形拟合、去噪补洞与防切字扩框（多线程并行）
         lettering_to_clean = [it for it in items if it.label in ("text", "onomatopoeia")]
         if len(lettering_to_clean) > 1:
             workers = min(8, len(lettering_to_clean), os.cpu_count() or 4)
             with ThreadPoolExecutor(max_workers=workers) as pool:
-                list(pool.map(lambda it: self._clean_lettering_mask(it, image, clean_bubble_mask), lettering_to_clean))
+                list(
+                    pool.map(
+                        lambda it: self._clean_lettering_mask(it, image, clean_bubble_mask, mask_scale=mask_head_scale),
+                        lettering_to_clean,
+                    )
+                )
         elif lettering_to_clean:
-            self._clean_lettering_mask(lettering_to_clean[0], image, clean_bubble_mask)
+            self._clean_lettering_mask(lettering_to_clean[0], image, clean_bubble_mask, mask_scale=mask_head_scale)
 
         # 3. 拟声词共享字形合并 + 跨类去重（优先 text）+ 像素级互斥切分与重叠框收缩 + 行首/行尾漏字扩框
         #    注意：在原生拟声词过滤之前执行互斥切分，可让贴靠气泡边缘的独立拟声词（如「ヒヒヒ…」）
@@ -2598,7 +2637,7 @@ class KoharuLayoutHighresDetector(OfflineDetector):
                 and combined_bubble_mask is not None
                 and any(it.label == "onomatopoeia" for it in lettering_items)
             ):
-                tol_px = self._calc_bubble_edge_tol_px(orig_h, orig_w)
+                tol_px = self._calc_bubble_edge_tol_px(orig_h, orig_w, mask_scale=mask_head_scale)
                 tolerant_bubble_mask = self._rect_dilate_bin(combined_bubble_mask, tol_px).astype(np.uint8) * 255
 
             kept_lettering: List[_DetItem] = []

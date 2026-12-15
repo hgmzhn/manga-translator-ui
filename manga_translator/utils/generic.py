@@ -1464,6 +1464,35 @@ def square_pad_resize(img: np.ndarray, tgt_size: int):
 
     return img, down_scale_ratio, pad_h, pad_w
 
+_SINGLE_PAGE_MAX_ASPECT_RATIO = 1.5
+
+
+def get_page_resolution_scale(
+    img_h: int,
+    img_w: int,
+    base_size: float = 1024.0,
+    max_single_page_aspect: float = _SINGLE_PAGE_MAX_ASPECT_RATIO,
+) -> float:
+    """估算等效单页的分辨率缩放倍率（默认以 1024px 为 1.0）。
+
+    常规单页漫画（高宽比 <= 1.5）直接使用长边 / base_size；
+    对韩漫/条漫等极端长宽比拼接长图，长边反映的是拼接页数而非单页像素密度（DPI），
+    此时按短边折算等效单页长边（min(long_side, max_single_page_aspect * short_side)），
+    避免形态学半径、切缝宽度与容差像素被整条长度错误放大。
+    """
+    if img_h <= 0 or img_w <= 0 or base_size <= 0:
+        return 1.0
+    short_side = float(min(img_h, img_w))
+    long_side = float(max(img_h, img_w))
+    eff_long = min(long_side, float(max_single_page_aspect) * short_side)
+    return eff_long / float(base_size)
+
+
+def calc_conjoined_bubble_seam_px(img_h: int, img_w: int) -> int:
+    """计算连体气泡切缝刻画与页级排版桥接共用的像素宽度。"""
+    return max(2, int(round(get_page_resolution_scale(img_h, img_w) * 2.0)))
+
+
 def build_det_rearrange_plan(
     img: np.ndarray,
     tgt_size: int = 1280,

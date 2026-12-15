@@ -16,11 +16,15 @@ from typing import List, Optional, Tuple
 import cv2
 import numpy as np
 
-from ..utils import Quadrilateral
+from ..utils import Quadrilateral, get_page_resolution_scale
 
 TILT_MIN_DEG = 3.5
 TILT_MAX_DEG = 36.0
 TILT_SWEEP_LIMIT_DEG = 39.0
+_TILT_MIN_INK_SPAN_PX = 24
+_TILT_MIN_SHIFT_PX = 4.0
+_TILT_TARGET_PROJ_BINS = 256.0
+_TILT_MIN_MINOR_BINS = 24.0
 
 
 @dataclass(frozen=True)
@@ -413,11 +417,13 @@ def estimate_mask_tilt(
     Optional[Tuple[int, int, int, int]],
     Optional[Tuple[float, str, List[Tuple[int, int, float, int]], int]],
 ]:
-    """基于尺度归一化亚像素投影能量 E(θ) 与差分锐度 D(θ) 联合扫描估算文本块倾角（顺时针角度）。
+    """基于块内尺度自适应亚像素投影能量 E(θ) 与差分锐度 D(θ) 联合扫描估算文本块倾角（顺时针角度）。
 
+    算法仅依赖文本块自身字形几何（与全图尺寸及条漫长宽比完全解耦；img_h/img_w 仅作签名兼容保留）：
     对正常正排文本严格归零（零误旋转）；仅当角度位于 [3.5°, 36°]、非边界单调漂移、
     E/D 双增益显著、摆正后方向自洽且非单字斜笔画伪峰时返回非零倾角及摆正结果。
     """
+    del img_h, img_w
     ys, xs = np.nonzero(mask_bin)
     n_px = int(xs.size)
     if n_px < 48:
@@ -428,14 +434,22 @@ def estimate_mask_tilt(
 
     ink_w = int(xs.max() - xs.min() + 1)
     ink_h = int(ys.max() - ys.min() + 1)
-    scale = max(1.0, float(max(img_h, img_w)) / 1024.0) if (img_h > 0 and img_w > 0) else 1.0
-    if max(ink_w, ink_h) < int(round(24.0 * scale)):
+    max_span = max(ink_w, ink_h)
+    min_span = min(ink_w, ink_h)
+    if max_span < _TILT_MIN_INK_SPAN_PX:
         return 0.0, None, None, None, None
+
+    # 投影分箱步长仅由文本块自身字形包络决定：
+    # 小中字块保持 1px 原始像素精度；超大字块归约至 ~256 分箱防抽样过稀，同时短边至少保留 ~24 分箱防细长横幅糊平。
+    bin_scale = max(
+        1.0,
+        min(float(max_span) / _TILT_TARGET_PROJ_BINS, float(min_span) / _TILT_MIN_MINOR_BINS),
+    )
 
     cx = 0.5 * float(mw - 1)
     cy = 0.5 * float(mh - 1)
-    x_all = (xs.astype(np.float32) - cx) / float(scale)
-    y_all = (ys.astype(np.float32) - cy) / float(scale)
+    x_all = (xs.astype(np.float32) - cx) / float(bin_scale)
+    y_all = (ys.astype(np.float32) - cy) / float(bin_scale)
 
     step_c = max(1, n_px // 2048)
     xc, yc = x_all[::step_c], y_all[::step_c]
@@ -521,13 +535,13 @@ def estimate_mask_tilt(
         along_px = float(dh if is_col else dw)
         across_px = float(dw if is_col else dh)
         n_lines = len(main_lines)
-        eff_breadth = max(est_f, 0.75 * across_px) if n_lines <= 1 else max(4.0 * scale, est_f)
+        eff_breadth = max(est_f, 0.75 * across_px) if n_lines <= 1 else max(_TILT_MIN_SHIFT_PX, est_f)
         shift_px = along_px * abs(math.sin(math.radians(ang)))
 
         # 单行/单列至少需要 2 段分离字符且长宽比 >= 2.2，防止单字斜笔画（如 メ/X/A）误旋
         if n_lines <= 1 and (seg_cnt < 2 or along_px < 2.2 * across_px):
             continue
-        if along_px < 2.0 * eff_breadth or shift_px < max(4.0 * scale, 0.25 * eff_breadth):
+        if along_px < 2.0 * eff_breadth or shift_px < max(_TILT_MIN_SHIFT_PX, 0.25 * eff_breadth):
             continue
 
         score = gain_e * math.sqrt(gain_d)
@@ -751,7 +765,7 @@ def analyze_block_typography(
 
     # 正排路径：将投影统计与单行切分严格限定在当前 bbox（含少量边缘容差）范围内，
     # 防止大块纯白底页面上误吸入的远处其他段落污染行数与 sub_quads。
-    scale_clip = (float(max(img_h, img_w)) / 1024.0) if (img_h > 0 and img_w > 0) else 1.0
+    scale_clip = get_page_resolution_scale(img_h, img_w) if (img_h > 0 and img_w > 0) else 1.0
     bbox_pad = max(4, min(24, int(round(4.0 * scale_clip))))
     bx0_clip = int(np.floor(float(bbox[0]))) - bbox_pad
     by0_clip = int(np.floor(float(bbox[1]))) - bbox_pad
