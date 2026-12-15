@@ -51,6 +51,12 @@ def take_detector_bubble_mask(key: Detector) -> Optional[np.ndarray]:
         return detector.take_last_bubble_mask()
     return None
 
+def take_detector_bubble_seams(key: Detector) -> Optional[List[Tuple[int, int, np.ndarray]]]:
+    detector = detector_cache.get(key)
+    if detector is not None and hasattr(detector, 'take_last_bubble_seams'):
+        return detector.take_last_bubble_seams()
+    return None
+
 def detector_supports_native_panels(key: Detector) -> bool:
     detector_cls = DETECTORS.get(key)
     return bool(detector_cls is not None and getattr(detector_cls, 'supports_native_panels', False))

@@ -107,6 +107,7 @@ class RenderSettings(BaseModel):
     rtl: bool = True
     layout_mode: str = "smart_scaling"
     balloon_fill_mask_layout: bool = False
+    page_font_consistency: bool = False
     max_font_size: int = 0
     font_scale_ratio: float = 1.0
     center_text_in_bubble: bool = False
