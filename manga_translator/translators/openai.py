@@ -3,7 +3,7 @@ import os
 import re
 
 # import json
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional, Sequence
 
 # import openai
 from ..api_request_params import merge_openai_chat_request_params
@@ -15,7 +15,6 @@ from .common import (
     VALID_LANGUAGES,
     AsyncOpenAICurlCffi,
     CommonTranslator,
-    merge_glossary_to_file,
     parse_hq_response,
     validate_openai_response,
 )
@@ -248,9 +247,19 @@ class OpenAITranslator(CommonTranslator):
         """构建用户提示词（纯文本版）- 使用 JSON 格式以配合 HQ Prompt"""
         return self._build_user_prompt_for_texts(texts, ctx, "", retry_attempt=retry_attempt, retry_reason=retry_reason)
 
-    def _get_system_prompt(self, source_lang: str, target_lang: str, custom_prompt_json: Dict[str, Any] = None, line_break_prompt_json: Dict[str, Any] = None, retry_attempt: int = 0, retry_reason: str = "", extract_glossary: bool = False) -> str:
+    def _get_system_prompt(self, source_lang: str, target_lang: str, custom_prompt_json: Dict[str, Any] = None, line_break_prompt_json: Dict[str, Any] = None, retry_attempt: int = 0, retry_reason: str = "", extract_glossary: bool = False, source_texts: Optional[Sequence[str]] = None) -> str:
         """获取完整的系统提示词"""
-        return self._build_system_prompt(source_lang, target_lang, custom_prompt_json=custom_prompt_json, line_break_prompt_json=line_break_prompt_json, retry_attempt=retry_attempt, retry_reason=retry_reason, extract_glossary=extract_glossary)
+        return self._build_system_prompt(
+            source_lang,
+            target_lang,
+            custom_prompt_json=custom_prompt_json,
+            line_break_prompt_json=line_break_prompt_json,
+            retry_attempt=retry_attempt,
+            retry_reason=retry_reason,
+            extract_glossary=extract_glossary,
+            source_texts=source_texts,
+            prev_context=self.prev_context,
+        )
 
     async def _translate_batch(self, texts: List[str], source_lang: str, target_lang: str, custom_prompt_json: Dict[str, Any] = None, line_break_prompt_json: Dict[str, Any] = None, ctx: Any = None, split_level: int = 0) -> List[str]:
         """批量翻译方法（纯文本）"""
@@ -299,7 +308,7 @@ class OpenAITranslator(CommonTranslator):
             extract_glossary = bool(_custom_prompt_json) and config_extract
 
             # 构建系统提示词和用户提示词（包含重试信息以避免缓存）
-            system_prompt = self._get_system_prompt(_source_lang, _target_lang, custom_prompt_json=_custom_prompt_json, line_break_prompt_json=_line_break_prompt_json, retry_attempt=retry_attempt, retry_reason=retry_reason, extract_glossary=extract_glossary)
+            system_prompt = self._get_system_prompt(_source_lang, _target_lang, custom_prompt_json=_custom_prompt_json, line_break_prompt_json=_line_break_prompt_json, retry_attempt=retry_attempt, retry_reason=retry_reason, extract_glossary=extract_glossary, source_texts=texts)
             user_prompt = self._build_user_prompt(texts, ctx, retry_attempt=retry_attempt, retry_reason=retry_reason)
             messages = [{"role": "system", "content": system_prompt}]
             messages.extend(self._build_openai_context_messages(self.prev_context))
@@ -445,18 +454,6 @@ class OpenAITranslator(CommonTranslator):
                     
                     # 使用通用函数解析响应（支持JSON和纯文本）
                     translations, new_terms = parse_hq_response(result_text)
-                    
-                    # 处理提取到的术语
-                    if extract_glossary and new_terms:
-                        self._emit_terms_from_list(new_terms)
-                        prompt_path = None
-                        if ctx and hasattr(ctx, 'config') and hasattr(ctx.config, 'translator'):
-                            prompt_path = getattr(ctx.config.translator, 'high_quality_prompt_path', None)
-                        
-                        if prompt_path:
-                            merge_glossary_to_file(prompt_path, new_terms)
-                        else:
-                            self.logger.warning("Extracted new terms but prompt path not found in context.")
 
                     # Strict validation: must match input count
                     if len(translations) != len(texts):
@@ -526,6 +523,9 @@ class OpenAITranslator(CommonTranslator):
                         self._setup_client(force_recreate=True)
                         await self._sleep_with_cancel_polling(2)
                         continue
+
+                    if extract_glossary and new_terms:
+                        await self._finalize_extracted_terms(new_terms, ctx, source_texts=texts)
 
                     return translations[:len(texts)]
                 

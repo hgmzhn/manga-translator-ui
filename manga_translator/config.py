@@ -5,6 +5,10 @@ from typing import Any, Optional, Union
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 
 from manga_translator.custom_api_params import migrate_legacy_custom_api_params_config
+from manga_translator.search import (
+    DEFAULT_SEARCH_PROVIDER,
+    normalize_term_search_translator_data,
+)
 
 VALID_LAYOUT_MODES = {"smart_scaling", "strict", "balloon_fill"}
 
@@ -289,6 +293,18 @@ class TranslatorConfig(BaseModel):
     """Path to a JSON file containing custom prompts for high-quality translation."""
     extract_glossary: bool = False
     """Automatically extract new terms to glossary (requires high_quality_prompt_path)"""
+    term_search_enabled: bool = False
+    """Enable web search lookup for newly extracted terms"""
+    term_search_provider: str = DEFAULT_SEARCH_PROVIDER
+    """Web search provider used when term search is enabled (built-in: hybrid_parallel, hybrid_cascade, wikipedia, exa, tavily, serper, or comma-separated fallback list)"""
+    term_search_type: str = 'auto'
+    """Search depth/mode: auto, lite, deep-lite, deep or deep-reasoning (Exa/Tavily)"""
+    term_search_max_terms: Optional[int] = 5
+    """Maximum number of new terms looked up per page"""
+    term_search_max_results: Optional[int] = 3
+    """Number of search results fetched per term"""
+    term_search_timeout: Optional[float] = 15.0
+    """Timeout in seconds for each term search request"""
     remove_trailing_period: bool = False
     """Remove a sentence-final period from the translation when the source text has no terminal punctuation."""
     translator_chain: Optional[str] = None
@@ -343,6 +359,11 @@ class TranslatorConfig(BaseModel):
             else:
                 self._translator_gen = TranslatorChain(f'{str(self.translator)}:{self.target_lang}')
         return self._translator_gen
+
+    @model_validator(mode="before")
+    @classmethod
+    def _migrate_term_search_settings(cls, data: Any):
+        return normalize_term_search_translator_data(data)
 
 
 class DetectorConfig(BaseModel):

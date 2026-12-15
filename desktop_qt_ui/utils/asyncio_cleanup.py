@@ -38,6 +38,14 @@ def shutdown_event_loop(
                     logger.warning(f"{label} pending task cleanup failed: {exc}")
 
         try:
+            from manga_translator.search._http import aclose_loop_clients
+
+            loop.run_until_complete(aclose_loop_clients(loop))
+        except Exception as exc:
+            if logger is not None:
+                logger.warning(f"{label} search HTTP client cleanup failed: {exc}")
+
+        try:
             loop.run_until_complete(loop.shutdown_asyncgens())
         except Exception as exc:
             if logger is not None:

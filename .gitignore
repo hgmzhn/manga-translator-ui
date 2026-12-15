@@ -61,6 +61,8 @@ $RECYCLE.BIN/
 # Tests
 /test/**
 !/test/*.py
+!/test/data/
+!/test/data/term_search_dataset.json
 /tests/
 
 # Python eggs
@@ -95,6 +97,7 @@ config/batch_edit_schemes.yaml
 config/translation_template.json
 config/config.json
 config/custom_api_params.json
+config/term_search_cache.json
 dict/ai_ocr_prompt.yaml
 dict/ai_renderer_prompt.yaml
 dict/ai_colorizer_prompt.yaml

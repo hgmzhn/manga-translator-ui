@@ -89,12 +89,22 @@
         "translator.keep_lang",
         "translator.enable_streaming",
         "translator.no_text_lang_skip",
-        "translator.extract_glossary",
         "translator.max_requests_per_minute",
         "translator.remove_trailing_period",
         "cli.context_size",
         "translator.convert_to_traditional",
-        "translator.convert_to_simplified"
+        "translator.convert_to_simplified",
+        {
+          "kind": "divider",
+          "title": "Terms"
+        },
+        "translator.extract_glossary",
+        "translator.term_search_enabled",
+        "translator.term_search_provider",
+        "translator.term_search_type",
+        "translator.term_search_max_terms",
+        "translator.term_search_max_results",
+        "translator.term_search_timeout"
       ]
     },
     {
