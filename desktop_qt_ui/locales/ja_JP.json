@@ -627,6 +627,8 @@
   "Redo last undone operation": "最後に元に戻した操作をやり直す",
   "OCR Selected Regions": "選択した領域をOCR認識",
   "Translate Selected Regions": "選択した領域を翻訳",
+  "Erase Text in Region": "文字を消す（原文を消去）",
+  "Mask Whole Region Box": "枠全体をマスクで塗る",
   "Copy Region": "領域をコピー",
   "Paste Style": "スタイルを貼り付け",
   "Delete Selected Regions": "選択した{count}個の領域を削除",

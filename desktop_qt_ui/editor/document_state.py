@@ -15,6 +15,35 @@ from .region_geometry_state import normalize_region_geometry_data
 _UNSET = object()
 
 
+def nearest_source_indices(src_size: int, dst_size: int) -> np.ndarray:
+    """目标像素下标 -> 源像素下标，整数运算的最近邻映射。
+
+    ``dst[r]`` 取 ``src[r * src_size // dst_size]``。全项目只认这一套映射：
+    蒙版归一化、撤销补丁回放、repair_mask 缩放都用它，否则非整数比例下
+    OpenCV 的 ``INTER_NEAREST`` 会把同一目标列映到相邻的源列（100→130 时
+    目标列 39 取源列 29，整数公式取 30），撤销就会漏掉那一列笔画。
+    """
+    src_size = max(1, int(src_size))
+    dst_size = max(0, int(dst_size))
+    if dst_size == 0:
+        return np.zeros(0, dtype=np.int64)
+    return np.minimum(
+        np.arange(dst_size, dtype=np.int64) * src_size // dst_size,
+        src_size - 1,
+    )
+
+
+def resize_mask_nearest(mask: np.ndarray, dst_shape: tuple[int, int]) -> np.ndarray:
+    """整张二值蒙版的最近邻缩放，采样位置与 :func:`nearest_source_indices` 一致。"""
+    src_h, src_w = mask.shape[:2]
+    dst_h, dst_w = int(dst_shape[0]), int(dst_shape[1])
+    if (src_h, src_w) == (dst_h, dst_w) or dst_h <= 0 or dst_w <= 0:
+        return mask
+    rows = nearest_source_indices(src_h, dst_h)
+    cols = nearest_source_indices(src_w, dst_w)
+    return mask[rows][:, cols]
+
+
 def normalize_binary_mask(mask: Any) -> Optional[np.ndarray]:
     if mask is None:
         return None
