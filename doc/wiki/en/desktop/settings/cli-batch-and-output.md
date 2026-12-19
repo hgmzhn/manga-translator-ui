@@ -39,9 +39,9 @@ Under Settings → General, `cli.file_retry_count` accepts `0` through `10` and 
 
 With retries enabled, recoverable page failures are recorded even when Ignore Errors is off. Before starting the next folder, the app retries only failed pages and pages with missing or invalid outputs. It leaves successful pages and skipped pages with verified outputs alone. An empty text export with a matching `.mt-empty` marker is valid.
 
-Retries respect the original overwrite setting. In incremental mode, the app keeps a valid output that appears between rounds. If a retry skips a page but the output disappears, is damaged or belongs to another page when checked, the report keeps the previous error. The app retries that page again if the source image still exists and another round is available. A skip due to missing required source text keeps the previous failure and stops retries for that page. If the app processes the page again and fails, the report shows the latest error.
+Retries respect the original overwrite setting. In incremental mode, the app keeps a valid output that appears between rounds. If a retry skips a page but the output disappears, is damaged or belongs to another page when checked, the report keeps the previous error. The app retries that page again if the source image still exists and another round is available. If the source image is gone, required source text is missing, or a required project is missing or awaiting recovery, a skip preserves the previous failure and stops retries for that page. If the app processes the page again and fails, the report shows the latest error.
 
-If model preloading finds a missing local file, a missing module or an invalid model mapping, the app reports the failure without retrying that page. Transient errors such as download timeouts remain eligible for retries.
+If model preloading finds a missing local file, a missing module or an invalid model mapping, the app stops the task before trying later pages or folders. Fix the model setup before running the task again. Transient errors such as download timeouts remain eligible for retries.
 
 When saving project JSON, the app publishes a new image only after saving its project. If an existing image has no valid project, incremental mode keeps the image and shows a warning. Enable overwrite and rerun to regenerate the image and its project together.
 

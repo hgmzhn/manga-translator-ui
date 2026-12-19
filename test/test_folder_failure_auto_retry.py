@@ -1087,11 +1087,35 @@ def test_retry_settings_build_actual_controls_and_commit_bounded_values(request)
     assert view._settings_rows_by_key["cli.file_retry_count"]._title == "File Failure Retry Count"
 
 
+@pytest.fixture
+def blank_page_translator(monkeypatch):
+    """Exercise real planning, saving and auditing without model inference."""
+    translator = MangaTranslator(params={"use_gpu": False, "save_text": True, "filter_text_enabled": False})
+    attempts = []
+
+    async def preprocess(image, _config):
+        attempts.append(image.name)
+        return Context(image_name=image.name, input=image, text_regions=[])
+
+    async def render(ctx, _config):
+        ctx.result = ctx.input.copy()
+        return ctx
+
+    monkeypatch.setattr(translator, "_translate_until_translation", preprocess)
+    monkeypatch.setattr(translator, "_complete_translation_pipeline", render)
+    monkeypatch.setattr(translator, "_set_image_context", lambda *_: None)
+    monkeypatch.setattr(translator, "_save_current_image_context", lambda *_: None)
+    monkeypatch.setattr(translator, "_restore_image_context", lambda *_: True)
+    return translator, attempts
+
+
 @pytest.mark.parametrize(
     ("engine", "extension", "recover"),
     [(Translator.openai, "png", True), (Translator.openai_hq, "jpg", True), (Translator.openai, "png", False)],
 )
-def test_retry_publishes_matching_image_and_project_only_after_both_succeed(tmp_path, monkeypatch, engine, extension, recover):
+def test_retry_publishes_matching_image_and_project_only_after_both_succeed(
+    tmp_path, monkeypatch, blank_page_translator, engine, extension, recover,
+):
     from manga_translator.utils.path_manager import get_json_path
 
     source = _create_image(tmp_path / "page.png")
@@ -1099,17 +1123,10 @@ def test_retry_publishes_matching_image_and_project_only_after_both_succeed(tmp_
     output.mkdir()
     target = output / f"page.{extension}"
     worker = _make_worker([source], {source: None}, str(output), overwrite=False)
-    translator = MangaTranslator(params={"use_gpu": False, "save_text": True, "filter_text_enabled": False})
+    translator, _ = blank_page_translator
     config = Config(translator=TranslatorConfig(translator=engine))
     write_json = translator._save_text_to_file
     writes = []
-
-    async def preprocess(image, _config):
-        return Context(image_name=image.name, input=image, text_regions=[])
-
-    async def render(ctx, _config):
-        ctx.result = ctx.input.copy()
-        return ctx
 
     def flaky_json(*args):
         assert not target.exists()
@@ -1118,11 +1135,6 @@ def test_retry_publishes_matching_image_and_project_only_after_both_succeed(tmp_
             raise PermissionError("temporarily unavailable")
         return write_json(*args)
 
-    monkeypatch.setattr(translator, "_translate_until_translation", preprocess)
-    monkeypatch.setattr(translator, "_complete_translation_pipeline", render)
-    monkeypatch.setattr(translator, "_set_image_context", lambda *_: None)
-    monkeypatch.setattr(translator, "_save_current_image_context", lambda *_: None)
-    monkeypatch.setattr(translator, "_restore_image_context", lambda *_: True)
     monkeypatch.setattr(translator, "_save_text_to_file", flaky_json)
     completed = _DummySignal()
     result, = _run_rounds(
@@ -1375,24 +1387,39 @@ def test_preload_only_retries_transient_model_errors(tmp_path, monkeypatch, engi
     monkeypatch.setattr("manga_translator.manga_translator.prepare_detection", fail_preparation)
     translator.add_file_failed_hook(lambda ctx: failed.append(ctx.image_name))
     config = Config(translator=TranslatorConfig(translator=engine))
-    result, = _run_rounds(worker, translator, retries=2, config=config)
+    if failure is TimeoutError:
+        result, = _run_rounds(worker, translator, retries=2, config=config)
+        assert failed == [source] * attempts
+        assert not result["success"] and "detector unavailable" in result["error"]
+    else:
+        with pytest.raises(FileTranslationFailure, match="detector unavailable") as caught:
+            _run_rounds(worker, translator, retries=2, config=config)
+        assert not caught.value.retryable and isinstance(caught.value.original_error, failure)
+        assert not failed
     assert len(calls) == attempts
-    assert failed == [source] * attempts
     assert not translator._models_loaded and not translator.ignore_errors
-    assert not result["success"] and "detector unavailable" in result["error"]
 
 
-@pytest.mark.parametrize("replacement", [False, True])
-def test_model_mapping_failure_survives_desktop_failure_hook(tmp_path, monkeypatch, replacement):
+@pytest.mark.parametrize("replacement, engine", [(False, "openai"), (False, "openai_hq"), (True, "openai")])
+@pytest.mark.parametrize("retries", [0, 2])
+def test_model_mapping_failure_stops_the_worker_before_other_pages_and_folders(
+    tmp_path, monkeypatch, replacement, engine, retries,
+):
     from manga_translator.utils.inference import InvalidModelMappingException
     from manga_translator.utils.path_manager import get_translated_images_dir
 
-    source = _create_image(tmp_path / "page.png")
+    sources = [_create_image(tmp_path / relative) for relative in ("A/1.png", "A/2.png", "B/3.png")]
     if replacement:
-        _create_image(Path(get_translated_images_dir(source)) / "page.png")
-    worker = _make_worker([source], {source: None}, str(tmp_path / "out"), file_retry_count=2)
+        for source in sources:
+            _create_image(Path(get_translated_images_dir(source)) / Path(source).name)
+    worker = _make_worker(
+        sources, {path: str(Path(path).parent) for path in sources}, str(tmp_path / "out"), file_retry_count=retries,
+    )
     worker.config_dict["cli"].update(replace_translation=replacement, use_gpu=False, models_ttl=0)
-    worker.config_dict["translator"] = {"translator": "openai"}
+    worker.config_dict["translator"] = {"translator": engine}
+    language = "zh_CN" if retries else "en_US"
+    manager = I18nManager(locale_dir=os.path.join(DESKTOP_UI_ROOT, "locales"), config_language=language)
+    monkeypatch.setattr(app_logic_mod, "get_i18n_manager", lambda: manager)
     worker.logger.error = lambda *_: None
     calls, failed, results, errors = [], [], [], []
 
@@ -1408,6 +1435,77 @@ def test_model_mapping_failure_survives_desktop_failure_hook(tmp_path, monkeypat
     worker.finished.connect(results.extend)
     worker.error.connect(errors.append)
     asyncio.run(worker._do_processing())
-    assert not errors
-    assert len(calls) == len(failed) == len(results) == 1
-    assert not results[0]["success"] and "missing url" in results[0]["error"]
+    assert len(calls) == 1
+    assert not failed and not results
+    assert len(errors) == 1 and "missing url" in errors[0]
+
+
+@pytest.mark.parametrize("problem", ["source-moved", "project-missing", "project-pending"])
+def test_incremental_skip_cannot_clear_failure_when_input_or_required_project_is_lost(tmp_path, problem):
+    from manga_translator.output_paths import pending_project_path
+    from manga_translator.utils.path_manager import get_json_path
+
+    source = _create_image(tmp_path / "src" / "page.png")
+    output = tmp_path / "out"
+    target = output / "page.png"
+    worker = _make_worker([source], {source: None}, str(output), overwrite=False)
+    translator = MangaTranslator(params={"use_gpu": False, "save_text": problem != "source-moved"})
+    calls = []
+    completed = _DummySignal()
+    progress = _base_progress_context()
+
+    class Backend:
+        async def translate_batch(self, items, save_info, **_):
+            calls.append(len(items))
+            if len(calls) == 1:
+                return [Context(image_name=source, translation_error="project write failed")]
+            _create_image(target)
+            if problem == "source-moved":
+                Path(source).rename(tmp_path / "moved.png")
+            elif problem == "project-pending":
+                project = get_json_path(source)
+                Path(project).write_text(json.dumps({source: {"regions": []}}), encoding="utf-8")
+                Path(pending_project_path(project)).touch()
+            plan = plan_batch_inputs(translator, items, save_info)
+            assert len(plan.skipped_contexts) == 1
+            return plan.skipped_contexts
+
+    result, = _run_rounds(
+        worker, Backend(), retries=3, overwrite=False, config=Config(), completed=completed, progress=progress,
+    )
+    assert calls == [1, 1]
+    assert not result["success"] and not result.get("skipped")
+    assert "project write failed" in result["error"]
+    assert progress["failed_count"] == 1 and progress["skipped_count"] == 0
+    assert target.is_file() and not completed.events
+
+
+def test_checkpoint_retirement_failure_survives_incremental_retry_and_final_audit(
+    tmp_path, monkeypatch, blank_page_translator,
+):
+    from manga_translator.output_paths import pending_project_path
+    from manga_translator.utils.path_manager import find_json_path, get_json_path
+
+    source = _create_image(tmp_path / "page.png")
+    output = tmp_path / "out"
+    worker = _make_worker([source], {source: None}, str(output), overwrite=False)
+    translator, attempts = blank_page_translator
+    marker = Path(pending_project_path(get_json_path(source)))
+    unlink = os.unlink
+    completed = _DummySignal()
+
+    def locked(path, *args, **kwargs):
+        if Path(path) == marker:
+            raise PermissionError("checkpoint busy")
+        return unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "unlink", locked)
+    config = Config(translator=TranslatorConfig(translator=Translator.openai))
+    results = _run_rounds(worker, translator, retries=2, overwrite=False, completed=completed, config=config)
+    assert attempts == [source] and not completed.events
+    assert marker.exists() and find_json_path(source) is None
+    with Image.open(output / "page.png") as image:
+        image.load()
+    audit = build_task_audit_report([source], {source: None}, results, output_folder=str(output))
+    assert audit.failed_count == 1 and audit.succeeded_count == audit.skipped_count == 0
+    assert "checkpoint busy" in audit.all_issue_entries[0].error

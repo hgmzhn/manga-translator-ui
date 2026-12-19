@@ -173,7 +173,7 @@ _KEEP_LANG_CJK_CHAR_WEIGHT = 5
 
 
 class FileTranslationFailure(Exception):
-    """Abort the current file while allowing the overall batch to continue."""
+    """Identify recoverable page failures and permanent model setup errors."""
 
     def __init__(self, stage: str, error: Exception, *, retryable: bool = True):
         self.stage = stage
@@ -2633,6 +2633,10 @@ class MangaTranslator:
         config: Config = None,
         stage: str = "",
     ) -> Context:
+        # Standard, HQ and replacement preprocessing share this boundary.
+        # A broken model installation would fail every page of every folder.
+        if isinstance(error, FileTranslationFailure) and not error.retryable:
+            raise error
         ctx = Context()
         if image is not None:
             ctx.input = image

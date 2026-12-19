@@ -2762,8 +2762,12 @@ class TranslationWorker(QObject):
                     reported = raw.get(key, {})
                     if attempt and reported.get("skipped"):
                         output = reported.get("output_path")
-                        if not output:
-                            # Missing required input stops the retry without clearing the failure.
+                        if (
+                            not output or not os.path.isfile(source)
+                            or reported.get("skip_reason") == "existing_output_without_project"
+                        ):
+                            # Keep the last failure. A missing input or an unpaired
+                            # image cannot be repaired by another incremental skip.
                             continue
                         if not entry.get("skipped") or not index.valid_reported_output(output, source, workflow_mode_key):
                             # The output disappeared before or after the audit. Keep the last
