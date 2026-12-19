@@ -194,6 +194,16 @@ def mapped_output(output: str, source: str | None):
             logger.warning("Could not record image source in %s: %s", map_path, exc)
 
 
+def preserve_output_mode(staged: str, output: str) -> None:
+    """Carry existing POSIX access bits across an atomic replacement."""
+    if os.name != "nt":
+        try:
+            mode = os.stat(output).st_mode
+        except FileNotFoundError:
+            return
+        os.chmod(staged, stat.S_IMODE(mode) & 0o777)
+
+
 def install_image(staged: str, output: str, overwrite: bool) -> None:
     """Called under publication_lock after encoding on the destination volume."""
     if os.path.isfile(output):
@@ -203,8 +213,7 @@ def install_image(staged: str, output: str, overwrite: bool) -> None:
             # access error, a stale negative lookup or an unavailable codec.
             if (before[-1] and check_image(output)) or file_version(os.stat(output)) != before:
                 raise FileExistsError(output)
-        if os.name != "nt":
-            os.chmod(staged, stat.S_IMODE(os.stat(output).st_mode) & 0o777)
+        preserve_output_mode(staged, output)
         os.replace(staged, output)
     elif overwrite:
         os.replace(staged, output)

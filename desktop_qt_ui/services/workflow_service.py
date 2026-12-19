@@ -14,13 +14,14 @@ from manga_translator.image_formats import (
 from manga_translator.output_paths import (
     file_version,
     project_page_key,
+    valid_output,
     write_text_export,
 )
 from manga_translator.output_publication import (
     publication_lock,
     require_complete_project,
 )
-from manga_translator.runtime_paths import get_application_dir, get_config_path
+from manga_translator.runtime_paths import get_config_path
 from manga_translator.utils.path_manager import (
     BY_FILENAME_SUBDIR,
     JSON_SUBDIR,
@@ -34,6 +35,7 @@ from manga_translator.utils.translation_template import (
     ensure_translation_template_exists,
     get_translation_output_format,
     parse_translation_template_config,
+    resolve_translation_template,
 )
 
 logger = logging.getLogger(__name__)
@@ -499,25 +501,7 @@ def get_template_path_from_config(custom_path: str = None) -> str:
     Returns:
         str: 最终使用的模板路径
     """
-    base_path = get_application_dir()
-
-    # 优先级: 用户指定 > 环境变量 > 默认路径
-    if custom_path:
-        path_to_check = custom_path if os.path.isabs(custom_path) else os.path.join(base_path, custom_path)
-        if os.path.exists(path_to_check):
-            logger.debug(f"Using user-provided template path: {path_to_check}")
-            return path_to_check
-    
-    env_template = os.environ.get('MANGA_TEMPLATE_PATH')
-    if env_template:
-        path_to_check = env_template if os.path.isabs(env_template) else os.path.join(base_path, env_template)
-        if os.path.exists(path_to_check):
-            logger.debug(f"Using environment variable template path: {path_to_check}")
-            return path_to_check
-    
-    default_path = get_default_template_path()
-    logger.debug(f"Using default template path: {default_path}")
-    return default_path
+    return resolve_translation_template(custom_path)
 
 
 def create_template_selection_dialog(parent=None):
@@ -831,6 +815,13 @@ def safe_update_large_json_from_text(
     except ValueError as e:
         return f"错误：解析模板失败: {e}"
 
+    # _render_template_items emits just the wrapper when there is no source text.
+    # A zero-byte file additionally requires proof that it was exported intentionally.
+    empty_export = (
+        text_content == prefix + suffix if text_content
+        else valid_output(text_file_path, allow_empty_text=True)
+    )
+
     # 2. 解析翻译内容
     logger.debug("Parsing translations from text content.")
     translations = {}
@@ -897,7 +888,7 @@ def safe_update_large_json_from_text(
                 except (IndexError, KeyError):
                     continue  # 跳过解析失败的条目
 
-    if not translations:
+    if not translations and not empty_export:
         logger.warning(f"Could not parse any translations from '{os.path.basename(text_file_path)}'.")
         return "错误：未能从TXT文件中解析出任何翻译内容"
 
@@ -952,12 +943,23 @@ def safe_update_large_json_from_text(
             image_key = next(iter(source_data))
         else:
             return "错误：工程中有多个页面，无法确定导入目标"
-        if not image_key or 'regions' not in source_data[image_key]:
+        page = source_data.get(image_key)
+        regions = page.get("regions") if isinstance(page, dict) else None
+        if not isinstance(regions, list):
             return "错误：JSON文件格式不正确，找不到regions数据"
+        if empty_export:
+            if any(
+                not isinstance(region, dict)
+                or not isinstance(region.get("text", ""), str)
+                or region.get("text", "").replace("[BR]", "").strip()
+                for region in regions
+            ):
+                return "错误：空文本导出与当前工程的文字区域不匹配"
+            return "成功更新 0 条翻译"
 
         start_time = time.time()
-        
-        for region in source_data[image_key]['regions']:
+
+        for region in regions:
             original_text = region.get('text', '')
 
             # 首先尝试精确匹配

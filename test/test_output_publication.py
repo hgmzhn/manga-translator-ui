@@ -225,11 +225,15 @@ def test_changing_an_image_owner_cannot_leave_an_old_alternate_mapping(tmp_path,
 
 @pytest.mark.parametrize("editor", [False, True])
 def test_overwrite_follows_the_output_symlink_without_replacing_it(tmp_path, editor):
+    import os
+
     from services.export_service import ExportService
 
     source = str(tmp_path / "source.png")
     target = tmp_path / "target.png"
     _saved_image(target)
+    if os.name == "posix":
+        target.chmod(0o664)
     output = tmp_path / "out" / "result.png"
     output.parent.mkdir()
     try:
@@ -242,6 +246,8 @@ def test_overwrite_follows_the_output_symlink_without_replacing_it(tmp_path, edi
     else:
         assert _translator()._save_translated_image(image, str(output), source, overwrite=True)
     assert output.is_symlink()
+    if os.name == "posix":
+        assert target.stat().st_mode & 0o777 == 0o664
     with Image.open(target) as published:
         assert published.size == (8, 6)
 
@@ -519,3 +525,74 @@ def test_legacy_page_can_be_manually_assigned_to_a_distinct_path(tmp_path):
     plan = plan_batch_inputs(translator, [(str(page), _config())], _save_info(out))
     assert plan.skipped_contexts[0].skip_reason == "existing_output"
     assert plan.resume_pages[0][2][0]["translation"] == "restored"
+
+
+@pytest.mark.parametrize("style", ["default", "wrapped", "zero"])
+@pytest.mark.parametrize("translated", [False, True])
+def test_import_accepts_an_empty_export_only_for_a_page_without_text(tmp_path, monkeypatch, style, translated):
+    from services.workflow_service import (
+        generate_original_text,
+        generate_translated_text,
+    )
+
+    from manga_translator.utils.translation_template import _write_default_template
+
+    source = str(tmp_path / "blank.png")
+    _saved_image(Path(source))
+    project = Path(get_json_path(source))
+    project.write_text(json.dumps({source: {"regions": []}}), encoding="utf-8")
+    template = tmp_path / "template.json"
+    if style == "default":
+        _write_default_template(str(template))
+    elif style == "wrapped":
+        template.write_text("Header\n<original> => <translated>\nFooter", encoding="utf-8")
+    else:
+        template.write_text("<original> => <translated>", encoding="utf-8")
+    export = generate_translated_text if translated else generate_original_text
+    path = get_translated_txt_path(source) if translated else get_original_txt_path(source)
+    assert export(str(project), str(template), path) == path
+    assert (Path(path).stat().st_size == 0) is (style == "zero")
+
+    translator = _translator(load_text=True)
+    monkeypatch.setattr(translator, "_get_default_template_path", lambda: str(template))
+    info = dict(_save_info(tmp_path / "out"), overwrite=True)
+    page, = asyncio.run(translator.translate_batch([(source, _config())], save_info=info))
+    assert page.success and not page.translation_error and page.output_path
+    with Image.open(page.output_path) as result:
+        assert result.size == (5, 6)
+
+    # A previously valid empty export must not hide newly recognized text.
+    _write_history(Path(source), "Recognized text", "Translated text")
+    original = project.read_bytes()
+    assert translator._preprocess_load_text_mode([(source, _config())])
+    assert project.read_bytes() == original
+
+
+def test_template_override_is_shared_by_export_skip_and_import(tmp_path, monkeypatch):
+    from services import workflow_service
+    from services.task_audit_service import OutputDirectoryIndex
+
+    from manga_translator.utils.path_manager import find_txt_files
+
+    source = str(tmp_path / "漫画.png")
+    _saved_image(Path(source))
+    project = Path(get_json_path(source))
+    project.write_text(json.dumps({source: {"regions": []}}), encoding="utf-8")
+    template = tmp_path / "模板.txt"
+    template.write_text('output_format: tr.txt\nHeader\n<original> => <translated>\nFooter', encoding="utf-8")
+    monkeypatch.setenv("MANGA_TEMPLATE_PATH", str(template))
+    exported = workflow_service.generate_original_text(
+        str(project), workflow_service.get_template_path_from_config(),
+    )
+    assert exported.endswith("_original.tr.txt")
+    assert find_txt_files(source) == (exported, None)
+    assert OutputDirectoryIndex().find_existing_output(source, workflow_mode="export_original") == exported
+    plan = plan_batch_inputs(
+        _translator(template=True, save_text=True), [(source, _config())], _save_info(tmp_path / "out"),
+    )
+    assert plan.skipped_count == 1
+
+    importer = _translator(load_text=True)
+    assert not importer._preprocess_load_text_mode([(source, _config())])
+    Path(exported).write_text("Header", encoding="utf-8")
+    assert importer._preprocess_load_text_mode([(source, _config())])

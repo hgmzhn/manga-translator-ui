@@ -47,6 +47,12 @@ Each round preserves the original page positions and resets translation and colo
 
 ![API and file failure retry settings](/images/desktop/folder-retry-settings.png)
 
+::: details Which setting replaces the old Retry Attempts field?
+The original value carries over to API Retry Attempts. To keep the previous behavior without repeating entire pages, set File Failure Retry Count to `0`.
+
+![Previous General settings with a single retry field](/images/desktop/settings/retry-previous.png)
+:::
+
 #### Ignore Errors {#cli-ignore-errors}
 
 When the “Ignore Errors” toggle is enabled, a failed image is recorded and processing continues with the remaining images; it does not turn failure into success and does not swallow cancellation. Default: `false`.

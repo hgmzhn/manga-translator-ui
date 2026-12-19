@@ -47,6 +47,12 @@ lastUpdated: true
 
 ![通用设置中的 API 重试次数和文件失败重试次数](/images/desktop/folder-retry-settings.png)
 
+::: details 旧版“重试次数”现在对应哪个设置？
+旧版的“重试次数”控制单次 API 请求，原值会保留在“API 重试次数”里。若要沿用旧版不额外重跑整页的行为，把“文件失败重试次数”设为 `0`。
+
+![旧版通用设置中的重试次数](/images/desktop/settings/retry-previous.png)
+:::
+
 #### 忽略错误 {#cli-ignore-errors}
 
 “忽略错误”开关开启后，单张图片处理失败会记录并继续处理其余图片；它不会把失败变成成功，也不会吞掉取消操作。默认值：`false`。

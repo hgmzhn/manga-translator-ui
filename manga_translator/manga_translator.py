@@ -1367,7 +1367,7 @@ class MangaTranslator:
                     continue
                 original, translated = find_txt_files(image_path)
                 text = original or translated
-                if not text or (os.path.getsize(text) == 0 and valid_output(text, allow_empty_text=True)):
+                if not text:
                     continue
                 template = self._get_default_template_path()
                 if not template:
@@ -1385,37 +1385,15 @@ class MangaTranslator:
         return failures
 
     def _get_default_template_path(self) -> Optional[str]:
-        """获取默认模板文件路径"""
-        try:
-            from manga_translator.runtime_paths import get_config_path
+        """Use the same fallback template as the text exporter."""
+        from .utils.translation_template import (
+            ensure_translation_template_exists,
+            resolve_translation_template,
+        )
 
-            possible_paths = [get_config_path('translation_template.json')]
-            
-            for path in possible_paths:
-                abs_path = os.path.abspath(path)
-                if os.path.exists(abs_path):
-                    return abs_path
-            
-            # 如果都不存在，尝试创建默认模板
-            default_path = os.path.abspath(possible_paths[0])
-            os.makedirs(os.path.dirname(default_path), exist_ok=True)
-            
-            default_content = '''翻译模板文件
+        path = resolve_translation_template()
+        return path if os.path.isfile(path) else ensure_translation_template_exists()
 
-原文: <original>
-译文: <translated>
-
-'''
-            with open(default_path, 'w', encoding='utf-8') as f:
-                f.write(default_content)
-            
-            logger.info(f"Created default template at: {default_path}")
-            return default_path
-            
-        except Exception as e:
-            logger.warning(f"Failed to get/create default template: {e}")
-            return None
-    
     def set_preloaded_load_text_payload(self, image_name: str, payload: Optional[dict]) -> None:
         """注册内存直通的 load_text 载荷（编辑器导出通道）。
 

@@ -98,6 +98,19 @@ def _base_progress_context() -> dict:
     }
 
 
+def test_file_retry_count_round_trips_through_desktop_and_runtime_config():
+    example = json.loads((_bootstrap.ROOT / "config" / "config-example.json").read_text(encoding="utf-8"))
+    assert example["cli"]["file_retry_count"] == Config().cli.file_retry_count == 1
+    for value in (0, 3, 10):
+        settings = CliSettings(file_retry_count=value, attempts=5)
+        runtime = Config.model_validate({"cli": settings.model_dump()})
+        assert runtime.cli.file_retry_count == value and runtime.cli.attempts == 5
+        assert CliSettings.model_validate(runtime.cli.model_dump()).file_retry_count == value
+    for invalid in (-1, 11):
+        with pytest.raises(ValidationError):
+            Config.model_validate({"cli": {"file_retry_count": invalid}})
+
+
 def test_file_retry_count_config_defaults_bounds_settings_and_locales():
     cli_default = CliSettings()
     assert cli_default.file_retry_count == 1

@@ -3269,6 +3269,11 @@ class TranslationWorker(QObject):
                 if k in Config.model_fields and k not in explicit_keys
             }
 
+            cli_config = self.config_dict.get("cli", {})
+            remaining_config["cli"] = {
+                **cli_config,
+                "file_retry_count": self._resolve_file_retry_count(cli_config),
+            }
             render_config_data = self.config_dict.get('render', {}).copy()
 
             # 转换 direction 值：'h' -> 'horizontal', 'v' -> 'vertical'
@@ -3345,7 +3350,6 @@ class TranslationWorker(QObject):
             # 确定翻译流程模式
             workflow_mode = 'Normal Translation'
             workflow_tip = ""
-            cli_config = self.config_dict.get('cli', {})
             if cli_config.get('upscale_only', False):
                 workflow_mode = 'Upscale Only'
                 workflow_tip = 'Tip: Only upscale images, no detection, OCR, translation or rendering'
@@ -3378,7 +3382,7 @@ class TranslationWorker(QObject):
                 # TXT导入JSON的预处理已经统一到翻译器入口（manga_translator.py），这里不再需要
 
             total_images = len(self.files)
-            file_retry_count = self._resolve_file_retry_count(cli_config)
+            file_retry_count = config.cli.file_retry_count
             workflow_mode_key = resolve_workflow_mode_key(self.config_dict)
             progress_context["detail"] = "处理中"
             progress_context["failed_count"] = 0

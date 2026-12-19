@@ -37,6 +37,7 @@ from manga_translator.output_paths import (
 from manga_translator.output_publication import (
     image_target,
     mapped_output,
+    preserve_output_mode,
     publication_lock,
     require_complete_project,
 )
@@ -64,6 +65,7 @@ def _atomic_replace_file(
     retry_delays: tuple[float, ...] = _ATOMIC_REPLACE_RETRY_DELAYS,
 ) -> None:
     """Atomically replace dst with src, retrying briefly on Windows access/sharing contention."""
+    preserve_output_mode(src, dst)
     for attempt, delay in enumerate((*retry_delays, None)):
         try:
             os.replace(src, dst)
