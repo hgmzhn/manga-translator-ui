@@ -146,6 +146,21 @@ def test_ai_renderer_marks_inpainting_step_inactive():
     assert by_id["render"].kind == "core"
 
 
+def test_original_text_preview_requires_save_text_and_supports_imported_boxes():
+    config = AppSettings()
+    config.cli.template = True
+    config.cli.export_from_local_json = True
+    config.cli.save_text = False
+    config.detector.detector = "none"
+    config.detector.import_yolo_labels = True
+    steps = {step.step_id: step for step in build_workflow_pipeline(config)}
+    assert "read_local_json" not in steps
+    assert steps["detect"].target_setting_key == "detector.import_yolo_labels"
+    assert steps["detect"].kind == steps["ocr"].kind == "core"
+    config.cli.save_text = True
+    assert "read_local_json" in {step.step_id for step in build_workflow_pipeline(config)}
+
+
 def test_special_workflow_modes_match_backend_stages():
     i18n = _make_i18n("zh_CN")
 

@@ -9,52 +9,26 @@ import textwrap
 from dataclasses import dataclass
 from typing import Any, Iterable, Mapping, Optional, Sequence
 
-from manga_translator.image_formats import SUPPORTED_IMAGE_EXTENSIONS
+from manga_translator.output_paths import (
+    OutputFileIndex,
+    OutputLayout,
+    normalize_output_format,
+    valid_output,
+)
+from manga_translator.output_paths import (
+    is_archive as _is_archive_path,
+)
+from manga_translator.output_paths import (
+    path_key as canonical_path_key,
+)
 from manga_translator.utils.path_manager import (
     get_json_path,
     get_original_txt_path,
     get_translated_txt_path,
 )
 
-SUPPORTED_ARCHIVE_EXTENSIONS = frozenset({".pdf", ".epub", ".cbz", ".cbr", ".zip"})
-_DISABLED_FORMAT_VALUES = frozenset({"", "none", "不指定", "not specified"})
 _STANDALONE_GROUP_KEY = "__standalone__"
 _INVALID_FILENAME_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
-
-
-def canonical_path_key(path: str) -> str:
-    return os.path.normcase(os.path.abspath(os.path.normpath(str(path))))
-
-
-def normalize_output_format(output_format: Optional[str]) -> Optional[str]:
-    text = str(output_format or "").strip()
-    if text.lower() in _DISABLED_FORMAT_VALUES:
-        return None
-    normalized = text.lstrip(".").lower()
-    return normalized or None
-
-
-def _is_archive_path(path: Optional[str]) -> bool:
-    if not path:
-        return False
-    return os.path.splitext(str(path))[1].lower() in SUPPORTED_ARCHIVE_EXTENSIONS
-
-
-def _resolve_archive_output_dir(image_path: str, output_folder: str) -> Optional[str]:
-    if not image_path or not output_folder:
-        return None
-    image_parent = os.path.normpath(os.path.dirname(image_path))
-    if os.path.basename(image_parent).lower() != "original_images":
-        return None
-    archive_output_dir = os.path.normpath(os.path.dirname(image_parent))
-    try:
-        output_root_abs = os.path.normcase(os.path.abspath(output_folder))
-        archive_output_abs = os.path.normcase(os.path.abspath(archive_output_dir))
-        if os.path.commonpath([output_root_abs, archive_output_abs]) != output_root_abs:
-            return None
-    except ValueError:
-        return None
-    return archive_output_dir
 
 
 def resolve_expected_output_path(
@@ -65,6 +39,7 @@ def resolve_expected_output_path(
     output_format: Optional[str] = None,
     save_to_source_dir: bool = False,
     workflow_mode: str = "normal",
+    layout: OutputLayout | None = None,
 ) -> Optional[str]:
     """Compute the expected output artifact path matching MangaTranslator._calculate_output_path."""
     if not source_path:
@@ -78,94 +53,17 @@ def resolve_expected_output_path(
     if workflow_mode == "translate_json_only":
         return os.path.abspath(os.path.normpath(get_json_path(norm_source, create_dir=False)))
 
-    parent_dir = os.path.normpath(os.path.dirname(norm_source))
-    if save_to_source_dir:
-        final_output_dir = os.path.join(parent_dir, "manga_translator_work", "result")
-    else:
-        if not output_folder:
-            return None
-        norm_output_folder = os.path.abspath(os.path.normpath(str(output_folder)))
-        final_output_dir = norm_output_folder
-
-        archive_dir = _resolve_archive_output_dir(norm_source, norm_output_folder)
-        if archive_dir:
-            final_output_dir = archive_dir
-        elif source_root:
-            if _is_archive_path(source_root):
-                archive_name = os.path.splitext(os.path.basename(str(source_root)))[0]
-                final_output_dir = os.path.join(norm_output_folder, archive_name)
-            else:
-                norm_root = os.path.abspath(os.path.normpath(str(source_root)))
-                try:
-                    if os.path.commonpath(
-                        [os.path.normcase(parent_dir), os.path.normcase(norm_root)]
-                    ) == os.path.normcase(norm_root):
-                        rel_dir = os.path.relpath(parent_dir, norm_root)
-                        root_name = os.path.basename(norm_root)
-                        if rel_dir == ".":
-                            final_output_dir = os.path.join(norm_output_folder, root_name)
-                        else:
-                            final_output_dir = os.path.join(norm_output_folder, root_name, rel_dir)
-                except ValueError:
-                    pass
-        final_output_dir = os.path.normpath(final_output_dir)
-
-    base_filename = os.path.basename(norm_source)
-    stem, _ = os.path.splitext(base_filename)
-    fmt = normalize_output_format(output_format)
-    output_filename = f"{stem}.{fmt}" if fmt else base_filename
-    return os.path.abspath(os.path.normpath(os.path.join(final_output_dir, output_filename)))
+    layout = layout or OutputLayout([source_root] if source_root else ())
+    path = layout.image_path(norm_source, output_folder, output_format, save_to_source_dir, root=source_root)
+    return os.path.abspath(path) if path else None
 
 
-class OutputDirectoryIndex:
-    """Per-directory cached os.scandir index for fast input-vs-output matching."""
+class OutputDirectoryIndex(OutputFileIndex):
+    """Resolve workflow-specific artifacts against a single task's directory cache."""
 
-    def __init__(self) -> None:
-        self._dir_cache: dict[
-            str,
-            tuple[dict[str, tuple[str, int]], dict[str, tuple[str, int]]],
-        ] = {}
-
-    def clear(self) -> None:
-        self._dir_cache.clear()
-
-    def _scan_dir(
-        self, directory: str
-    ) -> tuple[dict[str, tuple[str, int]], dict[str, tuple[str, int]]]:
-        dir_key = canonical_path_key(directory)
-        cached = self._dir_cache.get(dir_key)
-        if cached is not None:
-            return cached
-
-        exact_map: dict[str, tuple[str, int]] = {}
-        stem_map: dict[str, tuple[str, int]] = {}
-        try:
-            with os.scandir(directory) as entries:
-                for entry in entries:
-                    try:
-                        if not entry.is_file(follow_symlinks=False):
-                            continue
-                        stat_info = entry.stat(follow_symlinks=False)
-                        if stat_info.st_size <= 0:
-                            continue
-                        full_path = os.path.abspath(os.path.normpath(entry.path))
-                        mtime_ns = stat_info.st_mtime_ns
-                    except OSError:
-                        continue
-                    name_key = entry.name.casefold()
-                    exact_map[name_key] = (full_path, mtime_ns)
-                    stem, ext = os.path.splitext(entry.name)
-                    if ext.lower() in SUPPORTED_IMAGE_EXTENSIONS:
-                        stem_key = stem.casefold()
-                        existing = stem_map.get(stem_key)
-                        if existing is None or mtime_ns > existing[1]:
-                            stem_map[stem_key] = (full_path, mtime_ns)
-        except OSError:
-            pass
-
-        result = (exact_map, stem_map)
-        self._dir_cache[dir_key] = result
-        return result
+    def __init__(self, layout: OutputLayout | None = None):
+        super().__init__()
+        self.layout = layout
 
     def find_existing_output(
         self,
@@ -185,32 +83,18 @@ class OutputDirectoryIndex:
             output_format=output_format,
             save_to_source_dir=save_to_source_dir,
             workflow_mode=workflow_mode,
+            layout=self.layout,
         )
         if not expected:
             return None
-
-        target_dir = os.path.dirname(expected)
-        exact_map, stem_map = self._scan_dir(target_dir)
-        expected_name = os.path.basename(expected).casefold()
-        hit = exact_map.get(expected_name)
-        if hit is not None:
-            path, mtime_ns = hit
-            if min_mtime_ns <= 0 or mtime_ns >= min_mtime_ns:
-                return path
-
-        is_image_mode = workflow_mode not in {
-            "export_translation",
-            "export_original",
-            "translate_json_only",
-        }
-        if is_image_mode and normalize_output_format(output_format) is None:
-            stem_key = os.path.splitext(os.path.basename(source_path))[0].casefold()
-            stem_hit = stem_map.get(stem_key)
-            if stem_hit is not None:
-                path, mtime_ns = stem_hit
-                if min_mtime_ns <= 0 or mtime_ns >= min_mtime_ns:
-                    return path
-        return None
+        return self.find(
+            expected,
+            allow_other_format=(
+                workflow_mode not in {"export_translation", "export_original", "translate_json_only"}
+                and normalize_output_format(output_format) is None
+            ),
+            min_mtime_ns=min_mtime_ns or 0,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -260,6 +144,15 @@ class TaskAuditReport:
     saved_files: tuple[str, ...]
     output_folder: str
     saved_source_map: tuple[tuple[str, str], ...] = ()
+
+    @property
+    def archive_results(self) -> dict[str, str | None]:
+        """One catalog item per archive, even when several extracted pages failed."""
+        return {
+            group.source_root: group.failed_entries[0].summary if group.failed_entries else None
+            for group in self.all_groups
+            if group.source_root and _is_archive_path(group.source_root)
+        }
 
     @property
     def total_issue_count(self) -> int:
@@ -383,8 +276,10 @@ def build_task_audit_report(
     fallback_error_reason: str = "Translation failed",
     output_index: Optional[OutputDirectoryIndex] = None,
     verify_disk_outputs: bool = True,
+    min_output_mtime_ns: int | None = None,
 ) -> TaskAuditReport:
     """Audit task results against submitted files and actual output folder contents."""
+    minimum = min_output_mtime_ns or 0
     folder_map_by_key: dict[str, Optional[str]] = {}
     for file_path, root in (file_to_folder_map or {}).items():
         if file_path:
@@ -412,7 +307,10 @@ def build_task_audit_report(
         if key not in seen_file_keys:
             seen_file_keys.add(key)
             ordered_files.append(norm)
-    for res in results_list:
+    # A result from outside the task must not expand its scope (especially on retry).
+    if ordered_files:
+        unknown_results.clear()
+    for res in (() if ordered_files else results_list):
         orig = res.get("original_path")
         if not orig or str(orig) == "Unknown":
             continue
@@ -425,7 +323,9 @@ def build_task_audit_report(
     source_roots = [folder_map_by_key.get(canonical_path_key(p)) for p in ordered_files]
     group_meta = _build_group_metadata(source_roots, standalone_label)
 
-    index = output_index or OutputDirectoryIndex()
+    index = output_index or OutputDirectoryIndex(OutputLayout.from_sources({
+        path: folder_map_by_key.get(canonical_path_key(path)) for path in ordered_files
+    }))
     group_order: list[str] = []
     group_totals: dict[str, int] = {}
     group_succeeded: dict[str, int] = {}
@@ -464,6 +364,7 @@ def build_task_audit_report(
             output_format=output_format,
             save_to_source_dir=save_to_source_dir,
             workflow_mode=workflow_mode,
+            layout=index.layout,
         )
         res = result_by_key.get(key)
 
@@ -495,7 +396,7 @@ def build_task_audit_report(
         resolved_existing_output: Optional[str] = None
         if reported_output:
             norm_reported = os.path.abspath(os.path.normpath(str(reported_output)))
-            if not verify_disk_outputs or os.path.isfile(norm_reported):
+            if not verify_disk_outputs or valid_output(norm_reported, minimum):
                 resolved_existing_output = norm_reported
 
         if resolved_existing_output is None and verify_disk_outputs:
@@ -506,6 +407,7 @@ def build_task_audit_report(
                 output_format=output_format,
                 save_to_source_dir=save_to_source_dir,
                 workflow_mode=workflow_mode,
+                min_mtime_ns=minimum,
             )
 
         if resolved_existing_output is not None:
@@ -540,7 +442,9 @@ def build_task_audit_report(
         if res.get("skipped"):
             skipped_total += 1
             continue
-        if res.get("success") and res.get("output_path"):
+        if res.get("success") and res.get("output_path") and (
+            not verify_disk_outputs or valid_output(str(res["output_path"]), minimum)
+        ):
             succeeded_total += 1
             saved_files.append(os.path.normpath(str(res["output_path"])))
             continue
@@ -609,14 +513,17 @@ def export_failed_files(
         else list(source)
     )
     norm_dest = os.path.abspath(os.path.normpath(str(destination_dir)))
-    os.makedirs(norm_dest, exist_ok=True)
 
     has_folder_entries = any(bool(entry.export_subdir) for entry in entries)
     copied: list[tuple[str, str]] = []
     missing_sources: list[str] = []
     skipped_same: list[str] = []
     errors: list[tuple[str, str]] = []
-    used_dest_keys: set[str] = set()
+    try:
+        os.makedirs(norm_dest, exist_ok=True)
+    except OSError as exc:
+        return FailedExportResult(norm_dest, (), (), (), ((norm_dest, str(exc)),))
+    dest_root = canonical_path_key(os.path.realpath(norm_dest))
 
     for entry in entries:
         src_path = entry.source_path
@@ -626,7 +533,7 @@ def export_failed_files(
 
         if entry.export_subdir:
             rel_parts = [
-                part for part in entry.relative_path.replace("\\", "/").split("/")
+                part for part in entry.relative_path.split(os.sep)
                 if part and part not in {".", ".."}
             ]
             if not rel_parts:
@@ -640,25 +547,34 @@ def export_failed_files(
                 target_path = os.path.join(norm_dest, file_name)
 
         target_path = os.path.abspath(os.path.normpath(target_path))
-        dest_key = canonical_path_key(target_path)
-        if dest_key in used_dest_keys:
-            stem, ext = os.path.splitext(target_path)
-            suffix = 2
-            while canonical_path_key(f"{stem}_{suffix}{ext}") in used_dest_keys:
-                suffix += 1
-            target_path = f"{stem}_{suffix}{ext}"
-            dest_key = canonical_path_key(target_path)
-
-        if canonical_path_key(src_path) == dest_key:
+        if canonical_path_key(src_path) == canonical_path_key(target_path):
             skipped_same.append(src_path)
             continue
 
         try:
-            os.makedirs(os.path.dirname(target_path), exist_ok=True)
-            shutil.copy2(src_path, target_path)
-            used_dest_keys.add(dest_key)
+            parent = os.path.dirname(target_path)
+            # A pre-existing directory symlink must not redirect exports outside the selection.
+            if os.path.commonpath((dest_root, canonical_path_key(os.path.realpath(parent)))) != dest_root:
+                raise ValueError("Export path is outside the destination directory")
+            os.makedirs(parent, exist_ok=True)
+            stem, ext = os.path.splitext(target_path)
+            suffix = 1
+            with open(src_path, "rb") as source_file:
+                while True:
+                    try:
+                        destination = open(target_path, "xb")
+                        break
+                    except FileExistsError:
+                        suffix += 1
+                        target_path = f"{stem}_{suffix}{ext}"
+                try:
+                    with destination:
+                        shutil.copyfileobj(source_file, destination)
+                except OSError:
+                    os.unlink(target_path)
+                    raise
             copied.append((src_path, target_path))
-        except Exception as exc:
+        except (OSError, ValueError) as exc:
             errors.append((src_path, str(exc)))
 
     return FailedExportResult(

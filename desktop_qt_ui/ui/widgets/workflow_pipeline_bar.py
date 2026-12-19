@@ -8,7 +8,6 @@ from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtGui import QColor
 from PyQt6.QtWidgets import QFrame, QLabel, QPushButton, QSizePolicy, QWidget
 from qfluentwidgets import FlowLayout, isDarkTheme, themeColor
-
 from services.workflow_pipeline_service import WorkflowPipelineStep
 
 

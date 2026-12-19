@@ -5,19 +5,41 @@ from __future__ import annotations
 import os
 
 from PyQt6.QtCore import (
-    QAbstractListModel, QItemSelectionModel, QModelIndex, QPoint, QRect,
-    QSignalBlocker, QSize, Qt, pyqtSignal,
+    QAbstractListModel,
+    QItemSelectionModel,
+    QModelIndex,
+    QPoint,
+    QRect,
+    QSignalBlocker,
+    QSize,
+    Qt,
+    pyqtSignal,
 )
 from PyQt6.QtGui import QColor, QFont, QFontMetrics, QKeySequence, QPixmap
 from PyQt6.QtWidgets import (
-    QAbstractItemView, QApplication, QFrame, QListView, QStackedWidget, QStyle,
-    QStyleOptionButton, QStyleOptionViewItem, QStyledItemDelegate, QVBoxLayout, QWidget,
+    QAbstractItemView,
+    QApplication,
+    QFrame,
+    QListView,
+    QStackedWidget,
+    QStyle,
+    QStyledItemDelegate,
+    QStyleOptionButton,
+    QStyleOptionViewItem,
+    QVBoxLayout,
+    QWidget,
 )
-from qfluentwidgets import FluentIcon as FIF, isDarkTheme, setFont, themeColor
-
+from qfluentwidgets import FluentIcon as FIF
+from qfluentwidgets import isDarkTheme, setFont, themeColor
 from services.file_list_data_service import KIND_FOLDER, KIND_IMAGE, canonical_path_key
+
 from ui.widgets.file_list_view import (
-    KIND_ROLE, NODE_ROLE, PATH_ROLE, THUMBNAIL_ROLE, FileListView, _single_shot,
+    KIND_ROLE,
+    NODE_ROLE,
+    PATH_ROLE,
+    THUMBNAIL_ROLE,
+    FileListView,
+    _single_shot,
 )
 
 

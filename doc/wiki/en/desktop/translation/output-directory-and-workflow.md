@@ -38,6 +38,16 @@ When the combo box changes, the GUI first clears the eight mutually exclusive CL
 
 After a selection, the title shows the current mode and the subtitle shows the matching hint. For example, Export Translation hints to check `manga_translator_work/translations/`, and Import Translation and Render hints to read TXT from `manga_translator_work/originals/` or `translations/`, preferring `_original.txt`. These paths are program-displayed hints and work-directory names, not private user paths.
 
+### Preview steps and skip existing outputs
+
+The pipeline follows the current workflow and settings. Select a step to open its setting. Amber indicates active extras, dashed outlines indicate inactive or skipped steps, and red flags missing configuration.
+
+![Workflow preview in the Chinese UI](/images/desktop/workflow-preview.png)
+
+“Skip existing outputs” inverts the overwrite setting. Only nonempty files qualify. An explicit output format requires a matching filename. With no format selected, a unique image with the same stem and another extension also qualifies. The output filesystem determines case sensitivity. Skipped pages split translation batches at each gap.
+
+Selecting both `A/Vol` and `B/Vol` produces separate `A_Vol` and `B_Vol` directories. Keep the same selection when resuming. If the calculated destination is the source directory itself, the result goes under `manga_translator_work/result` to protect the original.
+
 ## How the task runs
 
 ### Normal output chain

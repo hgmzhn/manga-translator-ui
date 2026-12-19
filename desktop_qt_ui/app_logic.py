@@ -16,33 +16,6 @@ import time
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
-from manga_translator.config import (
-    Alignment,
-    Colorizer,
-    Detector,
-    Direction,
-    Inpainter,
-    InpaintPrecision,
-    Ocr,
-    Renderer,
-    Translator,
-    Upscaler,
-)
-from manga_translator.image_formats import (
-    OUTPUT_IMAGE_FORMATS,
-)
-from manga_translator.utils.curl_cffi_transport import (
-    GEMINI_CURL_HEADERS,
-    OPENAI_CURL_HEADERS,
-    InvalidAPIKeyCharactersError,
-    validate_api_key_for_http_header,
-)
-from manga_translator.utils.openai_compat import resolve_openai_compatible_api_key
-from manga_translator.utils.system_proxy import (
-    gemini_http_options_proxy_args,
-    openai_http_client_kwargs,
-    system_proxy_request_kwargs,
-)
 from PIL import Image
 from PyQt6.QtCore import (
     QObject,
@@ -53,7 +26,6 @@ from PyQt6.QtCore import (
     pyqtSlot,
 )
 from PyQt6.QtWidgets import QFileDialog
-
 from services import (
     get_config_service,
     get_file_service,
@@ -69,6 +41,35 @@ from services.workflow_pipeline_service import resolve_workflow_mode_key
 from utils.asyncio_cleanup import shutdown_event_loop
 from utils.font_list import fonts_directory
 
+from manga_translator.config import (
+    Alignment,
+    Colorizer,
+    Detector,
+    Direction,
+    Inpainter,
+    InpaintPrecision,
+    Ocr,
+    Renderer,
+    Translator,
+    Upscaler,
+)
+from manga_translator.image_formats import (
+    OUTPUT_IMAGE_FORMATS,
+)
+from manga_translator.output_paths import OutputLayout, path_key
+from manga_translator.utils.curl_cffi_transport import (
+    GEMINI_CURL_HEADERS,
+    OPENAI_CURL_HEADERS,
+    InvalidAPIKeyCharactersError,
+    validate_api_key_for_http_header,
+)
+from manga_translator.utils.openai_compat import resolve_openai_compatible_api_key
+from manga_translator.utils.system_proxy import (
+    gemini_http_options_proxy_args,
+    openai_http_client_kwargs,
+    system_proxy_request_kwargs,
+)
+
 
 @dataclass
 class AppConfig:
@@ -80,41 +81,8 @@ class AppConfig:
     max_recent_files: int = 10
 
 
-ARCHIVE_EXTRACT_IMAGE_DIRNAME = 'original_images'
-ARCHIVE_EXTRACT_META_FILENAME = '.extract_meta.json'
 _OPENAI_BROWSER_HEADERS = OPENAI_CURL_HEADERS
 _GEMINI_BROWSER_HEADERS = GEMINI_CURL_HEADERS
-
-
-def _resolve_archive_output_dir_from_extracted_image(image_path: str, output_folder: str) -> Optional[str]:
-    """
-    如果 image_path 指向输出目录中的压缩包解压图片，返回对应压缩包输出目录。
-    例如: <output>/A/B/1/original_images/page.png -> <output>/A/B/1
-    """
-    if not image_path or not output_folder:
-        return None
-
-    image_parent = os.path.normpath(os.path.dirname(image_path))
-    if os.path.basename(image_parent) != ARCHIVE_EXTRACT_IMAGE_DIRNAME:
-        return None
-
-    meta_path = os.path.join(image_parent, ARCHIVE_EXTRACT_META_FILENAME)
-    if not os.path.isfile(meta_path):
-        return None
-
-    archive_output_dir = os.path.normpath(os.path.dirname(image_parent))
-    output_root_abs = os.path.normcase(os.path.abspath(output_folder))
-    archive_output_abs = os.path.normcase(os.path.abspath(archive_output_dir))
-
-    try:
-        common = os.path.commonpath([output_root_abs, archive_output_abs])
-    except ValueError:
-        return None
-
-    if common != output_root_abs:
-        return None
-
-    return archive_output_dir
 
 
 class MainAppLogic(QObject):
@@ -329,11 +297,6 @@ class MainAppLogic(QObject):
                 "summary": self._normalize_task_error_summary(raw_error),
             }
         )
-
-    def _record_task_failure_from_result(self, result: Dict[str, Any]):
-        if not result or result.get("success"):
-            return
-        self._record_task_failure(result.get("original_path"), result.get("error"))
 
     def _build_task_failure_dialog_message(self) -> str:
         failed_count = len(self._task_failures)
@@ -1777,7 +1740,6 @@ class MainAppLogic(QObject):
             excluded_files=self.excluded_files,
             file_service=self.file_service,
             output_base_dir=task_config.get("app", {}).get("last_output_path", ""),
-            overwrite_extract=bool(task_config.get("cli", {}).get("overwrite", True)),
             finished_callback=lambda *args: self.on_scanning_finished(
                 request_id, task_config, *args
             ),
@@ -1994,35 +1956,12 @@ class MainAppLogic(QObject):
             return
 
         self.current_worker = None
-        saved_files = []
-        skipped_results = [result for result in (results or []) if result.get('skipped')]
-        skipped_count = len(skipped_results)
         if results:
             self._ui_log(f"Translation task completed; received {len(results)} results.")
             for result in results:
-                if result.get('skipped'):
-                    reason = result.get('skip_message') or 'The backend skipped this file'
+                if result.get("skipped"):
+                    reason = result.get("skip_message") or "The backend skipped this file"
                     self._ui_log(f"⏭️ {os.path.basename(result.get('original_path') or '')}: {reason}")
-                    continue
-                if not result.get('success'):
-                    self._record_task_failure_from_result(result)
-                    continue
-
-                output_path = result.get('output_path')
-                if output_path:
-                    normalized_output = os.path.normpath(output_path)
-                    saved_files.append(normalized_output)
-                    original_path = result.get('original_path')
-                    if original_path:
-                        self.completed_output_sources[self._path_key(normalized_output)] = os.path.normpath(
-                            original_path
-                        )
-                    continue
-
-                self._record_task_failure(
-                    result.get('original_path'),
-                    "The backend reported success but did not return a saved file path",
-                )
 
         submitted_files = list(getattr(self, "_active_task_files", ()) or ())
         task_folder_map = getattr(self, "_active_task_file_to_folder_map", None)
@@ -2042,21 +1981,21 @@ class MainAppLogic(QObject):
             standalone_label=self._t("task_report_standalone_group"),
             missing_output_reason=self._t("task_report_missing_output_reason"),
             verify_disk_outputs=bool(submitted_files),
+            min_output_mtime_ns=(
+                getattr(self, "_active_task_started_at_ns", 0) if cli_cfg.get("overwrite", True) else 0
+            ),
         )
-        for issue in audit_report.all_issue_entries:
-            if issue.reason_kind == "missing":
-                self._record_task_failure(issue.source_path, issue.error)
         self._last_task_report = audit_report
-        if submitted_files:
-            saved_files = list(audit_report.saved_files)
-            for out_path, src_path in audit_report.saved_source_map:
-                out_key = self._path_key(out_path)
-                if out_key not in self.completed_output_sources and src_path:
-                    self.completed_output_sources[out_key] = os.path.normpath(src_path)
+        for issue in audit_report.all_issue_entries:
+            self._record_task_failure(issue.source_path, issue.error)
+        self.completed_output_sources.clear()
+        for out_path, src_path in audit_report.saved_source_map:
+            self.completed_output_sources[self._path_key(out_path)] = os.path.normpath(src_path)
 
-        self.saved_files_count = len(saved_files)
-
-        failed_count = max(len(self._task_failures), audit_report.total_issue_count)
+        saved_files = list(audit_report.saved_files)
+        self.saved_files_count = audit_report.succeeded_count
+        failed_count = audit_report.total_issue_count
+        skipped_count = audit_report.skipped_count
         all_skipped = skipped_count > 0 and self.saved_files_count == 0 and failed_count == 0
         all_skipped_message = self._t(
             "all_existing_outputs_skipped_dialog",
@@ -2084,15 +2023,14 @@ class MainAppLogic(QObject):
                     )
                 )
                 self.warning_dialog_requested.emit(all_skipped_message)
-            elif failed_count > 0:
-                self.state_manager.set_status_message(f"任务完成，成功处理 {self.saved_files_count} 个文件，失败 {failed_count} 个文件。")
-            elif skipped_count > 0:
-                self.state_manager.set_status_message(
-                    f"任务完成，成功处理 {self.saved_files_count} 个文件，已跳过 {skipped_count} 个文件。"
-                )
             else:
-                self.state_manager.set_status_message(f"任务完成，成功处理 {self.saved_files_count} 个文件。")
-            
+                self.state_manager.set_status_message(self._t(
+                    "task_completion_status",
+                    succeeded=self.saved_files_count,
+                    failed=failed_count,
+                    skipped=skipped_count,
+                ))
+
             # 重置主视图的进度条
             if hasattr(self, 'main_view') and self.main_view:
                 self.main_view.reset_progress()
@@ -2124,7 +2062,7 @@ class MainAppLogic(QObject):
             traceback.print_exc()
         
         if not defer_cleanup:
-            QTimer.singleShot(100, self._cleanup_after_task)
+            self._cleanup_after_task()
 
     def resolve_completed_source(self, output_path: str) -> Optional[str]:
         return self.completed_output_sources.get(self._path_key(output_path))
@@ -2512,65 +2450,6 @@ class TranslationWorker(QObject):
             parts.append(f"已失败 {failed_count} 张")
         return " | ".join(parts)
     
-    def _calculate_output_path(self, image_path: str, save_info: dict) -> str:
-        """
-        计算输出文件的完整路径（用于预检查文件是否存在）
-        
-        Args:
-            image_path: 输入图片的路径
-            save_info: 包含输出配置的字典
-                
-        Returns:
-            str: 计算后的输出文件完整路径
-        """
-        output_folder = save_info.get('output_folder')
-        output_format = save_info.get('format')
-        save_to_source_dir = save_info.get('save_to_source_dir', False)
-        
-        file_path = image_path
-        parent_dir = os.path.normpath(os.path.dirname(file_path))
-        
-        # 检查是否启用了"输出到原图目录"模式
-        if save_to_source_dir:
-            # 输出到原图所在目录的 manga_translator_work/result 子目录
-            final_output_dir = os.path.join(parent_dir, 'manga_translator_work', 'result')
-        else:
-            # 原有逻辑：使用配置的输出目录
-            final_output_dir = output_folder
-            
-            # 检查文件是否来自文件夹
-            source_folder = self.file_to_folder_map.get(image_path)
-            if source_folder:
-                # 检查是否来自压缩包
-                if self.file_service.is_archive_file(source_folder):
-                    archive_output_dir = _resolve_archive_output_dir_from_extracted_image(
-                        image_path, output_folder
-                    )
-                    if archive_output_dir:
-                        final_output_dir = archive_output_dir
-                    else:
-                        archive_name = os.path.splitext(os.path.basename(source_folder))[0]
-                        final_output_dir = os.path.join(output_folder, archive_name)
-                else:
-                    # 文件来自文件夹，保持相对路径结构
-                    relative_path = os.path.relpath(parent_dir, source_folder)
-                    # Normalize path and avoid adding '.' as a directory component
-                    if relative_path == '.':
-                        final_output_dir = os.path.join(output_folder, os.path.basename(source_folder))
-                    else:
-                        final_output_dir = os.path.join(output_folder, os.path.basename(source_folder), relative_path)
-                final_output_dir = os.path.normpath(final_output_dir)
-        
-        # 处理输出文件名和格式
-        base_filename, _ = os.path.splitext(os.path.basename(file_path))
-        if output_format and output_format.strip() and output_format.lower() not in ['none', '不指定']:
-            output_filename = f"{base_filename}.{output_format}"
-        else:
-            output_filename = os.path.basename(file_path)
-        
-        final_output_path = os.path.join(final_output_dir, output_filename)
-        return final_output_path
-
     def stop(self):
         self._log_info("--- Stop request received.")
         self._is_running = False
@@ -3103,6 +2982,8 @@ class TranslationWorker(QObject):
                 'format': output_format,
                 'overwrite': self.config_dict.get('cli', {}).get('overwrite', True),
                 'input_folders': input_folders,
+                'source_roots': {path_key(p): root for p, root in self.file_to_folder_map.items()},
+                'output_layout': OutputLayout.from_sources({p: self.file_to_folder_map.get(p) for p in self.files}),
                 'save_to_source_dir': self.config_dict.get('cli', {}).get('save_to_source_dir', False)
             }
 
@@ -3348,7 +3229,7 @@ class FileScannerRunnable(QRunnable):
     """文件扫描任务（线程池版本）"""
 
     def __init__(self, source_files, excluded_subfolders, excluded_files, file_service,
-                 output_base_dir, overwrite_extract,
+                 output_base_dir,
                  finished_callback, error_callback, progress_callback):
         super().__init__()
         self.source_files = source_files
@@ -3356,7 +3237,6 @@ class FileScannerRunnable(QRunnable):
         self.excluded_files = excluded_files.copy()
         self.file_service = file_service
         self.output_base_dir = output_base_dir
-        self.overwrite_extract = overwrite_extract
         self.finished_callback = finished_callback
         self.error_callback = error_callback
         self.progress_callback = progress_callback
@@ -3404,14 +3284,13 @@ class FileScannerRunnable(QRunnable):
 
             from desktop_qt_ui.utils.archive_extractor import (
                 check_output_extract_conflict,
-                clear_output_extract_root,
                 extract_images_from_archive,
                 get_output_extract_dir,
                 write_output_extract_marker,
             )
 
             output_base_dir = self.output_base_dir
-            overwrite_extract = self.overwrite_extract
+            folder_layout = OutputLayout(folders)
 
             def _is_excluded(file_path: str) -> bool:
                 if MainAppLogic._path_key(file_path) in excluded_file_keys:
@@ -3434,7 +3313,7 @@ class FileScannerRunnable(QRunnable):
                 except ValueError:
                     return output_base_dir
 
-                nested_base = os.path.join(output_base_dir, os.path.basename(scan_root_norm))
+                nested_base = os.path.join(output_base_dir, folder_layout.subdirs[path_key(scan_root_norm)])
                 if relative_parent != '.':
                     nested_base = os.path.join(nested_base, relative_parent)
                 return os.path.normpath(nested_base)
@@ -3451,13 +3330,13 @@ class FileScannerRunnable(QRunnable):
                     self._emit_progress(f"Extracting: {os.path.basename(archive_path)}")
                     archive_output_base_dir = _get_archive_output_base_dir(archive_path, scan_root)
                     if archive_output_base_dir:
-                        if check_output_extract_conflict(archive_output_base_dir, archive_path):
-                            if not overwrite_extract:
-                                self._emit_progress(
-                                    f"Skipping extraction (name conflict and overwrite disabled): {os.path.basename(archive_path)}"
-                                )
-                                return
-                            clear_output_extract_root(archive_output_base_dir, archive_path)
+                        # Overwrite governs translations, never another archive's extracted sources.
+                        base = archive_output_base_dir
+                        parent = os.path.basename(os.path.dirname(archive_path)) or "archive"
+                        suffix = 1
+                        while check_output_extract_conflict(archive_output_base_dir, archive_path):
+                            suffix += 1
+                            archive_output_base_dir = os.path.join(base, f"{parent}_{suffix}")
                         extract_dir = get_output_extract_dir(archive_output_base_dir, archive_path)
                         images, extracted_dir = extract_images_from_archive(archive_path, extract_dir)
                         if images:
@@ -3468,7 +3347,8 @@ class FileScannerRunnable(QRunnable):
                     if not self._is_running:
                         return
                     if images:
-                        self.archive_to_temp_map[archive_path] = extracted_dir
+                        if not archive_output_base_dir:
+                            self.archive_to_temp_map[archive_path] = extracted_dir
                         for img_path in images:
                             resolved_files.append(img_path)
                             self.file_to_folder_map[img_path] = archive_path

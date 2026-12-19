@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from typing import Callable, Optional
 
-from PyQt6.QtCore import Qt, QUrl
+from PyQt6.QtCore import Qt, QThreadPool, QUrl, pyqtSignal
 from PyQt6.QtGui import QColor, QDesktopServices, QFont
 from PyQt6.QtWidgets import (
     QFileDialog,
@@ -31,18 +31,20 @@ from qfluentwidgets import (
     themeColor,
 )
 from qfluentwidgets import FluentIcon as FIF
-
 from services.task_audit_service import (
     FailedExportResult,
     TaskAuditReport,
     TaskFailureEntry,
     export_failed_files,
 )
+
 from ui.secondary_pages.fluent_dialog import FluentSecondaryDialog
 
 
 class TaskReportDialog(FluentSecondaryDialog):
     """Fluent secondary dialog listing failed/missing files grouped by source folder."""
+
+    export_finished = pyqtSignal(object)
 
     def __init__(
         self,
@@ -64,6 +66,8 @@ class TaskReportDialog(FluentSecondaryDialog):
         self._last_export_dir: str = ""
         self.last_export_result: Optional[FailedExportResult] = None
         self.open_editor_requested: bool = False
+        self._exporting = False
+        self.export_finished.connect(self._show_export_result, Qt.ConnectionType.QueuedConnection)
 
         self.setWindowTitle(self._t("task_report_title"))
         self.setMinimumSize(680, 520)
@@ -423,23 +427,57 @@ class TaskReportDialog(FluentSecondaryDialog):
             return
         self.export_failed_to(target_dir)
 
-    def export_failed_to(self, destination_dir: str) -> FailedExportResult:
-        result = export_failed_files(
-            self._report,
-            destination_dir,
-            standalone_subdir=self._t("task_report_standalone_folder"),
-        )
+    def done(self, result: int) -> None:
+        # The report owns the lifetime of the extracted sources, including during Esc.
+        if not self._exporting:
+            super().done(result)
+
+    def closeEvent(self, event) -> None:
+        if self._exporting:
+            event.ignore()
+        else:
+            super().closeEvent(event)
+
+    def _set_export_busy(self, busy: bool) -> None:
+        self._exporting = busy
+        self.export_failed_button.setEnabled(not busy)
+        self.close_button.setEnabled(not busy)
+        if hasattr(self, "open_editor_button"):
+            self.open_editor_button.setEnabled(not busy)
+
+    def export_failed_to(self, destination_dir: str) -> None:
+        if self._exporting:
+            return
+        self._set_export_busy(True)
+        self.last_export_result = None
+        self._last_export_dir = ""
+        self.open_exported_button.hide()
+        self.export_status_label.setText(self._t("task_report_export_busy"))
+        self.export_status_label.setToolTip("")
+        self._export_feedback_row.show()
+        report = self._report
+        standalone = self._t("task_report_standalone_folder")
+
+        def copy_files():
+            try:
+                result = export_failed_files(report, destination_dir, standalone_subdir=standalone)
+            except Exception as exc:
+                result = FailedExportResult(destination_dir, (), (), (), ((destination_dir, str(exc)),))
+            self.export_finished.emit(result)
+
+        QThreadPool.globalInstance().start(copy_files)
+
+    def _show_export_result(self, result: FailedExportResult) -> None:
+        self._set_export_busy(False)
         self.last_export_result = result
-        self._last_export_dir = result.destination_dir
+        self._last_export_dir = result.destination_dir if result.copied_count else ""
 
         display_path = result.destination_dir.replace("\\", "\\\u200b").replace("/", "/\u200b")
-        messages = [
-            self._t(
-                "task_report_export_success",
-                count=result.copied_count,
-                path=display_path,
-            )
-        ]
+        messages = []
+        if result.copied_count:
+            messages.append(self._t("task_report_export_success", count=result.copied_count, path=display_path))
+        if result.skipped_same_path:
+            messages.append(self._t("task_report_export_same_path", count=len(result.skipped_same_path)))
         if result.missing_sources:
             messages.append(
                 self._t("task_report_export_missing_sources", count=len(result.missing_sources))
@@ -449,10 +487,9 @@ class TaskReportDialog(FluentSecondaryDialog):
                 self._t("task_report_export_errors", count=len(result.errors))
             )
         self.export_status_label.setText(" ".join(messages))
-        self.export_status_label.setToolTip(result.destination_dir)
-        self.open_exported_button.setVisible(os.path.isdir(result.destination_dir))
-        self._export_feedback_row.setVisible(True)
-        return result
+        error = result.errors[0][1] if result.errors else ""
+        self.export_status_label.setToolTip(error or result.destination_dir)
+        self.open_exported_button.setVisible(bool(self._last_export_dir))
 
     def _open_exported_folder(self) -> None:
         if self._last_export_dir and os.path.isdir(self._last_export_dir):

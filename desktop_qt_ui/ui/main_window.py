@@ -3,7 +3,7 @@ import os
 import re
 from concurrent.futures import ThreadPoolExecutor
 
-from manga_translator.utils.system_proxy import set_system_proxy_enabled
+from app_logic import MainAppLogic, TranslationWorker
 from PyQt6.QtCore import (
     QLibraryInfo,
     QLocale,
@@ -18,8 +18,6 @@ from PyQt6.QtGui import QAction, QDesktopServices
 from PyQt6.QtWidgets import QApplication
 from qfluentwidgets import FluentIcon as FIF
 from qfluentwidgets import FluentWindow, NavigationItemPosition
-
-from app_logic import MainAppLogic, TranslationWorker
 from services import (
     ServiceManager,
     get_config_service,
@@ -31,10 +29,13 @@ from services.file_list_data_service import FileCatalogSnapshot, FileListDataSer
 from services.task_audit_service import OutputDirectoryIndex, TaskAuditReport
 from services.workflow_pipeline_service import resolve_workflow_mode_key
 from theme_registry import THEME_OPTIONS
+from utils.app_version import format_app_title, get_app_version
+
+from manga_translator.output_paths import OutputLayout, path_key
+from manga_translator.utils.system_proxy import set_system_proxy_enabled
 from ui.main_page.view import MainView
 from ui.secondary_pages.task_report_dialog import TaskReportDialog
 from ui.secondary_pages.themed_message_box import show_error_dialog
-from utils.app_version import format_app_title, get_app_version
 
 
 class MainWindow(FluentWindow):
@@ -143,6 +144,7 @@ class MainWindow(FluentWindow):
             type=Qt.ConnectionType.QueuedConnection,
         )
         self._pending_task_failure_markers: dict[str, str] = {}
+        self._archive_results: dict[str, str | None] = {}
         ServiceManager.register_service("app_logic", self.app_logic)
         self.editor_model = None
         self.editor_controller = None
@@ -263,6 +265,8 @@ class MainWindow(FluentWindow):
             )
 
     def _on_main_page_activated(self, page_key: str):
+        if page_key != "settings":
+            self.main_view._pending_setting_navigation = None
         if page_key == "translation":
             if hasattr(self.main_view, "_sync_skip_existing_from_config"):
                 self.main_view._sync_skip_existing_from_config()
@@ -296,6 +300,7 @@ class MainWindow(FluentWindow):
         from editor.editor_controller import EditorController
         from editor.editor_logic import EditorLogic
         from editor.editor_model import EditorModel
+
         from ui.editor.view import EditorView
 
         self.editor_model = EditorModel()
@@ -515,6 +520,9 @@ class MainWindow(FluentWindow):
         # --- View to Logic Connections ---
         self.main_view.setting_changed.connect(self.app_logic.update_single_config)
         self.main_view.setting_changed.connect(self._on_setting_changed_refresh_outputs)
+        self.main_view.workflow_mode_combo.currentIndexChanged.connect(
+            lambda _index: self._on_output_context_changed(), type=Qt.ConnectionType.QueuedConnection
+        )
         self.main_view.env_var_changed.connect(self.app_logic.save_env_var)
         self.main_view.editor_view_requested.connect(self.switch_to_editor_view)
         self.main_view.theme_change_requested.connect(self._change_theme)
@@ -569,11 +577,13 @@ class MainWindow(FluentWindow):
     @pyqtSlot(str)
     def _on_output_context_changed(self, _path: str = ""):
         if self.app_logic.source_files and not self.state_manager.is_translating():
+            self._pending_task_failure_markers.clear()
+            self._archive_results.clear()
             self._request_main_file_snapshot()
 
     @pyqtSlot(str, object)
     def _on_setting_changed_refresh_outputs(self, full_key: str, _value: object):
-        if full_key in {"cli.save_to_source_dir", "cli.format"}:
+        if full_key in {"cli.save_to_source_dir", "cli.format", "cli.save_text"}:
             self._on_output_context_changed()
 
     @pyqtSlot()
@@ -607,13 +617,11 @@ class MainWindow(FluentWindow):
         if channel != "main" or generation != self._main_catalog_generation:
             return
         self._main_catalog_loading = False
+        if self._archive_results:
+            snapshot = snapshot.with_archive_results(self._archive_results)
         self._file_catalog_snapshot = snapshot
         if self._pending_task_failure_markers:
-            for failed_src, failed_msg in self._pending_task_failure_markers.items():
-                self._file_catalog_snapshot = self._file_catalog_snapshot.with_file_failed(
-                    failed_src,
-                    error_message=failed_msg,
-                )
+            self._file_catalog_snapshot = snapshot.with_failures(self._pending_task_failure_markers)
         self.main_view.file_list.set_snapshot(self._file_catalog_snapshot)
         if hasattr(self.main_view, "batch_edit_panel"):
             # 批量管理的作用范围跟随主页文件列表，快照一变就同步过去
@@ -793,18 +801,24 @@ class MainWindow(FluentWindow):
         if not isinstance(info, dict):
             return
         self._pending_task_failure_markers.clear()
+        if self._archive_results:
+            self._file_catalog_snapshot = self._file_catalog_snapshot.without_failures(self._archive_results)
+            self.main_view.file_list.set_snapshot(self._file_catalog_snapshot)
+            self._archive_results.clear()
         self._active_output_sync_context = dict(info)
         if hasattr(self.main_view.file_list, "prepare_for_task_run"):
             self.main_view.file_list.prepare_for_task_run(
                 info.get("files"),
                 overwrite=bool(info.get("overwrite", False)),
             )
+            self._file_catalog_snapshot = self.main_view.file_list.catalog_model.snapshot
         self._output_sync_timer.start()
 
     @pyqtSlot(bool)
     def _on_translating_state_sync(self, is_translating: bool):
         if not is_translating:
             self._stop_output_sync_polling()
+            self.main_view.file_list.catalog_model.finish_task_run()
 
     def _stop_output_sync_polling(self):
         if self._output_sync_timer.isActive():
@@ -825,14 +839,14 @@ class MainWindow(FluentWindow):
         folder_map = dict(context.get("file_to_folder_map") or {})
         overwrite = bool(context.get("overwrite", True))
         started_at_ns = int(context.get("started_at_ns", 0) or 0)
-        min_mtime_ns = max(0, started_at_ns - 2_000_000_000) if overwrite and started_at_ns > 0 else 0
+        min_mtime_ns = started_at_ns if overwrite else 0
         output_folder = str(context.get("output_folder") or "")
         output_format = context.get("output_format")
         save_to_source_dir = bool(context.get("save_to_source_dir", False))
         workflow_mode = str(context.get("workflow_mode") or "normal")
 
         def _scan():
-            index = OutputDirectoryIndex()
+            index = OutputDirectoryIndex(OutputLayout.from_sources({src: folder_map.get(src) for src in files}))
             found: dict[str, str] = {}
             for src in files:
                 out_path = index.find_existing_output(
@@ -871,12 +885,12 @@ class MainWindow(FluentWindow):
         context = self._active_output_sync_context
         if not context or int(context.get("task_id", 0) or 0) != task_id or not found_outputs:
             return
-        if hasattr(self.main_view.file_list, "sync_output_paths"):
-            updated = self.main_view.file_list.sync_output_paths(found_outputs)
-            if updated:
-                self._file_catalog_snapshot = self._file_catalog_snapshot.with_output_paths(
-                    found_outputs
-                )
+        accepted = {
+            src: out for src, out in found_outputs.items()
+            if path_key(src) not in self._pending_task_failure_markers
+        }
+        if self.main_view.file_list.sync_output_paths(accepted):
+            self._file_catalog_snapshot = self.main_view.file_list.catalog_model.snapshot
 
     @pyqtSlot(dict)
     def _on_file_translated(self, info: dict):
@@ -888,7 +902,7 @@ class MainWindow(FluentWindow):
         json_path = info.get("json_path")
         if not source_path:
             return
-        self._pending_task_failure_markers.pop(source_path, None)
+        self._pending_task_failure_markers.pop(path_key(source_path), None)
 
         self._file_catalog_snapshot = self._file_catalog_snapshot.with_file_translated(
             source_path,
@@ -921,7 +935,7 @@ class MainWindow(FluentWindow):
         if not source_path:
             return
         error_summary = str(info.get("summary") or info.get("error") or "").strip()
-        self._pending_task_failure_markers[source_path] = error_summary
+        self._pending_task_failure_markers[path_key(source_path)] = error_summary
         self._file_catalog_snapshot = self._file_catalog_snapshot.with_file_failed(
             source_path,
             error_message=error_summary,
@@ -944,27 +958,22 @@ class MainWindow(FluentWindow):
     def _on_task_report_ready(self, report: object):
         """任务结束后若存在失败或遗漏文件，展示按文件夹分组的详细汇报与导出弹窗。"""
         self._stop_output_sync_polling()
+        if getattr(self.app_logic, "_last_task_report", report) is not report:
+            return
         if not self._has_audit_report_issues(report):
             return
         try:
             self._pending_task_failure_markers = {
-                entry.source_path: entry.summary
+                path_key(entry.source_path): entry.summary
                 for entry in report.all_issue_entries
                 if entry.source_path and entry.source_path != "Unknown"
             }
-            for src_path, summary in self._pending_task_failure_markers.items():
-                self._file_catalog_snapshot = self._file_catalog_snapshot.with_file_failed(
-                    src_path,
-                    error_message=summary,
-                )
-                if hasattr(self.main_view.file_list, "mark_file_failed"):
-                    self.main_view.file_list.mark_file_failed(
-                        src_path,
-                        error_message=summary,
-                        snapshot=self._file_catalog_snapshot,
-                    )
-            if not report.saved_files:
-                self._request_main_file_snapshot()
+            self._file_catalog_snapshot = self._file_catalog_snapshot.with_failures(
+                self._pending_task_failure_markers
+            )
+            self.main_view.file_list.catalog_model.mark_failures(
+                self._pending_task_failure_markers, snapshot=self._file_catalog_snapshot
+            )
 
             if self.isMinimized():
                 self.showNormal()
@@ -984,8 +993,8 @@ class MainWindow(FluentWindow):
         except Exception as e:
             self.logger.error(f"Error showing task report dialog: {e}", exc_info=True)
         finally:
-            if hasattr(self.app_logic, "_cleanup_after_task"):
-                QTimer.singleShot(100, self.app_logic._cleanup_after_task)
+            if getattr(self.app_logic, "_last_task_report", None) is report:
+                self.app_logic._cleanup_after_task()
 
     @pyqtSlot(list)
     def on_task_completed(self, saved_files: list):
@@ -998,16 +1007,17 @@ class MainWindow(FluentWindow):
             latest_report = getattr(self.app_logic, "_last_task_report", None)
             if self._has_audit_report_issues(latest_report):
                 self._pending_task_failure_markers = {
-                    entry.source_path: entry.summary
+                    path_key(entry.source_path): entry.summary
                     for entry in latest_report.all_issue_entries
                     if entry.source_path and entry.source_path != "Unknown"
                 }
 
+            self._archive_results = getattr(latest_report, "archive_results", {})
+            # Include all-skipped archives and all-failed tasks in the same catalog refresh.
+            if saved_files or self._archive_results or self._has_audit_report_issues(latest_report):
+                self._request_main_file_snapshot()
             if not saved_files:
                 return
-
-            # 翻译会新建/更新 JSON 元数据；先刷新完整快照，编辑器打开请求会自动等待。
-            self._request_main_file_snapshot()
 
             if self._has_audit_report_issues(latest_report):
                 # 存在失败或遗漏时，由 _on_task_report_ready 统一展示含编辑器入口的结果汇报弹窗

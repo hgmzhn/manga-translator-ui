@@ -18,6 +18,8 @@ from qfluentwidgets import (
     LineEdit,
     PrimaryPushButton,
     PushButton,
+)
+from qfluentwidgets import (
     FluentIcon as FIF,
 )
 

@@ -303,6 +303,72 @@ def test_concurrent_translation_splits_at_resume_boundary(tmp_path, monkeypatch)
     assert observed[1][1] == [str(source_paths[0]), "Skipped page"]
 
 
+def test_load_failures_each_emit_one_notification(tmp_path):
+    translator = _translator(batch_size=4, ignore_errors=True)
+    files = [str(tmp_path / name) for name in ("missing-a.png", "missing-b.png")]
+    failures = []
+    translator.add_file_failed_hook(lambda ctx: failures.append(ctx.image_name))
+    contexts = asyncio.run(translator.translate_batch([(p, _config()) for p in files]))
+    assert [ctx.image_name for ctx in contexts] == files
+    assert failures == files
+
+
+def test_gap_planning_is_per_occurrence_for_repeated_paths(tmp_path):
+    pending, skipped = str(tmp_path / "a.png"), str(tmp_path / "b.png")
+    output = tmp_path / "out"
+    output.mkdir()
+    (output / "b.png").write_bytes(b"done")
+    items = [(p, _config()) for p in (pending, skipped, pending)]
+    plan = plan_batch_inputs(_translator(), items, _save_info(output))
+    assert slice_batch_indices(
+        plan.pending_items, 4, plan.resume_pages, plan.resume_order,
+        pending_orders=plan.pending_orders,
+    ) == [(0, 1), (1, 2)]
+
+
+def test_text_export_write_error_is_not_a_success_path(tmp_path, monkeypatch):
+    from desktop_qt_ui.services import workflow_service
+
+    translator = _translator(template=True, save_text=True)
+    image = tmp_path / "page.png"
+    image.write_bytes(b"input")
+    ctx = Context(image_name=str(image), text_regions=[])
+    monkeypatch.setattr(workflow_service, "get_template_path_from_config", lambda: str(image))
+    monkeypatch.setattr(workflow_service, "generate_original_text", lambda *_: "Error writing to output file: disk full")
+    asyncio.run(translator._handle_template_and_save_text(ctx, _config()))
+    assert not ctx.success and not ctx.output_path
+    assert "disk full" in ctx.translation_error
+
+
+def test_concurrent_render_save_failure_matches_progress_and_notification(tmp_path, monkeypatch):
+    import numpy as np
+
+    translator = _translator(save_text=False)
+    translator._current_save_info = _save_info(tmp_path / "out")
+    errors, successes = [], []
+    translator.add_file_failed_hook(lambda ctx: errors.append(ctx.image_name))
+    translator.add_file_completed_hook(lambda ctx: successes.append(ctx.image_name))
+    monkeypatch.setattr(translator, "_save_translated_image", lambda *_a, **_kw: False)
+    path = str(tmp_path / "page.png")
+    image = Image.new("RGB", (12, 12))
+    ctx = Context(image_name=path, input=image, img_rgb=np.asarray(image), text_regions=[])
+    pipeline = ConcurrentPipeline(translator, batch_size=1)
+    pipeline.total_images = 1
+    pipeline.base_contexts[path] = ctx
+    pipeline.render_queue.put((ctx, _config()))
+    try:
+        asyncio.run(pipeline._render_async())
+        assert not ctx.success and ctx.translation_error
+        assert errors == [path] and successes == []
+        assert pipeline.failed_images == {path}
+        assert pipeline.stats["rendering"] == 1
+    finally:
+        image.close()
+        for pool in (pipeline._detection_executor, pipeline._translation_executor,
+                     pipeline._inpaint_executor, pipeline._render_executor):
+            pool.shutdown(wait=False)
+
+
 def main() -> int:
     return pytest.main([__file__])
 

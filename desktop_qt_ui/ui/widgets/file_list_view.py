@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import stat
 import weakref
 from collections import OrderedDict
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -41,8 +42,8 @@ from PyQt6.QtWidgets import (
     QStyledItemDelegate,
     QStyleOptionViewItem,
 )
-from qfluentwidgets import FluentIcon as FIF, StrongBodyLabel, TreeView, isDarkTheme, themeColor
-
+from qfluentwidgets import FluentIcon as FIF
+from qfluentwidgets import StrongBodyLabel, TreeView, isDarkTheme, themeColor
 from services.file_list_data_service import (
     KIND_ARCHIVE,
     KIND_FOLDER,
@@ -54,7 +55,6 @@ from services.file_list_data_service import (
     canonical_path_key,
     natural_sort_key,
 )
-
 
 PATH_ROLE = int(Qt.ItemDataRole.UserRole)
 KIND_ROLE = PATH_ROLE + 1
@@ -217,6 +217,7 @@ class _CatalogItem:
         "size",
         "output_path",
         "output_mtime_ns",
+        "requires_output",
         "parent",
         "children",
         "row",
@@ -231,13 +232,9 @@ class _CatalogItem:
         self.source_root = node.source_root
         self.mtime_ns = node.mtime_ns
         self.size = node.size
-        self.output_path = getattr(node, "output_path", None)
-        self.output_mtime_ns = 0
-        if self.output_path:
-            try:
-                self.output_mtime_ns = os.stat(self.output_path, follow_symlinks=False).st_mtime_ns
-            except OSError:
-                pass
+        self.requires_output = node.requires_output
+        self.output_path = node.output_path
+        self.output_mtime_ns = node.output_mtime_ns
         self.failed = bool(getattr(node, "failed", False))
         self.failure_message = getattr(node, "failure_message", None)
         self.task_status = "failed" if self.failed else ""
@@ -249,20 +246,22 @@ class _CatalogItem:
             self.failed_count = sum(child.failed_count for child in self.children)
         elif self.kind == KIND_IMAGE:
             self.failed_count = 1 if self.failed else 0
-            self.translated_count = 0 if self.failed else (1 if (self.json_path or self.output_path) else 0)
+            self.translated_count = int(self.is_translated)
         else:
-            self.translated_count = 0
-            self.failed_count = 0
+            self.translated_count = node.translated_count
+            self.failed_count = node.failed_count
 
     @property
     def is_translated(self) -> bool:
+        if self.kind == KIND_ARCHIVE:
+            return self.translated_count > 0
         if self.kind != KIND_IMAGE:
             return False
         if self.failed or self.task_status in {"pending", "failed"}:
             return False
         if self.task_status == "translated":
             return True
-        return bool(self.json_path or self.output_path)
+        return bool(self.output_path or (self.json_path and not self.requires_output))
 
     @property
     def thumbnail_key(self) -> tuple:
@@ -281,6 +280,7 @@ class FileCatalogModel(QAbstractItemModel):
 
     def __init__(self, parent: Optional[QObject] = None):
         super().__init__(parent)
+        self._translate = getattr(parent, "_t", lambda key: "files" if key == "web_files" else key)
         self._roots: list[_CatalogItem] = []
         self._path_items: dict[str, _CatalogItem] = {}
         self._source_items: dict[str, list[_CatalogItem]] = {}
@@ -322,15 +322,15 @@ class FileCatalogModel(QAbstractItemModel):
             if item.kind == KIND_FOLDER:
                 if item.translated_count > 0 or item.failed_count > 0:
                     return f"{name} ({item.translated_count}/{item.file_count})"
-                return f"{name} ({item.file_count}个文件)"
+                return f"{name} ({item.file_count} {self._translate('web_files')})"
             return name
         if role == int(Qt.ItemDataRole.ToolTipRole):
-            if item.kind == KIND_IMAGE and item.failed and item.failure_message:
+            if item.failed and item.failure_message:
                 return f"{item.path}\n{item.failure_message}"
             if item.kind == KIND_FOLDER and item.file_count > 0:
                 summary = f"{item.path}\n{item.translated_count}/{item.file_count}"
                 if item.failed_count > 0:
-                    summary += f" (Failed: {item.failed_count})"
+                    summary += f" ({self._translate('Failed')}: {item.failed_count})"
                 return summary
             return item.path
         if role == PATH_ROLE:
@@ -351,46 +351,19 @@ class FileCatalogModel(QAbstractItemModel):
         return Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
 
     def set_snapshot(self, snapshot: FileCatalogSnapshot) -> None:
-        previous_state: dict[str, tuple[Optional[str], int, Optional[str], bool, Optional[str], str]] = {}
-        for key, prev_item in self._path_items.items():
-            if (
-                prev_item.output_path
-                or prev_item.json_path
-                or prev_item.failed
-                or prev_item.task_status
-            ):
-                previous_state[key] = (
-                    prev_item.output_path,
-                    prev_item.output_mtime_ns,
-                    prev_item.json_path,
-                    prev_item.failed,
-                    prev_item.failure_message,
-                    prev_item.task_status,
-                )
+        # A fresh catalog already reflects the selected workflow and output directory.
+        pending = {key for key, item in self._path_items.items() if item.task_status == "pending"}
         self.beginResetModel()
         self.snapshot = snapshot
         self._roots = [_CatalogItem(node, row=index) for index, node in enumerate(snapshot.roots)]
         self._thumbnails.clear()
         self._reindex()
-        for key, item in self._path_items.items():
-            preserved = previous_state.get(key)
-            if preserved is None or item.kind != KIND_IMAGE:
-                continue
-            prev_output, prev_mtime, prev_json, prev_failed, prev_error, prev_status = preserved
-            if not item.output_path and prev_output and os.path.isfile(prev_output):
-                item.output_path = prev_output
-                item.output_mtime_ns = prev_mtime
-            if not item.json_path and prev_json and os.path.isfile(prev_json):
-                item.json_path = prev_json
-            if prev_failed and not item.failed:
-                item.failed = True
-                item.failure_message = prev_error
-                item.task_status = "failed"
-            elif prev_status == "pending":
+        for key in pending:
+            item = self._path_items.get(key)
+            if item and not item.failed:
                 item.task_status = "pending"
-            item.failed_count = 1 if item.failed else 0
-            item.translated_count = 1 if item.is_translated else 0
-        self._recompute_all_folder_counts()
+        if pending:
+            self._recompute_all_folder_counts()
         self.endResetModel()
 
     def _recompute_all_folder_counts(self) -> None:
@@ -409,26 +382,40 @@ class FileCatalogModel(QAbstractItemModel):
                 item.failed_count = 1 if item.failed else 0
                 item.translated_count = 1 if item.is_translated else 0
                 return item.translated_count, item.failed_count
-            return 0, 0
+            return item.translated_count, item.failed_count
 
         for root in self._roots:
             visit(root)
 
-    def _recompute_ancestors(self, item: _CatalogItem, notified: Optional[set[int]] = None) -> None:
-        parent = item.parent
-        while parent is not None:
+    def _emit_changes(self, items: list[_CatalogItem]) -> None:
+        """Recalculate each touched folder once, from children towards roots."""
+        ancestors = {}
+        for item in items:
+            parent = item.parent
+            depth = 0
+            while parent is not None:
+                if ancestors.get(parent, -1) >= depth:
+                    break
+                ancestors[parent] = depth
+                depth += 1
+                parent = parent.parent
+        for parent in sorted(ancestors, key=ancestors.get):
             parent.translated_count = sum(child.translated_count for child in parent.children)
             parent.failed_count = sum(child.failed_count for child in parent.children)
-            if notified is None or id(parent) not in notified:
-                if notified is not None:
-                    notified.add(id(parent))
-                parent_index = self.createIndex(parent.row, 0, parent)
-                self.dataChanged.emit(
-                    parent_index,
-                    parent_index,
-                    [NODE_ROLE, COUNT_ROLE, int(Qt.ItemDataRole.DisplayRole), int(Qt.ItemDataRole.ToolTipRole)],
-                )
-            parent = parent.parent
+        for node in (*items, *ancestors):
+            index = self.createIndex(node.row, 0, node)
+            self.dataChanged.emit(
+                index, index,
+                [NODE_ROLE, COUNT_ROLE, THUMBNAIL_ROLE, int(Qt.ItemDataRole.DisplayRole), int(Qt.ItemDataRole.ToolTipRole)],
+            )
+
+    def _matching_items(self, path: str) -> list[_CatalogItem]:
+        key = canonical_path_key(path)
+        matches = list(self._source_items.get(key, ()))
+        direct = self._path_items.get(key)
+        if direct and direct.kind == KIND_IMAGE and direct not in matches:
+            matches.append(direct)
+        return matches
 
     def mark_file_translated(
         self,
@@ -441,36 +428,20 @@ class FileCatalogModel(QAbstractItemModel):
         """增量更新模型中匹配图片的已翻译路径、输出时间戳及父文件夹进度。"""
         if not source_path:
             return ()
-        target_key = canonical_path_key(source_path)
-        norm_json = os.path.abspath(os.path.normpath(json_path)) if json_path else None
-        norm_output = None
+        norm_json = os.path.abspath(json_path) if json_path else None
+        norm_output = os.path.abspath(output_path) if output_path else None
         output_mtime_ns = 0
-        if output_path:
-            ext = os.path.splitext(output_path)[1].lower()
-            if ext in SUPPORTED_IMAGE_EXTENSIONS:
-                candidate = os.path.abspath(os.path.normpath(output_path))
-                if os.path.isfile(candidate):
-                    norm_output = candidate
-                    try:
-                        output_mtime_ns = os.stat(candidate, follow_symlinks=False).st_mtime_ns
-                    except OSError:
-                        output_mtime_ns = 1
+        if norm_output:
+            try:
+                output_mtime_ns = os.stat(norm_output).st_mtime_ns
+            except OSError:
+                norm_output = None
 
-        candidates: list[_CatalogItem] = []
-        direct_item = self._path_items.get(target_key)
-        if direct_item is not None and direct_item.kind == KIND_IMAGE:
-            candidates.append(direct_item)
-        for src_item in self._source_items.get(target_key, ()):
-            if src_item not in candidates:
-                candidates.append(src_item)
-
-        updated_paths: list[str] = []
-        notified_ancestors: set[int] = set()
+        candidates = self._matching_items(source_path)
+        updated_paths = []
         for item in candidates:
             if norm_json:
                 item.json_path = norm_json
-            elif not item.json_path and norm_output:
-                item.json_path = norm_output
             if norm_output:
                 item.output_path = norm_output
                 item.output_mtime_ns = output_mtime_ns
@@ -480,13 +451,7 @@ class FileCatalogModel(QAbstractItemModel):
             item.task_status = "translated"
             item.translated_count = 1
             updated_paths.append(item.path)
-            index = self.createIndex(item.row, 0, item)
-            self.dataChanged.emit(
-                index,
-                index,
-                [NODE_ROLE, THUMBNAIL_ROLE, int(Qt.ItemDataRole.DisplayRole), int(Qt.ItemDataRole.ToolTipRole)],
-            )
-            self._recompute_ancestors(item, notified_ancestors)
+        self._emit_changes(candidates)
 
         if snapshot is not None:
             self.snapshot = snapshot
@@ -505,44 +470,25 @@ class FileCatalogModel(QAbstractItemModel):
         *,
         snapshot: Optional[FileCatalogSnapshot] = None,
     ) -> tuple[str, ...]:
-        """增量标记匹配图片的失败状态并更新父文件夹计数。"""
-        if not source_path:
-            return ()
-        target_key = canonical_path_key(source_path)
-        candidates: list[_CatalogItem] = []
-        direct_item = self._path_items.get(target_key)
-        if direct_item is not None and direct_item.kind == KIND_IMAGE:
-            candidates.append(direct_item)
-        for src_item in self._source_items.get(target_key, ()):
-            if src_item not in candidates:
-                candidates.append(src_item)
+        return self.mark_failures({source_path: error_message or ""}, snapshot=snapshot)
 
-        normalized_error = str(error_message or "").strip() or None
-        updated_paths: list[str] = []
-        notified_ancestors: set[int] = set()
-        for item in candidates:
-            item.failed = True
-            item.failure_message = normalized_error
-            item.failed_count = 1
-            item.task_status = "failed"
-            item.translated_count = 0
-            updated_paths.append(item.path)
-            index = self.createIndex(item.row, 0, item)
-            self.dataChanged.emit(
-                index,
-                index,
-                [NODE_ROLE, int(Qt.ItemDataRole.DisplayRole), int(Qt.ItemDataRole.ToolTipRole)],
-            )
-            self._recompute_ancestors(item, notified_ancestors)
-
-        if snapshot is not None:
-            self.snapshot = snapshot
-        elif updated_paths:
-            self.snapshot = self.snapshot.with_file_failed(
-                source_path,
-                error_message=normalized_error,
-            )
-        return tuple(updated_paths)
+    def mark_failures(
+        self, failures: dict[str, str], *, snapshot: Optional[FileCatalogSnapshot] = None,
+    ) -> tuple[str, ...]:
+        changed = []
+        for path, message in failures.items():
+            if not path:
+                continue
+            for item in self._matching_items(path):
+                item.failed = True
+                item.failure_message = message.strip() or None
+                item.failed_count = 1
+                item.task_status = "failed"
+                item.translated_count = 0
+                changed.append(item)
+        self.snapshot = snapshot if snapshot is not None else self.snapshot.with_failures(failures)
+        self._emit_changes(changed)
+        return tuple(item.path for item in changed)
 
     def clear_failure_states(self) -> None:
         """清除列表中所有失败状态标记。"""
@@ -556,17 +502,8 @@ class FileCatalogModel(QAbstractItemModel):
                     item.task_status = ""
                 item.translated_count = 1 if item.is_translated else 0
                 changed_items.append(item)
-        if not changed_items:
-            return
-        notified_ancestors: set[int] = set()
-        for item in changed_items:
-            index = self.createIndex(item.row, 0, item)
-            self.dataChanged.emit(
-                index,
-                index,
-                [NODE_ROLE, int(Qt.ItemDataRole.DisplayRole), int(Qt.ItemDataRole.ToolTipRole)],
-            )
-            self._recompute_ancestors(item, notified_ancestors)
+        self.snapshot = self.snapshot.without_failures(item.path for item in changed_items)
+        self._emit_changes(changed_items)
 
     def prepare_for_task_run(
         self,
@@ -581,6 +518,7 @@ class FileCatalogModel(QAbstractItemModel):
             else None
         )
         changed_items: list[_CatalogItem] = []
+        cleared = []
         for item in self._image_items:
             item_changed = False
             if item.failed or item.task_status == "failed":
@@ -588,6 +526,7 @@ class FileCatalogModel(QAbstractItemModel):
                 item.failure_message = None
                 item.failed_count = 0
                 item.task_status = ""
+                cleared.append(item.path)
                 item_changed = True
             if overwrite:
                 in_target = target_keys is None or canonical_path_key(item.path) in target_keys
@@ -605,31 +544,46 @@ class FileCatalogModel(QAbstractItemModel):
             if item_changed:
                 changed_items.append(item)
 
-        if not changed_items:
-            return
-        notified_ancestors: set[int] = set()
-        for item in changed_items:
-            index = self.createIndex(item.row, 0, item)
-            self.dataChanged.emit(
-                index,
-                index,
-                [NODE_ROLE, int(Qt.ItemDataRole.DisplayRole), int(Qt.ItemDataRole.ToolTipRole)],
-            )
-            self._recompute_ancestors(item, notified_ancestors)
+        if cleared:
+            self.snapshot = self.snapshot.without_failures(cleared)
+        self._emit_changes(changed_items)
+
+    def finish_task_run(self) -> None:
+        """Release pending items on cancel or completion without erasing real failures."""
+        changed = []
+        for item in self._image_items:
+            if item.task_status == "pending":
+                item.task_status = ""
+                item.translated_count = int(item.is_translated)
+                changed.append(item)
+        self._emit_changes(changed)
 
     def sync_output_paths(self, output_by_source: dict[str, str]) -> tuple[str, ...]:
-        """将输入/输出目录比对发现的新成品图批量同步到当前模型。"""
-        updated_all: list[str] = []
-        for source_path, output_path in output_by_source.items():
-            item = self.item_for_path(source_path)
-            if item is None or item.kind != KIND_IMAGE:
+        """Only confirmed backend success may supersede a failure, never a disk poll."""
+        accepted = {}
+        changed = []
+        for source, output in output_by_source.items():
+            item = self.item_for_path(source)
+            if not item or item.kind != KIND_IMAGE or item.failed or not output:
                 continue
-            if item.is_translated and item.output_path and canonical_path_key(item.output_path) == canonical_path_key(output_path):
+            if item.is_translated and item.output_path and canonical_path_key(item.output_path) == canonical_path_key(output):
                 continue
-            updated_all.extend(
-                self.mark_file_translated(source_path, output_path=output_path)
-            )
-        return tuple(updated_all)
+            try:
+                info = os.stat(output)
+                if info.st_size <= 0 or not stat.S_ISREG(info.st_mode):
+                    continue
+            except OSError:
+                continue
+            item.output_path = os.path.abspath(output)
+            item.output_mtime_ns = info.st_mtime_ns
+            item.task_status = "translated"
+            item.translated_count = 1
+            accepted[source] = item.output_path
+            changed.append(item)
+        if accepted:
+            self.snapshot = self.snapshot.with_output_paths(accepted)
+            self._emit_changes(changed)
+        return tuple(item.path for item in changed)
 
     def clear(self) -> None:
         self.set_snapshot(FileCatalogSnapshot.empty(self.snapshot.generation + 1))
@@ -815,17 +769,21 @@ class FileCatalogDelegate(QStyledItemDelegate):
         dark = isDarkTheme()
         painter.setPen(QColor(255, 255, 255) if dark else QColor(31, 31, 31))
         node = index.data(NODE_ROLE)
-        if kind == KIND_IMAGE and node is not None:
+        if kind in {KIND_IMAGE, KIND_ARCHIVE} and node is not None:
             title_rect = QRect(text_rect.left(), rect.top(), text_rect.width(), 22)
             painter.drawText(
                 title_rect,
                 int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft),
                 metrics.elidedText(text, Qt.TextElideMode.ElideMiddle, title_rect.width()),
             )
-            translated = bool(getattr(node, "json_path", None))
-            if translated:
+            if node.failed:
+                status = "Failed"
+                status_color = QColor("#F87171" if dark else "#DC2626")
+            elif node.is_translated:
+                status = "Translated"
                 status_color = QColor("#6BCB77" if dark else "#0F9D58")
             else:
+                status = "Untranslated"
                 status_color = QColor(255, 255, 255, 150) if dark else QColor(0, 0, 0, 130)
             status_rect = QRect(text_rect.left(), rect.top() + 23, text_rect.width(), 18)
             dot_rect = QRect(status_rect.left(), status_rect.center().y() - 3, 6, 6)
@@ -836,7 +794,7 @@ class FileCatalogDelegate(QStyledItemDelegate):
             painter.drawText(
                 status_rect.adjusted(12, 0, 0, 0),
                 int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft),
-                self._translate("Translated" if translated else "Untranslated"),
+                self._translate(status),
             )
         else:
             painter.drawText(

@@ -5,11 +5,18 @@ from __future__ import annotations
 import json
 import logging
 import os
+from bisect import bisect_right
+from collections import defaultdict, deque
 from dataclasses import dataclass, field
 from typing import Any
 
 from ..config import Translator
-from ..image_formats import SUPPORTED_IMAGE_EXTENSIONS
+from ..output_paths import (
+    OutputFileIndex,
+    normalize_output_format,
+    path_key,
+    valid_output,
+)
 from .generic import Context
 from .path_manager import (
     find_json_path,
@@ -36,6 +43,7 @@ class BatchInputPlan:
     source_order: dict[str, int]
     resume_pages: list[tuple[int, str, list[dict]]]
     resume_order: dict[str, int]
+    pending_orders: tuple[int, ...] = ()
     skipped_orders: frozenset[int] = field(default_factory=frozenset)
 
     @property
@@ -43,21 +51,21 @@ class BatchInputPlan:
         return len(self.skipped_contexts)
 
     def merge_results(self, processed_contexts: list[Context]) -> list[Context]:
-        combined = [*self.skipped_contexts, *processed_contexts]
-        combined.sort(
-            key=lambda ctx: self.source_order.get(
-                path_key(getattr(ctx, "image_name", "")),
-                self.source_order.get(
-                    normalize_path(getattr(ctx, "image_name", "")),
-                    len(self.source_order),
-                ),
-            )
-        )
-        return combined
+        positions = defaultdict(deque)
+        for order, item in enumerate(self.source_items):
+            positions[path_key(input_path(item))].append(order)
+
+        def result_order(ctx):
+            queue = positions[path_key(getattr(ctx, "image_name", "") or "")]
+            return queue.popleft() if queue else len(self.source_items)
+
+        return sorted([*self.skipped_contexts, *processed_contexts], key=result_order)
 
 
 def input_path(item: Any) -> str:
     image = item[0] if isinstance(item, tuple) else item
+    if isinstance(image, os.PathLike):
+        return os.fspath(image)
     return str(
         getattr(image, "name", None)
         or getattr(image, "image_name", None)
@@ -70,79 +78,12 @@ def normalize_path(path: str) -> str:
     return os.path.abspath(os.path.normpath(str(path)))
 
 
-def path_key(path: str) -> str:
-    return os.path.normcase(os.path.abspath(os.path.normpath(str(path))))
-
-
-def _is_non_empty_file(path: str) -> bool:
-    try:
-        return os.path.isfile(path) and os.path.getsize(path) > 0
-    except OSError:
-        return False
-
-
-def _format_is_explicit(output_format: Any) -> bool:
-    text = str(output_format or "").strip().lower()
-    return bool(text and text not in {"none", "不指定", "not specified"})
-
-
-def _scan_output_directory(
-    directory: str,
-    dir_cache: dict[str, tuple[dict[str, str], dict[str, str]]],
-) -> tuple[dict[str, str], dict[str, str]]:
-    cache_key = os.path.normcase(os.path.abspath(os.path.normpath(directory)))
-    cached = dir_cache.get(cache_key)
-    if cached is not None:
-        return cached
-
-    exact_map: dict[str, str] = {}
-    stem_map: dict[str, str] = {}
-    try:
-        with os.scandir(directory) as entries:
-            for entry in entries:
-                try:
-                    if not entry.is_file(follow_symlinks=False):
-                        continue
-                    if entry.stat(follow_symlinks=False).st_size <= 0:
-                        continue
-                    full_path = os.path.normpath(entry.path)
-                except OSError:
-                    continue
-                exact_map[entry.name.casefold()] = full_path
-                stem, ext = os.path.splitext(entry.name)
-                if ext.lower() in SUPPORTED_IMAGE_EXTENSIONS:
-                    stem_map.setdefault(stem.casefold(), full_path)
-    except OSError:
-        pass
-
-    result = (exact_map, stem_map)
-    dir_cache[cache_key] = result
-    return result
-
-
-def _find_existing_image_output(
-    expected_output_path: str,
-    save_info: dict,
-    dir_cache: dict[str, tuple[dict[str, str], dict[str, str]]],
-) -> str | None:
-    target_dir = os.path.dirname(expected_output_path)
-    exact_map, stem_map = _scan_output_directory(target_dir, dir_cache)
-    expected_name = os.path.basename(expected_output_path)
-    exact_hit = exact_map.get(expected_name.casefold())
-    if exact_hit:
-        return exact_hit
-    if not _format_is_explicit(save_info.get("format")):
-        stem = os.path.splitext(expected_name)[0].casefold()
-        return stem_map.get(stem)
-    return None
-
-
 def _skip_decision(
     translator,
     image_path: str,
     config,
     save_info: dict | None,
-    dir_cache: dict[str, tuple[dict[str, str], dict[str, str]]] | None = None,
+    index: OutputFileIndex,
 ) -> SkipDecision | None:
     if not save_info or save_info.get("overwrite", True):
         return None
@@ -159,7 +100,7 @@ def _skip_decision(
 
     if translator.template and translator.save_text:
         output_path = get_original_txt_path(image_path, create_dir=False)
-        if _is_non_empty_file(output_path):
+        if valid_output(output_path):
             return SkipDecision(
                 reason="existing_original_text",
                 message=f"Original text file already exists: {os.path.basename(output_path)}",
@@ -169,7 +110,7 @@ def _skip_decision(
 
     if translator.generate_and_export:
         output_path = get_translated_txt_path(image_path, create_dir=False)
-        if _is_non_empty_file(output_path):
+        if valid_output(output_path):
             return SkipDecision(
                 reason="existing_translated_text",
                 message=f"Translation file already exists: {os.path.basename(output_path)}",
@@ -184,13 +125,11 @@ def _skip_decision(
     except TypeError:
         expected_output_path = translator._calculate_output_path(image_path, save_info)
 
-    cache = dir_cache if dir_cache is not None else {}
-    existing_output_path = _find_existing_image_output(
-        expected_output_path, save_info, cache
+    output_path = index.find(
+        expected_output_path, allow_other_format=normalize_output_format(save_info.get("format")) is None
     )
-    if not existing_output_path:
+    if not output_path:
         return None
-    output_path = existing_output_path
 
     translator_type = getattr(getattr(config, "translator", None), "translator", None)
     context_eligible = (
@@ -287,6 +226,7 @@ def plan_batch_inputs(
     """Plan one complete ordered task before image materialization starts."""
     source_items = list(items)
     pending_items = []
+    pending_orders = []
     skipped_contexts = []
     source_paths = [normalize_path(input_path(item)) for item in source_items]
     source_order = {}
@@ -295,12 +235,12 @@ def plan_batch_inputs(
 
     eligible_skipped_keys = set()
     skipped_orders: set[int] = set()
-    dir_cache: dict[str, tuple[dict[str, str], dict[str, str]]] = {}
+    output_index = OutputFileIndex()
     for index, (item, normalized_source_path) in enumerate(zip(source_items, source_paths)):
         image_path = input_path(item)
         try:
             decision = _skip_decision(
-                translator, image_path, item[1], save_info, dir_cache
+                translator, image_path, item[1], save_info, output_index
             )
         except (OSError, TypeError, ValueError) as exc:
             logger.warning(
@@ -310,6 +250,7 @@ def plan_batch_inputs(
 
         if decision is None:
             pending_items.append(item)
+            pending_orders.append(index)
             continue
 
         ctx = Context(
@@ -339,6 +280,7 @@ def plan_batch_inputs(
         source_order=source_order,
         resume_pages=resume_pages,
         resume_order=resume_order,
+        pending_orders=tuple(pending_orders),
         skipped_orders=frozenset(skipped_orders),
     )
 
@@ -358,6 +300,7 @@ def slice_batch_indices(
     resume_pages: list[tuple[int, str, list[dict]]],
     resume_order: dict[str, int],
     *,
+    pending_orders: tuple[int, ...] | None = None,
     source_order: dict[str, int] | None = None,
     skipped_orders: set[int] | frozenset[int] | None = None,
 ) -> list[tuple[int, int]]:
@@ -365,26 +308,34 @@ def slice_batch_indices(
     if not items:
         return []
 
-    gap_orders = {order for order, _path, _entries in resume_pages}
-    if skipped_orders:
-        gap_orders |= set(skipped_orders)
-    effective_order = source_order if source_order else resume_order
+    limit = max(1, int(max_batch_size or 1))
+    if limit == 1 or len(items) == 1:
+        return [(i, i + 1) for i in range(len(items))]
 
-    max_batch_size = max(1, int(max_batch_size or 1))
+    # The full plan supplies per-occurrence offsets, including repeated input paths.
+    # Older callers may only have JSON history, which covers a subset of skipped pages.
+    if pending_orders is not None and len(pending_orders) == len(items):
+        orders = pending_orders
+        gaps = None
+    else:
+        orders = [_lookup_order(source_order or resume_order, input_path(item)) for item in items]
+        gaps = None if source_order else sorted(
+            {order for order, _, _ in resume_pages}.union(skipped_orders or ())
+        )
+
     batches = []
-    batch_start = 0
-    while batch_start < len(items):
-        batch_end = batch_start + 1
-        while batch_end < min(batch_start + max_batch_size, len(items)):
-            previous_order = _lookup_order(effective_order, input_path(items[batch_end - 1]))
-            current_order = _lookup_order(effective_order, input_path(items[batch_end]))
-            if previous_order is not None and current_order is not None:
-                has_gap = (source_order is not None and current_order - previous_order > 1) or any(
-                    previous_order < order < current_order for order in gap_orders
-                )
-                if has_gap:
-                    break
-            batch_end += 1
-        batches.append((batch_start, batch_end))
-        batch_start = batch_end
+    start = 0
+    for i in range(1, len(items)):
+        previous, current = orders[i - 1], orders[i]
+        split = i - start >= limit
+        if not split and previous is not None and current is not None:
+            if gaps is None:
+                split = current != previous + 1
+            elif gaps:
+                pos = bisect_right(gaps, previous)
+                split = pos < len(gaps) and gaps[pos] < current
+        if split:
+            batches.append((start, i))
+            start = i
+    batches.append((start, len(items)))
     return batches

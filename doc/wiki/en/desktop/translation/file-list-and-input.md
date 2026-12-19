@@ -33,7 +33,7 @@ With nothing selected, “Clear List” removes all input sources and the exclus
 
 ### Folder rows, thumbnails, and selection removal
 
-Folders retain compact tree rows with an expansion arrow, folder icon, name, and file count. Newly added folders start collapsed. Double-clicking a folder or clicking its arrow lays out its image thumbnails directly below it; subsequent folders follow in the same scrolling area. Images show a thumbnail, file name, and “Translated” or “Untranslated” status according to whether an associated translation JSON was found during the scan. Archives show an archive icon.
+Folders retain compact tree rows with an expansion arrow, folder icon, name, and file count. Newly added folders start collapsed. Double-clicking a folder or clicking its arrow lays out its image thumbnails directly below it; subsequent folders follow in the same scrolling area. Folder progress includes completed and failed counts. Image cards show the thumbnail, file name and a translated, untranslated or failed state. Archives show an archive icon.
 
 - Click an image to select it and double-click to open it in the editor. Checkboxes, Ctrl, and Shift support multiple selection. Opening a folder does not leave that folder selected for removal.
 - Visible image thumbnails load asynchronously and use a bounded cache. A thumbnail read failure leaves the file node in place instead of turning it into a list-scan failure.
@@ -72,11 +72,11 @@ flowchart TD
 
 Directories use natural sorting, so `file2` comes before `file10`; duplicate sources are removed using a normalized path key. Scanning skips directories named `manga_translator_work`, preventing a previous task’s project files from becoming new input.
 
-An image node retains its source image path and any discovered JSON path. The scanner checks `<image-dir>/manga_translator_work/json/<stem>_translations.json` first, then the legacy image-directory location. The translation status means only that an associated JSON was found at scan time; it does not mean that the current task translated successfully.
+An image node retains its source image path and any discovered JSON path. The scanner checks `<image-dir>/manga_translator_work/json/<stem>_translations.json` first, then the legacy image-directory location. Normal image tasks also check for a nonempty result in the output directory. Text exports require the relevant text artifact. Project JSON alone does not count as a text export. Polling cannot undo an explicit failure reported during the run.
 
 ### Archive handling when a task starts
 
-The list phase only identifies and displays archives. When a task starts, the archive extractor unpacks the archive, collects images inside it, and records a mapping from archive to its temporary extraction directory. When extraction is directed to the output directory, it also checks same-name extraction-directory conflicts and skips or clears them according to the overwrite setting. An archive with no images, an extraction failure, or a stopped task is reported through progress/error messages.
+The list phase only identifies and displays archives. When a task starts, the archive extractor unpacks the archive, collects images inside it, and records a mapping from archive to its temporary extraction directory. When extraction is directed to the output directory, it also checks same-name extraction-directory conflicts and uses a separate location for a conflicting source, preserving existing files. An archive with no images, an extraction failure, or a stopped task is reported through progress/error messages.
 
 The actual relative layout for different archive contents, duplicate names, and output directories must be confirmed in practice; the page does not promise that sidecar TXT/JSON files automatically pair with paths inside an archive.
 
