@@ -638,12 +638,8 @@ async def translate_batch_replace_translation(translator, images_with_configs: L
         except Exception as e:
             logger.error(f"  Processing failed: {e}")
             traceback.print_exc()
-            ctx = Context()
-            ctx.input = image
+            ctx = translator._build_stage_error_context(image, e, config, stage="replacement")
             ctx.image_name = image_name
-            ctx.text_regions = []
-            ctx.success = False
-            ctx.translation_error = str(e)
             results.append(ctx)
             if hasattr(translator, '_notify_file_failed'):
                 translator._notify_file_failed(ctx)

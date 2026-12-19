@@ -2577,7 +2577,7 @@ class TranslationWorker(QObject):
             output = self._get_context_value(ctx, "output_path")
             error = self._extract_context_error_message(ctx)
             if error:
-                entry.update(success=False, error=error)
+                entry.update(success=False, error=error, retryable=self._get_context_value(ctx, "retryable"))
             elif self._get_context_value(ctx, "skipped"):
                 entry.update(
                     success=True, skipped=True, output_path=output,
@@ -2636,7 +2636,7 @@ class TranslationWorker(QObject):
                 global_offset=offset, global_total=total,
             )
         except (FileTranslationFailure, TimeoutError, ConnectionError) as exc:
-            if not allow_retry:
+            if not allow_retry or (isinstance(exc, FileTranslationFailure) and not exc.retryable):
                 raise
             # A backend can still abort between files. Retain completed hooks and saves,
             # and apply the exception only to pages unaccounted for by this round.
@@ -2759,14 +2759,23 @@ class TranslationWorker(QObject):
                 pending = []
                 for key, entry in current.items():
                     source = entry["original_path"]
-                    if attempt and entry.get("skipped") and not index.valid_reported_output(
-                        entry.get("output_path"), source, workflow_mode_key,
-                    ):
-                        # Missing input can stop retries, but cannot erase the previous failure.
-                        continue
+                    reported = raw.get(key, {})
+                    if attempt and reported.get("skipped"):
+                        output = reported.get("output_path")
+                        if not output:
+                            # Missing required input stops the retry without clearing the failure.
+                            continue
+                        if not entry.get("skipped") or not index.valid_reported_output(output, source, workflow_mode_key):
+                            # The output disappeared before or after the audit. Keep the last
+                            # processing error and let the normal retry budget apply.
+                            entry = final[key]
                     final[key] = entry
                     if not entry["success"]:
-                        if attempt < file_retry_count and os.path.isfile(source):
+                        if (
+                            attempt < file_retry_count
+                            and reported.get("retryable") is not False
+                            and os.path.isfile(source)
+                        ):
                             pending.append(source)
                     elif key not in hook_completed_keys and (attempt or not entry.get("skipped")):
                         file_completed_signal.emit(self._completion_event(entry))
@@ -3252,6 +3261,7 @@ class TranslationWorker(QObject):
                     error_message = self._extract_context_error_message(ctx) or "Translation failed"
                     progress_context["round_hooks"][key] = {
                         "success": False, "original_path": source_path, "error": error_message,
+                        "retryable": self._get_context_value(ctx, "retryable"),
                     }
                     file_failed_signal.emit({
                         'source_path': os.path.abspath(os.path.normpath(source_path)),

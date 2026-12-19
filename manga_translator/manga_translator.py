@@ -128,6 +128,7 @@ from .upscaling import dispatch as dispatch_upscaling
 from .upscaling import prepare as prepare_upscaling
 from .upscaling import unload as unload_upscaling
 from .utils.ai_image_preprocess import normalize_ai_image
+from .utils.inference import InvalidModelMappingException
 from .utils.path_manager import (
     find_inpainted_path,
     find_json_path,
@@ -172,11 +173,20 @@ _KEEP_LANG_CJK_CHAR_WEIGHT = 5
 class FileTranslationFailure(Exception):
     """Abort the current file while allowing the overall batch to continue."""
 
-    def __init__(self, stage: str, error: Exception):
+    def __init__(self, stage: str, error: Exception, *, retryable: bool = True):
         self.stage = stage
         self.original_error = error
+        self.retryable = retryable
         message = str(error).strip() or repr(error)
         super().__init__(message)
+
+
+async def _prepare_model(prepare, *args, **kwargs):
+    """Only known local setup errors are permanent. Downloads can fail transiently."""
+    try:
+        await prepare(*args, **kwargs)
+    except (FileNotFoundError, ModuleNotFoundError, InvalidModelMappingException) as exc:
+        raise FileTranslationFailure("model preparation", exc, retryable=False) from exc
 
 
 def _count_keep_language_scripts(text: str) -> dict[str, int]:
@@ -2581,6 +2591,7 @@ class MangaTranslator:
     def _format_pipeline_error_message(self, stage: str, error: Exception) -> str:
         stage_labels = {
             "preprocessing": "Preprocessing",
+            "model preparation": "Model preparation",
             "ocr": "OCR",
             "colorizing": "Colorization",
             "upscaling": "Upscaling",
@@ -2596,12 +2607,6 @@ class MangaTranslator:
         stage_label = stage_labels.get(stage, stage or "Processing")
         return f"{stage_label} failed: {raw_message}"
 
-    def _resolve_pipeline_error(self, stage: str, error: Exception) -> tuple[str, Exception]:
-        if isinstance(error, FileTranslationFailure):
-            stage = error.stage or stage
-            error = error.original_error
-        return stage, error
-
     def _build_stage_error_context(
         self,
         image,
@@ -2609,25 +2614,21 @@ class MangaTranslator:
         config: Config = None,
         stage: str = "",
     ) -> Context:
-        stage, error = self._resolve_pipeline_error(stage, error)
-        image_name = getattr(image, "name", None) if image is not None else None
         ctx = Context()
         if image is not None:
             ctx.input = image
-        if image_name:
-            ctx.image_name = image_name
-        ctx.text_regions = []
-        ctx.success = False
-        ctx.translation_error = self._format_pipeline_error_message(stage, error)
-        ctx.error = ctx.translation_error
         if config is not None:
             ctx.config = config
-        return ctx
+        return self._mark_context_failure(ctx, error, stage)
 
     def _mark_context_failure(self, ctx: Context, error: Exception, stage: str = "") -> Context:
-        stage, error = self._resolve_pipeline_error(stage, error)
         if ctx is None:
             ctx = Context()
+        if isinstance(error, FileTranslationFailure):
+            stage = error.stage or stage
+            if not error.retryable:
+                ctx.retryable = False
+            error = error.original_error
         if ctx.text_regions is None:
             ctx.text_regions = []
         if not getattr(ctx, "image_name", None):
@@ -4940,18 +4941,18 @@ class MangaTranslator:
                         upscaler_kwargs['model_name'] = 'x4'
                     if config.upscale.tile_size is not None:
                         upscaler_kwargs['tile_size'] = config.upscale.tile_size
-                await prepare_upscaling(config.upscale.upscaler, **upscaler_kwargs)
+                await _prepare_model(prepare_upscaling, config.upscale.upscaler, **upscaler_kwargs)
             
-            await prepare_detection(config.detector.detector)
+            await _prepare_model(prepare_detection, config.detector.detector)
             
-            await prepare_ocr(config.ocr.ocr, self.device)
+            await _prepare_model(prepare_ocr, config.ocr.ocr, self.device)
             
-            await prepare_inpainting(config.inpainter.inpainter, self.device)
+            await _prepare_model(prepare_inpainting, config.inpainter.inpainter, self.device)
             
-            await prepare_translation(config.translator.translator_gen)
+            await _prepare_model(prepare_translation, config.translator.translator_gen)
             
             if config.colorizer.colorizer != Colorizer.none:
-                await prepare_colorization(config.colorizer.colorizer)
+                await _prepare_model(prepare_colorization, config.colorizer.colorizer)
             
             self._models_loaded = True  # 标记模型已加载
 

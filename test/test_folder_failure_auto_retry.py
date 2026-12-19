@@ -19,7 +19,7 @@ import desktop_qt_ui.app_logic as app_logic_mod
 from desktop_qt_ui.app_logic import MainAppLogic, TranslationWorker
 from core.config_models import AppSettings, CliSettings
 from manga_translator.config import Config, Translator, TranslatorConfig
-from manga_translator.manga_translator import MangaTranslator
+from manga_translator.manga_translator import FileTranslationFailure, MangaTranslator
 from manga_translator.utils import Context
 from manga_translator.utils.batch_skip import plan_batch_inputs, slice_batch_indices
 from services.file_list_data_service import build_file_catalog_snapshot
@@ -1004,7 +1004,11 @@ def test_retry_verifies_current_artifact_and_never_promotes_unrelated_or_stale_f
     assert (report.succeeded_count, report.failed_count, report.missing_count) == (1, 1, 2)
 
 
-@pytest.mark.parametrize("error", [asyncio.CancelledError(), ValueError("invalid configuration")])
+@pytest.mark.parametrize("error", [
+    asyncio.CancelledError(),
+    ValueError("invalid configuration"),
+    FileTranslationFailure("model preparation", FileNotFoundError("model missing"), retryable=False),
+])
 def test_fatal_errors_and_cancellation_do_not_retry_or_leak_backend_state(tmp_path, error):
     src = _create_image(tmp_path / "page.png")
     worker = _make_worker([src], {src: None}, str(tmp_path / "out"))
@@ -1310,3 +1314,100 @@ def test_retry_requires_a_valid_output_for_the_same_page(tmp_path, invalid):
     assert calls == [1, 1]
     assert not result["success"] and not result.get("skipped")
     assert not completed.events
+    assert "encoding failed" in result["error"]
+
+
+@pytest.mark.parametrize("lost_after_audit", [False, True])
+@pytest.mark.parametrize("retries", [1, 2])
+def test_incremental_retry_rechecks_and_resubmits_a_lost_output(tmp_path, monkeypatch, lost_after_audit, retries):
+    source = _create_image(tmp_path / "src" / "page.png")
+    output = tmp_path / "out"
+    target = output / "page.png"
+    worker = _make_worker([source], {source: None}, str(output), overwrite=False)
+    completed = _DummySignal()
+    calls = []
+    audit = worker._audit_folder_round
+
+    def move_after_check(*args):
+        results = audit(*args)
+        if lost_after_audit and len(calls) == 2:
+            assert results[canonical_path_key(source)]["skipped"]
+            target.rename(tmp_path / "moved.png")
+        return results
+
+    monkeypatch.setattr(worker, "_audit_folder_round", move_after_check)
+
+    class Backend:
+        async def translate_batch(self, items, **kwargs):
+            calls.append([path for path, _ in items])
+            if len(calls) == 1:
+                return [Context(image_name=source, translation_error="encoding failed")]
+            _create_image(target)
+            if len(calls) == 2 and not lost_after_audit:
+                target.rename(tmp_path / "moved.png")
+            return [Context(image_name=source, success=True, skipped=len(calls) == 2, output_path=str(target))]
+
+    result, = _run_rounds(worker, Backend(), retries=retries, overwrite=False, completed=completed)
+    assert calls == [[source]] * (1 + retries)
+    if retries == 1:
+        assert not completed.events
+        assert not result["success"] and "encoding failed" in result["error"]
+    else:
+        assert result["success"] and not result.get("skipped")
+        assert len(completed.events) == 1 and completed.events[0][0]["output_path"] == str(target)
+
+
+@pytest.mark.parametrize("engine", [Translator.openai, Translator.openai_hq])
+@pytest.mark.parametrize("failure, attempts", [(FileNotFoundError, 1), (ModuleNotFoundError, 1), (TimeoutError, 3)])
+def test_preload_only_retries_transient_model_errors(tmp_path, monkeypatch, engine, failure, attempts):
+    source = _create_image(tmp_path / "page.png")
+    worker = _make_worker([source], {source: None}, str(tmp_path / "out"))
+    translator = MangaTranslator(params={"use_gpu": False, "models_ttl": 0})
+    calls = []
+    failed = []
+
+    async def fail_preparation(detector):
+        calls.append(detector)
+        raise failure("detector unavailable")
+
+    monkeypatch.setattr(translator, "_set_image_context", lambda *_: None)
+    monkeypatch.setattr(translator, "_save_current_image_context", lambda *_: None)
+    monkeypatch.setattr("manga_translator.manga_translator.prepare_detection", fail_preparation)
+    translator.add_file_failed_hook(lambda ctx: failed.append(ctx.image_name))
+    config = Config(translator=TranslatorConfig(translator=engine))
+    result, = _run_rounds(worker, translator, retries=2, config=config)
+    assert len(calls) == attempts
+    assert failed == [source] * attempts
+    assert not translator._models_loaded and not translator.ignore_errors
+    assert not result["success"] and "detector unavailable" in result["error"]
+
+
+@pytest.mark.parametrize("replacement", [False, True])
+def test_model_mapping_failure_survives_desktop_failure_hook(tmp_path, monkeypatch, replacement):
+    from manga_translator.utils.inference import InvalidModelMappingException
+    from manga_translator.utils.path_manager import get_translated_images_dir
+
+    source = _create_image(tmp_path / "page.png")
+    if replacement:
+        _create_image(Path(get_translated_images_dir(source)) / "page.png")
+    worker = _make_worker([source], {source: None}, str(tmp_path / "out"), file_retry_count=2)
+    worker.config_dict["cli"].update(replace_translation=replacement, use_gpu=False, models_ttl=0)
+    worker.config_dict["translator"] = {"translator": "openai"}
+    worker.logger.error = lambda *_: None
+    calls, failed, results, errors = [], [], [], []
+
+    async def invalid_mapping(detector):
+        calls.append(detector)
+        raise InvalidModelMappingException("detector", "model", "missing url")
+
+    monkeypatch.setattr(MangaTranslator, "_set_image_context", lambda *_: None)
+    monkeypatch.setattr(MangaTranslator, "_save_current_image_context", lambda *_: None)
+    monkeypatch.setattr("manga_translator.manga_translator.prepare_detection", invalid_mapping)
+    monkeypatch.setattr("desktop_qt_ui.utils.memory_cleanup.full_memory_cleanup", lambda **_: None)
+    worker.file_failed.connect(failed.append)
+    worker.finished.connect(results.extend)
+    worker.error.connect(errors.append)
+    asyncio.run(worker._do_processing())
+    assert not errors
+    assert len(calls) == len(failed) == len(results) == 1
+    assert not results[0]["success"] and "missing url" in results[0]["error"]
