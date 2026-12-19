@@ -47,6 +47,8 @@ from manga_translator.utils.path_manager import (
     find_json_path,
     get_inpainted_path,
     get_json_path,
+    inpaint_cache_marker,
+    set_inpaint_cache_valid,
 )
 
 if TYPE_CHECKING:
@@ -162,6 +164,7 @@ class ExportService:
                     )
 
             inpainted_path = get_inpainted_path(source_image_path, create_dir=True)
+            target = image_target(inpainted_path, source_image_path)
             save_quality = (config or {}).get("cli", {}).get("save_quality", 95)
             try:
                 source_image = open_pil_image(
@@ -174,7 +177,7 @@ class ExportService:
             fd, temporary = tempfile.mkstemp(
                 prefix=f".{os.path.basename(inpainted_path)}.",
                 suffix=".tmp",
-                dir=os.path.dirname(inpainted_path),
+                dir=os.path.dirname(target),
             )
             os.close(fd)
             save_pil_image(
@@ -184,8 +187,14 @@ class ExportService:
                 quality=save_quality,
                 format=resolve_pil_image_format(inpainted_path),
             )
-            _atomic_replace_file(temporary, inpainted_path, logger=self.logger)
-            temporary = None
+            if not check_image(temporary):
+                raise OSError("Inpaint encoder did not produce a complete image")
+            with publication_lock(inpaint_cache_marker(source_image_path)):
+                if target != image_target(inpainted_path, source_image_path):
+                    raise OSError("Inpaint target changed during encoding")
+                _atomic_replace_file(temporary, target, logger=self.logger)
+                temporary = None
+                set_inpaint_cache_valid(source_image_path, True)
             self.logger.info(f"Wrote back exported inpainted image: {inpainted_path}")
             return inpainted_path
         finally:
@@ -207,10 +216,14 @@ class ExportService:
 
     def delete_inpainted_image(self, source_image_path: str) -> bool:
         inpainted_path = get_inpainted_path(source_image_path, create_dir=False)
-        try:
-            os.remove(inpainted_path)
-        except FileNotFoundError:
+        marker = inpaint_cache_marker(source_image_path)
+        if not os.path.isdir(os.path.dirname(marker)):
             return False
+        with publication_lock(marker):
+            try:
+                os.remove(inpainted_path)
+            except FileNotFoundError:
+                return False
         self.logger.info(f"Deleted stale inpainted image: {inpainted_path}")
         return True
 

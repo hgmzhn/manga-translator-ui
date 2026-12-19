@@ -772,7 +772,7 @@ def test_replacement_inpaint_is_published_only_with_a_matching_result(tmp_path, 
     image = Image.new("RGB", (6, 6), "white")
     ctx = Context(image_name=source, input=image, result=image.copy(), text_regions=[], img_inpainted=object())
     saved = []
-    monkeypatch.setattr(translator, "_save_inpainted_image", lambda path, data: saved.append((path, data)) or path)
+    monkeypatch.setattr(translator, "_save_inpainted_image", lambda path, data, **_: saved.append((path, data)) or path)
     if outcome == "skipped":
         _saved_image(output / "page.png")
     if outcome == "failed":

@@ -74,9 +74,9 @@ def test_replacement_keeps_the_inpaint_until_rendered_page_is_saved(tmp_path, mo
     monkeypatch.setattr(translator, "_run_text_rendering", render)
     save_base = translator._save_inpainted_image
 
-    def record_save(path, data):
+    def record_save(path, data, **kwargs):
         calls.append((path, data is inpaint, output.exists(), Path(get_json_path(path, create_dir=False)).exists()))
-        return save_base(path, data)
+        return save_base(path, data, **kwargs)
 
     monkeypatch.setattr(translator, "_save_inpainted_image", record_save)
     page, = asyncio.run(replace.translate_batch_replace_translation(
@@ -707,3 +707,79 @@ def test_failed_replacement_inpaint_cannot_reuse_an_old_base(tmp_path, monkeypat
     assert find_inpainted_path(str(source)) == str(previous)
     with Image.open(previous) as saved:
         assert saved.getpixel((0, 0)) == (50, 50, 50)
+
+
+@pytest.mark.parametrize("failure", ["locked", "truncated"])
+def test_editor_only_retires_stale_inpaint_marker_after_a_complete_save(tmp_path, monkeypatch, failure):
+    from services import export_service
+
+    from manga_translator.utils.path_manager import (
+        find_inpainted_path,
+        get_inpainted_path,
+        set_inpaint_cache_valid,
+    )
+
+    source = str(tmp_path / "page.png")
+    _saved_image(Path(source))
+    cache = Path(get_inpainted_path(source))
+    previous = _saved_image(cache)
+    set_inpaint_cache_valid(source, False)
+    service = export_service.ExportService()
+    base = Image.new("RGB", (5, 6), "red")
+
+    def fail_install(*args, **kwargs):
+        raise PermissionError("in use")
+
+    with monkeypatch.context() as patch:
+        if failure == "locked":
+            patch.setattr(export_service, "_atomic_replace_file", fail_install)
+        else:
+            patch.setattr(export_service, "save_pil_image", lambda img, path, **kw: Path(path).write_bytes(previous[:20]))
+        with pytest.raises(OSError):
+            service.save_inpainted_image(source, base)
+    assert cache.read_bytes() == previous and find_inpainted_path(source) is None
+    assert not list(cache.parent.glob("*.tmp"))
+    assert service.save_inpainted_image(source, base) == str(cache)
+    assert find_inpainted_path(source) == str(cache)
+    with Image.open(cache) as reopened:
+        assert reopened.getpixel((0, 0)) == (255, 0, 0)
+
+
+def test_editor_does_not_clear_an_unrecognized_inpaint_marker(tmp_path):
+    from services.export_service import ExportService
+
+    from manga_translator.utils.path_manager import (
+        find_inpainted_path,
+        inpaint_cache_marker,
+    )
+
+    source = str(tmp_path / "page.png")
+    _saved_image(Path(source))
+    marker = Path(inpaint_cache_marker(source, create_dir=True))
+    marker.write_bytes(b"unrelated contents")
+    with pytest.raises(OSError, match="Unrecognized inpaint marker"):
+        ExportService().save_inpainted_image(source, Image.new("RGB", (5, 6), "red"))
+    assert marker.read_bytes() == b"unrelated contents"
+    assert find_inpainted_path(source) is None
+
+
+def test_photoshop_script_excludes_a_stale_inpaint_layer(tmp_path, monkeypatch):
+    import tempfile
+
+    from manga_translator.utils.path_manager import (
+        get_inpainted_path,
+        get_work_dir,
+        set_inpaint_cache_valid,
+    )
+    from manga_translator.utils.photoshop_export import photoshop_export
+
+    source = str(tmp_path / "page.png")
+    _saved_image(Path(source))
+    cache = Path(get_inpainted_path(source))
+    _saved_image(cache)
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path))
+    script = Path(get_work_dir(source)) / "psd" / "page_photoshop_script.jsx"
+    for valid in (True, False, True):
+        set_inpaint_cache_valid(source, valid)
+        photoshop_export(str(tmp_path / "page.psd"), Context(), image_path=source, script_only=True)
+        assert (cache.name in script.read_text(encoding="utf-8")) is valid
