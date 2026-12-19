@@ -13,13 +13,15 @@ from typing import Any
 from ..config import Translator
 from ..output_paths import (
     OutputFileIndex,
-    normalize_output_format,
+    OutputLayout,
+    ProjectRepair,
     path_key,
     valid_output,
 )
 from .generic import Context
 from .path_manager import (
     find_json_path,
+    get_json_path,
     get_original_txt_path,
     get_translated_txt_path,
 )
@@ -33,6 +35,7 @@ class SkipDecision:
     message: str
     output_path: str | None
     context_eligible: bool = False
+    repair: ProjectRepair | None = None
 
 
 @dataclass
@@ -45,6 +48,7 @@ class BatchInputPlan:
     resume_order: dict[str, int]
     pending_orders: tuple[int, ...] = ()
     skipped_orders: frozenset[int] = field(default_factory=frozenset)
+    project_repairs: dict[str, ProjectRepair] = field(default_factory=dict)
 
     @property
     def skipped_count(self) -> int:
@@ -100,7 +104,7 @@ def _skip_decision(
 
     if translator.template and translator.save_text:
         output_path = get_original_txt_path(image_path, create_dir=False)
-        if valid_output(output_path):
+        if valid_output(output_path, allow_empty_text=True):
             return SkipDecision(
                 reason="existing_original_text",
                 message=f"Original text file already exists: {os.path.basename(output_path)}",
@@ -110,7 +114,7 @@ def _skip_decision(
 
     if translator.generate_and_export:
         output_path = get_translated_txt_path(image_path, create_dir=False)
-        if valid_output(output_path):
+        if valid_output(output_path, allow_empty_text=True):
             return SkipDecision(
                 reason="existing_translated_text",
                 message=f"Translation file already exists: {os.path.basename(output_path)}",
@@ -126,10 +130,22 @@ def _skip_decision(
         expected_output_path = translator._calculate_output_path(image_path, save_info)
 
     output_path = index.find(
-        expected_output_path, allow_other_format=normalize_output_format(save_info.get("format")) is None
+        expected_output_path, allow_other_format=save_info["output_layout"].allow_other_format(image_path, save_info.get("format"))
     )
     if not output_path:
         return None
+
+    direct_paste = translator.replace_translation and getattr(
+        getattr(config, "render", None), "enable_template_alignment", False
+    )
+    custom_json = getattr(translator, "text_output_file", None)
+    if not direct_paste and (translator.save_text or custom_json):
+        project = custom_json or get_json_path(image_path, create_dir=False)
+        if not valid_output(project):
+            return SkipDecision(
+                "repair_project", "Project JSON is missing or empty", output_path,
+                repair=ProjectRepair(output_path, project),
+            )
 
     translator_type = getattr(getattr(config, "translator", None), "translator", None)
     context_eligible = (
@@ -228,6 +244,9 @@ def plan_batch_inputs(
     pending_items = []
     pending_orders = []
     skipped_contexts = []
+    # The worker owns this folder-scoped registry. A retry can replace partial
+    # results, but must never overwrite an image that predated the first round.
+    project_repairs = (save_info or {}).get("project_repairs", {})
     source_paths = [normalize_path(input_path(item)) for item in source_items]
     # A retry may contain e.g. pages 2 and 9 without the intervening successes.
     # Preserve the folder's original positions for both ordered and concurrent batches.
@@ -236,6 +255,8 @@ def plan_batch_inputs(
         positions = range(len(source_items))
     elif len(positions) != len(source_items):
         raise ValueError("source_positions must align with the input pages")
+    if save_info and "output_layout" not in save_info:
+        save_info = dict(save_info, output_layout=OutputLayout(save_info.get("input_folders", ()), source_paths))
     source_order = {}
     for position, path in zip(positions, source_paths):
         source_order.setdefault(path_key(path), position)
@@ -255,6 +276,9 @@ def plan_batch_inputs(
             )
             decision = None
 
+        if decision is not None and decision.repair is not None:
+            project_repairs[path_key(image_path)] = decision.repair
+            decision = None
         if decision is None:
             pending_items.append(item)
             pending_orders.append(positions[index])
@@ -289,6 +313,7 @@ def plan_batch_inputs(
         resume_order=resume_order,
         pending_orders=tuple(pending_orders),
         skipped_orders=frozenset(skipped_orders),
+        project_repairs=project_repairs,
     )
 
 

@@ -85,6 +85,62 @@ def test_same_named_roots_have_distinct_and_consistent_output_paths(tmp_path):
     assert [root.translated_count for root in snapshot.roots] == [1, 0]
 
 
+def test_loose_images_cannot_collide_with_selected_folder_or_reserved_name(tmp_path):
+    from manga_translator.output_paths import OutputLayout
+
+    root = tmp_path / "books" / "Chapter"
+    reserved = tmp_path / "books" / "loose_Chapter"
+    paths = [_save_dummy_image(d / "page.png") for d in (
+        root, reserved, tmp_path / "loose" / "Chapter", tmp_path / "loose" / "Other",
+    )]
+    mapping = dict(zip(paths, [str(root), str(reserved), None, None]))
+    output = tmp_path / "out"
+    layout = OutputLayout.from_sources(mapping)
+    targets = [layout.image_path(p, str(output), None, False) for p in paths]
+    reverse = OutputLayout.from_sources(dict(reversed(list(mapping.items()))))
+    assert [reverse.image_path(p, str(output), None, False) for p in paths] == targets
+    assert len(set(targets)) == len(paths)
+    _save_dummy_image(Path(targets[0]))
+    report = build_task_audit_report(paths, mapping, [], output_folder=str(output))
+    assert report.succeeded_count == 1
+    assert report.missing_count == 3
+    catalog = build_file_catalog_snapshot([str(root), str(reserved), *paths[2:]], output_folder=str(output))
+    assert sum(node.translated_count for node in catalog.roots) == 1
+
+
+def test_empty_or_excluded_sibling_keeps_the_same_layout_for_saving_polling_and_audit(tmp_path):
+    from desktop_qt_ui.app_logic import FileScannerRunnable
+    from manga_translator.utils.batch_skip import plan_batch_inputs
+
+    first, second = [tmp_path / parent / "Vol" for parent in ("A", "B")]
+    page = _save_dummy_image(first / "page.png")
+    second.mkdir(parents=True)
+    output = tmp_path / "out"
+    roots = [str(first), str(second)]
+    service = SimpleNamespace(
+        _natural_sort_key=str,
+        get_supported_files_from_folder=lambda p, **_: ([page] if p == str(first) else [], []),
+    )
+    scanner = FileScannerRunnable(roots, set(), set(), service, str(output), None, None, None)
+    completed = []
+    scanner.signals.finished.connect(completed.append)
+    scanner.run()
+    files, mapping, _, _, _, layout = completed[0]
+    assert files == [page]
+    opts = dict(output_folder=str(output), output_layout=layout, overwrite=False)
+    translator = MangaTranslator(params={"translator": "none", "use_gpu": False})
+    expected = translator._calculate_output_path(page, opts, create_dir=False)
+    assert expected == str(output / "A_Vol" / "page.png")
+    _save_dummy_image(Path(expected))
+    assert plan_batch_inputs(translator, [(page, None)], opts).skipped_count == 1
+    index = OutputDirectoryIndex(layout)
+    report = build_task_audit_report(files, mapping, [], output_folder=str(output), output_index=index)
+    assert report.saved_files == (expected,)
+    assert index.find_existing_output(page, source_root=str(first), output_folder=str(output)) == expected
+    snapshot = build_file_catalog_snapshot(roots, output_folder=str(output))
+    assert [n.translated_count for n in snapshot.roots] == [1, 0]
+
+
 def test_ambiguous_stems_do_not_claim_unrelated_outputs(tmp_path):
     out = tmp_path / "out"
     src = _save_dummy_image(tmp_path / "a.jpg")
@@ -292,7 +348,7 @@ def test_archive_counts_as_one_item_after_audit_even_with_mixed_folder_and_resca
     archive.write_bytes(b"archive")
     pages = [_save_dummy_image(tmp_path / "extracted" / name) for name in ("1.png", "2.png")]
     mapped = dict.fromkeys(pages, str(archive))
-    skipped = {"original_path": pages[0], "skipped": True}
+    skipped = {"original_path": pages[0], "skipped": True, "output_path": _save_dummy_image(tmp_path / "out" / "1.png")}
     failed = {"original_path": pages[1], "success": False, "error": "bad page"}
     report = build_task_audit_report(pages, mapped, [skipped, failed])
     snapshot = build_file_catalog_snapshot([str(folder)])
@@ -302,7 +358,8 @@ def test_archive_counts_as_one_item_after_audit_even_with_mixed_folder_and_resca
     assert (root.file_count, root.translated_count, root.failed_count) == (2, 0, 1)
     assert model.item_for_path(str(archive)).failure_message == "bad page"
     model.prepare_for_task_run([image], overwrite=True)
-    report = build_task_audit_report(pages, mapped, [skipped, {"original_path": pages[1], "skipped": True}])
+    another_skip = {"original_path": pages[1], "skipped": True, "output_path": _save_dummy_image(tmp_path / "out" / "2.png")}
+    report = build_task_audit_report(pages, mapped, [skipped, another_skip])
     model.set_snapshot(snapshot.with_archive_results(report.archive_results))
     root = model.item_for_path(str(folder))
     assert (root.translated_count, root.failed_count) == (1, 0)
@@ -815,3 +872,104 @@ def test_incremental_gap_detection_1_to_60_recovers_middle_20_to_30_and_tail_51_
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q"]))
+
+
+def test_same_stem_inputs_only_claim_their_own_outputs(tmp_path):
+    from manga_translator.output_paths import OutputLayout
+    from manga_translator.utils.batch_skip import plan_batch_inputs
+
+    folder = tmp_path / "Vol"
+    files = [_save_dummy_image(folder / name) for name in ("page.jpg", "page.png")]
+    output = tmp_path / "out"
+    _save_dummy_image(output / "Vol" / "page.png")
+    mapping = dict.fromkeys(files, str(folder))
+    translator = MangaTranslator(params={"translator": "none", "use_gpu": False})
+    opts = dict(output_folder=str(output), input_folders={str(folder)}, overwrite=False)
+    plan = plan_batch_inputs(translator, [(p, None) for p in files], opts)
+    assert plan.pending_items == [(files[0], None)]
+    report = build_task_audit_report(files, mapping, [], output_folder=str(output))
+    assert report.succeeded_count == report.missing_count == 1
+    snapshot = build_file_catalog_snapshot([str(folder)], output_folder=str(output))
+    assert snapshot.roots[0].translated_count == 1
+    layout = OutputLayout.from_sources(mapping)
+    targets = [layout.image_path(src, str(output), "png", False) for src in files]
+    assert len(set(targets)) == 2
+
+
+def test_required_artifact_cannot_turn_green_after_it_disappears(tmp_path):
+    page = _save_dummy_image(tmp_path / "page.png")
+    model = FileCatalogModel()
+    model.set_snapshot(build_file_catalog_snapshot([page], workflow_mode="translate_json_only"))
+    missing = tmp_path / "missing.json"
+    for content in (None, b""):
+        if content is not None:
+            missing.write_bytes(content)
+        assert not model.mark_file_translated(page, output_path=str(missing))
+        assert not model.item_for_path(page).is_translated
+        assert not model.snapshot.roots[0].translated_count
+    missing.write_bytes(b"{}")
+    assert model.mark_file_translated(page, output_path=str(missing)) == (page,)
+
+
+def test_archive_skipped_for_missing_input_is_not_a_completed_archive(tmp_path):
+    page = _save_dummy_image(tmp_path / "page.png")
+    archive = str(tmp_path / "book.cbz")
+    result = dict(original_path=page, skipped=True, skip_reason="missing_required_original_text")
+    report = build_task_audit_report([page], {page: archive}, [result], workflow_mode="translate_json_only")
+    assert report.skipped_count == 1 and not report.archive_results
+
+
+@pytest.mark.parametrize("mode", ["export_original", "export_translation"])
+def test_intentional_empty_template_export_survives_audit_rescan_and_incremental_plan(tmp_path, mode):
+    import json
+
+    from desktop_qt_ui.services import workflow_service
+    from manga_translator.utils.batch_skip import plan_batch_inputs
+    from manga_translator.utils.path_manager import (
+        get_json_path,
+        get_original_txt_path,
+        get_translated_txt_path,
+    )
+
+    source = _save_dummy_image(tmp_path / "input.png")
+    project = Path(get_json_path(source))
+    project.write_text(json.dumps({source: {"regions": []}}), encoding="utf-8")
+    original = mode == "export_original"
+    target = Path((get_original_txt_path if original else get_translated_txt_path)(source))
+    target.write_bytes(b"")
+    assert not OutputDirectoryIndex().find_existing_output(source, workflow_mode=mode)
+    generate = workflow_service.generate_original_text if original else workflow_service.generate_translated_text
+    assert generate(str(project), output_path=str(target)) == str(target)
+    assert target.stat().st_size == 0
+    result = dict(original_path=source, output_path=str(target), success=True)
+    report = build_task_audit_report([source], {}, [result], workflow_mode=mode)
+    assert report.saved_files == (str(target),)
+    snapshot = build_file_catalog_snapshot([source], workflow_mode=mode)
+    model = FileCatalogModel()
+    model.set_snapshot(snapshot)
+    assert model.item_for_path(source).is_translated
+    assert model.mark_file_translated(source, output_path=str(target)) == (source,)
+    translator = MangaTranslator(params={
+        "translator": "none", "use_gpu": False, "template": original,
+        "generate_and_export": not original, "save_text": True,
+    })
+    plan = plan_batch_inputs(translator, [(source, None)], {"overwrite": False})
+    assert plan.skipped_count == 1
+    # Truncation after a later edit is not a confirmed empty export.
+    old = target.stat().st_mtime_ns - 10_000_000_000
+    os.utime(target, ns=(old, old))
+    assert not OutputDirectoryIndex().find_existing_output(source, workflow_mode=mode)
+
+
+def test_archive_cache_distinguishes_same_name_and_timestamp(tmp_path, monkeypatch):
+    from desktop_qt_ui.utils import archive_extractor
+
+    monkeypatch.setattr(archive_extractor.tempfile, "gettempdir", lambda: str(tmp_path))
+    caches = []
+    for series in ("a", "b"):
+        path = tmp_path / series / "book.cbz"
+        path.parent.mkdir()
+        path.write_bytes(b"archive")
+        os.utime(path, (1600000000, 1600000000))
+        caches.append(archive_extractor.get_temp_extract_dir(str(path)))
+    assert caches[0] != caches[1]

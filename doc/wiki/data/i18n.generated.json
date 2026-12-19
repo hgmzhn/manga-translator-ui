@@ -5222,8 +5222,8 @@
     },
     {
       "key": "desc_cli_file_retry_count",
-      "en_US": "When a task processes folders in sequence, maximum retry rounds for failed or missing-output files after finishing a folder and before moving to the next folder (0 disables retries, default is 1). Only files still failed or missing after retries enter the final report.",
-      "zh_CN": "单次任务按文件夹顺序处理时，每个文件夹完成最后一个文件、准备进入下一个文件夹前，自动核对失败或输出目录遗漏的文件并重新翻译的最大轮次（0 表示不重试，默认为 1）。重试后仍失败或遗漏的文件才会进入最终结果汇报。",
+      "en_US": "After each folder, retry only failed files and missing outputs. Choose 0–10 rounds. The default is 1 and 0 disables retries. Unlimited API retries (-1) can keep a request running indefinitely and delay file retries.",
+      "zh_CN": "每个文件夹处理完后，只重试失败或缺少输出的文件。可设置 0 到 10 次，默认 1 次，设为 0 即关闭。若 API 重试次数设为 -1，请求可能持续重试，文件重试要等请求结束后才会开始。",
       "status": "exact"
     },
     {

@@ -28,6 +28,7 @@ import cv2
 import numpy as np
 
 from ..image_formats import SUPPORTED_IMAGE_EXTENSIONS
+from ..output_paths import project_repair_image
 from .generic import (
     Context,
     dump_image,
@@ -605,20 +606,22 @@ async def translate_batch_replace_translation(translator, images_with_configs: L
             if save_info:
                 try:
                     # 使用 translator._calculate_output_path 计算输出路径
-                    final_output_path = translator._calculate_output_path(image_name, save_info)
+                    existing = project_repair_image(image_name, save_info)
+                    final_output_path = existing or translator._calculate_output_path(image_name, save_info)
                     final_output_dir = os.path.dirname(final_output_path)
                     
                     if hasattr(raw_ctx, 'result') and raw_ctx.result is not None:
                         os.makedirs(final_output_dir, exist_ok=True)
                         
-                        save_pil_image(
-                            raw_ctx.result,
-                            final_output_path,
-                            source_image=raw_ctx.input,
-                            quality=translator.save_quality,
-                        )
-                        logger.info(f"  -> Saved: {os.path.basename(final_output_path)}")
-                        
+                        if not existing:
+                            save_pil_image(
+                                raw_ctx.result,
+                                final_output_path,
+                                source_image=raw_ctx.input,
+                                quality=translator.save_quality,
+                            )
+                            logger.info(f"  -> Saved: {os.path.basename(final_output_path)}")
+
                         # 标记成功
                         raw_ctx.success = True
                         raw_ctx.output_path = final_output_path
@@ -642,7 +645,7 @@ async def translate_batch_replace_translation(translator, images_with_configs: L
                             logger.info("  -> [Direct paste mode] Skipping JSON and inpainted image saving")
                         
                         # 导出可编辑PSD（如果启用）
-                        if hasattr(config, 'cli') and hasattr(config.cli, 'export_editable_psd') and config.cli.export_editable_psd:
+                        if not existing and hasattr(config, 'cli') and hasattr(config.cli, 'export_editable_psd') and config.cli.export_editable_psd:
                             # 直接粘贴模式下也不导出 PSD（因为没有文本区域数据）
                             if not config.render.enable_template_alignment:
                                 try:

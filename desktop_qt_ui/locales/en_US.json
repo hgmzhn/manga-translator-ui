@@ -1600,6 +1600,6 @@
   "pipeline_note_optional_inactive": "Currently off. Click to open Settings and enable or configure it.",
   "pipeline_step_local_json_export": "Local JSON Export",
   "label_file_retry_count": "File Failure Retry Count",
-  "desc_cli_file_retry_count": "When a task processes folders in sequence, maximum retry rounds for failed or missing-output files after finishing a folder and before moving to the next folder (0 disables retries, default is 1). Only files still failed or missing after retries enter the final report.",
+  "desc_cli_file_retry_count": "After each folder, retry only failed files and missing outputs. Choose 0–10 rounds. The default is 1 and 0 disables retries. Unlimited API retries (-1) can keep a request running indefinitely and delay file retries.",
   "file_retry_progress_detail": "Retrying failed files in {folder} ({attempt}/{total_attempts}, {count} left)"
 }

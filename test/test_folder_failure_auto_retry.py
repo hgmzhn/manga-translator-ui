@@ -11,7 +11,8 @@ from types import SimpleNamespace
 import pytest
 from PIL import Image
 from pydantic import ValidationError
-from PyQt6.QtWidgets import QApplication
+from PyQt6.QtCore import QObject
+from PyQt6.QtWidgets import QApplication, QVBoxLayout, QWidget
 
 import desktop_qt_ui.app_logic as app_logic_mod
 from desktop_qt_ui.app_logic import MainAppLogic, TranslationWorker
@@ -27,7 +28,7 @@ from services.task_audit_service import (
     canonical_path_key,
     partition_files_for_folder_execution,
 )
-from ui.main_page.dynamic_settings import _on_numeric_input_changed
+from ui.main_page.dynamic_settings import _create_param_widgets, _on_numeric_input_changed
 from ui.secondary_pages.task_report_dialog import TaskReportDialog
 
 
@@ -63,9 +64,7 @@ def _make_worker(
     overwrite: bool = True,
     i18n=None,
 ) -> TranslationWorker:
-    worker = TranslationWorker.__new__(TranslationWorker)
-    worker.files = list(files)
-    worker.config_dict = {
+    config = {
         "cli": {
             "file_retry_count": file_retry_count,
             "overwrite": overwrite,
@@ -74,11 +73,7 @@ def _make_worker(
         },
         "app": {"last_output_path": output_folder},
     }
-    worker.output_folder = output_folder
-    worker.root_dir = REPO_ROOT
-    worker.file_to_folder_map = dict(file_to_folder_map)
-    worker._is_running = True
-    worker._current_task = None
+    worker = TranslationWorker(list(files), config, output_folder, REPO_ROOT, file_to_folder_map=dict(file_to_folder_map))
     worker.i18n = i18n
     worker.logger = SimpleNamespace(log=lambda *_args, **_kwargs: None)
     worker.file_service = None
@@ -847,6 +842,7 @@ def test_end_to_end_do_processing_live_snapshot_progress_and_task_report(tmp_pat
 
     # Feed into MainAppLogic.on_task_finished -> TaskReportDialog contains ONLY a_files[3]
     logic = MainAppLogic.__new__(MainAppLogic)
+    QObject.__init__(logic)
     logic._is_running = False
     logic._shutdown_started = False
     logic.current_task_id = 1
@@ -895,10 +891,12 @@ def test_end_to_end_do_processing_live_snapshot_progress_and_task_report(tmp_pat
     dlg.close()
 
 
-def _run_rounds(worker, translator, *, retries=2, overwrite=True, progress=None, completed=None, config=None):
+def _run_rounds(
+    worker, translator, *, retries=2, overwrite=True, progress=None, completed=None, config=None, output_format="png",
+):
     return asyncio.run(worker._execute_units_with_folder_retry(
         translator, config or SimpleNamespace(),
-        {"output_folder": worker.output_folder, "format": "png", "overwrite": overwrite},
+        {"output_folder": worker.output_folder, "format": output_format, "overwrite": overwrite},
         workflow_mode_key="normal", file_retry_count=retries,
         progress_context=progress if progress is not None else _base_progress_context(),
         emit_eta_progress=lambda *_: None,
@@ -1042,3 +1040,110 @@ def test_real_translation_batch_exhausted_api_is_per_file_and_later_folder_runs(
     assert [r["original_path"] for r in results] == pages
     assert all(not r["success"] and "API retries exhausted" in r["error"] for r in results)
     assert not translator.ignore_errors
+
+
+def test_retry_settings_build_actual_controls_and_commit_bounded_values():
+    translations = I18nManager(locale_dir=os.path.join(DESKTOP_UI_ROOT, "locales"), config_language="en_US")
+    controller = SimpleNamespace(
+        _t=translations.translate, get_options_for_key=lambda _: None,
+        translation_service=SimpleNamespace(get_target_languages=dict, get_keep_languages=dict),
+    )
+    controller.get_display_mapping = lambda key: MainAppLogic.get_display_mapping(controller, key)
+    view = SimpleNamespace(
+        _t=translations.translate, controller=controller, _settings_value_bindings={},
+        config_service=SimpleNamespace(get_config=AppSettings), setting_changed=_DummySignal(),
+    )
+    view._on_numeric_input_changed = lambda *args: _on_numeric_input_changed(view, *args)
+    panel = QWidget()
+    layout = QVBoxLayout(panel)
+    assert _create_param_widgets(view, {"attempts": 3, "file_retry_count": 1}, layout, "cli") == 2
+    control = view._settings_value_bindings["cli.file_retry_count"][0]
+    assert control.text() == "1" and control.hasAcceptableInput()
+    for value in ("0", "10"):
+        control.setText(value)
+        assert control.hasAcceptableInput()
+        control.editingFinished.emit()
+    control.setText("11")
+    assert not control.hasAcceptableInput()
+    assert view.setting_changed.events == [("cli.file_retry_count", 0), ("cli.file_retry_count", 10)]
+    assert view._settings_rows_by_key["cli.file_retry_count"]._title == "File Failure Retry Count"
+    panel.close()
+
+
+@pytest.mark.parametrize(
+    ("engine", "extension", "recover"),
+    [(Translator.openai, "png", True), (Translator.openai_hq, "jpg", True), (Translator.openai, "png", False)],
+)
+def test_retry_repairs_only_project_json_and_keeps_previous_image(tmp_path, monkeypatch, engine, extension, recover):
+    from manga_translator.utils.path_manager import get_json_path
+
+    source = _create_image(tmp_path / "page.png")
+    output = tmp_path / "out"
+    output.mkdir()
+    previous = output / f"page.{extension}"
+    previous.write_bytes(b"existing translation")
+    os.utime(previous, (100, 100))
+    worker = _make_worker([source], {source: None}, str(output), overwrite=False)
+    translator = MangaTranslator(params={"use_gpu": False, "save_text": True, "filter_text_enabled": False})
+    config = Config(translator=TranslatorConfig(translator=engine))
+    write_json = translator._save_text_to_file
+    writes = []
+
+    async def preprocess(image, _config):
+        return Context(image_name=image.name, input=image, text_regions=[])
+
+    async def render(ctx, _config):
+        ctx.result = ctx.input.copy()
+        return ctx
+
+    def flaky_json(*args):
+        writes.append(args[0])
+        if len(writes) == 1 or not recover:
+            raise PermissionError("temporarily unavailable")
+        return write_json(*args)
+
+    monkeypatch.setattr(translator, "_translate_until_translation", preprocess)
+    monkeypatch.setattr(translator, "_complete_translation_pipeline", render)
+    monkeypatch.setattr(translator, "_set_image_context", lambda *_: None)
+    monkeypatch.setattr(translator, "_save_current_image_context", lambda *_: None)
+    monkeypatch.setattr(translator, "_restore_image_context", lambda *_: True)
+    monkeypatch.setattr(translator, "_save_text_to_file", flaky_json)
+    completed = _DummySignal()
+    result, = _run_rounds(
+        worker, translator, retries=1, overwrite=False, completed=completed,
+        config=config, output_format=None if extension == "jpg" else "png",
+    )
+    assert writes == [source, source]
+    assert previous.read_bytes() == b"existing translation"
+    assert previous.stat().st_mtime_ns == 100_000_000_000
+    assert list(output.glob("page.*")) == [previous]
+    assert result["success"] is recover
+    assert Path(get_json_path(source, create_dir=False)).is_file() is recover
+    assert len(completed.events) == int(recover)
+    if recover:
+        assert result["output_path"] == str(previous)
+        assert completed.events[0][0]["output_path"] == str(previous)
+
+
+def test_audit_repair_requires_fresh_nonempty_json_even_when_backend_is_silent(tmp_path):
+    from manga_translator.output_paths import ProjectRepair
+
+    source = _create_image(tmp_path / "page.png")
+    original = _create_image(tmp_path / "out" / "page.png")
+    project = tmp_path / "project.json"
+    repairs = {canonical_path_key(source): ProjectRepair(original, str(project))}
+
+    def audit():
+        return build_task_audit_report(
+            [source], {}, [], output_folder=str(tmp_path / "out"),
+            min_output_mtime_ns=20_000_000_000, project_repairs=repairs,
+        )
+
+    assert audit().missing_count == 1
+    project.write_bytes(b"")
+    assert audit().missing_count == 1
+    project.write_bytes(b"{}")
+    os.utime(project, (10, 10))
+    assert audit().missing_count == 1
+    os.utime(project, (30, 30))
+    assert audit().saved_files == (original,)

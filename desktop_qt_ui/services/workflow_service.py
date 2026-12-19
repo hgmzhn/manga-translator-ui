@@ -12,6 +12,7 @@ from manga_translator.image_formats import (
     IMAGE_FILE_GLOB_PATTERNS,
     SUPPORTED_IMAGE_EXTENSIONS,
 )
+from manga_translator.output_paths import record_empty_text_export
 from manga_translator.runtime_paths import get_application_dir, get_config_path
 from manga_translator.utils.path_manager import (
     find_json_path,
@@ -390,6 +391,8 @@ def generate_original_text(
         os.makedirs(os.path.dirname(output_path), exist_ok=True)
         with open(output_path, 'w', encoding='utf-8') as f:
             f.write(output_content)
+        if not output_content:
+            record_empty_text_export(output_path)
         logger.info(f"Original text exported to: {output_path}")
     except Exception as e:
         return f"Error writing to output file: {e}"
@@ -478,6 +481,8 @@ def generate_translated_text(
         os.makedirs(os.path.dirname(output_path), exist_ok=True)
         with open(output_path, 'w', encoding='utf-8') as f:
             f.write(output_content)
+        if not output_content:
+            record_empty_text_export(output_path)
         logger.info(f"Translated text exported to: {output_path}")
     except Exception as e:
         return f"Error writing to output file: {e}"

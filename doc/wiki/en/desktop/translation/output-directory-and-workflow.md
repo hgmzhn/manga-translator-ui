@@ -44,7 +44,9 @@ The pipeline follows the current workflow and settings. Select a step to open it
 
 ![Workflow preview in the Chinese UI](/images/desktop/workflow-preview.png)
 
-“Skip existing outputs” inverts the overwrite setting. Only nonempty files qualify. An explicit output format requires a matching filename. With no format selected, a unique image with the same stem and another extension also qualifies. The output filesystem determines case sensitivity. Skipped pages split translation batches at each gap.
+“Skip existing outputs” inverts the overwrite setting. Images must be nonempty. An explicit output format requires a matching filename. When converting both `page.jpg` and `page.png` from one directory, the source extensions distinguish their output names. With no format selected, another image extension qualifies only when both the input and the output are unambiguous. The output filesystem determines case sensitivity. Skipped pages split translation batches at each gap.
+
+If project JSON is enabled and the translated image exists but its project file is missing or empty, incremental translation processes the page to rebuild the project and preserves the existing image. A template can legitimately produce empty text on a page without words. A small `.mt-empty` file beside the export identifies this case. Removing the marker causes the next incremental task to regenerate the empty export.
 
 Selecting both `A/Vol` and `B/Vol` produces separate `A_Vol` and `B_Vol` directories. Keep the same selection when resuming. If the calculated destination is the source directory itself, the result goes under `manga_translator_work/result` to protect the original.
 

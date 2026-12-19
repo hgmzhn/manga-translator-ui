@@ -1590,6 +1590,6 @@
   "pipeline_note_optional_inactive": "현재 꺼져 있습니다. 클릭하여 설정에서 켜거나 조정할 수 있습니다.",
   "pipeline_step_local_json_export": "로컬 JSON 내보내기",
   "label_file_retry_count": "파일 실패 재시도 횟수",
-  "desc_cli_file_retry_count": "작업에서 폴더를 순서대로 처리할 때 각 폴더의 마지막 파일 완료 후 다음 폴더로 넘어가기 전에 실패하거나 출력 폴더에서 누락된 파일을 자동으로 다시 번역하는 최대 횟수입니다(0이면 비활성화, 기본값 1). 재시도 후에도 실패하거나 누락된 파일만 최종 보고서에 표시됩니다.",
+  "desc_cli_file_retry_count": "폴더 처리가 끝나면 실패했거나 출력이 없는 파일만 다시 시도합니다. 0~10회로 설정할 수 있으며 기본값은 1회입니다. 0으로 설정하면 꺼집니다. API 재시도 횟수가 무제한(-1)이면 요청이 끝날 때까지 파일 재시도가 지연될 수 있습니다.",
   "file_retry_progress_detail": "{folder} 실패 파일 재시도 중 ({attempt}/{total_attempts}회, 남은 {count}장)"
 }

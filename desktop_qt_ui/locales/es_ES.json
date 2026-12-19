@@ -1590,6 +1590,6 @@
   "pipeline_note_optional_inactive": "Actualmente desactivado. Haz clic para activarlo o configurarlo en Ajustes.",
   "pipeline_step_local_json_export": "Exportar JSON local",
   "label_file_retry_count": "Reintentos de archivos fallidos",
-  "desc_cli_file_retry_count": "Cuando una tarea procesa carpetas en secuencia, número máximo de rondas de reintento para archivos fallidos o ausentes al finalizar una carpeta y antes de pasar a la siguiente (0 desactiva los reintentos, predeterminado 1). Solo los archivos que sigan fallando o faltando tras los reintentos aparecerán en el informe final.",
+  "desc_cli_file_retry_count": "Al terminar cada carpeta, se reintentan solo los archivos fallidos o sin salida. Se admiten de 0 a 10 rondas. El valor predeterminado es 1 y 0 desactiva los reintentos. Si la API se reintenta sin límite (-1), los reintentos de archivos pueden quedar en espera.",
   "file_retry_progress_detail": "Reintentando archivos fallidos en {folder} ({attempt}/{total_attempts}, faltan {count})"
 }

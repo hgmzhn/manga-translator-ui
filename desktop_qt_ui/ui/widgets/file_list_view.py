@@ -56,6 +56,8 @@ from services.file_list_data_service import (
     natural_sort_key,
 )
 
+from manga_translator.output_paths import valid_output
+
 PATH_ROLE = int(Qt.ItemDataRole.UserRole)
 KIND_ROLE = PATH_ROLE + 1
 COUNT_ROLE = PATH_ROLE + 2
@@ -259,6 +261,8 @@ class _CatalogItem:
             return False
         if self.failed or self.task_status in {"pending", "failed"}:
             return False
+        if self.requires_output:
+            return bool(self.output_path)
         if self.task_status == "translated":
             return True
         return bool(self.output_path or (self.json_path and not self.requires_output))
@@ -430,14 +434,19 @@ class FileCatalogModel(QAbstractItemModel):
             return ()
         norm_json = os.path.abspath(json_path) if json_path else None
         norm_output = os.path.abspath(output_path) if output_path else None
+        candidates = self._matching_items(source_path)
+        requires_output = any(item.requires_output for item in candidates)
+        if requires_output and not norm_output:
+            return ()
         output_mtime_ns = 0
         if norm_output:
+            if not valid_output(norm_output, allow_empty_text=requires_output):
+                return ()
             try:
                 output_mtime_ns = os.stat(norm_output).st_mtime_ns
             except OSError:
-                norm_output = None
+                return ()
 
-        candidates = self._matching_items(source_path)
         updated_paths = []
         for item in candidates:
             if norm_json:
@@ -570,7 +579,7 @@ class FileCatalogModel(QAbstractItemModel):
                 continue
             try:
                 info = os.stat(output)
-                if info.st_size <= 0 or not stat.S_ISREG(info.st_mode):
+                if not stat.S_ISREG(info.st_mode) or (info.st_size <= 0 and not (item.requires_output and valid_output(output, allow_empty_text=True))):
                     continue
             except OSError:
                 continue

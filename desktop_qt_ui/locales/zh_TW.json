@@ -1592,6 +1592,6 @@
   "pipeline_note_optional_inactive": "目前未啟用，點擊可前往設定中開啟或調整。",
   "pipeline_step_local_json_export": "本地 JSON 匯出",
   "label_file_retry_count": "檔案失敗重試次數",
-  "desc_cli_file_retry_count": "單次任務依資料夾順序處理時，每個資料夾完成最後一個檔案、準備進入下一個資料夾前，自動核對失敗或輸出目錄遺漏的檔案並重新翻譯的最大輪次（0 表示不重試，預設為 1）。重試後仍失敗或遺漏的檔案才會進入最終結果彙報。",
+  "desc_cli_file_retry_count": "每個資料夾處理完後，只重試失敗或缺少輸出檔的項目。可設為 0 到 10 次，預設 1 次，設為 0 即關閉。若 API 重試次數設為 -1，請求可能持續重試，檔案重試會等到請求結束後才開始。",
   "file_retry_progress_detail": "重試 {folder} 失敗檔案（第 {attempt}/{total_attempts} 次，剩餘 {count} 張）"
 }

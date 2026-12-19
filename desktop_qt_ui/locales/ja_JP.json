@@ -1590,6 +1590,6 @@
   "pipeline_note_optional_inactive": "現在オフです。クリックして設定画面から有効化または調整できます。",
   "pipeline_step_local_json_export": "ローカル JSON 出力",
   "label_file_retry_count": "ファイル失敗リトライ回数",
-  "desc_cli_file_retry_count": "タスクでフォルダを順に処理する際、各フォルダの最終ファイル完了後に次のフォルダへ進む前に、失敗または出力ディレクトリで欠落したファイルを自動で再翻訳する最大回数（0で無効、デフォルト1）。再試行後も失敗・欠落したファイルのみ最終レポートに表示されます。",
+  "desc_cli_file_retry_count": "フォルダーごとに、失敗したファイルと出力がないファイルだけを再試行します。0～10 回で指定します。既定は 1 回、0 で無効になります。API の再試行が無制限（-1）の場合、リクエストが終わるまでファイルの再試行は始まりません。",
   "file_retry_progress_detail": "{folder} の失敗ファイルを再試行中（{attempt}/{total_attempts} 回目、残り {count} 枚）"
 }

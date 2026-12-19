@@ -151,14 +151,17 @@ def test_original_text_preview_requires_save_text_and_supports_imported_boxes():
     config.cli.template = True
     config.cli.export_from_local_json = True
     config.cli.save_text = False
+    config.cli.batch_concurrent = True
     config.detector.detector = "none"
     config.detector.import_yolo_labels = True
     steps = {step.step_id: step for step in build_workflow_pipeline(config)}
     assert "read_local_json" not in steps
+    assert steps["batch_concurrent"].kind == "badge"
     assert steps["detect"].target_setting_key == "detector.import_yolo_labels"
     assert steps["detect"].kind == steps["ocr"].kind == "core"
     config.cli.save_text = True
-    assert "read_local_json" in {step.step_id for step in build_workflow_pipeline(config)}
+    enabled = {step.step_id for step in build_workflow_pipeline(config)}
+    assert "read_local_json" in enabled and "batch_concurrent" not in enabled
 
 
 def test_special_workflow_modes_match_backend_stages():

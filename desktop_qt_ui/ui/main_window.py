@@ -457,7 +457,7 @@ class MainWindow(FluentWindow):
     def _connect_signals(self):
         # --- MainAppLogic Connections ---
         self.app_logic.config_loaded.connect(self.main_view.set_parameters)
-        self.app_logic.file_sources_changed.connect(self._request_main_file_snapshot)
+        self.app_logic.file_sources_changed.connect(self._on_file_sources_changed)
         self.app_logic.file_removed.connect(self.main_view.file_list.remove_file)
         self.app_logic.file_removed.connect(self._on_file_removed_update_editor)
         self.app_logic.files_cleared.connect(self.main_view.file_list.clear)
@@ -585,6 +585,13 @@ class MainWindow(FluentWindow):
     def _on_setting_changed_refresh_outputs(self, full_key: str, _value: object):
         if full_key in {"cli.save_to_source_dir", "cli.format", "cli.save_text"}:
             self._on_output_context_changed()
+
+    @pyqtSlot()
+    def _on_file_sources_changed(self):
+        # A new selection can contain a different archive at the same path.
+        self._archive_results.clear()
+        self._pending_task_failure_markers.clear()
+        self._request_main_file_snapshot()
 
     @pyqtSlot()
     def _request_main_file_snapshot(self):
@@ -846,7 +853,8 @@ class MainWindow(FluentWindow):
         workflow_mode = str(context.get("workflow_mode") or "normal")
 
         def _scan():
-            index = OutputDirectoryIndex(OutputLayout.from_sources({src: folder_map.get(src) for src in files}))
+            layout = context.get("output_layout") or OutputLayout.from_sources({src: folder_map.get(src) for src in files})
+            index = OutputDirectoryIndex(layout)
             found: dict[str, str] = {}
             for src in files:
                 out_path = index.find_existing_output(
@@ -902,19 +910,12 @@ class MainWindow(FluentWindow):
         json_path = info.get("json_path")
         if not source_path:
             return
+        if not self.main_view.file_list.mark_file_translated(
+            source_path, output_path=output_path, json_path=json_path
+        ):
+            return
         self._pending_task_failure_markers.pop(path_key(source_path), None)
-
-        self._file_catalog_snapshot = self._file_catalog_snapshot.with_file_translated(
-            source_path,
-            json_path=json_path,
-            output_path=output_path,
-        )
-        self.main_view.file_list.mark_file_translated(
-            source_path,
-            output_path=output_path,
-            json_path=json_path,
-            snapshot=self._file_catalog_snapshot,
-        )
+        self._file_catalog_snapshot = self.main_view.file_list.catalog_model.snapshot
         if hasattr(self.main_view, "batch_edit_panel"):
             self.main_view.batch_edit_panel.set_catalog_snapshot(
                 self._file_catalog_snapshot

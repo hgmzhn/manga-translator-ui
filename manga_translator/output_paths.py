@@ -1,4 +1,4 @@
-"""Shared, read-only output planning for the CLI, desktop catalog and task audit."""
+"""Shared output planning and artifact checks for the CLI, desktop catalog and task audit."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import stat
 import unicodedata
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
 
 from .image_formats import SUPPORTED_IMAGE_EXTENSIONS
 
@@ -40,26 +41,28 @@ def _archive_dir(parent: str, output: str) -> str | None:
     return None
 
 
-def _unique_subdirs(roots: Iterable[str]) -> dict[str, str]:
-    """Disambiguate duplicate input names consistently, independent of selection order."""
+def _unique_subdirs(roots: Iterable[str], occupied: Iterable[str] = ()) -> dict[str, str]:
+    """Reserve names across selected roots and loose files, independent of selection order."""
     names = {}
     for root in roots:
         if root:
             root = os.path.abspath(root)
-            name = os.path.basename(root)
+            name = os.path.basename(root) or "root"
             names[root] = os.path.splitext(name)[0] if is_archive(root) else name
-    counts = Counter(name.casefold() for name in names.values())
-    reserved = {name for name, count in counts.items() if count == 1}
+    counts = Counter(_candidate_key(name) for name in names.values())
+    unavailable = {_candidate_key(name) for name in occupied}
+    reserved = unavailable | {name for name, count in counts.items() if count == 1}
     result = {}
     for root, name in sorted(names.items()):
-        if counts[name.casefold()] > 1:
+        key = _candidate_key(name)
+        if counts[key] > 1 or key in unavailable:
             parent = os.path.basename(os.path.dirname(root)) or "root"
             prefix = name = f"{parent}_{name}"
             suffix = 2
-            while name.casefold() in reserved:
+            while _candidate_key(name) in reserved:
                 name = f"{prefix}_{suffix}"
                 suffix += 1
-            reserved.add(name.casefold())
+            reserved.add(_candidate_key(name))
         result[path_key(root)] = name
     return result
 
@@ -68,21 +71,70 @@ class OutputLayout:
     """Build once per selection. Folder and retry subsets must retain the same layout."""
 
     def __init__(self, roots: Iterable[str] = (), standalone: Iterable[str] = ()):
-        self.subdirs = _unique_subdirs(set(roots))
+        selected = set(roots)
+        standalone = tuple(standalone)
+        self._name_conflicts: dict[str, str] = {}
+        self._directory_aliases: dict[tuple[str, str], bool] = {}
         by_stem = defaultdict(set)
         for path in standalone:
+            if is_archive(path):
+                selected.add(path)
+                continue
             parent, filename = os.path.split(os.path.abspath(path))
-            by_stem[os.path.splitext(filename)[0].casefold()].add(parent)
-        self._loose = {
-            stem: _unique_subdirs(parents) for stem, parents in by_stem.items() if len(parents) > 1
-        }
+            by_stem[_candidate_key(os.path.splitext(filename)[0])].add(parent)
+        self.subdirs = _unique_subdirs(selected)
+        # Allocate once across all duplicate stems, avoiding an O(stems * folders) scan.
+        self._loose = _unique_subdirs(
+            {p for parents in by_stem.values() if len(parents) > 1 for p in parents},
+            self.subdirs.values(),
+        )
+        self._duplicate_stems = {key for key, parents in by_stem.items() if len(parents) > 1}
+
+        self.register_files(standalone)
+
+    def register_files(self, files: Iterable[str]) -> None:
+        """Index complete sibling sets before looking up alternate image extensions."""
+        by_stem = defaultdict(set)
+        for source in files:
+            full_path = os.path.abspath(source)
+            stem, ext = os.path.splitext(full_path)
+            if ext.lower() in SUPPORTED_IMAGE_EXTENSIONS:
+                by_stem[_candidate_key(stem)].add(full_path)
+        reserved = set(by_stem)
+        for paths in by_stem.values():
+            if len(paths) < 2:
+                continue
+            for path in sorted(paths):
+                candidate = path
+                number = 2
+                while _candidate_key(candidate) in reserved:
+                    candidate = f"{path}_{number}"
+                    number += 1
+                reserved.add(_candidate_key(candidate))
+                self._name_conflicts[path_key(path)] = os.path.basename(candidate)
+
+    def allow_other_format(self, source: str, fmt: str | None) -> bool:
+        return normalize_output_format(fmt) is None and path_key(source) not in self._name_conflicts
+
+    def _same_directory(self, directory: str, parent: str) -> bool:
+        pair = (path_key(directory), path_key(parent))
+        if pair[0] == pair[1]:
+            return True
+        if pair not in self._directory_aliases:
+            try:
+                self._directory_aliases[pair] = os.path.samefile(directory, parent)
+            except OSError:
+                self._directory_aliases[pair] = False
+        return self._directory_aliases[pair]
 
     @classmethod
     def from_sources(cls, sources: Mapping[str, str | None]) -> OutputLayout:
-        return cls(
+        layout = cls(
             (root for root in sources.values() if root),
             (src for src, root in sources.items() if not root),
         )
+        layout.register_files(sources)
+        return layout
 
     def _folder_dir(self, parent: str, output: str, root: str | None) -> str | None:
         if root and is_archive(root):
@@ -108,15 +160,18 @@ class OutputLayout:
         stem = os.path.splitext(filename)[0]
         extension = normalize_output_format(fmt)
         if extension:
-            filename = f"{stem}.{extension}"
+            # Preserve the source extension when a forced format would collapse
+            # two distinct inputs such as page.jpg and page.png into page.png.
+            output_stem = self._name_conflicts.get(path_key(source), stem)
+            filename = f"{output_stem}.{extension}"
         if to_source:
             directory = os.path.join(parent, "manga_translator_work", "result")
         elif output:
             directory = _archive_dir(parent, output) or self._folder_dir(parent, output, root)
             if not directory:
-                subdir = self._loose.get(stem.casefold(), {}).get(path_key(parent), "")
+                subdir = self._loose.get(path_key(parent), "") if _candidate_key(stem) in self._duplicate_stems else ""
                 directory = os.path.join(output, subdir)
-            if path_key(directory) == path_key(parent):
+            if self._same_directory(directory, parent):
                 # The selected output root would overwrite the source itself.
                 directory = os.path.join(parent, "manga_translator_work", "result")
         else:
@@ -124,12 +179,66 @@ class OutputLayout:
         return os.path.normpath(os.path.join(directory, filename))
 
 
-def valid_output(path: str, min_mtime_ns: int = 0) -> bool:
+def _empty_text_marker(path: str) -> str:
+    return os.path.join(os.path.dirname(path), f".{os.path.basename(path)}.mt-empty")
+
+
+def _empty_text_signature(info: os.stat_result) -> bytes:
+    return f"mt-empty-v1 {info.st_ino} {info.st_mtime_ns} {info.st_ctime_ns}".encode("ascii")
+
+
+def record_empty_text_export(path: str) -> None:
+    """Record a successful zero-length template export without changing its contents."""
+    info = os.stat(path)
+    if info.st_size:
+        return
+    marker = _empty_text_marker(path)
+    signature = _empty_text_signature(info)
+    try:
+        with open(marker, "xb") as stream:
+            stream.write(signature)
+    except FileExistsError:
+        if os.path.islink(marker) or not os.path.isfile(marker):
+            raise
+        with open(marker, "r+b") as stream:
+            if not stream.read(12).startswith(b"mt-empty-v1 "):
+                raise FileExistsError(marker)
+            stream.seek(0)
+            stream.write(signature)
+            stream.truncate()
+
+
+def valid_output(path: str, min_mtime_ns: int = 0, *, allow_empty_text: bool = False) -> bool:
+    if not path:
+        return False
     try:
         info = os.stat(path)
+        if not stat.S_ISREG(info.st_mode) or info.st_mtime_ns < min_mtime_ns:
+            return False
+        if info.st_size > 0:
+            return True
+        if allow_empty_text:
+            marker = _empty_text_marker(path)
+            if os.path.isfile(marker) and not os.path.islink(marker):
+                with open(marker, "rb") as stream:
+                    return stream.read(128) == _empty_text_signature(info)
     except (OSError, ValueError):
-        return False
-    return stat.S_ISREG(info.st_mode) and info.st_size > 0 and info.st_mtime_ns >= min_mtime_ns
+        pass
+    return False
+
+
+@dataclass(frozen=True)
+class ProjectRepair:
+    """A previously completed image and the metadata that still needs to be saved."""
+
+    image: str
+    project: str
+
+
+def project_repair_image(source: str, save_info: dict) -> str | None:
+    """Reuse an earlier image while reconstructing its missing project metadata."""
+    repair = save_info.get("project_repairs", {}).get(path_key(source))
+    return repair.image if repair and valid_output(repair.image) else None
 
 
 def _candidate_key(name: str) -> str:

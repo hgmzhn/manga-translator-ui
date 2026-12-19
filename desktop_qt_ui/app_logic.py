@@ -1780,6 +1780,7 @@ class MainAppLogic(QObject):
         archive_map,
         excluded_subfolders,
         excluded_files,
+        output_layout=None,
     ):
         """文件扫描完成，启动翻译任务"""
         if request_id != self._scan_request_id or self._shutdown_started:
@@ -1808,7 +1809,7 @@ class MainAppLogic(QObject):
             return
 
         # 启动真正的翻译任务
-        self._start_translation_worker(resolved_files, task_config)
+        self._start_translation_worker(resolved_files, task_config, output_layout)
 
     def on_scanning_error(self, request_id, error_msg):
         if request_id != self._scan_request_id or self._shutdown_started:
@@ -1822,13 +1823,16 @@ class MainAppLogic(QObject):
         from PyQt6.QtWidgets import QMessageBox
         QMessageBox.critical(None, "扫描失败", f"扫描文件时出错:\n{error_msg}")
 
-    def _start_translation_worker(self, files_to_process, task_config):
+    def _start_translation_worker(self, files_to_process, task_config, output_layout=None):
         """启动翻译工作线程（内部方法，由扫描完成后调用）"""
         self.saved_files_count = 0
         self.completed_output_sources.clear()
         self._last_progress_log_at = 0.0
         self._reset_task_failures()
         self._active_task_files = list(files_to_process or [])
+        self._active_output_layout = output_layout or OutputLayout.from_sources({
+            p: self.file_to_folder_map.get(p) for p in self._active_task_files
+        })
         self._active_task_file_to_folder_map = dict(self.file_to_folder_map)
         self._active_task_config = copy.deepcopy(task_config) if isinstance(task_config, dict) else {}
         self._active_task_started_at_ns = time.time_ns()
@@ -1844,6 +1848,7 @@ class MainAppLogic(QObject):
             output_folder=task_config.get("app", {}).get("last_output_path", ""),
             root_dir=self.config_service.root_dir,
             file_to_folder_map=self.file_to_folder_map.copy(),
+            output_layout=self._active_output_layout,
             finished_callback=lambda results: self.on_task_finished(results, task_id),
             error_callback=lambda error: self.on_task_error(error, task_id),
             progress_callback=lambda current, total, message: self.on_task_progress(
@@ -1876,6 +1881,7 @@ class MainAppLogic(QObject):
             "task_id": task_id,
             "files": list(self._active_task_files),
             "file_to_folder_map": dict(self._active_task_file_to_folder_map),
+            "output_layout": self._active_output_layout,
             "overwrite": bool(cli_cfg.get("overwrite", True)),
             "started_at_ns": self._active_task_started_at_ns,
             "output_folder": self._active_task_config.get("app", {}).get("last_output_path", ""),
@@ -1986,6 +1992,10 @@ class MainAppLogic(QObject):
             standalone_label=self._t("task_report_standalone_group"),
             missing_output_reason=self._t("task_report_missing_output_reason"),
             verify_disk_outputs=bool(submitted_files),
+            output_index=(
+                OutputDirectoryIndex(self._active_output_layout)
+                if getattr(self, "_active_output_layout", None) else None
+            ),
             min_output_mtime_ns=(
                 getattr(self, "_active_task_started_at_ns", 0) if cli_cfg.get("overwrite", True) else 0
             ),
@@ -2337,12 +2347,13 @@ class TranslationWorker(QObject):
     file_completed = pyqtSignal(dict)
     file_failed = pyqtSignal(dict)
 
-    def __init__(self, files, config_dict, output_folder, root_dir, file_to_folder_map=None):
+    def __init__(self, files, config_dict, output_folder, root_dir, file_to_folder_map=None, output_layout=None):
         super().__init__()
         self.files = files
         self.config_dict = config_dict
         self.output_folder = output_folder
         self.root_dir = root_dir
+        self.output_layout = output_layout
         self.file_to_folder_map = file_to_folder_map or {}  # 文件到文件夹的映射
         self._is_running = True
         self._current_task = None  # 保存当前运行的异步任务
@@ -2573,6 +2584,7 @@ class TranslationWorker(QObject):
                 "task_report_missing_output_reason", "Output file was not found in the output directory"
             ),
             min_output_mtime_ns=minimum,
+            project_repairs=save_info.get("project_repairs"),
         )
         results = {key: entry for key, entry in raw.items() if entry.get("skipped")}
         for output, source in audit.saved_source_map:
@@ -2606,7 +2618,7 @@ class TranslationWorker(QObject):
         roots = {p: unit.source_root for unit in units for p in unit.files}
         total = len(roots)
         save_info = dict(save_info)
-        if "output_layout" not in save_info:
+        if not save_info.get("output_layout"):
             save_info["output_layout"] = OutputLayout.from_sources(roots)
         if "source_roots" not in save_info:
             save_info["source_roots"] = {path_key(p): folder for p, folder in roots.items()}
@@ -2619,12 +2631,13 @@ class TranslationWorker(QObject):
             end = offset + len(unit.files)
             positions = {path_key(p): i for i, p in enumerate(unit.files)}
             pending = list(unit.files)
+            project_repairs = {}
             final = {}
             progress_context.update(unit_base_skipped=skipped, unit_base_failed=failed)
             for attempt in range(file_retry_count + 1):
                 if not self._is_running:
                     raise asyncio.CancelledError("Task stopped by user.")
-                options = dict(save_info)
+                options = dict(save_info, project_repairs=project_repairs)
                 if attempt:
                     options.update(overwrite=True, source_positions=tuple(positions[path_key(p)] for p in pending))
                     progress_context.update(
@@ -3117,7 +3130,10 @@ class TranslationWorker(QObject):
                         return
                     output_path = self._get_context_value(ctx, 'output_path')
                     skipped = bool(self._get_context_value(ctx, "skipped", False))
-                    if not skipped and (not output_path or not valid_output(output_path, progress_context["round_minimum"])):
+                    if not skipped and not valid_output(
+                        output_path, progress_context["round_minimum"],
+                        allow_empty_text=workflow_mode_key in {"export_original", "export_translation"},
+                    ):
                         return
                     progress_context["round_hooks"][key] = {
                         "success": True, "original_path": source_path, "output_path": output_path, "skipped": skipped,
@@ -3242,7 +3258,7 @@ class TranslationWorker(QObject):
                 'overwrite': self.config_dict.get('cli', {}).get('overwrite', True),
                 'input_folders': input_folders,
                 'source_roots': {path_key(p): root for p, root in self.file_to_folder_map.items()},
-                'output_layout': OutputLayout.from_sources({p: self.file_to_folder_map.get(p) for p in self.files}),
+                'output_layout': self.output_layout,
                 'save_to_source_dir': self.config_dict.get('cli', {}).get('save_to_source_dir', False)
             }
 
@@ -3525,7 +3541,8 @@ class FileScannerRunnable(QRunnable):
             )
 
             output_base_dir = self.output_base_dir
-            folder_layout = OutputLayout(folders)
+            # Include empty and fully excluded folders: the catalog uses the same selection.
+            folder_layout = OutputLayout(folders, [*individual_files, *archive_files])
 
             def _is_excluded(file_path: str) -> bool:
                 if MainAppLogic._path_key(file_path) in excluded_file_keys:
@@ -3539,6 +3556,10 @@ class FileScannerRunnable(QRunnable):
                 if not (output_base_dir and os.path.isdir(output_base_dir)):
                     return ''
                 if not scan_root:
+                    subdir = folder_layout.subdirs.get(path_key(archive_path))
+                    stem = os.path.splitext(os.path.basename(archive_path))[0]
+                    if subdir and subdir != stem:
+                        return os.path.join(output_base_dir, subdir)
                     return output_base_dir
 
                 archive_parent = os.path.normpath(os.path.dirname(archive_path))
@@ -3648,6 +3669,7 @@ class FileScannerRunnable(QRunnable):
                 self.file_to_folder_map[file_path] = None
 
             unique_files = list(dict.fromkeys(resolved_files))
+            folder_layout.register_files(unique_files)
             if self._is_running:
                 self._emit_finished(
                     unique_files,
@@ -3655,6 +3677,7 @@ class FileScannerRunnable(QRunnable):
                     self.archive_to_temp_map,
                     self.excluded_subfolders,
                     self.excluded_files,
+                    folder_layout,
                 )
             
         except Exception as e:
@@ -3680,12 +3703,13 @@ class TranslationRunnable(QRunnable):
     
     def __init__(self, files, config_dict, output_folder, root_dir, file_to_folder_map,
                  finished_callback, error_callback, progress_callback,
-                 file_completed_callback=None, file_failed_callback=None):
+                 file_completed_callback=None, file_failed_callback=None, output_layout=None):
         super().__init__()
         self.files = files
         self.config_dict = config_dict
         self.output_folder = output_folder
         self.root_dir = root_dir
+        self.output_layout = output_layout
         self.file_to_folder_map = file_to_folder_map or {}
         self.finished_callback = finished_callback
         self.error_callback = error_callback
@@ -3762,7 +3786,7 @@ class TranslationRunnable(QRunnable):
             # 创建并运行任务（复用TranslationWorker的_do_processing逻辑）
             worker = TranslationWorker(
                 self.files, self.config_dict, self.output_folder, 
-                self.root_dir, self.file_to_folder_map
+                self.root_dir, self.file_to_folder_map, self.output_layout
             )
             self._worker = worker
             worker._is_running = self._is_running

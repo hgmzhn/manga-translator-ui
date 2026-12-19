@@ -98,6 +98,7 @@ class ConcurrentPipeline:
         
         # 结果列表（线程安全）
         self._results = []
+        self._published_skips = self._published_failures = 0
         self._results_lock = threading.Lock()
         
         # ✅ 线程安全的状态消息队列（用于向主线程报告关键日志）
@@ -128,11 +129,17 @@ class ConcurrentPipeline:
         with self._lock:
             return len(self.failed_images)
 
-    def _get_runtime_skipped_count(self) -> int:
-        """读取已完成结果中的运行时跳过数量。"""
+    def _publish_result(self, ctx):
+        """Commit a terminal result and all progress counters in a single critical section."""
         with self._results_lock:
-            return sum(1 for ctx in self._results if getattr(ctx, "skipped", False))
+            self._results.append(ctx)
+            self.stats["rendering"] = len(self._results)
+            self._published_skips += int(bool(getattr(ctx, "skipped", False)))
+            self._published_failures += int(bool(getattr(ctx, "translation_error", None)))
 
+    def _progress_snapshot(self) -> tuple[int, int, int]:
+        with self._results_lock:
+            return self.stats["rendering"], self._published_failures, self._published_skips
 
     def _pop_translation_task(self, timeout: float):
         """从翻译队列取一个任务。"""
@@ -856,12 +863,10 @@ class ConcurrentPipeline:
 
                     if getattr(ctx, 'translation_error', None):
                         self._record_failed_image(ctx.image_name)
-                        self.stats['rendering'] += 1
+                        self._publish_result(ctx)
                         rendered_count += 1
                         self._emit_status(f"[Rendering] Skipping failed file {rendered_count}/{self.total_images}: {os.path.basename(ctx.image_name)}")
 
-                        with self._results_lock:
-                            self._results.append(ctx)
                         if hasattr(self.translator, '_notify_file_failed'):
                             self.translator._notify_file_failed(ctx)
                         self.translator._cleanup_context_memory(ctx, keep_result=True)
@@ -875,11 +880,9 @@ class ConcurrentPipeline:
                         logger.error("[Rendering] ctx.img_rgb is None, cannot render! Skipping this image")
                         ctx = self.translator._mark_context_failure(ctx, RuntimeError('Missing original image data'), stage='rendering')
                         self._record_failed_image(ctx.image_name)
-                        self.stats['rendering'] += 1
+                        self._publish_result(ctx)
                         rendered_count += 1
                         self._emit_status(f"[Rendering] Skipping failed file {rendered_count}/{self.total_images}: {os.path.basename(ctx.image_name)}")
-                        with self._results_lock:
-                            self._results.append(ctx)
                         if hasattr(self.translator, '_notify_file_failed'):
                             self.translator._notify_file_failed(ctx)
                         self.translator._cleanup_context_memory(ctx, keep_result=True)
@@ -957,11 +960,9 @@ class ConcurrentPipeline:
                         self._record_failed_image(ctx.image_name)
                     
                     # Publish completion after saving, so progress and callbacks agree.
-                    self.stats["rendering"] += 1
+                    self._publish_result(ctx)
                     rendered_count += 1
                     self._emit_status(f"[Rendering] Completed {rendered_count}/{self.total_images}: {os.path.basename(ctx.image_name)}")
-                    with self._results_lock:
-                        self._results.append(ctx)
 
                     if hasattr(self.translator, '_notify_file_completed'):
                         self.translator._notify_file_completed(ctx)
@@ -996,11 +997,9 @@ class ConcurrentPipeline:
                     if ctx is not None:
                         ctx = self.translator._mark_context_failure(ctx, e, stage='rendering')
                         self._record_failed_image(ctx.image_name)
-                        self.stats['rendering'] += 1
+                        self._publish_result(ctx)
                         rendered_count += 1
                         self._emit_status(f"[Rendering] Skipping failed file {rendered_count}/{self.total_images}: {os.path.basename(ctx.image_name)}")
-                        with self._results_lock:
-                            self._results.append(ctx)
                         if hasattr(self.translator, '_notify_file_failed'):
                             self.translator._notify_file_failed(ctx)
                         self.translator._cleanup_context_memory(ctx, keep_result=True)
@@ -1056,6 +1055,7 @@ class ConcurrentPipeline:
         self.critical_error_msg = None
         self.critical_error_exception = None
         self._results = []
+        self._published_skips = self._published_failures = 0
         
         # 将 stop_workers 纳入统一取消回调，确保 in-flight API 也能尽快响应停止
         original_cancel_callback = getattr(self.translator, "_cancel_check_callback", None)
@@ -1093,11 +1093,10 @@ class ConcurrentPipeline:
                 self._check_cancelled_or_raise('Concurrent pipeline')
                 
                 # ✅ 报告进度（如果渲染数有变化）
-                current_rendered = self.stats['rendering']
+                current_rendered, current_failed, runtime_skipped = self._progress_snapshot()
                 if current_rendered > last_rendered:
                     try:
-                        current_failed = self._get_failed_count()
-                        runtime_skipped = skipped_count + self._get_runtime_skipped_count()
+                        runtime_skipped += skipped_count
                         completed = progress_offset + current_rendered
                         total = progress_total if progress_total is not None else progress_offset + self.total_images
                         await self.translator._report_progress(

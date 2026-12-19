@@ -1600,6 +1600,6 @@
   "pipeline_note_optional_inactive": "当前未开启，点击可前往设置中开启或调整。",
   "pipeline_step_local_json_export": "本地 JSON 导出",
   "label_file_retry_count": "文件失败重试次数",
-  "desc_cli_file_retry_count": "单次任务按文件夹顺序处理时，每个文件夹完成最后一个文件、准备进入下一个文件夹前，自动核对失败或输出目录遗漏的文件并重新翻译的最大轮次（0 表示不重试，默认为 1）。重试后仍失败或遗漏的文件才会进入最终结果汇报。",
+  "desc_cli_file_retry_count": "每个文件夹处理完后，只重试失败或缺少输出的文件。可设置 0 到 10 次，默认 1 次，设为 0 即关闭。若 API 重试次数设为 -1，请求可能持续重试，文件重试要等请求结束后才会开始。",
   "file_retry_progress_detail": "重试 {folder} 失败文件（第 {attempt}/{total_attempts} 次，剩余 {count} 张）"
 }
