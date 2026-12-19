@@ -214,9 +214,10 @@ def test_catalog_snapshot_and_model_mark_file_translated_and_resolve_thumbnail(t
 
     # Verify FileListView._on_thumbnail_loaded compares the 6-tuple (*item.thumbnail_key, _thumbnail_size)
     from collections import OrderedDict
-    from PyQt6.QtWidgets import QApplication
+
     from PyQt6.QtGui import QImage
-    from ui.widgets.file_list_view import FileListView, THUMBNAIL_ROLE
+    from PyQt6.QtWidgets import QApplication
+    from ui.widgets.file_list_view import THUMBNAIL_ROLE, FileListView
 
     _app = QApplication.instance() or QApplication([])
     dummy_view = SimpleNamespace(
@@ -432,3 +433,24 @@ def test_with_file_translated_does_not_mutate_original_snapshot(tmp_path):
         == str(source_path)
     )
 
+
+
+def test_editor_keeps_image_only_completion_separate_from_project_metadata(tmp_path):
+    source = str(tmp_path / "page.png")
+    output = str(tmp_path / "out" / "page.png")
+    project = str(tmp_path / "page_translations.json")
+    logic = EditorLogic.__new__(EditorLogic)
+    logic.controller = SimpleNamespace()
+    logic._snapshot = FileCatalogSnapshot.empty()
+    logic._source_by_key = {}
+    logic.file_model = FileListModel()
+    logic.file_model.replace_from_snapshot(SimpleNamespace(editor_files=(source,), json_by_file={}))
+    logic.file_item_translated = _SignalRecorder()
+    logic.on_file_translated(source, output_path=output)
+    item = logic.file_model.get_file_item(source)
+    assert item.json_path is None
+    assert item.file_type == FileType.UNTRANSLATED
+    assert logic.file_item_translated.values == [(source, output, None)]
+    logic.on_file_translated(source, output_path=output, json_path=project)
+    logic.on_file_translated(source, output_path=output)
+    assert item.json_path == project and item.file_type == FileType.SOURCE

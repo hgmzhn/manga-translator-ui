@@ -29,9 +29,31 @@ The formal local CLI entry point is `manga_translator/args.py`: `python -m manga
 
 The “Verbose Logging” toggle is on Settings → General. Qt UI always creates `result/log_<timestamp>.txt` at startup, even when this toggle is off. Enabling it raises console output to DEBUG level and creates a per-image debug folder containing cached intermediate input, detection/OCR, inpainting, and rendering artifacts. Results are unchanged, but the extra files can be numerous and consume substantial disk space; use it only for troubleshooting. Default: `false`.
 
-#### Retry Attempts {#cli-attempts}
+#### API Retry Attempts {#cli-attempts}
 
-“Retry Attempts” is an integer input. It sets how many times a translation request is retried after failure; `-1` means unlimited. It applies only to the translation/API request layer, not to a general detector/OCR/render retry, and it is not the high-quality retry. Default: `3`.
+This setting limits retries for each translation request. The release configuration defaults to `3`. With `-1`, a request can retry indefinitely. Choose a finite value to let file retries and later folders proceed after a persistent API failure.
+
+#### File Failure Retry Count {#cli-file-retry-count}
+
+Under Settings → General, `cli.file_retry_count` accepts `0` through `10` and defaults to `1`, including for older configurations that omit it. Set `0` to disable extra rounds while keeping the scanner’s natural folder order. For example, Chapter 2 comes before Chapter 10. This setting applies to desktop batch tasks.
+
+With retries enabled, recoverable page failures are recorded even when Ignore Errors is off. Before starting the next folder, the app retries only failed pages and pages with missing or invalid outputs. It leaves successful pages and skipped pages with verified outputs alone. An empty text export with a matching `.mt-empty` marker is valid.
+
+Retries respect the original overwrite setting. In incremental mode, the app keeps a valid output that appears between rounds. If a retry skips a page but the output disappears, is damaged or belongs to another page when checked, the report keeps the previous error. The app retries that page again if the source image still exists and another round is available. If the source image is gone, required source text is missing, or a required project is missing or awaiting recovery, a skip preserves the previous failure and stops retries for that page. If the app processes the page again and fails, the report shows the latest error.
+
+If model preloading finds a missing local file, a missing module or an invalid model mapping, the app stops the task before trying later pages or folders. Fix the model setup before running the task again. Transient errors such as download timeouts remain eligible for retries.
+
+When saving project JSON, the app publishes a new image only after saving its project. If an existing image has no valid project, incremental mode keeps the image and shows a warning. Enable overwrite and rerun to regenerate the image and its project together.
+
+Each round preserves the original page positions and resets translation and colorization history. Cancellation stops further rounds. The final report lists only outstanding issues.
+
+![API and file failure retry settings](/images/desktop/folder-retry-settings.png)
+
+::: details Which setting replaces the old Retry Attempts field?
+The original value carries over to API Retry Attempts. To keep the previous behavior without repeating entire pages, set File Failure Retry Count to `0`.
+
+![Previous General settings with a single retry field](/images/desktop/settings/retry-previous.png)
+:::
 
 #### Ignore Errors {#cli-ignore-errors}
 

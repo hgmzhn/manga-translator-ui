@@ -59,7 +59,8 @@ lastUpdated: true
 | `cli.skip_no_text` | Skip Images Without Text | 跳过无文本图像 | [#cli-skip-no-text](../desktop/settings/cli-batch-and-output.md#cli-skip-no-text) |
 | `cli.save_text` | Editable Image | 图片可编辑 | [#cli-save-text](../desktop/settings/cli-batch-and-output.md#cli-save-text) |
 | `cli.save_quality` | Image Save Quality | 图像保存质量 | [#cli-save-quality](../desktop/settings/cli-batch-and-output.md#cli-save-quality) |
-| `cli.attempts` | Retry Attempts | 重试次数 | [#cli-attempts](../desktop/settings/cli-batch-and-output.md#cli-attempts) |
+| `cli.attempts` | API Retry Attempts | API重试次数 | [#cli-attempts](../desktop/settings/cli-batch-and-output.md#cli-attempts) |
+| `cli.file_retry_count` | File Failure Retry Count | 文件失败重试次数 | [#cli-file-retry-count](../desktop/settings/cli-batch-and-output.md#cli-file-retry-count) |
 | `cli.batch_size` | Batch Size | 批量大小 | [#cli-batch-size](../desktop/settings/cli-batch-and-output.md#cli-batch-size) |
 | `cli.batch_concurrent` | Concurrent Batch Processing | 并发批量处理 | [#cli-batch-concurrent](../desktop/settings/cli-batch-and-output.md#cli-batch-concurrent) |
 | `use_custom_api_params` | Use Custom API Params | 使用自定义API参数 | [#custom-api-params](../desktop/settings/general-and-app.md#custom-api-params) |

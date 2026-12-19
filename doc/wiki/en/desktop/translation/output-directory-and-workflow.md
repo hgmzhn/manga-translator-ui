@@ -38,6 +38,29 @@ When the combo box changes, the GUI first clears the eight mutually exclusive CL
 
 After a selection, the title shows the current mode and the subtitle shows the matching hint. For example, Export Translation hints to check `manga_translator_work/translations/`, and Import Translation and Render hints to read TXT from `manga_translator_work/originals/` or `translations/`, preferring `_original.txt`. These paths are program-displayed hints and work-directory names, not private user paths.
 
+### Preview steps and skip existing outputs
+
+The pipeline follows the current workflow and settings. Select a step to open its setting. Amber indicates active extras, dashed outlines indicate inactive or skipped steps, and red flags missing configuration.
+
+![Workflow preview in the Chinese UI](/images/desktop/workflow-preview.png)
+
+“Skip existing outputs” reverses the overwrite setting. Incremental processing checks whether an image can be decoded and preserves files that are locked or inaccessible. An explicit output format requires a matching filename. With no format selected, an alternate extension qualifies only if the candidate is unique and the output directory’s `translation_map.json` confirms the source. If another page owns the filename, the app keeps the source extension and adds a number if needed. Case sensitivity follows the output filesystem. Skipped pages split translation batches at each gap.
+
+### Projects, translated images and manual edits
+
+When project JSON is enabled, the app saves the project before publishing its image. If the existing image lacks a matching project, incremental translation keeps it and shows a notice. A failed import leaves the previous image intact. Direct paste in Replace Translation mode does not create project JSON.
+
+- **Same stem, different extensions.** If `page.jpg` and `page.png` share a directory, existing projects and text files with a known owner can stay where they are. New conflicting files use the full source filename under `manga_translator_work`, in `json/by_filename`, `originals/by_filename` and `translations/by_filename`, respectively.
+- **Legacy files with no recorded owner.** Back up the project and edited text files. Confirm which image they belong to before copying them into the directories above. For `page.jpg`, use `page.jpg_translations.json`, `page.jpg_original.txt` and `page.jpg_translated.txt`. Keep the text extension configured in your template. Check for existing edits before copying.
+- **Shared projects.** Original and translated text exports select the current image and use a separate output for each page. Exporting a multi-page project without a source image fails and leaves existing text untouched. Saving in the editor preserves other pages. A directory import reports a project as skipped if it cannot match the project to a single local source. Select the images for a page-specific import.
+- **Output conflicts.** If another job saves a different page to the planned path first, the current save reports a conflict. Refresh the list and retry. An image link can point to another file in the same output directory. Saving through a file link outside that directory is blocked. This also applies to automatically selected project files.
+- **Clean bases for replacement translations.** If the clean base cannot be saved after rendering, the log shows a warning. A `.mt-inpaint-stale` marker in the work directory prevents reuse of the old base. The editor and Photoshop export both ignore a stale base. The editor or batch process clears the marker after successfully saving a complete new base.
+- **Interrupted saves.** If a `.mt-pending` file remains beside the project after all jobs have stopped, back it up along with the image and project. A nonempty marker contains the previous project. Inspect a separate copy first. If it matches the image, restore that project and move the marker out of the project directory. Alternatively, back up the files and enable overwrite to regenerate the interrupted page. Saving another page in a shared project cannot confirm recovery of that page. A successful recovery retains the old marker as `.mt-recovered-*.bak`. If the backup is corrupt, automatic recovery is limited to single-page files with a confirmed owner. Check custom or shared projects manually.
+- **Blank pages.** An export for a page without source text may contain just the template header and footer. A zero-byte export needs its adjacent `.mt-empty` marker. Moving the marker makes the next incremental job regenerate the empty export. Import checks the current project page. If OCR has since found text, export the page again before importing.
+- **Custom templates.** When you set `MANGA_TEMPLATE_PATH`, export, incremental checks and import use the same template and filename extension. Relative paths start at the application directory.
+
+Selecting both `A/Vol` and `B/Vol` produces separate `A_Vol` and `B_Vol` directories. Keep the same selection when resuming. If the calculated destination is the source directory itself, the result goes under `manga_translator_work/result` to protect the original.
+
 ## How the task runs
 
 ### Normal output chain
