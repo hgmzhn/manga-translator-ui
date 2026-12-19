@@ -27,6 +27,7 @@ from manga_translator.image_formats import (
     resolve_pil_image_format,
 )
 from manga_translator.output_paths import (
+    OutputFileIndex,
     OutputLayout,
     normalize_output_format,
     path_key,
@@ -94,13 +95,19 @@ class BackendExportResult:
 
 
 @lru_cache(maxsize=8)
-def _editor_output_layout(directory: str, version: tuple[int, ...]) -> OutputLayout:
-    """Use the same forced-format naming as a batch, once per source directory revision."""
+def _editor_output_layout(directory: str, version: tuple[int, ...], fmt: str | None):
+    """Cache names reserved by the other pages in this source directory."""
     with os.scandir(directory) as entries:
-        return OutputLayout(standalone=(
+        sources = [
             entry.path for entry in entries
             if os.path.splitext(entry.name)[1].lower() in SUPPORTED_IMAGE_EXTENSIONS and entry.is_file()
-        ))
+        ]
+    layout = OutputLayout(standalone=sources)
+    owners = {
+        os.path.normcase(os.path.basename(layout.image_path(src, None, fmt, True))): path_key(src)
+        for src in sources
+    }
+    return layout, owners
 
 
 class ExportService:
@@ -201,7 +208,7 @@ class ExportService:
         project = find_json_path(source_path)
         if not project:
             return None, None
-        metadata = self._read_existing_image_data(project, os.path.abspath(source_path))
+        metadata = self._read_existing_image_data(project, os.path.abspath(source_path), require_match=True)
         saved = metadata.get("last_export_dir")
         path = metadata.get("last_output_path")
         directory = os.path.normpath(saved) if isinstance(saved, str) and saved.strip() else None
@@ -225,7 +232,8 @@ class ExportService:
                 output_dir = configured
         fmt = normalize_output_format(cli.get("format"))
         info = os.stat(parent)
-        layout = _editor_output_layout(parent, (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns))
+        version = (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns)
+        layout, owners = _editor_output_layout(parent, version, fmt)
         target = layout.image_path(source_path, output_dir, fmt, False)
         os.makedirs(os.path.dirname(target), exist_ok=True)
         if previous and path_key(os.path.dirname(previous)) == path_key(os.path.dirname(target)):
@@ -233,9 +241,17 @@ class ExportService:
             # directory. Only reuse a compatible image name in this output folder.
             stem, ext = os.path.splitext(os.path.basename(previous))
             numbered = stem.startswith(name + "_") and stem[len(name) + 1:].isdigit()
-            compatible = stem in {name, os.path.splitext(os.path.basename(target))[0]} or numbered
+            # A single-page selection can have a plain name even when a sibling
+            # exists on disk. Respect the project unless a later save reassigned it.
+            compatible = stem in {name, os.path.splitext(name)[0]} or numbered
             if compatible and ext.lower() in SUPPORTED_IMAGE_EXTENSIONS and (not fmt or ext.lower() == "." + fmt):
-                return previous
+                if path_key(previous) == path_key(target):
+                    return target
+                owner = owners.get(os.path.normcase(os.path.basename(previous)))
+                if owner and owner != path_key(source_path):
+                    return target
+                if OutputFileIndex().mapped_source(previous) in (None, path_key(source_path)):
+                    return previous
         return target
 
     def execute_export_job(self, job: "ExportJob") -> BackendExportResult:
@@ -395,7 +411,7 @@ class ExportService:
         )
 
     def _read_existing_image_data(
-        self, json_path: str, image_key: str
+        self, json_path: str, image_key: str, *, require_match: bool = False,
     ) -> Dict[str, Any]:
         """读取当前图片已有的 JSON 元数据，用于编辑器导出时保留底图来源标志。"""
         if not json_path or not os.path.exists(json_path):
@@ -423,11 +439,13 @@ class ExportService:
                     )
                 except Exception:
                     continue
-                if normalized_existing_key == normalized_image_key:
+                if normalized_existing_key == normalized_image_key or (
+                    os.path.normcase(existing_key) == os.path.normcase(os.path.basename(image_key))
+                ):
                     image_data = existing_value
                     break
 
-        if image_data is None and existing_data:
+        if image_data is None and existing_data and not require_match:
             image_data = next(iter(existing_data.values()))
 
         return image_data if isinstance(image_data, dict) else {}

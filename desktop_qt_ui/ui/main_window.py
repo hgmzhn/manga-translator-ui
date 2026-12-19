@@ -145,6 +145,7 @@ class MainWindow(FluentWindow):
         )
         self._pending_task_failure_markers: dict[str, str] = {}
         self._archive_results: dict[str, str | None] = {}
+        self._task_source_versions = {}
         ServiceManager.register_service("app_logic", self.app_logic)
         self.editor_model = None
         self.editor_controller = None
@@ -579,6 +580,7 @@ class MainWindow(FluentWindow):
         if self.app_logic.source_files and not self.state_manager.is_translating():
             self._pending_task_failure_markers.clear()
             self._archive_results.clear()
+            self._task_source_versions = {}
             self._request_main_file_snapshot()
 
     @pyqtSlot(str, object)
@@ -623,9 +625,10 @@ class MainWindow(FluentWindow):
             return
         self._main_catalog_loading = False
         previous = self._file_catalog_snapshot
-        self._archive_results = snapshot.unchanged_results(previous, self._archive_results)
+        versions = getattr(self, "_task_source_versions", None)
+        self._archive_results = snapshot.unchanged_results(previous, self._archive_results, versions)
         self._pending_task_failure_markers = snapshot.unchanged_results(
-            previous, self._pending_task_failure_markers,
+            previous, self._pending_task_failure_markers, versions,
         )
         if self._archive_results:
             snapshot = snapshot.with_archive_results(self._archive_results)
@@ -633,6 +636,9 @@ class MainWindow(FluentWindow):
         if self._pending_task_failure_markers:
             self._file_catalog_snapshot = snapshot.with_failures(self._pending_task_failure_markers)
         self.main_view.file_list.set_snapshot(self._file_catalog_snapshot)
+        model = getattr(self.main_view.file_list, "catalog_model", None)
+        if model is not None:
+            self._file_catalog_snapshot = model.snapshot
         if hasattr(self.main_view, "batch_edit_panel"):
             # 批量管理的作用范围跟随主页文件列表，快照一变就同步过去
             self.main_view.batch_edit_panel.set_catalog_snapshot(self._file_catalog_snapshot)
@@ -815,6 +821,7 @@ class MainWindow(FluentWindow):
             self._file_catalog_snapshot = self._file_catalog_snapshot.without_failures(self._archive_results)
             self.main_view.file_list.set_snapshot(self._file_catalog_snapshot)
             self._archive_results.clear()
+        self._task_source_versions = getattr(info.get("output_layout"), "source_versions", {})
         self._active_output_sync_context = dict(info)
         if hasattr(self.main_view.file_list, "prepare_for_task_run"):
             self.main_view.file_list.prepare_for_task_run(

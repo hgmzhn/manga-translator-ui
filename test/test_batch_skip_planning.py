@@ -646,3 +646,173 @@ def test_late_image_publish_failure_rolls_back_only_its_own_metadata(tmp_path, m
     else:
         assert not destination.exists() and not project.exists()
     assert all(p.name == destination.name for p in output.iterdir())
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_adding_a_same_stem_sibling_preserves_edited_text_for_the_proven_owner(tmp_path, legacy):
+    from manga_translator.utils.path_manager import find_txt_files, get_legacy_json_path
+
+    first, added = tmp_path / "page.jpg", tmp_path / "page.png"
+    first.write_bytes(b"original")
+    _write_history(first, "one", "two")
+    project = Path(get_json_path(str(first)))
+    if legacy:
+        project.rename(get_legacy_json_path(str(first)))
+    paths = [get_original_txt_path(str(first)), get_translated_txt_path(str(first))]
+    for p in paths:
+        Path(p).write_text("user edited", encoding="utf-8")
+    added.write_bytes(b"sibling")
+    assert find_txt_files(str(first)) == tuple(paths)
+    assert find_txt_files(str(added)) == (None, None)
+    for get_path, previous in zip((get_original_txt_path, get_translated_txt_path), paths):
+        other = Path(get_path(str(added)))
+        assert str(other) != previous
+        other.write_text("sibling text", encoding="utf-8")
+        assert Path(get_path(str(first))).read_text(encoding="utf-8") == "user edited"
+    assert find_txt_files(str(first)) == tuple(paths)
+
+
+def test_incremental_custom_project_requires_the_current_page(tmp_path):
+    source = tmp_path / "page.png"
+    source.write_bytes(b"source")
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / source.name).write_bytes(b"result")
+    project = tmp_path / "project.json"
+    translator = _translator(save_text_file=str(project))
+    items = [(str(source), _config())]
+    data = {str(tmp_path / "other.png"): {"regions": []}}
+    for reason in ("existing_output_without_project", "existing_output"):
+        project.write_text(json.dumps(data), encoding="utf-8")
+        plan = plan_batch_inputs(translator, items, _save_info(out))
+        assert plan.skipped_contexts[0].skip_reason == reason
+        data[str(source)] = {"regions": []}
+
+
+@pytest.mark.parametrize("translated", [True, False])
+def test_local_export_of_legacy_project_uses_incremental_text_path(tmp_path, translated):
+    from manga_translator.utils.path_manager import get_legacy_json_path
+
+    source = str(tmp_path / "page.png")
+    Path(source).write_bytes(b"source")
+    legacy = Path(get_legacy_json_path(source))
+    project = json.dumps({source: {"regions": [{"text": "raw", "translation": "edited"}]}})
+    legacy.write_text(project, encoding="utf-8")
+    get_target = get_translated_txt_path if translated else get_original_txt_path
+    translator = _translator(
+        template=not translated, generate_and_export=translated, save_text=True, export_from_local_json=True,
+    )
+    items = [(source, _config())]
+    info = _save_info(tmp_path / "out")
+    ctx, = asyncio.run(translator.translate_batch(items, save_info=info))
+    assert ctx.output_path == get_target(source, create_dir=False)
+    assert plan_batch_inputs(translator, items, info).skipped_count == 1
+    assert legacy.read_text(encoding="utf-8") == project
+
+
+@pytest.mark.parametrize("publish", [True, False])
+def test_staging_cleanup_cannot_change_the_result_of_image_publication(tmp_path, monkeypatch, publish):
+    import os
+
+    import manga_translator.manga_translator as backend
+
+    source = str(tmp_path / "page.png")
+    out = tmp_path / "out"
+    out.mkdir()
+    project = Path(get_json_path(source))
+    image = Image.new("RGB", (6, 6), "white")
+    ctx = Context(image_name=source, input=image, result=image.copy(), text_regions=[])
+    translator = _translator(save_text=True)
+    unlink = os.unlink
+
+    def install(staged, destination, overwrite):
+        if not publish:
+            raise PermissionError("image locked")
+        Path(destination).write_bytes(Path(staged).read_bytes())
+
+    def denied(path, *args, **kwargs):
+        if Path(path).parent == out and str(path).endswith(".tmp") and Path(path).exists():
+            raise PermissionError("temporary file locked")
+        unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(backend, "install_image", install)
+    monkeypatch.setattr(os, "unlink", denied)
+    assert translator._save_and_cleanup_context(ctx, _save_info(out), _config()) is publish
+    assert project.is_file() is publish
+    assert (out / "page.png").is_file() is publish
+
+
+@pytest.mark.parametrize("engine", [Translator.openai, Translator.openai_hq])
+def test_repeated_page_second_read_failure_stays_in_its_input_slot(tmp_path, monkeypatch, engine):
+    import manga_translator.manga_translator as backend
+
+    page = str(tmp_path / "page.png")
+    Image.new("RGB", (8, 8), "white").save(page)
+    translator = _translator(batch_size=3, ignore_errors=True)
+    original_open = backend.open_pil_image
+    reads = []
+
+    def flaky_open(*args, **kwargs):
+        reads.append(1)
+        if len(reads) == 2:
+            raise PermissionError("second read denied")
+        return original_open(*args, **kwargs)
+
+    async def preprocess(image, config):
+        return Context(image_name=image.name, input=image, text_regions=[])
+
+    async def render(ctx, config):
+        ctx.result = ctx.input.copy()
+        ctx.success = True
+        return ctx
+
+    monkeypatch.setattr(backend, "open_pil_image", flaky_open)
+    monkeypatch.setattr(translator, "_translate_until_translation", preprocess)
+    monkeypatch.setattr(translator, "_complete_translation_pipeline", render)
+    monkeypatch.setattr(translator, "_set_image_context", lambda *_: None)
+    monkeypatch.setattr(translator, "_save_current_image_context", lambda *_: None)
+    monkeypatch.setattr(translator, "_restore_image_context", lambda *_: True)
+    config = Config(translator=TranslatorConfig(translator=engine))
+    results = asyncio.run(translator.translate_batch([(page, config)] * 3))
+    assert len(reads) == len(results) == 3
+    assert [bool(ctx.translation_error) for ctx in results] == [False, True, False]
+    assert "second read denied" in results[1].translation_error
+
+
+@pytest.mark.parametrize("insensitive", [False, True])
+def test_sidecar_ambiguity_uses_volume_spelling_rules(tmp_path, monkeypatch, insensitive):
+    import os
+
+    from manga_translator.utils import path_manager
+
+    for filename in ("Page.png", "page.jpg", "chapter.png", "chapter.jpg"):
+        (tmp_path / filename).write_bytes(b"page")
+    # Model a POSIX volume that either resolves or rejects a different spelling.
+    monkeypatch.setattr(os.path, "normcase", lambda value: str(value))
+    monkeypatch.setattr(os.path, "samefile", lambda left, right: insensitive and str(left).lower() == str(right).lower())
+    names = path_manager._duplicate_stems(str(tmp_path), (1,))
+    assert "chapter" in names
+    assert ("page" in names) is insensitive
+    assert ("Page" in names) is insensitive
+
+
+@pytest.mark.parametrize("outcome", ["success", "skipped", "failed", "direct"])
+def test_replacement_inpaint_is_published_only_with_a_matching_result(tmp_path, monkeypatch, outcome):
+    source = str(tmp_path / "page.png")
+    output = tmp_path / "out"
+    output.mkdir()
+    translator = _translator(save_text=True)
+    config = _config()
+    config.render.enable_template_alignment = outcome == "direct"
+    image = Image.new("RGB", (6, 6), "white")
+    ctx = Context(image_name=source, input=image, result=image.copy(), text_regions=[], img_inpainted=object())
+    saved = []
+    monkeypatch.setattr(translator, "_save_inpainted_image", lambda path, data: saved.append((path, data)))
+    if outcome == "skipped":
+        (output / "page.png").write_bytes(b"independent result")
+    if outcome == "failed":
+        monkeypatch.setattr(translator, "_save_text_to_file", lambda *_: False)
+    translator._save_and_cleanup_context(ctx, _save_info(output), config, "REPLACE")
+    assert bool(ctx.success) is (outcome != "failed")
+    assert bool(ctx.skipped) is (outcome == "skipped")
+    assert saved == ([(source, ctx.img_inpainted)] if outcome == "success" else [])

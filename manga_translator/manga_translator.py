@@ -124,6 +124,7 @@ from .utils.path_manager import (
     get_inpainted_path,
     get_json_path,
     get_original_txt_path,
+    get_translated_txt_path,
     get_work_image_path,
 )
 from .utils.translation_text import remove_trailing_period_if_needed
@@ -691,6 +692,8 @@ class MangaTranslator:
                     os.unlink(temporary)
                 except FileNotFoundError:
                     pass
+                except OSError as exc:
+                    logger.warning(f"Could not remove staged image {temporary}: {exc}")
 
     def _save_and_cleanup_context(self, ctx: Context, save_info: dict, config: Config = None, mode_label: str = "BATCH") -> bool:
         """
@@ -753,6 +756,11 @@ class MangaTranslator:
             elif success:
                 ctx.output_path = final_output_path
                 ctx.success = True
+                if mode_label == "REPLACE" and not direct_paste and self.save_text and ctx.img_inpainted is not None:
+                    try:
+                        self._save_inpainted_image(ctx.image_name, ctx.img_inpainted)
+                    except OSError as exc:
+                        logger.warning(f"Could not save the replacement inpainted image: {exc}")
             else:
                 ctx.output_path = None
                 if not ctx.translation_error:
@@ -1072,8 +1080,10 @@ class MangaTranslator:
             if self.generate_and_export
             else workflow_service.generate_original_text
         )
+        text_path = get_translated_txt_path if self.generate_and_export else get_original_txt_path
         export_label = "translated" if self.generate_and_export else "original"
         template_path = workflow_service.get_template_path_from_config()
+        text_format = workflow_service.get_translation_output_format(template_path)
         display_total = global_total if global_total is not None else len(images_with_configs)
         results: List[Context] = []
 
@@ -1104,7 +1114,10 @@ class MangaTranslator:
                     raise FileNotFoundError(
                         f"Local project JSON not found for {os.path.basename(image_name)}"
                     )
-                export_result = generator(json_path, template_path)
+                # Legacy projects beside the image must use the same output as
+                # planning, the editor and the final audit.
+                target = text_path(image_name, create_dir=False, output_format=text_format)
+                export_result = generator(json_path, template_path, target)
                 if export_result.startswith("Error"):
                     raise OSError(export_result)
                 ctx.success = True
@@ -2638,14 +2651,16 @@ class MangaTranslator:
         ctx.error = ctx.translation_error
         return ctx
 
-    def _materialize_batch_inputs(self, batch_items: List[tuple]) -> tuple[list[tuple], list[Context]]:
+    def _materialize_batch_inputs(
+        self, batch_items: List[tuple], pending_start: int = 0,
+    ) -> tuple[list[tuple], list[Context]]:
         """
         Lazily load path-based items so batching stays under backend control.
         """
         loaded_items: list[tuple] = []
         load_errors: list[Context] = []
 
-        for image_or_path, config in batch_items:
+        for position, (image_or_path, config) in enumerate(batch_items, pending_start):
             if isinstance(image_or_path, str):
                 image_path = image_or_path
                 try:
@@ -2655,7 +2670,9 @@ class MangaTranslator:
                     loaded_items.append((image, config))
                 except Exception as exc:
                     logger.error(f"Failed to load image {image_path}: {exc}")
-                    load_errors.append(self._build_image_load_error_context(image_path, exc, config))
+                    failure = self._build_image_load_error_context(image_path, exc, config)
+                    failure.batch_pending_index = position
+                    load_errors.append(failure)
                 continue
 
             loaded_items.append((image_or_path, config))
@@ -4201,7 +4218,7 @@ class MangaTranslator:
                 logger.info(f"Processing rolling batch {batch_num}/{total_batches} (images {global_batch_start}-{global_batch_end})")
                 logger.info(f"[Stage] Processing batch {batch_num}/{total_batches}")
 
-                current_batch_images, load_error_contexts = self._materialize_batch_inputs(current_batch_items)
+                current_batch_images, load_error_contexts = self._materialize_batch_inputs(current_batch_items, batch_start)
                 if load_error_contexts:
                     results.extend(load_error_contexts)
                     await report_completed_image_progress()
@@ -6328,7 +6345,7 @@ class MangaTranslator:
             
             logger.info(f"Processing rolling batch {batch_num}/{total_batches} (images {global_batch_start}-{global_batch_end})")
 
-            current_batch_images, load_error_contexts = self._materialize_batch_inputs(current_batch_items)
+            current_batch_images, load_error_contexts = self._materialize_batch_inputs(current_batch_items, batch_start)
             if load_error_contexts:
                 results.extend(load_error_contexts)
                 await report_completed_image_progress()

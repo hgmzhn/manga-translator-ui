@@ -605,9 +605,6 @@ async def translate_batch_replace_translation(translator, images_with_configs: L
                 try:
                     if raw_ctx.result is None:
                         raise OSError("Replacement did not produce an image")
-                    if (not config.render.enable_template_alignment and translator.save_text
-                            and getattr(raw_ctx, "img_inpainted", None) is not None):
-                        translator._save_inpainted_image(image_name, raw_ctx.img_inpainted)
                     translator._save_and_cleanup_context(raw_ctx, save_info, config, "REPLACE")
                 except Exception as save_err:
                     logger.error(f"  Save failed: {save_err}")

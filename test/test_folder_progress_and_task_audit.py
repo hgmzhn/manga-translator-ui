@@ -1220,3 +1220,152 @@ def test_archive_cleanup_targets_captured_cache_and_refuses_other_directories(tm
     assert calls == [captured]
     MainAppLogic._cleanup_archive_paths(owner, {str(archive): str(tmp_path)})
     assert calls == [captured]
+
+
+def test_editor_reuses_own_single_page_output_despite_unselected_sibling(tmp_path):
+    from services.export_service import ExportService
+
+    from manga_translator.output_paths import OutputLayout
+    from manga_translator.utils.path_manager import get_json_path
+
+    source, sibling = [_save_dummy_image(tmp_path / name) for name in ("page.jpg", "page.png")]
+    out = tmp_path / "out"
+    out.mkdir()
+    service = ExportService()
+    options = dict(cli={"format": "png"}, app={"last_output_path": str(out)})
+    target = OutputLayout.from_sources({source: None}).image_path(source, str(out), "png", False)
+    assert target == str(out / "page.png")
+    Path(target).write_bytes(b"translated jpg")
+    project = Path(get_json_path(source))
+    info = {"regions": [], "last_export_dir": str(out), "last_output_path": target}
+    project.write_text(json.dumps({source: info}), encoding="utf-8")
+    assert service.build_output_path(options, source) == target
+    # A different page's metadata and an explicitly conflicting map are not proof of ownership.
+    separate = str(out / "page.jpg.png")
+    project.write_text(json.dumps({sibling: info}), encoding="utf-8")
+    assert service.build_output_path(options, source) == separate
+    project.write_text(json.dumps({source: info}), encoding="utf-8")
+    (out / "translation_map.json").write_text(json.dumps({target: sibling}), encoding="utf-8")
+    assert service.build_output_path(options, source) == separate
+    (out / "translation_map.json").write_text(json.dumps({target: source}), encoding="utf-8")
+    assert service.build_output_path(options, source) == target
+    options["cli"]["format"] = "webp"
+    assert service.build_output_path(options, source) == str(out / "page.jpg.webp")
+
+
+def test_editor_later_sibling_reserves_a_previously_numbered_target(tmp_path):
+    from services.export_service import ExportService
+
+    from manga_translator.utils.path_manager import get_json_path
+
+    first = _save_dummy_image(tmp_path / "page.jpg")
+    _save_dummy_image(tmp_path / "page.png")
+    out = tmp_path / "out"
+    out.mkdir()
+    previous = out / "page.jpg_2.png"
+    Path(get_json_path(first)).write_text(json.dumps({first: {
+        "regions": [], "last_export_dir": str(out), "last_output_path": str(previous),
+    }}), encoding="utf-8")
+    service = ExportService()
+    config = {"cli": {"format": "png"}, "app": {"last_output_path": str(out)}}
+    assert service.build_output_path(config, first) == str(previous)
+    other = _save_dummy_image(tmp_path / previous.name)
+    assert service.build_output_path(config, other) == str(previous)
+    assert service.build_output_path(config, first) != str(previous)
+
+
+def test_future_dated_unmodified_output_is_not_a_current_save(tmp_path):
+    from manga_translator.output_paths import OutputLayout, valid_output
+
+    target = tmp_path / "out.png"
+    target.write_bytes(b"old")
+    os.utime(target, (9999, 9999))
+    layout = OutputLayout()
+    layout.capture_output(str(target))
+    assert not valid_output(str(target), 500_000_000_000, layout=layout)
+    target.write_bytes(b"replacement")
+    assert valid_output(str(target), 500_000_000_000, layout=layout)
+
+
+def test_failed_marker_creation_can_be_retried_without_replacing_earlier_text(tmp_path, monkeypatch):
+    import builtins
+    from unittest.mock import MagicMock
+
+    from manga_translator.output_paths import valid_output, write_text_export
+
+    output = tmp_path / "result.txt"
+    output.write_bytes(b"earlier text")
+    marker = tmp_path / ".result.txt.mt-empty"
+    original = builtins.open
+
+    def wrap(path, mode="r", *args, **kwargs):
+        file = original(path, mode, *args, **kwargs)
+        if Path(path) != marker or mode != "xb":
+            return file
+        broken = MagicMock()
+        broken.__enter__.return_value.write.side_effect = OSError("disk full")
+        broken.__exit__.side_effect = lambda *_: file.close()
+        return broken
+
+    with monkeypatch.context() as active:
+        active.setattr(builtins, "open", wrap)
+        with pytest.raises(OSError):
+            write_text_export(str(output), "")
+    assert not marker.exists()
+    assert output.read_bytes() == b"earlier text"
+    write_text_export(str(output), "")
+    assert valid_output(str(output), allow_empty_text=True)
+
+
+@pytest.mark.parametrize("poll", [True, False])
+def test_inflight_catalog_cannot_erase_active_success_but_new_context_can(tmp_path, poll):
+    page = _save_dummy_image(tmp_path / "page.png")
+    out = tmp_path / "out"
+    model = FileCatalogModel()
+    model.set_snapshot(build_file_catalog_snapshot([page], output_folder=str(out)))
+    model.prepare_for_task_run([page], overwrite=True)
+    stale = build_file_catalog_snapshot([page], output_folder=str(out))
+    result = _save_dummy_image(out / "page.png")
+    if poll:
+        model.sync_output_paths({page: result})
+    else:
+        model.mark_file_translated(page, output_path=result)
+    for _ in range(2):
+        model.set_snapshot(stale)
+        assert model.item_for_path(page).is_translated
+        assert model.snapshot.roots[0].output_path == result
+        assert model.snapshot.roots[0].translated_count == 1
+    model.finish_task_run()
+    model.set_snapshot(build_file_catalog_snapshot([page], output_folder=str(tmp_path / "new")))
+    assert not model.item_for_path(page).is_translated
+
+
+def test_task_reports_use_the_current_scan_instead_of_the_preceding_catalog(tmp_path):
+    from ui.main_window import MainWindow
+
+    from manga_translator.output_paths import OutputLayout, path_key
+
+    archive = tmp_path / "volume.cbz"
+    image = tmp_path / "page.png"
+    archive.write_bytes(b"old")
+    _save_dummy_image(image)
+    sources = [str(archive), str(image)]
+    before = build_file_catalog_snapshot(sources)
+    archive.write_bytes(b"replacement archive")
+    image.write_bytes(b"replacement page")
+    layout = OutputLayout()
+    for source in sources:
+        layout.capture_source(source)
+    window = SimpleNamespace(
+        _file_catalog_snapshot=before, _archive_results={str(archive): None},
+        _pending_task_failure_markers={path_key(str(image)): "failed"},
+        _task_source_versions=layout.source_versions,
+        _main_catalog_generation=7, _pending_editor_open=None, editor_view=None,
+        main_view=SimpleNamespace(file_list=SimpleNamespace(set_snapshot=lambda *_: None)),
+    )
+    MainWindow._on_main_catalog_ready(window, "main", 7, build_file_catalog_snapshot(sources))
+    assert window._archive_results and window._pending_task_failure_markers
+    image.write_bytes(b"newer image")
+    archive.write_bytes(b"newer archive")
+    MainWindow._on_main_catalog_ready(window, "main", 7, build_file_catalog_snapshot(sources))
+    assert not window._archive_results and not window._pending_task_failure_markers

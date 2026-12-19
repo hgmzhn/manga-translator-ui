@@ -1,11 +1,9 @@
 import os
 from typing import List
 
-from manga_translator.image_formats import IMAGE_FILE_DIALOG_FILTER
+from editor.file_list_model import FileListModel, FileType
 from PyQt6.QtCore import QObject, Qt, pyqtSignal, pyqtSlot
 from PyQt6.QtWidgets import QFileDialog
-
-from editor.file_list_model import FileListModel, FileType
 from services import get_config_service, get_logger
 from services.file_list_data_service import (
     KIND_FOLDER,
@@ -14,6 +12,8 @@ from services.file_list_data_service import (
     canonical_path_key,
 )
 from ui.secondary_pages.folder_dialog import select_folders
+
+from manga_translator.image_formats import IMAGE_FILE_DIALOG_FILTER
 
 
 class EditorLogic(QObject):
@@ -240,10 +240,9 @@ class EditorLogic(QObject):
             json_path=json_path,
             output_path=output_path,
         )
-        self.file_model.mark_file_translated(
-            resolved_source,
-            json_path or output_path,
-        )
+        # A rendered image alone does not make the page an editable project.
+        if json_path:
+            self.file_model.mark_file_translated(resolved_source, json_path)
         self.file_item_translated.emit(resolved_source, output_path, json_path)
         if getattr(self.controller, "document_service", None) is not None:
             self.controller.document_service.on_file_translated(resolved_source)
