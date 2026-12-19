@@ -17,6 +17,7 @@ from manga_translator.output_paths import (
     SUPPORTED_ARCHIVE_EXTENSIONS,
     OutputFileIndex,
     OutputLayout,
+    valid_output,
 )
 from manga_translator.utils.path_manager import resolve_original_image_path
 from services.task_audit_service import OutputDirectoryIndex
@@ -191,6 +192,10 @@ class FileCatalogSnapshot:
                 else:
                     output_path, json_path, failure = change
                     if polling and node.failed:
+                        continue
+                    if node.requires_output and failure is None and not clearing and (
+                        not output_path or not valid_output(output_path, allow_empty_text=True)
+                    ):
                         continue
                     if json_path:
                         new_json[node.path] = json_path
@@ -414,6 +419,9 @@ class _CatalogBuilder:
                         self.warnings.append(f"无法读取目录项 {entry.path}: {exc}")
         except OSError as exc:
             self.warnings.append(f"无法扫描目录 {normalized}: {exc}")
+
+        if self._output_index:
+            self._output_index.layout.register_files(p for p in files if canonical_path_key(p) not in self.excluded_files)
 
         children: list[FileCatalogNode] = []
         for directory in sorted(directories, key=natural_sort_key):

@@ -75,7 +75,7 @@ def resolve_workflow_mode_key(config: Any) -> str:
         return "load_text"
     if bool(_field(cli, "translate_json_only", False)):
         return "translate_json_only"
-    if bool(_field(cli, "template", False)):
+    if bool(_field(cli, "template", False)) and bool(_field(cli, "save_text", True)):
         return "export_original"
     if bool(_field(cli, "generate_and_export", False)):
         return "export_translation"
@@ -200,7 +200,6 @@ def build_workflow_pipeline(
     export_psd = bool(_field(cli_cfg, "export_editable_psd", False))
     psd_script_only = bool(_field(cli_cfg, "psd_script_only", False))
     export_from_local_json = bool(_field(cli_cfg, "export_from_local_json", False))
-    save_text = bool(_field(cli_cfg, "save_text", True))
     overwrite = bool(_field(cli_cfg, "overwrite", True))
     batch_concurrent = bool(_field(cli_cfg, "batch_concurrent", False))
     template_alignment = bool(_field(render_cfg, "enable_template_alignment", False))
@@ -825,7 +824,7 @@ def build_workflow_pipeline(
         if not export_from_local_json:
             append_local_json_modifier()
     elif mode == "export_original":
-        if export_from_local_json and save_text:
+        if export_from_local_json:
             title = _t("pipeline_step_read_json")
             steps.append(
                 WorkflowPipelineStep(
@@ -859,27 +858,20 @@ def build_workflow_pipeline(
             append_upscale(required=False)
             append_detection()
             append_ocr()
-            if save_text:
-                export_title = _t("pipeline_step_export_original_txt")
-                steps.append(
-                    WorkflowPipelineStep(
-                        step_id="export_original_txt",
-                        label=export_title,
-                        detail="TXT",
-                        tooltip=_build_tooltip(
-                            _t, export_title, "TXT", TAB_MODE_SPECIFIC, "cli.export_from_local_json"
-                        ),
-                        target_setting_key="cli.export_from_local_json",
-                        target_tab_id=TAB_MODE_SPECIFIC,
-                        kind="core",
-                    )
+            export_title = _t("pipeline_step_export_original_txt")
+            steps.append(
+                WorkflowPipelineStep(
+                    step_id="export_original_txt",
+                    label=export_title,
+                    detail="TXT",
+                    tooltip=_build_tooltip(
+                        _t, export_title, "TXT", TAB_MODE_SPECIFIC, "cli.export_from_local_json"
+                    ),
+                    target_setting_key="cli.export_from_local_json",
+                    target_tab_id=TAB_MODE_SPECIFIC,
+                    kind="core",
                 )
-            else:
-                append_translation()
-                append_inpainting()
-                append_rendering()
-                append_revert_upscale()
-                append_psd_export()
+            )
             append_local_json_modifier()
     elif mode == "replace_translation":
         append_colorize(required=False)

@@ -18,7 +18,7 @@ import torch
 from PIL import Image, ImageFile
 
 from .config import Colorizer, Config, Inpainter, Ocr, Renderer, Translator
-from .output_paths import OutputLayout, valid_output
+from .output_paths import OutputLayout, project_repair_image, valid_output
 from .server_paths import normalize_server_resource_path
 from .utils import (
     BASE_PATH,
@@ -679,6 +679,14 @@ class MangaTranslator:
         
         try:
             overwrite = save_info.get('overwrite', True)
+            existing = project_repair_image(ctx.image_name, save_info)
+            if existing:
+                # Continue to JSON persistence without overwriting the previous image or PSD.
+                ctx.output_path = existing
+                ctx.final_output_dir = os.path.dirname(existing)
+                ctx.result = None
+                ctx.success = True
+                return True
             final_output_path = self._calculate_output_path(ctx.image_name, save_info)
             # 记录本次输出目录，供 _save_text_to_file 写入 JSON，供编辑器后续导出时回写到同一位置
             try:
@@ -736,6 +744,15 @@ class MangaTranslator:
             logger.error(f"Error in _save_and_cleanup_context: {e}")
             self._mark_context_failure(ctx, e, stage='saving')
             return False
+
+    def _write_project_metadata(self, ctx: Context, config: Config) -> None:
+        """A failure creating the JSON directory is also a per-image save failure."""
+        try:
+            if not self._save_text_to_file(ctx.image_name, ctx, config):
+                raise OSError("Failed to save project JSON")
+        except Exception as exc:
+            self._mark_context_failure(ctx, exc, stage="saving")
+            logger.error(f"Error saving project JSON for {os.path.basename(ctx.image_name)}: {exc}")
 
     def _save_text_to_file(self, image_path: str, ctx: Context, config: Config = None) -> bool:
         """保存/回写文本区域到JSON（含translation、font_size等渲染后字段），使用新的目录结构"""
@@ -3939,6 +3956,8 @@ class MangaTranslator:
                 save_info.get("input_folders", ()), (input_path(item) for item in source_items)
             ))
         plan = plan_batch_inputs(self, source_items, save_info)
+        if plan.project_repairs:
+            save_info = dict(save_info, project_repairs=plan.project_repairs)
         images_with_configs = plan.pending_items
         skipped_count = plan.skipped_count
         self.all_page_translations.clear()
@@ -4128,12 +4147,11 @@ class MangaTranslator:
 
                 current_batch_items = images_with_configs[batch_start:batch_end]
                 if current_batch_items:
-                    self._append_resume_context_before(input_path(current_batch_items[0]))
+                    self._append_resume_context_before(input_path(current_batch_items[0]), self._plan_pending_orders[batch_start])
 
                 # 计算全局图片编号（考虑前端分批加载的偏移量）
                 global_batch_start = processing_offset + batch_start + 1
                 global_batch_end = processing_offset + batch_end
-                progress_state = f"batch:{global_batch_start}:{global_batch_end}:{display_total}:0:{skipped_count}"
                 
                 logger.info(f"Processing rolling batch {batch_num}/{total_batches} (images {global_batch_start}-{global_batch_end})")
                 logger.info(f"[Stage] Processing batch {batch_num}/{total_batches}")
@@ -4143,7 +4161,6 @@ class MangaTranslator:
                     results.extend(load_error_contexts)
                     await report_completed_image_progress()
                 if not current_batch_images:
-                    await self._report_progress(progress_state)
                     continue
 
                 # --- 阶段1: 预处理（检测、OCR、文本行合并） ---
@@ -4515,11 +4532,7 @@ class MangaTranslator:
                                         f"{os.path.basename(ctx.image_name)}; skipped JSON write-back to protect the project file"
                                     )
                                 else:
-                                    try:
-                                        if not self._save_text_to_file(ctx.image_name, ctx, config):
-                                            self._mark_context_failure(ctx, OSError("Failed to save project JSON"), stage="saving")
-                                    except Exception as save_json_err:
-                                        logger.error(f"Error updating JSON in load_text mode for {os.path.basename(ctx.image_name)}: {save_json_err}")
+                                    self._write_project_metadata(ctx, config)
 
                             preprocessed_contexts.append((ctx, config))
 
@@ -4557,6 +4570,7 @@ class MangaTranslator:
                                 # 使用统一的保存和清理方法（包含PSD导出）
                                 self._save_and_cleanup_context(ctx, save_info, config, "LOAD_TEXT")
                             except Exception as save_err:
+                                self._mark_context_failure(ctx, save_err, stage="saving")
                                 logger.error(f"Error saving load_text result for {os.path.basename(ctx.image_name)}: {save_err}")
                         
                         results.append(ctx)
@@ -4801,9 +4815,7 @@ class MangaTranslator:
 
                         # 只在save_text或text_output_file启用时保存JSON（包括空的text_regions）
                         if not getattr(ctx, 'skipped', False) and (self.save_text or self.text_output_file) and hasattr(ctx, 'text_regions') and ctx.text_regions is not None and hasattr(ctx, 'image_name') and ctx.image_name:
-                            # 使用循环变量中的config，而不是从ctx中获取
-                            if not self._save_text_to_file(ctx.image_name, ctx, config):
-                                self._mark_context_failure(ctx, OSError("Failed to save project JSON"), stage="saving")
+                            self._write_project_metadata(ctx, config)
 
                         results.append(ctx)
                         await report_completed_image_progress()
@@ -6264,12 +6276,11 @@ class MangaTranslator:
 
             current_batch_items = images_with_configs[batch_start:batch_end]
             if current_batch_items:
-                self._append_resume_context_before(input_path(current_batch_items[0]))
+                self._append_resume_context_before(input_path(current_batch_items[0]), self._plan_pending_orders[batch_start])
 
             # 计算全局图片编号（考虑前端分批加载的偏移量）
             global_batch_start = global_offset + batch_start + 1
             global_batch_end = global_offset + batch_end
-            progress_state = f"batch:{global_batch_start}:{global_batch_end}:{display_total}:0:{skipped_count}"
             
             logger.info(f"Processing rolling batch {batch_num}/{total_batches} (images {global_batch_start}-{global_batch_end})")
 
@@ -6278,7 +6289,6 @@ class MangaTranslator:
                 results.extend(load_error_contexts)
                 await report_completed_image_progress()
             if not current_batch_images:
-                await self._report_progress(progress_state)
                 continue
 
             # 阶段一：预处理当前批次
@@ -6428,7 +6438,6 @@ class MangaTranslator:
                     preprocessed_contexts=preprocessed_contexts,
                     keep_results=True
                 )
-                await self._report_progress(progress_state)
                 
                 continue # BUG FIX: Continue to the next batch instead of returning
 
@@ -6465,9 +6474,7 @@ class MangaTranslator:
 
                     # 只在save_text或text_output_file启用时保存JSON（包括空的text_regions）
                     if not getattr(ctx, 'skipped', False) and (self.save_text or self.text_output_file) and hasattr(ctx, 'text_regions') and ctx.text_regions is not None and hasattr(ctx, 'image_name') and ctx.image_name:
-                        # 使用循环变量中的config，而不是从ctx中获取
-                        if not self._save_text_to_file(ctx.image_name, ctx, config):
-                            self._mark_context_failure(ctx, OSError("Failed to save project JSON"), stage="saving")
+                        self._write_project_metadata(ctx, config)
 
                     # ✅ 标记成功
                     if not save_info and not ctx.translation_error:
@@ -6500,7 +6507,6 @@ class MangaTranslator:
             )
             
             logger.debug(f'[MEMORY] Batch {batch_num} cleanup completed (kept translation history for context)')
-            await self._report_progress(progress_state)
 
         logger.info(f"High quality translation completed: processed {len(results)} images")
         return results
@@ -6513,11 +6519,12 @@ class MangaTranslator:
         self._plan_source_order = dict(plan.source_order)
         self._plan_pending_orders = plan.pending_orders
 
-    def _append_resume_context_before(self, image_path: str) -> None:
+    def _append_resume_context_before(self, image_path: str, current_order: int | None = None) -> None:
         """Append skipped pages that occur before the current source page."""
         if not self._resume_context_pages or not image_path:
             return
-        current_order = self._resume_context_order.get(path_key(image_path))
+        if current_order is None:
+            current_order = self._resume_context_order.get(path_key(image_path))
         if current_order is None:
             current_order = self._resume_context_order.get(
                 os.path.abspath(os.path.normpath(str(image_path)))

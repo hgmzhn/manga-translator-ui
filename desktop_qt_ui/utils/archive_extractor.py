@@ -2,6 +2,7 @@
 压缩包/文档格式图片提取工具
 支持 PDF、EPUB、CBZ 格式
 """
+import hashlib
 import json
 import os
 import posixpath
@@ -136,11 +137,13 @@ def get_temp_extract_dir(archive_path: str) -> str:
     base_temp = os.path.join(tempfile.gettempdir(), 'manga_translator_archives')
     os.makedirs(base_temp, exist_ok=True)
     
-    # 使用文件名和修改时间生成唯一目录名
-    archive_name = os.path.splitext(os.path.basename(archive_path))[0]
-    mtime = int(os.path.getmtime(archive_path)) if os.path.exists(archive_path) else 0
-    unique_name = f"{archive_name}_{mtime}"
-    
+    # Identical archive names and timestamps are common across different series.
+    # Keep each source in its own extraction cache, even on case-sensitive filesystems.
+    source = os.path.normcase(os.path.abspath(archive_path))
+    identity = hashlib.sha256(os.fsencode(source)).hexdigest()[:20]
+    mtime = os.stat(archive_path).st_mtime_ns if os.path.exists(archive_path) else 0
+    unique_name = f"{identity}_{mtime}"
+
     return os.path.join(base_temp, unique_name)
 
 

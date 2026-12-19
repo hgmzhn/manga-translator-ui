@@ -375,3 +375,85 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+
+def test_repeated_page_receives_only_history_from_its_actual_position(tmp_path):
+    first, middle = [tmp_path / name for name in ("a.png", "b.png")]
+    output = tmp_path / "out"
+    output.mkdir()
+    (output / middle.name).write_bytes(b"complete")
+    _write_history(middle, "prior", "history")
+    translator = _translator(context_size=2)
+    plan = plan_batch_inputs(translator, [(str(p), _config()) for p in (first, middle, first)], _save_info(output))
+    translator._prepare_resume_context(plan)
+    translator._append_resume_context_before(str(first), plan.pending_orders[0])
+    assert not translator.all_page_translations
+    translator._append_resume_context_before(str(first), plan.pending_orders[1])
+    assert translator.all_page_translations[0][0]["translation"] == "history"
+
+
+@pytest.mark.parametrize("engine", [Translator.openai, Translator.openai_hq])
+def test_incremental_run_repairs_missing_project_without_overwriting_image(tmp_path, monkeypatch, engine):
+    source = tmp_path / "page.png"
+    Image.new("RGB", (6, 6), "white").save(source)
+    out = tmp_path / "out"
+    out.mkdir()
+    existing = out / "page.jpg"
+    existing.write_bytes(b"previous image")
+    translator = _translator(save_text=True)
+    config = Config(translator=TranslatorConfig(translator=engine))
+
+    async def preprocess(image, _config):
+        return Context(image_name=image.name, input=image, text_regions=[])
+
+    async def render(ctx, _config):
+        ctx.result = ctx.input.copy()
+        return ctx
+
+    monkeypatch.setattr(translator, "_translate_until_translation", preprocess)
+    monkeypatch.setattr(translator, "_complete_translation_pipeline", render)
+    monkeypatch.setattr(translator, "_set_image_context", lambda *_: None)
+    monkeypatch.setattr(translator, "_save_current_image_context", lambda *_: None)
+    monkeypatch.setattr(translator, "_restore_image_context", lambda *_: True)
+    items = [(str(source), config)]
+    results = asyncio.run(translator.translate_batch(items, save_info=_save_info(out)))
+    assert len(results) == 1 and results[0].success and not results[0].skipped
+    assert results[0].output_path == str(existing)
+    assert existing.read_bytes() == b"previous image"
+    assert not (out / source.name).exists()
+    assert Path(get_json_path(str(source), create_dir=False)).is_file()
+    assert plan_batch_inputs(translator, items, _save_info(out)).skipped_count == 1
+
+
+def test_no_json_repair_for_direct_paste(tmp_path):
+    source = tmp_path / "page.png"
+    existing = tmp_path / "out" / "page.png"
+    existing.parent.mkdir()
+    existing.write_bytes(b"winner")
+    translator = _translator(save_text=True, replace_translation=True)
+    config = _config()
+    config.render.enable_template_alignment = True
+    plan = plan_batch_inputs(translator, [(str(source), config)], _save_info(existing.parent))
+    assert plan.skipped_count == 1
+
+
+def test_project_json_exception_preserves_prior_output_and_reports_file_error(tmp_path, monkeypatch):
+    source = str(tmp_path / "page.png")
+    image = tmp_path / "output.png"
+    image.write_bytes(b"completed image")
+    translator = _translator(save_text=True)
+    failed, completed = [], []
+    translator.add_file_failed_hook(failed.append)
+    translator.add_file_completed_hook(completed.append)
+
+    def failed_write(*_args):
+        raise PermissionError("project directory is read-only")
+
+    monkeypatch.setattr(translator, "_save_text_to_file", failed_write)
+    ctx = Context(image_name=source, success=True, output_path=str(image), text_regions=[])
+    translator._write_project_metadata(ctx, _config())
+    translator._notify_file_completed(ctx)
+    translator._notify_file_failed(ctx)
+    assert not ctx.success and "read-only" in ctx.translation_error
+    assert failed == [ctx] and not completed
+    assert image.read_bytes() == b"completed image"

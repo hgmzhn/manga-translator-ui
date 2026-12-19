@@ -87,11 +87,13 @@ class OutputDirectoryIndex(OutputFileIndex):
         )
         if not expected:
             return None
+        if workflow_mode in {"export_translation", "export_original"}:
+            return expected if valid_output(expected, min_mtime_ns or 0, allow_empty_text=True) else None
         return self.find(
             expected,
             allow_other_format=(
                 workflow_mode not in {"export_translation", "export_original", "translate_json_only"}
-                and normalize_output_format(output_format) is None
+                and (self.layout.allow_other_format(source_path, output_format) if self.layout else normalize_output_format(output_format) is None)
             ),
             min_mtime_ns=min_mtime_ns or 0,
         )
@@ -121,6 +123,7 @@ class FolderFailureGroup:
     succeeded_count: int
     skipped_count: int
     failed_entries: tuple[TaskFailureEntry, ...]
+    unavailable_count: int = 0
 
     @property
     def failed_count(self) -> int:
@@ -151,7 +154,7 @@ class TaskAuditReport:
         return {
             group.source_root: group.failed_entries[0].summary if group.failed_entries else None
             for group in self.all_groups
-            if group.source_root and _is_archive_path(group.source_root)
+            if group.source_root and _is_archive_path(group.source_root) and (group.failed_entries or not group.unavailable_count)
         }
 
     @property
@@ -330,6 +333,8 @@ def build_task_audit_report(
     group_totals: dict[str, int] = {}
     group_succeeded: dict[str, int] = {}
     group_skipped: dict[str, int] = {}
+    unavailable: dict[str, int] = {}
+    text_export = workflow_mode in {"export_translation", "export_original"}
     group_failures: dict[str, list[TaskFailureEntry]] = {}
 
     def ensure_group(group_key: str) -> None:
@@ -371,6 +376,12 @@ def build_task_audit_report(
         if res is not None and res.get("skipped"):
             skipped_total += 1
             group_skipped[group_key] += 1
+            if source_root and _is_archive_path(source_root) and (
+                res.get("skip_reason") == "missing_required_original_text"
+                or not res.get("output_path")
+                or not valid_output(res["output_path"], allow_empty_text=text_export)
+            ):
+                unavailable[group_key] = unavailable.get(group_key, 0) + 1
             continue
 
         if res is not None and not res.get("success"):
@@ -396,7 +407,7 @@ def build_task_audit_report(
         resolved_existing_output: Optional[str] = None
         if reported_output:
             norm_reported = os.path.abspath(os.path.normpath(str(reported_output)))
-            if not verify_disk_outputs or valid_output(norm_reported, minimum):
+            if not verify_disk_outputs or valid_output(norm_reported, minimum, allow_empty_text=text_export):
                 resolved_existing_output = norm_reported
 
         if resolved_existing_output is None and verify_disk_outputs:
@@ -443,7 +454,7 @@ def build_task_audit_report(
             skipped_total += 1
             continue
         if res.get("success") and res.get("output_path") and (
-            not verify_disk_outputs or valid_output(str(res["output_path"]), minimum)
+            not verify_disk_outputs or valid_output(str(res["output_path"]), minimum, allow_empty_text=text_export)
         ):
             succeeded_total += 1
             saved_files.append(os.path.normpath(str(res["output_path"])))
@@ -480,6 +491,7 @@ def build_task_audit_report(
             succeeded_count=group_succeeded[gkey],
             skipped_count=group_skipped[gkey],
             failed_entries=tuple(group_failures[gkey]),
+            unavailable_count=unavailable.get(gkey, 0),
         )
         all_groups_list.append(group_obj)
         if group_obj.failed_entries:
