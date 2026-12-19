@@ -511,7 +511,12 @@ def test_export_preserves_existing_targets_even_across_runs(tmp_path):
     assert original.read_bytes() == before
 
 
-def test_task_report_dialog_displays_grouped_issues_and_exports(tmp_path, request):
+def test_task_report_dialog_displays_grouped_issues_and_exports(tmp_path, request, monkeypatch):
+    from PyQt6.QtCore import QCoreApplication, QEvent, QThreadPool
+    from ui.secondary_pages import task_report_dialog
+
+    pool = QThreadPool()
+    monkeypatch.setattr(task_report_dialog, "QThreadPool", SimpleNamespace(globalInstance=lambda: pool))
     ch1 = tmp_path / "Ch01"
     ch2 = tmp_path / "Ch02"
     out_root = tmp_path / "out"
@@ -543,6 +548,13 @@ def test_task_report_dialog_displays_grouped_issues_and_exports(tmp_path, reques
         directory_picker=lambda *_args: str(export_dest),
     )
     managed_widget(request, dialog)
+
+    def finish_copies():
+        # Run before managed_widget even when the signal wait times out.
+        assert pool.waitForDone(5000)
+        QCoreApplication.sendPostedEvents(dialog, QEvent.Type.MetaCall)
+
+    request.addfinalizer(finish_copies)
     assert dialog.issue_tree.topLevelItemCount() == 2
     first_group = dialog.issue_tree.topLevelItem(0)
     second_group = dialog.issue_tree.topLevelItem(1)
@@ -564,7 +576,8 @@ def test_task_report_dialog_displays_grouped_issues_and_exports(tmp_path, reques
     assert dialog.last_export_result.copied_count == 2
     assert (export_dest / "Ch01" / "002.png").is_file()
     assert (export_dest / "Ch02" / "005.png").is_file()
-    assert dialog._export_feedback_row.isVisible() or bool(dialog.export_status_label.text())
+    display_path = str(export_dest).replace("\\", "\\\u200b").replace("/", "/\u200b")
+    assert display_path in dialog.export_status_label.text()
 
     # An invalid destination must clear feedback from the preceding success.
     dialog.export_failed_to(str(export_dest / "Ch01" / "002.png"))
@@ -572,7 +585,10 @@ def test_task_report_dialog_displays_grouped_issues_and_exports(tmp_path, reques
     assert finished.wait(5000)
     assert dialog.last_export_result.errors
     assert dialog.open_exported_button.isHidden()
-    assert str(export_dest) not in dialog.export_status_label.text()
+    assert display_path not in dialog.export_status_label.text()
+    assert i18n.translate("task_report_export_errors", count=len(dialog.last_export_result.errors)) in (
+        dialog.export_status_label.text()
+    )
 
 
 def test_manga_translator_notify_file_failed_is_idempotent(tmp_path):
@@ -680,15 +696,24 @@ def test_app_logic_on_task_finished_emits_audit_report_with_missing_output(tmp_p
     logic._cleanup_archive_paths = lambda _paths: None
     logic._cleanup_after_task = lambda *a: MainAppLogic._cleanup_after_task(logic, *a)
     logic._flush_archive_cleanup = lambda: MainAppLogic._flush_archive_cleanup(logic)
-    logic._last_task_report = None
-    logic._scan_future = object()
+    logic.source_files = [p1]
+    logic.excluded_files = set()
+    logic.excluded_subfolders = set()
+    logic.file_service = object()
+    logic.on_worker_log = lambda *_: None
+    logic._scan_request_id = 1
+    monkeypatch.setattr(app_logic_module, "FileScannerRunnable", lambda **kw: SimpleNamespace(archive_to_temp_map={}))
+    logic._task_executor = SimpleNamespace(submit=lambda fn: Future())
+    MainAppLogic.start_file_scanning(logic, {})
+    assert logic._last_task_report is None
+    logic._task_executor = SimpleNamespace(submit=submit)
     stopped = []
     window = SimpleNamespace(app_logic=logic, _stop_output_sync_polling=lambda: stopped.append(True))
     MainWindow._on_task_report_ready(window, report)
     assert not calls and not stopped
 
     current = {"shared.cbz": "shared-cache", "new.cbz": "new-cache"}
-    logic._scan_request_id = 2
+    assert logic._scan_request_id == 2
     logic._start_translation_worker = lambda *args: None
     MainAppLogic.on_scanning_finished(logic, 2, {}, [p1], {}, current.copy(), set(), set())
     assert calls == [{"old.cbz": "old-cache"}]
@@ -1625,3 +1650,70 @@ def test_separate_runs_cannot_use_an_exact_name_owned_by_another_source(tmp_path
     assert plan_batch_inputs(translator, [(current, None)], info).skipped_count == 1
     assert json.loads(mapping.read_bytes()) == {occupied: other, destination: current}
     assert build_task_audit_report([current], {}, [], output_folder=str(out)).saved_files == (destination,)
+
+
+@pytest.mark.parametrize("poll", [False, True])
+def test_new_scan_does_not_replay_removed_output_during_active_task(tmp_path, poll, monkeypatch):
+    from manga_translator import output_paths
+
+    source = _save_dummy_image(tmp_path / "page.png")
+    out = tmp_path / "out"
+    model = FileCatalogModel()
+    model.set_snapshot(build_file_catalog_snapshot([source], output_folder=str(out)))
+    model.prepare_for_task_run([source], overwrite=True)
+    target = _save_dummy_image(out / "page.png")
+    if poll:
+        model.sync_output_paths({source: target})
+    else:
+        model.mark_file_translated(source, output_path=target)
+    assert model.item_for_path(source).is_translated
+    Path(target).rename(out / "removed.png")
+    refreshed = build_file_catalog_snapshot([source], output_folder=str(out))
+    monkeypatch.setattr(output_paths, "check_image", lambda _: pytest.fail("GUI decoded an image"))
+    model.set_snapshot(refreshed)
+    assert not model.item_for_path(source).is_translated
+    assert not model.snapshot.roots[0].output_path
+
+
+@pytest.mark.parametrize("state", ["old", "gone", "truncated", "foreign"])
+def test_audit_rechecks_skipped_outputs_without_applying_the_overwrite_cutoff(tmp_path, state):
+    source = _save_dummy_image(tmp_path / "page.png")
+    out = tmp_path / "out"
+    target = _save_dummy_image(out / "page.png")
+    os.utime(target, (10, 10))
+    result = dict(original_path=source, output_path=target, success=True, skipped=True, skip_reason="existing_output")
+    if state == "gone":
+        Path(target).rename(out / "removed.png")
+    if state == "truncated":
+        Path(target).write_bytes(b"broken")
+    if state == "foreign":
+        (out / "translation_map.json").write_text(
+            json.dumps({target: str(tmp_path / "other.png")}), encoding="utf-8",
+        )
+    report = build_task_audit_report(
+        [source], {}, [result], output_folder=str(out), min_output_mtime_ns=20_000_000_000,
+    )
+    assert report.skipped_count == int(state == "old")
+    assert report.missing_count == int(state != "old")
+    assert not report.failed_count and not report.saved_files
+
+
+def test_folder_progress_renders_a_single_failure_even_after_199_successes(tmp_path, request):
+    folder = tmp_path / "chapter"
+    _save_dummy_image(folder / "01.png")
+    workspace = managed_widget(request, FileWorkspace())
+    workspace.set_snapshot(build_file_catalog_snapshot([str(folder)]))
+    item = workspace.catalog_model.item_for_path(str(folder))
+    item.file_count, item.translated_count, item.failed_count = 200, 199, 1
+    view = workspace.view
+    option = QStyleOptionViewItem()
+    option.rect, option.font = QRect(0, 0, 600, 44), view.font()
+    canvas = QImage(600, 44, QImage.Format.Format_ARGB32)
+    canvas.fill(0)
+    painter = QPainter(canvas)
+    try:
+        view._delegate.paint(painter, option, view.workspace_model.index(0, 0))
+    finally:
+        painter.end()
+    # Restrict to the track, excluding the red failure count in the label.
+    assert any(canvas.pixelColor(x, 21).name() in {"#dc2626", "#f87171"} for x in range(495, 583))

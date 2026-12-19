@@ -1735,6 +1735,7 @@ class MainAppLogic(QObject):
     # region 核心任务逻辑
     def start_file_scanning(self, task_config: dict):
         """启动后台文件扫描任务"""
+        self._last_task_report = None
         self.state_manager.set_translating(True)
         self.state_manager.set_status_message("正在准备文件...")
 

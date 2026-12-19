@@ -82,6 +82,13 @@ class OutputDirectoryIndex(OutputFileIndex):
         super().__init__()
         self.layout = layout
 
+    def valid_reported_output(self, output, source, mode, minimum=0) -> bool:
+        """Use the same checks for live completions, incremental skips and the final report."""
+        text = mode in {"export_original", "export_translation"}
+        return valid_output(output, minimum, text_output=text, layout=self.layout) and (
+            text or mode == "translate_json_only" or self.belongs_to(output, source)
+        )
+
     def find_existing_output(
         self,
         source_path: str,
@@ -395,18 +402,22 @@ def build_task_audit_report(
         res = result_by_key.get(key)
 
         if res is not None and res.get("skipped"):
-            skipped_total += 1
-            group_skipped[group_key] += 1
-            if source_root and _is_archive_path(source_root) and (
-                res.get("skip_reason") == "missing_required_original_text"
-                or not res.get("output_path")
-                or not valid_output(res["output_path"], text_output=text_export)
-            ):
-                unavailable[group_key] = unavailable.get(group_key, 0) + 1
-            continue
+            # A deliberately reused file may predate this run. It must still be
+            # readable and owned by this page when the folder finishes.
+            output = res.get("output_path")
+            if not output or not verify_disk_outputs or index.valid_reported_output(output, source_path, workflow_mode):
+                skipped_total += 1
+                group_skipped[group_key] += 1
+                if source_root and _is_archive_path(source_root) and (
+                    not output or res.get("skip_reason") == "missing_required_original_text"
+                ):
+                    unavailable[group_key] = unavailable.get(group_key, 0) + 1
+                continue
+            res = {"success": False, "reason_kind": "missing", "error": missing_output_reason}
 
         if res is not None and not res.get("success"):
-            raw_error = str(res.get("error") or "").strip() or fallback_error_reason
+            missing = res.get("reason_kind") == "missing"
+            raw_error = str(res.get("error") or "").strip() or (missing_output_reason if missing else fallback_error_reason)
             entry = TaskFailureEntry(
                 source_path=source_path,
                 source_root=resolved_root,
@@ -415,11 +426,14 @@ def build_task_audit_report(
                 export_subdir=export_subdir,
                 relative_path=rel_path,
                 expected_output_path=expected_out,
-                reason_kind="failed",
+                reason_kind="missing" if missing else "failed",
                 error=raw_error,
                 summary=_summarize_error(raw_error),
             )
-            failed_total += 1
+            if missing:
+                missing_total += 1
+            else:
+                failed_total += 1
             group_failures[group_key].append(entry)
             all_issues.append(entry)
             continue
@@ -428,9 +442,8 @@ def build_task_audit_report(
         resolved_existing_output: Optional[str] = None
         if reported_output:
             norm_reported = os.path.abspath(os.path.normpath(str(reported_output)))
-            if not verify_disk_outputs or (
-                valid_output(norm_reported, minimum, text_output=text_export, layout=index.layout)
-                and (text_export or workflow_mode == "translate_json_only" or index.belongs_to(norm_reported, source_path))
+            if not verify_disk_outputs or index.valid_reported_output(
+                norm_reported, source_path, workflow_mode, minimum,
             ):
                 resolved_existing_output = norm_reported
 

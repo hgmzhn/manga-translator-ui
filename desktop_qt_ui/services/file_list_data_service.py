@@ -6,6 +6,7 @@ import json
 import os
 import re
 import threading
+import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from typing import Iterable, Mapping, Optional
@@ -85,6 +86,8 @@ class FileCatalogSnapshot:
     excluded_folders: tuple[str, ...] = ()
     excluded_files: tuple[str, ...] = ()
     warnings: tuple[str, ...] = ()
+    # Zero means a source-only scan that could not check the output directory.
+    output_scan_started_ns: int = field(default=0, compare=False)
     _node_coords_by_key: Optional[dict[str, tuple[tuple[int, ...], ...]]] = field(
         default=None, init=False, repr=False, compare=False
     )
@@ -414,6 +417,8 @@ class _CatalogBuilder:
         return tuple(sorted(folders, key=natural_sort_key)), tuple(sorted(files, key=natural_sort_key))
 
     def build(self) -> FileCatalogSnapshot:
+        # On Windows/Python 3.12 monotonic_ns can tie events a full frame apart.
+        output_scan_started_ns = time.perf_counter_ns() if self._output_index is not None else 0
         roots: list[FileCatalogNode] = []
         folders, standalone_files = self._root_sources()
         if self._output_index:
@@ -441,6 +446,7 @@ class _CatalogBuilder:
             excluded_folders=self.excluded_folder_paths,
             excluded_files=self.excluded_file_paths,
             warnings=tuple(self.warnings),
+            output_scan_started_ns=output_scan_started_ns,
         )
 
     def _scan_folder(self, folder_path: str, source_root: str) -> Optional[FileCatalogNode]:

@@ -7,8 +7,7 @@ from PyQt6.QtCore import QCoreApplication, QEvent
 
 def managed_widget(request, widget):
     def dispose():
-        if not sip.isdeleted(widget):
-            widget.close()
+        if not sip.isdeleted(widget) and widget.close() and not sip.isdeleted(widget):
             widget.deleteLater()
             # processEvents() runs unrelated timers and can leave DeferredDelete queued.
             QCoreApplication.sendPostedEvents(widget, QEvent.Type.DeferredDelete)
