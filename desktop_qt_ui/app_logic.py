@@ -2563,7 +2563,7 @@ class TranslationWorker(QObject):
         return {
             "source_path": os.path.abspath(source),
             "output_path": os.path.abspath(output) if output else None,
-            "json_path": os.path.abspath(project) if project and valid_project_json(project) else None,
+            "json_path": os.path.abspath(project) if project and valid_project_json(project, source=source) else None,
             "skipped": bool(entry.get("skipped")),
         }
 
@@ -3618,6 +3618,7 @@ class FileScannerRunnable(QRunnable):
                 if norm_archive in processed_archives:
                     return
                 processed_archives.add(norm_archive)
+                folder_layout.capture_source(archive_path)
 
                 try:
                     self._emit_progress(f"Extracting: {os.path.basename(archive_path)}")
@@ -3707,6 +3708,10 @@ class FileScannerRunnable(QRunnable):
 
             unique_files = list(dict.fromkeys(resolved_files))
             folder_layout.register_files(unique_files)
+            for path in unique_files:
+                if not self._is_running:
+                    return
+                folder_layout.capture_source(path)
             if self._is_running:
                 self._emit_finished(
                     unique_files,

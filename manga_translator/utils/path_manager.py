@@ -11,7 +11,7 @@ from functools import lru_cache
 from typing import Optional, Tuple
 
 from manga_translator.image_formats import SUPPORTED_IMAGE_EXTENSIONS
-from manga_translator.output_paths import path_key
+from manga_translator.output_paths import filename_bucket, path_key
 from manga_translator.utils.translation_template import (
     get_translation_output_format,
     normalize_translation_output_format,
@@ -155,16 +155,23 @@ def get_legacy_inpainted_path(image_path: str, create_dir: bool = True) -> str:
 @lru_cache(maxsize=32)
 def _duplicate_stems(directory: str, version: tuple[int, ...]) -> frozenset[str]:
     """Scan a directory once per version, even for a batch of thousands of pages."""
-    seen, duplicates = set(), set()
+    seen: dict[str, set[str]] = {}
+    duplicates = set()
     with os.scandir(directory) as entries:
         for entry in entries:
             stem, ext = os.path.splitext(entry.name)
             if ext.lower() not in SUPPORTED_IMAGE_EXTENSIONS or not entry.is_file():
                 continue
-            key = os.path.normcase(stem)
-            if key in seen:
-                duplicates.add(key)
-            seen.add(key)
+            # macOS and network volumes can be case insensitive even though
+            # normcase() is a no-op. Only the volume can prove a spelling alias.
+            names = seen.setdefault(filename_bucket(stem), set())
+            for prior in names:
+                try:
+                    if stem == prior or os.path.samefile(entry.path, os.path.join(directory, prior + ext)):
+                        duplicates.update((stem, prior))
+                except OSError:
+                    continue
+            names.add(stem)
     return frozenset(duplicates)
 
 
@@ -173,7 +180,7 @@ def _shared_stem(source: str) -> bool:
     try:
         info = os.stat(directory)
         version = (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns)
-        return os.path.normcase(os.path.splitext(name)[0]) in _duplicate_stems(directory, version)
+        return os.path.splitext(name)[0] in _duplicate_stems(directory, version)
     except OSError:
         return False
 
@@ -198,12 +205,18 @@ def _sidecar_path(image_path: str, subdir: str, suffix: str, create_dir: bool) -
     directory = os.path.join(folder, WORK_DIR_NAME, subdir)
     standard = os.path.join(directory, os.path.splitext(filename)[0] + suffix)
     distinct = os.path.join(directory, BY_FILENAME_SUBDIR, filename + suffix)
-    if os.path.isfile(distinct) or (
-        _shared_stem(source) and not (subdir == JSON_SUBDIR and _owns_project(source, standard))
-    ):
+    path = standard
+    if os.path.isfile(distinct):
         path = distinct
-    else:
-        path = standard
+    elif _shared_stem(source):
+        # A sibling can appear after a user has edited an existing text export.
+        # Keep the shared files for their recorded owner only. Never infer an
+        # owner from the text itself, or override a newer per-filename sidecar.
+        project = os.path.join(folder, WORK_DIR_NAME, JSON_SUBDIR, os.path.splitext(filename)[0] + "_translations.json")
+        if subdir != JSON_SUBDIR and not os.path.isfile(project):
+            project = get_legacy_json_path(source)
+        if not os.path.isfile(standard) or not _owns_project(source, project):
+            path = distinct
     if create_dir:
         os.makedirs(os.path.dirname(path), exist_ok=True)
     return path

@@ -408,3 +408,11 @@ def test_load_text_does_not_advertise_imported_boxes_as_an_active_detector():
     steps = {s.step_id: s for s in build_workflow_pipeline(config)}
     assert steps["detect"].kind == "inactive"
     assert "ocr" not in steps
+
+    config.detector.detector = "default"
+    config.detector.use_yolo_obb = True
+    steps = {s.step_id: s for s in build_workflow_pipeline(config)}
+    assert "YOLO" not in steps["detect"].detail
+    config.cli.load_text = False
+    steps = {s.step_id: s for s in build_workflow_pipeline(config)}
+    assert "YOLO" in steps["detect"].detail

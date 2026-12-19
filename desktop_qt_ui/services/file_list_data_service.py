@@ -17,6 +17,7 @@ from manga_translator.output_paths import (
     SUPPORTED_ARCHIVE_EXTENSIONS,
     OutputFileIndex,
     OutputLayout,
+    file_version,
     valid_output,
 )
 from manga_translator.utils.path_manager import (
@@ -163,7 +164,9 @@ class FileCatalogSnapshot:
             warnings=self.warnings,
         )
 
-    def _with_changes(self, changes, *, polling: bool = False, clearing: bool = False, mtimes=None) -> "FileCatalogSnapshot":
+    def _with_changes(
+        self, changes, *, polling: bool = False, clearing: bool = False, mtimes=None, verified: bool = False,
+    ) -> "FileCatalogSnapshot":
         """Group edits by tree coordinates so each affected folder is rebuilt only once."""
         index = self._get_node_coords_by_key()
         tree = {}
@@ -198,7 +201,7 @@ class FileCatalogSnapshot:
                     if polling and node.failed:
                         continue
                     if node.kind == KIND_IMAGE and node.requires_output and failure is None and not clearing and (
-                        not output_path or not valid_output(output_path, allow_empty_text=True)
+                        not output_path or (not verified and not valid_output(output_path, allow_empty_text=True))
                     ):
                         continue
                     if json_path:
@@ -254,12 +257,26 @@ class FileCatalogSnapshot:
                 return node.source_identity
         return None
 
-    def unchanged_results(self, previous: "FileCatalogSnapshot", results: Mapping) -> dict:
-        return {
-            path: result for path, result in results.items()
-            if (identity := self.source_identity(path)) is not None
-            and identity == previous.source_identity(path)
-        }
+    def unchanged_results(
+        self, previous: "FileCatalogSnapshot", results: Mapping, versions: Mapping | None = None,
+    ) -> dict:
+        """Prefer the worker's source version, even if the catalog predates a replacement."""
+        retained = {}
+        for path, result in results.items():
+            key = canonical_path_key(path)
+            recorded = versions[key] if versions and key in versions else previous.source_identity(path)
+            if recorded is not None and self.source_identity(path) == recorded:
+                retained[path] = result
+        return retained
+
+    def with_task_completions(self, pages: Mapping) -> "FileCatalogSnapshot":
+        """Replay worker-confirmed updates in one pass over an older in-flight scan."""
+        return self._with_changes(
+            ((path, (output, project, None)) for path, (output, project, _) in pages.items()),
+            polling=True,
+            mtimes={output: mtime for output, _, mtime in pages.values() if output},
+            verified=True,
+        )
 
     def with_archive_results(self, results: Mapping[str, str | None]) -> "FileCatalogSnapshot":
         return self._with_changes((path, (None, None, failure)) for path, failure in results.items())
@@ -490,7 +507,7 @@ class _CatalogBuilder:
         self.seen_files.add(file_key)
 
         try:
-            stat = os.stat(normalized, follow_symlinks=extension in SUPPORTED_ARCHIVE_EXTENSIONS)
+            stat = os.stat(normalized)  # Version the page actually read, including explicit symlink targets.
             mtime_ns, size = stat.st_mtime_ns, stat.st_size
         except OSError as exc:
             self.warnings.append(f"无法读取文件 {normalized}: {exc}")
@@ -551,7 +568,7 @@ class _CatalogBuilder:
             requires_output=kind == KIND_IMAGE and self.workflow_mode in {
                 "export_original", "export_translation", "translate_json_only",
             },
-            source_identity=(stat.st_dev, stat.st_ino, stat.st_ctime_ns, mtime_ns, size),
+            source_identity=file_version(stat),
             translated_count=translated_count,
         )
 

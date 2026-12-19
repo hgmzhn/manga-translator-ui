@@ -51,20 +51,20 @@ def _unique_subdirs(roots: Iterable[str], occupied: Iterable[str] = ()) -> dict[
             root = os.path.abspath(root)
             name = os.path.basename(root) or "root"
             names[root] = os.path.splitext(name)[0] if is_archive(root) else name
-    counts = Counter(_candidate_key(name) for name in names.values())
-    unavailable = {_candidate_key(name) for name in occupied}
+    counts = Counter(filename_bucket(name) for name in names.values())
+    unavailable = {filename_bucket(name) for name in occupied}
     reserved = unavailable | {name for name, count in counts.items() if count == 1}
     result = {}
     for root, name in sorted(names.items()):
-        key = _candidate_key(name)
+        key = filename_bucket(name)
         if counts[key] > 1 or key in unavailable:
             parent = os.path.basename(os.path.dirname(root)) or "root"
             prefix = name = f"{parent}_{name}"
             suffix = 2
-            while _candidate_key(name) in reserved:
+            while filename_bucket(name) in reserved:
                 name = f"{prefix}_{suffix}"
                 suffix += 1
-            reserved.add(_candidate_key(name))
+            reserved.add(filename_bucket(name))
         result[path_key(root)] = name
     return result
 
@@ -75,6 +75,7 @@ class OutputLayout:
     def __init__(self, roots: Iterable[str] = (), standalone: Iterable[str] = ()):
         selected = set(roots)
         standalone = tuple(standalone)
+        self.source_versions: dict[str, tuple[int, ...] | None] = {}
         self._before: dict[str, tuple[int, ...] | None] = {}
         self._name_conflicts: dict[str, str] = {}
         self._directory_aliases: dict[tuple[str, str], bool] = {}
@@ -84,7 +85,7 @@ class OutputLayout:
                 selected.add(path)
                 continue
             parent, filename = os.path.split(os.path.abspath(path))
-            by_stem[_candidate_key(os.path.splitext(filename)[0])].add(parent)
+            by_stem[filename_bucket(os.path.splitext(filename)[0])].add(parent)
         self.subdirs = _unique_subdirs(selected)
         # Allocate once across all duplicate stems, avoiding an O(stems * folders) scan.
         self._loose = _unique_subdirs(
@@ -97,26 +98,46 @@ class OutputLayout:
         # Keep that namespace separate from files routed into folder subdirectories.
         self._flat_files = {
             path_key(path) for path in standalone
-            if _candidate_key(os.path.splitext(os.path.basename(path))[0]) not in self._duplicate_stems
+            if filename_bucket(os.path.splitext(os.path.basename(path))[0]) not in self._duplicate_stems
         }
         self.register_files(standalone)
+
+    def capture_source(self, path: str) -> None:
+        """Record the source used by the worker, independent of the last UI scan."""
+        try:
+            version = file_version(os.stat(path))
+        except OSError:
+            version = None
+        self.source_versions[path_key(path)] = version
 
     def capture_output(self, path: str) -> None:
         """Record the pre-write state for a task or retry round, on the worker."""
         key = path_key(path)
         try:
-            self._before[key] = _file_version(os.stat(path))
+            self._before[key] = file_version(os.stat(path))
         except FileNotFoundError:
             self._before[key] = None
         except OSError:
             self._before.pop(key, None)
 
-    def changed_output(self, path: str) -> bool:
+    def changed_output(self, path: str, info: os.stat_result) -> bool | None:
+        """Return None for an uncaptured path, distinct from a confirmed stale file."""
         key = path_key(path)
-        try:
-            return key in self._before and self._before[key] != _file_version(os.stat(path))
-        except OSError:
-            return False
+        if key not in self._before:
+            return None
+        before = self._before[key]
+        if before is None:
+            return True
+        if not info.st_ino and before[1]:
+            # Windows DirEntry.stat() omits the volume and file IDs. Compare
+            # like with like when size and time alone cannot prove a write.
+            if before[3:] != (info.st_mtime_ns, info.st_size):
+                return True
+            try:
+                info = os.stat(path)
+            except OSError:
+                return False
+        return before != file_version(info)
 
     def register_files(self, files: Iterable[str]) -> None:
         """Index complete sibling sets before looking up alternate image extensions."""
@@ -125,10 +146,10 @@ class OutputLayout:
             full_path = os.path.abspath(source)
             stem, ext = os.path.splitext(full_path)
             if ext.lower() in SUPPORTED_IMAGE_EXTENSIONS:
-                by_stem[_candidate_key(stem)].add(full_path)
+                by_stem[filename_bucket(stem)].add(full_path)
         reserved = set(by_stem)
         flat_reserved = {
-            _candidate_key(os.path.splitext(os.path.basename(path))[0])
+            filename_bucket(os.path.splitext(os.path.basename(path))[0])
             for paths in by_stem.values() for path in paths if path_key(path) in self._flat_files
         }
         for paths in sorted(sorted(group) for group in by_stem.values() if len(group) > 1):
@@ -136,15 +157,15 @@ class OutputLayout:
                 flat = path_key(path) in self._flat_files
                 candidate = path
                 number = 2
-                while _candidate_key(candidate) in reserved or (
-                    flat and _candidate_key(os.path.basename(candidate)) in flat_reserved
+                while filename_bucket(candidate) in reserved or (
+                    flat and filename_bucket(os.path.basename(candidate)) in flat_reserved
                 ):
                     candidate = f"{path}_{number}"
                     number += 1
-                reserved.add(_candidate_key(candidate))
+                reserved.add(filename_bucket(candidate))
                 name = os.path.basename(candidate)
                 if flat:
-                    flat_reserved.add(_candidate_key(name))
+                    flat_reserved.add(filename_bucket(name))
                 self._name_conflicts[path_key(path)] = name
 
     def allow_other_format(self, source: str, fmt: str | None) -> bool:
@@ -203,7 +224,7 @@ class OutputLayout:
         elif output:
             directory = _archive_dir(parent, output) or self._folder_dir(parent, output, root)
             if not directory:
-                subdir = self._loose.get(path_key(parent), "") if _candidate_key(stem) in self._duplicate_stems else ""
+                subdir = self._loose.get(path_key(parent), "") if filename_bucket(stem) in self._duplicate_stems else ""
                 directory = os.path.join(output, subdir)
             if self._same_directory(directory, parent):
                 # The selected output root would overwrite the source itself.
@@ -242,8 +263,14 @@ def write_text_export(path: str, content: str) -> None:
     try:
         signature = _empty_text_signature(os.stat(staged))
         if previous is None:
-            with open(marker, "xb") as stream:
-                stream.write(signature)
+            # An occupied name must never be deleted when exclusive creation fails.
+            marker_file = open(marker, "xb")
+            try:
+                with marker_file as stream:
+                    stream.write(signature)
+            except OSError:
+                os.unlink(marker)
+                raise
         else:
             atomic_write_bytes(marker, signature)
         try:
@@ -260,16 +287,19 @@ def write_text_export(path: str, content: str) -> None:
             os.unlink(staged)
 
 
-def _file_version(info: os.stat_result) -> tuple[int, ...]:
+def file_version(info: os.stat_result) -> tuple[int, ...]:
     return info.st_dev, info.st_ino, info.st_ctime_ns, info.st_mtime_ns, info.st_size
 
 
-def _current_output(path: str, modified: int, minimum: int, layout: OutputLayout | None) -> bool:
-    if modified >= minimum:
+def _current_output(path: str, info: os.stat_result, minimum: int, layout: OutputLayout | None) -> bool:
+    if minimum <= 0:
         return True
-    # FAT timestamps can round down by up to two seconds. Never grant that
-    # allowance solely on time: an unchanged prior output is still stale.
-    return bool(layout and minimum - modified <= 2_000_000_000 and layout.changed_output(path))
+    changed = layout.changed_output(path, info) if layout else None
+    if changed is False:
+        return False  # A future timestamp does not make an unchanged file a new result.
+    # FAT can round down by up to two seconds. Only allow this for proven writes.
+    tolerance = 2_000_000_000 if changed else 0
+    return info.st_mtime_ns >= minimum - tolerance
 
 
 def valid_output(
@@ -280,7 +310,7 @@ def valid_output(
         return False
     try:
         info = os.stat(path)
-        if not stat.S_ISREG(info.st_mode) or not _current_output(path, info.st_mtime_ns, min_mtime_ns, layout):
+        if not stat.S_ISREG(info.st_mode) or not _current_output(path, info, min_mtime_ns, layout):
             return False
         if info.st_size > 0:
             return True
@@ -295,7 +325,9 @@ def valid_output(
     return False
 
 
-def valid_project_json(path: str, min_mtime_ns: int = 0, *, layout: OutputLayout | None = None) -> bool:
+def valid_project_json(
+    path: str, min_mtime_ns: int = 0, *, layout: OutputLayout | None = None, source: str | None = None,
+) -> bool:
     """A truncated JSON file is not a completed project, even if it has a size."""
     if not valid_output(path, min_mtime_ns, layout=layout):
         return False
@@ -304,7 +336,13 @@ def valid_project_json(path: str, min_mtime_ns: int = 0, *, layout: OutputLayout
             data = json.load(stream)
         if not isinstance(data, dict) or not data:
             return False
-        page = next(iter(data.values()))
+        if source:
+            page = next((
+                value for key, value in data.items()
+                if path_key(key) == path_key(source) or os.path.normcase(key) == os.path.normcase(os.path.basename(source))
+            ), None)
+        else:
+            page = next(iter(data.values()))
         return isinstance(page, list) or (isinstance(page, dict) and isinstance(page.get("regions"), list))
     except (OSError, ValueError):
         return False
@@ -347,14 +385,14 @@ class ProjectCommit:
         except FileNotFoundError:
             self._previous = None
         atomic_write_bytes(path, data)
-        self._installed = (path, _file_version(os.stat(path)))
+        self._installed = (path, file_version(os.stat(path)))
 
     def rollback(self) -> None:
         if not self._installed:
             return
         path, version = self._installed
         try:
-            if _file_version(os.stat(path)) != version:
+            if file_version(os.stat(path)) != version:
                 return  # Another writer has superseded this version.
             if self._previous is None:
                 os.unlink(path)
@@ -367,6 +405,8 @@ class ProjectCommit:
 def install_image(staged: str, output: str, overwrite: bool) -> None:
     """Publish a finished image, preserving any competing incremental output."""
     if overwrite or (os.path.isfile(output) and not os.stat(output).st_size):
+        if os.name != "nt" and os.path.isfile(output) and not os.path.islink(output):
+            os.chmod(staged, stat.S_IMODE(os.stat(output).st_mode) & 0o777)
         os.replace(staged, output)
     elif os.name == "nt":
         os.rename(staged, output)  # On Windows rename refuses an occupied destination.
@@ -383,7 +423,7 @@ def install_image(staged: str, output: str, overwrite: bool) -> None:
             os.replace(staged, output)
 
 
-def _candidate_key(name: str) -> str:
+def filename_bucket(name: str) -> str:
     # Only a lookup bucket. The filesystem decides whether a spelling is an alias.
     return unicodedata.normalize("NFC", name).casefold()
 
@@ -392,15 +432,15 @@ class OutputFileIndex:
     """Index nonempty files once per directory, including valid symlink targets."""
 
     def __init__(self):
-        self._entries: dict[str, dict[str, list[tuple[str, int]]]] = {}
+        self._entries: dict[str, dict[str, list[tuple[str, os.stat_result]]]] = {}
         self._sources: dict[str, dict[str, str]] = {}
 
     def clear(self) -> None:
         self._entries.clear()
         self._sources.clear()
 
-    def _mapped_source(self, path: str) -> str | None:
-        """An alternate extension needs positive evidence from the saver, not just a stem."""
+    def mapped_source(self, path: str) -> str | None:
+        """Return the normalized source key recorded by the saver, if available."""
         directory = os.path.dirname(path)
         if directory not in self._sources:
             mapping = {}
@@ -417,7 +457,7 @@ class OutputFileIndex:
             self._sources[directory] = mapping
         return self._sources[directory].get(path_key(path))
 
-    def _scan(self, directory: str) -> dict[str, list[tuple[str, int]]]:
+    def _scan(self, directory: str) -> dict[str, list[tuple[str, os.stat_result]]]:
         if directory in self._entries:
             return self._entries[directory]
         files = defaultdict(list)
@@ -431,7 +471,7 @@ class OutputFileIndex:
                     if not stat.S_ISREG(info.st_mode) or info.st_size <= 0:
                         continue
                     stem = os.path.splitext(entry.name)[0]
-                    files[_candidate_key(stem)].append((entry.path, info.st_mtime_ns))
+                    files[filename_bucket(stem)].append((entry.path, info))
         except OSError:
             pass
         self._entries[directory] = files
@@ -444,8 +484,8 @@ class OutputFileIndex:
         directory, name = os.path.split(os.path.abspath(expected))
         stem, extension = os.path.splitext(name)
         fallback = []
-        for path, modified in self._scan(directory).get(_candidate_key(stem), ()):
-            if not _current_output(path, modified, min_mtime_ns, layout):
+        for path, info in self._scan(directory).get(filename_bucket(stem), ()):
+            if not _current_output(path, info, min_mtime_ns, layout):
                 continue
             if os.path.basename(path) == name:
                 return path
@@ -460,6 +500,6 @@ class OutputFileIndex:
             except OSError:
                 continue
             fallback.append(path)
-        if len(fallback) == 1 and self._mapped_source(fallback[0]) == path_key(alternate_for):
+        if len(fallback) == 1 and self.mapped_source(fallback[0]) == path_key(alternate_for):
             return fallback[0]
         return None

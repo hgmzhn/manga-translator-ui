@@ -53,15 +53,25 @@ class BatchInputPlan:
         return len(self.skipped_contexts)
 
     def merge_results(self, processed_contexts: list[Context]) -> list[Context]:
-        # Reserve each skipped occurrence before assigning processed duplicates.
-        # The same path may be submitted with a different config on the next page.
-        skipped = {ctx.batch_input_index: ctx for ctx in self.skipped_contexts}
-        positions = defaultdict(deque)
-        for index, item in enumerate(self.source_items):
-            if index not in skipped:
-                positions[path_key(input_path(item))].append(index)
-        results = list(skipped.items())
+        # Load errors are emitted before rendered pages in a batch. Reserve each
+        # exact occurrence, including skips, before pairing any path-only results.
+        reserved = {ctx.batch_input_index: ctx for ctx in self.skipped_contexts}
+        pending = [index for index in range(len(self.source_items)) if index not in reserved]
+        remaining = []
         for ctx in processed_contexts:
+            position = getattr(ctx, "batch_pending_index", None)
+            if position is not None:
+                index = pending[position]
+                ctx.batch_input_index = index
+                reserved[index] = ctx
+            else:
+                remaining.append(ctx)
+        positions = defaultdict(deque)
+        for index in pending:
+            if index not in reserved:
+                positions[path_key(input_path(self.source_items[index]))].append(index)
+        results = list(reserved.items())
+        for ctx in remaining:
             queue = positions[path_key(getattr(ctx, "image_name", "") or "")]
             results.append((queue.popleft() if queue else len(self.source_items), ctx))
         return [ctx for _, ctx in sorted(results, key=lambda pair: pair[0])]
@@ -145,7 +155,7 @@ def _skip_decision(
     custom_json = getattr(translator, "text_output_file", None)
     if not direct_paste and (translator.save_text or custom_json):
         project = custom_json or find_json_path(image_path)
-        if not project or not valid_project_json(project):
+        if not project or not valid_project_json(project, source=image_path if custom_json else None):
             return SkipDecision(
                 "existing_output_without_project",
                 "Existing image preserved. No matching project JSON is available. "

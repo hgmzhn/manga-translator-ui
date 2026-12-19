@@ -291,6 +291,7 @@ class FileCatalogModel(QAbstractItemModel):
         self._image_items: list[_CatalogItem] = []
         self._thumbnails: dict[str, QPixmap] = {}
         self.snapshot = FileCatalogSnapshot.empty()
+        self._task_active = False
 
     def index(self, row: int, column: int, parent: QModelIndex = QModelIndex()) -> QModelIndex:
         if column != 0 or row < 0:
@@ -355,13 +356,26 @@ class FileCatalogModel(QAbstractItemModel):
         return Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
 
     def set_snapshot(self, snapshot: FileCatalogSnapshot) -> None:
-        # A fresh catalog already reflects the selected workflow and output directory.
+        # A scan requested before a completion may finish after its signal. Keep
+        # only the active task's changes for the same source, never across tasks.
+        completed = {}
+        if self._task_active:
+            completed = snapshot.unchanged_results(self.snapshot, {
+                item.path: (item.output_path, item.json_path, item.output_mtime_ns)
+                for item in self._image_items if item.task_status == "translated"
+            })
+            if completed:
+                snapshot = snapshot.with_task_completions(completed)
         pending = {key for key, item in self._path_items.items() if item.task_status == "pending"}
         self.beginResetModel()
         self.snapshot = snapshot
         self._roots = [_CatalogItem(node, row=index) for index, node in enumerate(snapshot.roots)]
         self._thumbnails.clear()
         self._reindex()
+        for path in completed:
+            item = self.item_for_path(path)
+            if item and not item.failed:
+                item.task_status = "translated"
         for key in pending:
             item = self._path_items.get(key)
             if item and not item.failed:
@@ -522,6 +536,7 @@ class FileCatalogModel(QAbstractItemModel):
         overwrite: bool = False,
     ) -> None:
         """新任务启动时清理旧失败状态；若覆盖输出，将本轮待处理文件置为进行中待翻译状态。"""
+        self._task_active = True
         target_keys = (
             {canonical_path_key(path) for path in source_paths if path}
             if source_paths
@@ -543,7 +558,7 @@ class FileCatalogModel(QAbstractItemModel):
                 if in_target and item.task_status != "pending":
                     item.task_status = "pending"
                     item_changed = True
-            elif item.task_status == "pending":
+            elif item.task_status in {"pending", "translated"}:
                 item.task_status = ""
                 item_changed = True
 
@@ -560,6 +575,7 @@ class FileCatalogModel(QAbstractItemModel):
 
     def finish_task_run(self) -> None:
         """Release pending items on cancel or completion without erasing real failures."""
+        self._task_active = False
         changed = []
         for item in self._image_items:
             if item.task_status == "pending":

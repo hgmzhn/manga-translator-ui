@@ -1212,3 +1212,15 @@ def test_retry_keeps_original_offsets_for_incrementally_recovered_context(tmp_pa
     assert plan.skipped_contexts[0].batch_input_index == 1
     with pytest.raises(ValueError, match="source_positions"):
         plan_batch_inputs(translator, items[:-1], info)
+
+
+def test_retry_event_requires_matching_project_metadata(tmp_path):
+    source = _create_image(tmp_path / "page.png")
+    other = _create_image(tmp_path / "sibling.png")
+    project = tmp_path / "project.json"
+    output = _create_image(tmp_path / "out" / "page.png")
+    entry = {"original_path": source, "json_path": str(project), "output_path": output}
+    project.write_text(json.dumps({other: {"regions": []}}), encoding="utf-8")
+    assert TranslationWorker._completion_event(entry)["json_path"] is None
+    project.write_text(json.dumps({source: {"regions": []}}), encoding="utf-8")
+    assert TranslationWorker._completion_event(entry)["json_path"] == str(project)

@@ -431,7 +431,7 @@ def build_workflow_pipeline(
             )
             return
         extras = []
-        if bool(_field(detector_cfg, "use_yolo_obb", False)):
+        if mode != "load_text" and bool(_field(detector_cfg, "use_yolo_obb", False)):
             extras.append("YOLO")
         if bool(_field(detector_cfg, "use_sfx_filter", False)):
             extras.append("SFX")
