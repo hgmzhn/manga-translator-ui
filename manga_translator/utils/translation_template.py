@@ -1,9 +1,9 @@
-import os
 import logging
+import os
 import re
 from typing import Optional, Tuple
 
-from manga_translator.runtime_paths import get_config_path
+from manga_translator.runtime_paths import get_application_dir, get_config_path
 
 logger = logging.getLogger(__name__)
 
@@ -53,9 +53,19 @@ def parse_translation_template_config(template_string: str) -> Tuple[str, str]:
     return output_format, template_content
 
 
+def resolve_translation_template(custom_path: Optional[str] = None) -> str:
+    """Match the editor's explicit, environment and default template precedence."""
+    for candidate in (custom_path, os.getenv("MANGA_TEMPLATE_PATH")):
+        if candidate:
+            path = candidate if os.path.isabs(candidate) else os.path.join(get_application_dir(), candidate)
+            if os.path.isfile(path):
+                return path
+    return _DEFAULT_TEMPLATE_PATH
+
+
 def get_translation_output_format(template_path: Optional[str] = None) -> str:
     """读取模板配置的导出扩展名；文件缺失或无参数时默认 JSON。"""
-    final_path = template_path or _DEFAULT_TEMPLATE_PATH
+    final_path = template_path or resolve_translation_template()
     try:
         with open(final_path, 'r', encoding='utf-8') as f:
             template_string = f.read()

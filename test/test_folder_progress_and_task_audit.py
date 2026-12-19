@@ -1,4 +1,5 @@
 import _bootstrap  # noqa: F401, I001
+from _qt_widgets import managed_widget
 
 import json
 import os
@@ -271,7 +272,7 @@ def test_catalog_snapshot_compares_input_and_output_folders_without_json(tmp_pat
     ) is None
 
 
-def test_folder_progress_propagates_on_translate_fail_overwrite_and_workspace_paint(tmp_path):
+def test_folder_progress_propagates_on_translate_fail_overwrite_and_workspace_paint(tmp_path, request):
     ch1 = tmp_path / "Vol1"
     out_root = tmp_path / "out"
     p1 = _save_dummy_image(ch1 / "01.png")
@@ -279,7 +280,7 @@ def test_folder_progress_propagates_on_translate_fail_overwrite_and_workspace_pa
     p3 = _save_dummy_image(ch1 / "03.png")
 
     snapshot = build_file_catalog_snapshot([str(ch1)], output_folder=str(out_root))
-    workspace = FileWorkspace()
+    workspace = managed_widget(request, FileWorkspace())
     workspace.set_snapshot(snapshot)
     model = workspace.catalog_model
 
@@ -336,10 +337,6 @@ def test_folder_progress_propagates_on_translate_fail_overwrite_and_workspace_pa
             delegate.paint(painter, opt, idx)
     finally:
         painter.end()
-
-    workspace.close()
-    workspace.deleteLater()
-    _QT_APP.processEvents()
 
 
 def test_polling_cannot_clear_failures_or_restore_old_output_after_directory_change(tmp_path):
@@ -514,7 +511,7 @@ def test_export_preserves_existing_targets_even_across_runs(tmp_path):
     assert original.read_bytes() == before
 
 
-def test_task_report_dialog_displays_grouped_issues_and_exports(tmp_path):
+def test_task_report_dialog_displays_grouped_issues_and_exports(tmp_path, request):
     ch1 = tmp_path / "Ch01"
     ch2 = tmp_path / "Ch02"
     out_root = tmp_path / "out"
@@ -545,41 +542,37 @@ def test_task_report_dialog_displays_grouped_issues_and_exports(tmp_path):
         can_open_editor=True,
         directory_picker=lambda *_args: str(export_dest),
     )
-    try:
-        assert dialog.issue_tree.topLevelItemCount() == 2
-        first_group = dialog.issue_tree.topLevelItem(0)
-        second_group = dialog.issue_tree.topLevelItem(1)
-        assert first_group.text(0) == "Ch01"
-        assert first_group.text(1) == "2/3"  # 1 skipped + 1 succeeded out of 3
-        assert first_group.childCount() == 1
-        assert first_group.child(0).text(0) == "002.png"
-        assert second_group.text(0) == "Ch02"
-        assert second_group.childCount() == 1
-        assert second_group.child(0).text(0) == "005.png"
+    managed_widget(request, dialog)
+    assert dialog.issue_tree.topLevelItemCount() == 2
+    first_group = dialog.issue_tree.topLevelItem(0)
+    second_group = dialog.issue_tree.topLevelItem(1)
+    assert first_group.text(0) == "Ch01"
+    assert first_group.text(1) == "2/3"  # 1 skipped + 1 succeeded out of 3
+    assert first_group.childCount() == 1
+    assert first_group.child(0).text(0) == "002.png"
+    assert second_group.text(0) == "Ch02"
+    assert second_group.childCount() == 1
+    assert second_group.child(0).text(0) == "005.png"
 
-        finished = QSignalSpy(dialog.export_finished)
-        dialog.export_failed_button.click()
-        assert not dialog.export_failed_button.isEnabled()
-        assert finished.wait(5000)
-        assert dialog.export_failed_button.isEnabled()
+    finished = QSignalSpy(dialog.export_finished)
+    dialog.export_failed_button.click()
+    assert not dialog.export_failed_button.isEnabled()
+    assert finished.wait(5000)
+    assert dialog.export_failed_button.isEnabled()
 
-        assert dialog.last_export_result is not None
-        assert dialog.last_export_result.copied_count == 2
-        assert (export_dest / "Ch01" / "002.png").is_file()
-        assert (export_dest / "Ch02" / "005.png").is_file()
-        assert dialog._export_feedback_row.isVisible() or bool(dialog.export_status_label.text())
+    assert dialog.last_export_result is not None
+    assert dialog.last_export_result.copied_count == 2
+    assert (export_dest / "Ch01" / "002.png").is_file()
+    assert (export_dest / "Ch02" / "005.png").is_file()
+    assert dialog._export_feedback_row.isVisible() or bool(dialog.export_status_label.text())
 
-        # An invalid destination must clear feedback from the preceding success.
-        dialog.export_failed_to(str(export_dest / "Ch01" / "002.png"))
-        assert dialog.last_export_result is None
-        assert finished.wait(5000)
-        assert dialog.last_export_result.errors
-        assert dialog.open_exported_button.isHidden()
-        assert str(export_dest) not in dialog.export_status_label.text()
-    finally:
-        dialog.close()
-        dialog.deleteLater()
-        _QT_APP.processEvents()
+    # An invalid destination must clear feedback from the preceding success.
+    dialog.export_failed_to(str(export_dest / "Ch01" / "002.png"))
+    assert dialog.last_export_result is None
+    assert finished.wait(5000)
+    assert dialog.last_export_result.errors
+    assert dialog.open_exported_button.isHidden()
+    assert str(export_dest) not in dialog.export_status_label.text()
 
 
 def test_manga_translator_notify_file_failed_is_idempotent(tmp_path):

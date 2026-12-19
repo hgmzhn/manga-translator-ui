@@ -1,4 +1,5 @@
 import _bootstrap  # noqa: F401, I001
+from _qt_widgets import managed_widget
 
 import json
 from types import SimpleNamespace
@@ -237,7 +238,7 @@ def test_special_workflow_modes_match_backend_stages():
     assert steps_replace[-1].target_setting_key == "render.enable_template_alignment"
 
 
-def test_workflow_pipeline_bar_click_and_navigate_to_settings_row():
+def test_workflow_pipeline_bar_click_and_navigate_to_settings_row(request):
     i18n = _make_i18n("zh_CN")
     config = AppSettings()
     config.upscale.upscaler = "esrgan"
@@ -272,6 +273,7 @@ def test_workflow_pipeline_bar_click_and_navigate_to_settings_row():
             self.settings_desc_text.setText(description)
 
     view = _FakeView()
+    managed_widget(request, view.settings_page)
     # Register a real _ClickableRow inside the Mode Specific tab
     from PyQt6.QtWidgets import QComboBox
 
@@ -281,7 +283,7 @@ def test_workflow_pipeline_bar_click_and_navigate_to_settings_row():
     dynamic_settings._register_setting_row(view, "upscale.upscale_ratio", row, panel_layout)
     dynamic_settings._append_settings_row(panel_layout, row)
 
-    bar = WorkflowPipelineBar()
+    bar = managed_widget(request, WorkflowPipelineBar())
     steps = build_workflow_pipeline(config, translate=i18n.translate)
     bar.set_steps(steps)
     bar.step_clicked.connect(
@@ -315,12 +317,9 @@ def test_workflow_pipeline_bar_click_and_navigate_to_settings_row():
     assert view.settings_desc_key.text() == "colorizer.colorizer"
 
     bar.apply_theme()
-    bar.deleteLater()
-    view.settings_page.deleteLater()
-    _QT_APP.processEvents()
 
 
-def test_skip_existing_toggle_syncs_with_overwrite_and_pipeline_badge():
+def test_skip_existing_toggle_syncs_with_overwrite_and_pipeline_badge(request):
     i18n = _make_i18n("zh_CN")
     config = AppSettings()
     config.cli.overwrite = True
@@ -332,7 +331,7 @@ def test_skip_existing_toggle_syncs_with_overwrite_and_pipeline_badge():
         def setCheckedSilently(self, value: bool):
             self.checked = bool(value)
 
-    bar = WorkflowPipelineBar()
+    bar = managed_widget(request, WorkflowPipelineBar())
     settings_overwrite_switch = _FakeSwitch(checked=True)
     translation_skip_switch = _FakeSwitch(checked=False)
 
@@ -362,9 +361,6 @@ def test_skip_existing_toggle_syncs_with_overwrite_and_pipeline_badge():
     main_view_runtime.refresh_workflow_pipeline(view)
     assert translation_skip_switch.checked is False
     assert not any(step.step_id == "skip_existing" for step in bar.steps)
-
-    bar.deleteLater()
-    _QT_APP.processEvents()
 
 
 @pytest.mark.parametrize("locale", ["zh_CN", "zh_TW", "en_US", "ja_JP", "ko_KR", "es_ES"])
