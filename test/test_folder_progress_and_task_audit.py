@@ -1369,3 +1369,33 @@ def test_task_reports_use_the_current_scan_instead_of_the_preceding_catalog(tmp_
     archive.write_bytes(b"newer archive")
     MainWindow._on_main_catalog_ready(window, "main", 7, build_file_catalog_snapshot(sources))
     assert not window._archive_results and not window._pending_task_failure_markers
+
+
+def test_empty_text_follows_the_same_target_as_nonempty_export(tmp_path, monkeypatch):
+    from manga_translator.output_paths import valid_output, write_text_export
+
+    target = tmp_path / "shared" / "page.txt"
+    target.parent.mkdir()
+    target.write_text("previous", encoding="utf-8")
+    alias = tmp_path / "export.txt"
+    try:
+        alias.symlink_to(target)
+        linked = True
+    except OSError:
+        # Windows may restrict symbolic link creation. Still exercise the
+        # publication and marker paths after resolving a linked destination.
+        linked = False
+        realpath = os.path.realpath
+
+        def resolve(path, **kwargs):
+            return str(target) if Path(path) == alias else realpath(path, **kwargs)
+
+        monkeypatch.setattr(os.path, "realpath", resolve)
+    write_text_export(str(alias), "")
+    assert target.read_bytes() == b""
+    assert valid_output(str(target), allow_empty_text=True)
+    if linked:
+        assert alias.is_symlink() and valid_output(str(alias), allow_empty_text=True)
+    write_text_export(str(alias), "edited")
+    assert target.read_text(encoding="utf-8") == "edited"
+    assert alias.is_symlink() if linked else not alias.exists()

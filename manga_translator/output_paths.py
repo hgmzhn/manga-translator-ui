@@ -245,6 +245,8 @@ def _empty_text_signature(info: os.stat_result) -> bytes:
 
 def write_text_export(path: str, content: str) -> None:
     """Never truncate a previous export when its empty-page marker cannot be saved."""
+    # Atomic replacement must publish at the target, not replace a user's link.
+    path = os.path.realpath(path)
     if content:
         atomic_write_bytes(path, content.encode("utf-8"))
         return
@@ -261,6 +263,8 @@ def write_text_export(path: str, content: str) -> None:
     with tempfile.NamedTemporaryFile(dir=os.path.dirname(os.path.abspath(path)), delete=False) as stream:
         staged = stream.name
     try:
+        if os.name != "nt" and os.path.isfile(path):
+            os.chmod(staged, stat.S_IMODE(os.stat(path).st_mode) & 0o777)
         signature = _empty_text_signature(os.stat(staged))
         if previous is None:
             # An occupied name must never be deleted when exclusive creation fails.
@@ -315,7 +319,7 @@ def valid_output(
         if info.st_size > 0:
             return True
         if allow_empty_text:
-            marker = _empty_text_marker(path)
+            marker = _empty_text_marker(os.path.realpath(path))
             if os.path.isfile(marker) and not os.path.islink(marker):
                 with open(marker, "rb") as stream:
                     legacy = f"mt-empty-v1 {info.st_ino} {info.st_mtime_ns} {info.st_ctime_ns}".encode("ascii")
