@@ -29,8 +29,16 @@ from manga_translator.image_formats import (
 from manga_translator.output_paths import (
     OutputFileIndex,
     OutputLayout,
+    check_image,
     normalize_output_format,
     path_key,
+    project_page_key,
+)
+from manga_translator.output_publication import (
+    image_target,
+    mapped_output,
+    publication_lock,
+    require_complete_project,
 )
 from manga_translator.rendering.rich_text import is_redundant_plain_document
 from manga_translator.utils import open_pil_image, save_pil_image
@@ -333,6 +341,7 @@ class ExportService:
                 job.output_path,
                 job.config,
                 source_image=source_image,
+                source_path=job.source_path,
             )
             self.logger.info(
                 f"Image exported successfully to: {job.output_path} (total {time.perf_counter() - export_started:.2f}s, backend rendering {render_elapsed:.2f}s, saving {time.perf_counter() - save_started:.2f}s)"
@@ -418,7 +427,7 @@ class ExportService:
             return {}
 
         try:
-            with open(json_path, "r", encoding="utf-8") as f:
+            with open(json_path, "r", encoding="utf-8-sig") as f:
                 existing_data = json.load(f)
         except Exception as e:
             self.logger.debug(f"Failed to read existing JSON; cannot inherit preprocessing flags: {json_path}: {e}")
@@ -427,27 +436,10 @@ class ExportService:
         if not isinstance(existing_data, dict):
             return {}
 
-        image_data = existing_data.get(image_key)
-        if image_data is None:
-            normalized_image_key = os.path.normcase(os.path.abspath(image_key))
-            for existing_key, existing_value in existing_data.items():
-                if not isinstance(existing_key, str):
-                    continue
-                try:
-                    normalized_existing_key = os.path.normcase(
-                        os.path.abspath(existing_key)
-                    )
-                except Exception:
-                    continue
-                if normalized_existing_key == normalized_image_key or (
-                    os.path.normcase(existing_key) == os.path.normcase(os.path.basename(image_key))
-                ):
-                    image_data = existing_value
-                    break
-
+        key = project_page_key(existing_data, image_key, sidecar=True)
+        image_data = existing_data.get(key)
         if image_data is None and existing_data and not require_match:
             image_data = next(iter(existing_data.values()))
-
         return image_data if isinstance(image_data, dict) else {}
 
     def _preserve_existing_preprocess_flags(
@@ -801,7 +793,8 @@ class ExportService:
         self.logger.info(f"Saving region data to: {json_path}")
         self.logger.info(f"Region count: {len(save_data)}")
 
-        output_dir = os.path.dirname(os.path.abspath(json_path))
+        target = os.path.realpath(json_path)
+        output_dir = os.path.dirname(target)
         os.makedirs(output_dir, exist_ok=True)
         temp_path = None
         try:
@@ -820,7 +813,11 @@ class ExportService:
                 )
                 f.flush()
                 os.fsync(f.fileno())
-            _atomic_replace_file(temp_path, json_path, logger=self.logger)
+            with publication_lock():
+                if target != os.path.realpath(json_path):
+                    raise OSError("Project target changed during encoding")
+                require_complete_project(target)
+                _atomic_replace_file(temp_path, target, logger=self.logger)
             temp_path = None
         finally:
             if temp_path and os.path.exists(temp_path):
@@ -835,6 +832,7 @@ class ExportService:
         output_path: str,
         config: Dict[str, Any],
         source_image: Optional[Image.Image] = None,
+        source_path: Optional[str] = None,
     ):
         """
         保存渲染后的图像到文件
@@ -844,7 +842,9 @@ class ExportService:
             output_path: 输出路径
             config: 配置字典
         """
-        temp_output_path = output_path + ".tmp"
+        target = image_target(output_path, source_path)
+        with tempfile.NamedTemporaryFile(dir=os.path.dirname(target), suffix=".tmp", delete=False) as stream:
+            temp_output_path = stream.name
 
         try:
             save_quality = config.get("cli", {}).get("save_quality", 95)
@@ -857,12 +857,13 @@ class ExportService:
                 format=image_format,
             )
 
-            # 确保文件已写入
-            if not os.path.exists(temp_output_path):
-                raise Exception(f"Temporary file was not created: {temp_output_path}")
-
-            # 原子性替换
-            _atomic_replace_file(temp_output_path, output_path, logger=self.logger)
+            if not check_image(temp_output_path):
+                raise OSError("Image encoder did not produce a complete file")
+            with publication_lock():
+                if target != image_target(output_path, source_path):
+                    raise OSError("Output target changed during encoding")
+                with mapped_output(output_path, source_path):
+                    _atomic_replace_file(temp_output_path, target, logger=self.logger)
             self.logger.info(f"Image saved: {output_path}")
 
         except Exception as e:

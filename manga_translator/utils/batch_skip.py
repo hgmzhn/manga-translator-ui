@@ -2,12 +2,10 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import os
 from bisect import bisect_right
 from collections import defaultdict, deque
-from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -16,8 +14,8 @@ from ..output_paths import (
     OutputFileIndex,
     OutputLayout,
     path_key,
+    read_project_regions,
     valid_output,
-    valid_project_json,
 )
 from .generic import Context
 from .path_manager import (
@@ -35,6 +33,7 @@ class SkipDecision:
     message: str
     output_path: str | None
     context_eligible: bool = False
+    resume_entries: list[dict] | None = None
 
 
 @dataclass
@@ -142,6 +141,7 @@ def _skip_decision(
 
     output_path = index.find(
         expected_output_path,
+        layout=save_info["output_layout"],
         alternate_for=image_path if save_info["output_layout"].allow_other_format(
             image_path, save_info.get("format")
         ) else None,
@@ -152,17 +152,6 @@ def _skip_decision(
     direct_paste = translator.replace_translation and getattr(
         getattr(config, "render", None), "enable_template_alignment", False
     )
-    custom_json = getattr(translator, "text_output_file", None)
-    if not direct_paste and (translator.save_text or custom_json):
-        project = custom_json or find_json_path(image_path)
-        if not project or not valid_project_json(project, source=image_path if custom_json else None):
-            return SkipDecision(
-                "existing_output_without_project",
-                "Existing image preserved. No matching project JSON is available. "
-                "Enable overwrite to regenerate the image and project together.",
-                output_path,
-            )
-
     translator_type = getattr(getattr(config, "translator", None), "translator", None)
     context_eligible = (
         not translator.load_text
@@ -178,79 +167,43 @@ def _skip_decision(
             Translator.gemini_hq,
         }
     )
+    custom_json = getattr(translator, "text_output_file", None)
+    needs_project = not direct_paste and (translator.save_text or custom_json)
+    resume = context_eligible and int(getattr(translator, "context_size", 0) or 0) > 0
+    regions = None
+    if needs_project or resume:
+        project = custom_json or find_json_path(image_path)
+        if project:
+            regions = read_project_regions(project, image_path, sidecar=not custom_json)
+        if needs_project and regions is None:
+            return SkipDecision(
+                "existing_output_without_project",
+                "Existing image preserved. No matching project JSON is available. "
+                "Enable overwrite to regenerate the image and project together.",
+                output_path,
+            )
     return SkipDecision(
         reason="existing_output",
         message=f"Output file already exists: {os.path.basename(output_path)}",
         output_path=output_path,
         context_eligible=context_eligible,
+        resume_entries=_resume_entries(regions) if resume and regions else None,
     )
 
 
-def _load_resume_pages(
-    source_paths: list[str],
-    positions: Sequence[int],
-    eligible_skipped_keys: set[str],
-    context_size: int,
-) -> tuple[
-    list[tuple[int, str, list[dict]]],
-    dict[str, int],
-]:
-    if context_size <= 0 or not eligible_skipped_keys or not source_paths:
-        return [], {}
-
-    resume_order = {path_key(image_path): order for order, image_path in zip(positions, source_paths)}
-    resume_pages: list[tuple[int, str, list[dict]]] = []
-
-    for order, image_path in zip(positions, source_paths):
-        if path_key(image_path) not in eligible_skipped_keys:
+def _resume_entries(regions: list) -> list[dict]:
+    """Keep only the text history of the page that actually passed validation."""
+    entries = []
+    for region in regions:
+        if not isinstance(region, dict) or not region.get("text") or not region.get("translation"):
             continue
-        json_path = find_json_path(image_path)
-        if not json_path:
-            logger.warning("Resume context skipped: JSON not found for %s", image_path)
-            continue
-        try:
-            with open(json_path, "r", encoding="utf-8") as handle:
-                data = json.load(handle)
-            image_data = (
-                next(iter(data.values())) if isinstance(data, dict) and data else None
-            )
-            regions = (
-                image_data
-                if isinstance(image_data, list)
-                else (
-                    image_data.get("regions", [])
-                    if isinstance(image_data, dict)
-                    else []
-                )
-            )
-            entries = []
-            for region in regions:
-                if not isinstance(region, dict):
-                    continue
-                original_text = region.get("text")
-                translated_text = region.get("translation")
-                if not original_text or not translated_text:
-                    continue
-                lines = region.get("lines")
-                region_count = len(lines) if isinstance(lines, list) else 1
-                entries.append(
-                    {
-                        "text": original_text,
-                        "translation": translated_text,
-                        "original_region_count": max(region_count, 1),
-                    }
-                )
-            if entries:
-                resume_pages.append((order, image_path, entries))
-                logger.info(
-                    "[Resume Context] Loaded %s entries from skipped page %s",
-                    len(entries),
-                    os.path.basename(image_path),
-                )
-        except (OSError, TypeError, ValueError) as exc:
-            logger.warning("Resume context failed for %s: %s", image_path, exc)
-
-    return resume_pages, resume_order
+        lines = region.get("lines")
+        entries.append({
+            "text": region["text"],
+            "translation": region["translation"],
+            "original_region_count": max(len(lines), 1) if isinstance(lines, list) else 1,
+        })
+    return entries
 
 
 def plan_batch_inputs(
@@ -262,8 +215,7 @@ def plan_batch_inputs(
     pending_orders = []
     skipped_contexts = []
     source_paths = [normalize_path(input_path(item)) for item in source_items]
-    # Nonadjacent retries must keep their original positions, including any pages
-    # that appeared on disk and now qualify for incremental skipping.
+    # A retry may contain only a non-contiguous subset of the original folder.
     positions = (save_info or {}).get("source_positions")
     if positions is None:
         positions = range(len(source_items))
@@ -275,10 +227,10 @@ def plan_batch_inputs(
     for position, path in zip(positions, source_paths):
         source_order.setdefault(path_key(path), position)
 
-    eligible_skipped_keys = set()
+    resume_pages = []
     skipped_orders: set[int] = set()
     output_index = OutputFileIndex()
-    for index, (item, normalized_source_path) in enumerate(zip(source_items, source_paths)):
+    for index, item in enumerate(source_items):
         image_path = input_path(item)
         try:
             decision = _skip_decision(
@@ -307,23 +259,17 @@ def plan_batch_inputs(
         )
         skipped_contexts.append(ctx)
         skipped_orders.add(positions[index])
-        if decision.context_eligible:
-            eligible_skipped_keys.add(path_key(normalized_source_path))
+        if decision.resume_entries:
+            resume_pages.append((positions[index], source_paths[index], decision.resume_entries))
         logger.info("Skipping %s: %s", os.path.basename(image_path), decision.message)
 
-    resume_pages, resume_order = _load_resume_pages(
-        source_paths,
-        positions,
-        eligible_skipped_keys,
-        int(getattr(translator, "context_size", 0) or 0),
-    )
     return BatchInputPlan(
         source_items=source_items,
         pending_items=pending_items,
         skipped_contexts=skipped_contexts,
         source_order=source_order,
         resume_pages=resume_pages,
-        resume_order=resume_order,
+        resume_order=source_order.copy() if resume_pages else {},
         pending_orders=tuple(pending_orders),
         skipped_orders=frozenset(skipped_orders),
     )

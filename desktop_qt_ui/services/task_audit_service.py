@@ -80,6 +80,13 @@ class OutputDirectoryIndex(OutputFileIndex):
         super().__init__()
         self.layout = layout
 
+    def valid_reported_output(self, output, source, mode, minimum=0) -> bool:
+        """Use the same checks for live completions, retry skips and the final report."""
+        text = mode in {"export_original", "export_translation"}
+        return valid_output(output, minimum, allow_empty_text=text, layout=self.layout) and (
+            text or mode == "translate_json_only" or self.belongs_to(output, source)
+        )
+
     def find_existing_output(
         self,
         source_path: str,
@@ -500,7 +507,9 @@ def build_task_audit_report(
         resolved_existing_output: Optional[str] = None
         if reported_output:
             norm_reported = os.path.abspath(os.path.normpath(str(reported_output)))
-            if not verify_disk_outputs or valid_output(norm_reported, minimum, allow_empty_text=text_export, layout=index.layout):
+            if not verify_disk_outputs or index.valid_reported_output(
+                norm_reported, source_path, workflow_mode, minimum,
+            ):
                 resolved_existing_output = norm_reported
 
         if resolved_existing_output is None and verify_disk_outputs:

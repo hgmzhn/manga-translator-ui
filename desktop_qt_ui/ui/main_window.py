@@ -827,6 +827,7 @@ class MainWindow(FluentWindow):
             self.main_view.file_list.prepare_for_task_run(
                 info.get("files"),
                 overwrite=bool(info.get("overwrite", False)),
+                output_layout=info.get("output_layout"),
             )
             self._file_catalog_snapshot = self.main_view.file_list.catalog_model.snapshot
         self._output_sync_timer.start()
@@ -968,12 +969,12 @@ class MainWindow(FluentWindow):
     @pyqtSlot(object)
     def _on_task_report_ready(self, report: object):
         """任务结束后若存在失败或遗漏文件，展示按文件夹分组的详细汇报与导出弹窗。"""
-        self._stop_output_sync_polling()
-        if getattr(self.app_logic, "_last_task_report", report) is not report:
-            return
-        if not self._has_audit_report_issues(report):
-            return
         try:
+            if getattr(self.app_logic, "_last_task_report", report) is not report:
+                return
+            self._stop_output_sync_polling()
+            if not self._has_audit_report_issues(report):
+                return
             self._pending_task_failure_markers = {
                 path_key(entry.source_path): entry.summary
                 for entry in report.all_issue_entries
@@ -1004,8 +1005,7 @@ class MainWindow(FluentWindow):
         except Exception as e:
             self.logger.error(f"Error showing task report dialog: {e}", exc_info=True)
         finally:
-            if getattr(self.app_logic, "_last_task_report", None) is report:
-                self.app_logic._cleanup_after_task()
+            self.app_logic._cleanup_after_task(report)
 
     @pyqtSlot(list)
     def on_task_completed(self, saved_files: list):

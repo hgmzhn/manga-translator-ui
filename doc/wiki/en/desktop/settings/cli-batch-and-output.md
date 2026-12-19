@@ -37,7 +37,9 @@ This setting limits retries for each translation request. The release configurat
 
 Under Settings → General, `cli.file_retry_count` accepts `0` through `10` and defaults to `1`, including for older configurations that omit it. Set `0` to disable extra rounds while keeping the scanner’s natural folder order. For example, Chapter 2 comes before Chapter 10. This setting applies to desktop batch tasks.
 
-With retries enabled, recoverable page failures are recorded even when Ignore Errors is off. Before starting the next folder, the desktop app checks the outputs and retries only failed pages and pages with missing or empty files. Successful and skipped pages are left alone. Retries respect the original overwrite setting. In incremental mode, a valid output that appears between rounds is preserved.
+With retries enabled, recoverable page failures are recorded even when Ignore Errors is off. Before starting the next folder, the app retries only failed pages and pages with missing or invalid outputs. It leaves successful pages and initial skips alone. An empty text export with a matching `.mt-empty` marker is valid.
+
+Retries respect the original overwrite setting. In incremental mode, the app keeps a valid output that appears between rounds. If a retry skips a page because its source text was moved, or reports a damaged image or one mapped to a different page, the report keeps the earlier failure.
 
 When saving project JSON, the app publishes a new image only after saving its project. If an existing image has no valid project, incremental mode keeps the image and shows a warning. Enable overwrite and rerun to regenerate the image and its project together.
 

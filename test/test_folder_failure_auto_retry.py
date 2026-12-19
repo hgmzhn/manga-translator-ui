@@ -1,4 +1,5 @@
 import _bootstrap  # noqa: I001
+from _qt_widgets import managed_widget
 
 import asyncio
 import json
@@ -586,7 +587,7 @@ def test_incremental_skipped_files_not_retried_and_cancellation_halts_retry(tmp_
     assert cancel_calls == [[a1, a2]]
 
 
-def test_end_to_end_do_processing_live_snapshot_progress_and_task_report(tmp_path, monkeypatch):
+def test_end_to_end_do_processing_live_snapshot_progress_and_task_report(tmp_path, monkeypatch, request):
     """Full end-to-end simulation of _do_processing -> live hooks -> FileCatalogSnapshot -> TaskReportDialog."""
     i18n = I18nManager(
         locale_dir=os.path.join(DESKTOP_UI_ROOT, "locales"),
@@ -882,22 +883,22 @@ def test_end_to_end_do_processing_live_snapshot_progress_and_task_report(tmp_pat
     assert [e.relative_path for e in report.groups[0].failed_entries] == ["004.png"]
 
     # Verify TaskReportDialog renders ONLY that 1 remaining issue
-    dlg = TaskReportDialog(report, translate=i18n.translate, can_open_editor=True)
+    dlg = managed_widget(request, TaskReportDialog(report, translate=i18n.translate, can_open_editor=True))
     assert dlg.issue_tree.topLevelItemCount() == 1
     assert dlg.issue_tree.topLevelItem(0).text(0) == "Vol01 (SeriesA)"
     assert dlg.issue_tree.topLevelItem(0).text(1) == "4/5"
     assert dlg.issue_tree.topLevelItem(0).childCount() == 1
     assert dlg.issue_tree.topLevelItem(0).child(0).text(0) == "004.png"
-    dlg.close()
 
 
 def _run_rounds(
     worker, translator, *, retries=2, overwrite=True, progress=None, completed=None, config=None, output_format="png",
+    mode="normal",
 ):
     return asyncio.run(worker._execute_units_with_folder_retry(
         translator, config or SimpleNamespace(),
         {"output_folder": worker.output_folder, "format": output_format, "overwrite": overwrite},
-        workflow_mode_key="normal", file_retry_count=retries,
+        workflow_mode_key=mode, file_retry_count=retries,
         progress_context=progress if progress is not None else _base_progress_context(),
         emit_eta_progress=lambda *_: None,
         file_completed_signal=completed or _DummySignal(), hook_completed_keys=set(),
@@ -1042,7 +1043,7 @@ def test_real_translation_batch_exhausted_api_is_per_file_and_later_folder_runs(
     assert not translator.ignore_errors
 
 
-def test_retry_settings_build_actual_controls_and_commit_bounded_values():
+def test_retry_settings_build_actual_controls_and_commit_bounded_values(request):
     translations = I18nManager(locale_dir=os.path.join(DESKTOP_UI_ROOT, "locales"), config_language="en_US")
     controller = SimpleNamespace(
         _t=translations.translate, get_options_for_key=lambda _: None,
@@ -1054,7 +1055,7 @@ def test_retry_settings_build_actual_controls_and_commit_bounded_values():
         config_service=SimpleNamespace(get_config=AppSettings), setting_changed=_DummySignal(),
     )
     view._on_numeric_input_changed = lambda *args: _on_numeric_input_changed(view, *args)
-    panel = QWidget()
+    panel = managed_widget(request, QWidget())
     layout = QVBoxLayout(panel)
     assert _create_param_widgets(view, {"attempts": 3, "file_retry_count": 1}, layout, "cli") == 2
     control = view._settings_value_bindings["cli.file_retry_count"][0]
@@ -1067,7 +1068,6 @@ def test_retry_settings_build_actual_controls_and_commit_bounded_values():
     assert not control.hasAcceptableInput()
     assert view.setting_changed.events == [("cli.file_retry_count", 0), ("cli.file_retry_count", 10)]
     assert view._settings_rows_by_key["cli.file_retry_count"]._title == "File Failure Retry Count"
-    panel.close()
 
 
 @pytest.mark.parametrize(
@@ -1132,14 +1132,15 @@ def test_incremental_existing_image_without_project_is_not_retranslated(tmp_path
     output = tmp_path / "out"
     output.mkdir()
     previous = output / f"page.{extension}"
-    previous.write_bytes(b"existing translation")
+    Image.new("RGB", (32, 32), "blue").save(previous)
+    prior = previous.read_bytes()
     (output / "translation_map.json").write_text(json.dumps({str(previous): source}), encoding="utf-8")
     worker = _make_worker([source], {source: None}, str(output), overwrite=False)
     translator = MangaTranslator(params={"use_gpu": False, "save_text": True})
     result, = _run_rounds(worker, translator, overwrite=False, config=Config(), output_format=None)
     assert result["skipped"] and result["skip_reason"] == "existing_output_without_project"
     assert result["output_path"] == str(previous)
-    assert previous.read_bytes() == b"existing translation"
+    assert previous.read_bytes() == prior
     assert not Path(get_json_path(source, create_dir=False)).exists()
 
 
@@ -1151,6 +1152,7 @@ def test_incremental_retry_does_not_overwrite_a_page_saved_between_rounds(tmp_pa
     calls = []
     translator = MangaTranslator(params={"use_gpu": False, "save_text": False})
     completed = _DummySignal()
+    independent = []
 
     class Backend:
         async def translate_batch(self, items, save_info, **_):
@@ -1158,7 +1160,8 @@ def test_incremental_retry_does_not_overwrite_a_page_saved_between_rounds(tmp_pa
             if len(calls) == 1:
                 return [Context(image_name=source, translation_error="temporarily unavailable")]
             output.mkdir(exist_ok=True)
-            target.write_bytes(b"saved independently")
+            _create_image(target, (0, 0, 255))
+            independent.append(target.read_bytes())
             plan = plan_batch_inputs(translator, items, save_info)
             assert not plan.pending_items
             return plan.skipped_contexts
@@ -1166,7 +1169,7 @@ def test_incremental_retry_does_not_overwrite_a_page_saved_between_rounds(tmp_pa
     result, = _run_rounds(worker, Backend(), overwrite=False, config=Config(), completed=completed)
     assert calls == [False, False]
     assert result["success"] and result["skipped"]
-    assert target.read_bytes() == b"saved independently"
+    assert independent == [target.read_bytes()]
     assert completed.events[0][0]["skipped"] is True
 
 
@@ -1183,8 +1186,9 @@ def test_retry_uses_round_snapshot_to_distinguish_coarse_timestamps_from_stale_o
         async def translate_batch(self, items, **_):
             calls.append(items)
             if len(calls) == 2:
-                target.write_bytes(b"new output with rounded time")
-                os.utime(target, ns=(coarse, coarse))
+                staged = Path(_create_image(output / "replacement.png", (20, 40, 60)))
+                os.utime(staged, ns=(coarse, coarse))
+                os.replace(staged, target)
             return [Context(image_name=source, success=True, output_path=str(target))]
 
     result, = _run_rounds(worker, Backend(), retries=2)
@@ -1224,3 +1228,72 @@ def test_retry_event_requires_matching_project_metadata(tmp_path):
     assert TranslationWorker._completion_event(entry)["json_path"] is None
     project.write_text(json.dumps({source: {"regions": []}}), encoding="utf-8")
     assert TranslationWorker._completion_event(entry)["json_path"] == str(project)
+
+
+@pytest.mark.parametrize("failed_first", [False, True])
+def test_absent_original_text_on_retry_cannot_erase_a_previous_failure(tmp_path, failed_first):
+    from manga_translator.utils.path_manager import get_original_txt_path
+
+    source = _create_image(tmp_path / "src" / "page.png")
+    original = Path(get_original_txt_path(source))
+    if failed_first:
+        original.write_text("user supplied source", encoding="utf-8")
+    worker = _make_worker([source], {source: None}, str(tmp_path / "out"), overwrite=False)
+    translator = MangaTranslator(params={"use_gpu": False, "translate_json_only": True})
+    completed = _DummySignal()
+    calls = []
+
+    class Backend:
+        async def translate_batch(self, items, save_info, **_):
+            calls.append(len(items))
+            plan = plan_batch_inputs(translator, items, save_info)
+            if plan.pending_items:
+                original.rename(tmp_path / "moved.txt")
+                return [Context(image_name=source, translation_error="first round failed")]
+            return plan.skipped_contexts
+
+    progress = _base_progress_context()
+    result, = _run_rounds(
+        worker, Backend(), overwrite=False, config=Config(), completed=completed,
+        mode="translate_json_only", progress=progress, retries=3,
+    )
+    assert not completed.events
+    if failed_first:
+        assert calls == [1, 1]
+        assert not result["success"] and not result.get("skipped")
+        assert "first round failed" in result["error"]
+        assert progress["failed_count"] == 1 and progress["skipped_count"] == 0
+    else:
+        assert calls == [1]
+        assert result["skipped"] and result["skip_reason"] == "missing_required_original_text"
+        assert progress["failed_count"] == 0 and progress["skipped_count"] == 1
+
+
+@pytest.mark.parametrize("invalid", ["truncated", "other-owner"])
+def test_retry_requires_a_valid_output_for_the_same_page(tmp_path, invalid):
+    source = _create_image(tmp_path / "page.png")
+    output = tmp_path / "out"
+    output.mkdir()
+    target = output / "page.png"
+    worker = _make_worker([source], {source: None}, str(output), overwrite=False)
+    calls = []
+    completed = _DummySignal()
+
+    class Backend:
+        async def translate_batch(self, items, **kwargs):
+            calls.append(len(items))
+            if len(calls) == 1:
+                return [Context(image_name=source, translation_error="encoding failed")]
+            if invalid == "truncated":
+                target.write_bytes(Path(source).read_bytes()[:18])
+            else:
+                _create_image(target)
+                (output / "translation_map.json").write_text(
+                    json.dumps({str(target): str(tmp_path / "other.png")}), encoding="utf-8",
+                )
+            return [Context(image_name=source, success=True, skipped=True, output_path=str(target))]
+
+    result, = _run_rounds(worker, Backend(), retries=1, overwrite=False, completed=completed)
+    assert calls == [1, 1]
+    assert not result["success"] and not result.get("skipped")
+    assert not completed.events

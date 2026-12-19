@@ -1,4 +1,5 @@
 import _bootstrap  # noqa: F401, I001
+from _qt_widgets import managed_widget
 
 import json
 import os
@@ -181,6 +182,30 @@ def test_archive_scan_keeps_conflicting_output_and_separates_same_names(tmp_path
     assert all(Path(p).is_file() for p in scanner.file_to_folder_map)
 
 
+def test_cancelling_archive_scan_retains_the_directory_for_cleanup(tmp_path, monkeypatch):
+    from desktop_qt_ui.app_logic import FileScannerRunnable
+    from desktop_qt_ui.utils import archive_extractor
+
+    path = tmp_path / "book.cbz"
+    path.touch()
+    scanner = FileScannerRunnable(
+        [str(path)], set(), set(),
+        SimpleNamespace(is_archive_file=lambda _: True, _natural_sort_key=str),
+        "", None, None, None,
+    )
+    extracted = str(tmp_path / "cached")
+
+    def cancel_while_extracting(*args):
+        scanner.stop()
+        return [str(tmp_path / "page.png")], extracted
+
+    monkeypatch.setattr(archive_extractor, "get_temp_extract_dir", lambda _: extracted)
+    monkeypatch.setattr(archive_extractor, "extract_images_from_archive", cancel_while_extracting)
+    scanner.run()
+    assert scanner.archive_to_temp_map == {str(path): extracted}
+    assert not scanner.file_to_folder_map
+
+
 def test_text_workflow_completion_requires_its_own_artifact(tmp_path):
     from manga_translator.utils.path_manager import get_json_path, get_original_txt_path
 
@@ -247,7 +272,7 @@ def test_catalog_snapshot_compares_input_and_output_folders_without_json(tmp_pat
     ) is None
 
 
-def test_folder_progress_propagates_on_translate_fail_overwrite_and_workspace_paint(tmp_path):
+def test_folder_progress_propagates_on_translate_fail_overwrite_and_workspace_paint(tmp_path, request):
     ch1 = tmp_path / "Vol1"
     out_root = tmp_path / "out"
     p1 = _save_dummy_image(ch1 / "01.png")
@@ -255,7 +280,7 @@ def test_folder_progress_propagates_on_translate_fail_overwrite_and_workspace_pa
     p3 = _save_dummy_image(ch1 / "03.png")
 
     snapshot = build_file_catalog_snapshot([str(ch1)], output_folder=str(out_root))
-    workspace = FileWorkspace()
+    workspace = managed_widget(request, FileWorkspace())
     workspace.set_snapshot(snapshot)
     model = workspace.catalog_model
 
@@ -312,10 +337,6 @@ def test_folder_progress_propagates_on_translate_fail_overwrite_and_workspace_pa
             delegate.paint(painter, opt, idx)
     finally:
         painter.end()
-
-    workspace.close()
-    workspace.deleteLater()
-    _QT_APP.processEvents()
 
 
 def test_polling_cannot_clear_failures_or_restore_old_output_after_directory_change(tmp_path):
@@ -490,7 +511,7 @@ def test_export_preserves_existing_targets_even_across_runs(tmp_path):
     assert original.read_bytes() == before
 
 
-def test_task_report_dialog_displays_grouped_issues_and_exports(tmp_path):
+def test_task_report_dialog_displays_grouped_issues_and_exports(tmp_path, request):
     ch1 = tmp_path / "Ch01"
     ch2 = tmp_path / "Ch02"
     out_root = tmp_path / "out"
@@ -521,41 +542,37 @@ def test_task_report_dialog_displays_grouped_issues_and_exports(tmp_path):
         can_open_editor=True,
         directory_picker=lambda *_args: str(export_dest),
     )
-    try:
-        assert dialog.issue_tree.topLevelItemCount() == 2
-        first_group = dialog.issue_tree.topLevelItem(0)
-        second_group = dialog.issue_tree.topLevelItem(1)
-        assert first_group.text(0) == "Ch01"
-        assert first_group.text(1) == "2/3"  # 1 skipped + 1 succeeded out of 3
-        assert first_group.childCount() == 1
-        assert first_group.child(0).text(0) == "002.png"
-        assert second_group.text(0) == "Ch02"
-        assert second_group.childCount() == 1
-        assert second_group.child(0).text(0) == "005.png"
+    managed_widget(request, dialog)
+    assert dialog.issue_tree.topLevelItemCount() == 2
+    first_group = dialog.issue_tree.topLevelItem(0)
+    second_group = dialog.issue_tree.topLevelItem(1)
+    assert first_group.text(0) == "Ch01"
+    assert first_group.text(1) == "2/3"  # 1 skipped + 1 succeeded out of 3
+    assert first_group.childCount() == 1
+    assert first_group.child(0).text(0) == "002.png"
+    assert second_group.text(0) == "Ch02"
+    assert second_group.childCount() == 1
+    assert second_group.child(0).text(0) == "005.png"
 
-        finished = QSignalSpy(dialog.export_finished)
-        dialog.export_failed_button.click()
-        assert not dialog.export_failed_button.isEnabled()
-        assert finished.wait(5000)
-        assert dialog.export_failed_button.isEnabled()
+    finished = QSignalSpy(dialog.export_finished)
+    dialog.export_failed_button.click()
+    assert not dialog.export_failed_button.isEnabled()
+    assert finished.wait(5000)
+    assert dialog.export_failed_button.isEnabled()
 
-        assert dialog.last_export_result is not None
-        assert dialog.last_export_result.copied_count == 2
-        assert (export_dest / "Ch01" / "002.png").is_file()
-        assert (export_dest / "Ch02" / "005.png").is_file()
-        assert dialog._export_feedback_row.isVisible() or bool(dialog.export_status_label.text())
+    assert dialog.last_export_result is not None
+    assert dialog.last_export_result.copied_count == 2
+    assert (export_dest / "Ch01" / "002.png").is_file()
+    assert (export_dest / "Ch02" / "005.png").is_file()
+    assert dialog._export_feedback_row.isVisible() or bool(dialog.export_status_label.text())
 
-        # An invalid destination must clear feedback from the preceding success.
-        dialog.export_failed_to(str(export_dest / "Ch01" / "002.png"))
-        assert dialog.last_export_result is None
-        assert finished.wait(5000)
-        assert dialog.last_export_result.errors
-        assert dialog.open_exported_button.isHidden()
-        assert str(export_dest) not in dialog.export_status_label.text()
-    finally:
-        dialog.close()
-        dialog.deleteLater()
-        _QT_APP.processEvents()
+    # An invalid destination must clear feedback from the preceding success.
+    dialog.export_failed_to(str(export_dest / "Ch01" / "002.png"))
+    assert dialog.last_export_result is None
+    assert finished.wait(5000)
+    assert dialog.last_export_result.errors
+    assert dialog.open_exported_button.isHidden()
+    assert str(export_dest) not in dialog.export_status_label.text()
 
 
 def test_manga_translator_notify_file_failed_is_idempotent(tmp_path):
@@ -622,7 +639,9 @@ def test_app_logic_on_task_finished_emits_audit_report_with_missing_output(tmp_p
         task_completed=done_sig,
         task_report_ready=report_sig,
         receivers=lambda _sig: 1,
-        _cleanup_after_task=lambda: None,
+        archive_to_temp_map={"old.cbz": "old-cache", "shared.cbz": "shared-cache"},
+        _report_archives={}, _waiting_archive_cleanup=[],
+        _cleanup_future=None, _scan_future=None, _shutdown_started=False,
     )
     logic._record_task_failure = lambda p, e: MainAppLogic._record_task_failure(logic, p, e)
     monkeypatch.setattr(app_logic_module.QTimer, "singleShot", lambda *_args: None)
@@ -643,6 +662,41 @@ def test_app_logic_on_task_finished_emits_audit_report_with_missing_output(tmp_p
     assert "失败 1 个文件" in statuses[-1]
     assert err_sig.values == []
     assert done_sig.values == [([os.path.normpath(out1)],)]
+
+    # A second scan has started before Qt delivers the previous report.
+    from ui.main_window import MainWindow
+
+    assert not logic.archive_to_temp_map
+    calls = []
+    from concurrent.futures import Future
+
+    def submit(fn, paths):
+        calls.append(paths)
+        future = Future()
+        future.set_result(None)
+        return future
+
+    logic._task_executor = SimpleNamespace(submit=submit)
+    logic._cleanup_archive_paths = lambda _paths: None
+    logic._cleanup_after_task = lambda *a: MainAppLogic._cleanup_after_task(logic, *a)
+    logic._flush_archive_cleanup = lambda: MainAppLogic._flush_archive_cleanup(logic)
+    logic._last_task_report = None
+    logic._scan_future = object()
+    stopped = []
+    window = SimpleNamespace(app_logic=logic, _stop_output_sync_polling=lambda: stopped.append(True))
+    MainWindow._on_task_report_ready(window, report)
+    assert not calls and not stopped
+
+    current = {"shared.cbz": "shared-cache", "new.cbz": "new-cache"}
+    logic._scan_request_id = 2
+    logic._start_translation_worker = lambda *args: None
+    MainAppLogic.on_scanning_finished(logic, 2, {}, [p1], {}, current.copy(), set(), set())
+    assert calls == [{"old.cbz": "old-cache"}]
+    assert logic.archive_to_temp_map == current
+    MainWindow._on_task_report_ready(window, report)
+    assert calls == [{"old.cbz": "old-cache"}]
+    logic._cleanup_after_task()
+    assert calls == [{"old.cbz": "old-cache"}, current]
 
 
 def test_audit_requires_current_nonempty_outputs_and_ignores_unsubmitted_paths(tmp_path):
@@ -1084,14 +1138,16 @@ def test_overwrite_accepts_coarse_timestamp_only_after_observed_change(tmp_path)
     out.mkdir()
     targets = [out / Path(p).name for p in files]
     for target in targets[:2]:
-        target.write_bytes(b"previous")
+        _save_dummy_image(target, "red")
         os.utime(target, (100, 100))
     layout = OutputLayout.from_sources(dict.fromkeys(files))
     options = {"output_layout": layout, "output_folder": str(out), "overwrite": True}
     capture_output_versions(files, options, "normal")
     for target in targets[1:]:
-        target.write_bytes(b"new translation")
-        os.utime(target, (100, 100))
+        staged = out / "replacement.png"
+        Image.new("RGB", (8, 13), "blue").save(staged)
+        os.utime(staged, (100, 100))
+        os.replace(staged, target)
     os.utime(targets[-1], (90, 90))
     minimum = 101_900_000_000
     index = OutputDirectoryIndex(layout)
@@ -1235,7 +1291,7 @@ def test_editor_reuses_own_single_page_output_despite_unselected_sibling(tmp_pat
     options = dict(cli={"format": "png"}, app={"last_output_path": str(out)})
     target = OutputLayout.from_sources({source: None}).image_path(source, str(out), "png", False)
     assert target == str(out / "page.png")
-    Path(target).write_bytes(b"translated jpg")
+    _save_dummy_image(Path(target))
     project = Path(get_json_path(source))
     info = {"regions": [], "last_export_dir": str(out), "last_output_path": target}
     project.write_text(json.dumps({source: info}), encoding="utf-8")
@@ -1278,12 +1334,12 @@ def test_future_dated_unmodified_output_is_not_a_current_save(tmp_path):
     from manga_translator.output_paths import OutputLayout, valid_output
 
     target = tmp_path / "out.png"
-    target.write_bytes(b"old")
+    _save_dummy_image(target, "red")
     os.utime(target, (9999, 9999))
     layout = OutputLayout()
     layout.capture_output(str(target))
     assert not valid_output(str(target), 500_000_000_000, layout=layout)
-    target.write_bytes(b"replacement")
+    _save_dummy_image(target, "blue")
     assert valid_output(str(target), 500_000_000_000, layout=layout)
 
 
@@ -1399,3 +1455,169 @@ def test_empty_text_follows_the_same_target_as_nonempty_export(tmp_path, monkeyp
     write_text_export(str(alias), "edited")
     assert target.read_text(encoding="utf-8") == "edited"
     assert alias.is_symlink() if linked else not alias.exists()
+
+
+@pytest.mark.parametrize("old_key", ["/moved/book/page.jpg", r"C:\moved\book\page.jpg"])
+def test_editor_uses_a_moved_project_only_for_its_full_filename(tmp_path, old_key):
+    from services.export_service import ExportService
+
+    from manga_translator.utils.path_manager import get_json_path
+
+    source = _save_dummy_image(tmp_path / "page.jpg")
+    out = tmp_path / "previous"
+    out.mkdir()
+    global_dir = tmp_path / "global"
+    global_dir.mkdir()
+    project = Path(get_json_path(source))
+    settings = {"app": {"last_output_path": str(global_dir)}, "cli": {"format": "png"}}
+    info = {"regions": [], "last_export_dir": str(out), "last_output_path": str(out / "page.jpg_2.png")}
+    service = ExportService()
+    project.write_text(json.dumps({old_key: info}), encoding="utf-8")
+    assert service.build_output_path(settings, source) == str(out / "page.jpg_2.png")
+    project.write_text(json.dumps({old_key.replace(".jpg", ".png"): info}), encoding="utf-8")
+    assert service.build_output_path(settings, source) == str(global_dir / "page.png")
+
+
+def test_replay_only_updates_the_alias_with_the_same_source_version(tmp_path):
+    source = _save_dummy_image(tmp_path / "source.png")
+    alias = _save_dummy_image(tmp_path / "other" / "page.png")
+    (tmp_path / "other" / "translation_map.json").write_text(json.dumps({alias: source}), encoding="utf-8")
+    model = FileCatalogModel()
+    model.set_snapshot(build_file_catalog_snapshot([source, alias]))
+    model.prepare_for_task_run([source, alias], overwrite=True)
+    result = _save_dummy_image(tmp_path / "out" / "page.png")
+    assert set(model.mark_file_translated(source, output_path=result)) == {source, alias}
+    Image.new("RGB", (15, 12), "red").save(alias)
+    refreshed = build_file_catalog_snapshot([source, alias])
+    model.set_snapshot(refreshed)
+    assert model.item_for_path(source).is_translated
+    pages = {node.path: node for node in model.snapshot.roots}
+    assert pages[source].output_path == result
+    assert pages[alias] == next(node for node in refreshed.roots if node.path == alias)
+    assert not model.item_for_path(alias).is_translated
+
+
+@pytest.mark.parametrize("extension", ["png", "jpg"])
+def test_unreadable_nonempty_image_is_not_a_skip_or_a_success(tmp_path, extension):
+    from manga_translator.utils.batch_skip import plan_batch_inputs
+
+    name = "page." + extension
+    source = _save_dummy_image(tmp_path / "src" / name)
+    out = tmp_path / "out"
+    target = Path(_save_dummy_image(out / name))
+    target.write_bytes(target.read_bytes()[:24])
+    translator = MangaTranslator(params={"translator": "none", "use_gpu": False})
+    info = dict(output_folder=str(out), overwrite=False)
+    assert not plan_batch_inputs(translator, [(source, None)], info).skipped_count
+    assert not build_file_catalog_snapshot([source], output_folder=str(out)).roots[0].translated_count
+    for results in ([], [dict(success=True, original_path=source, output_path=str(target))]):
+        report = build_task_audit_report([source], {}, results, output_folder=str(out))
+        assert report.missing_count == 1 and not report.saved_files
+
+
+def test_future_dated_alternate_is_not_proof_of_an_overwrite(tmp_path):
+    from services.task_audit_service import capture_output_versions
+
+    from manga_translator.output_paths import OutputLayout
+
+    source = _save_dummy_image(tmp_path / "src" / "page.jpg")
+    out = tmp_path / "out"
+    other = _save_dummy_image(out / "page.png")
+    os.utime(other, (9999, 9999))
+    (out / "translation_map.json").write_text(json.dumps({other: source}), encoding="utf-8")
+    layout = OutputLayout.from_sources({source: None})
+    capture_output_versions([source], dict(output_layout=layout, output_folder=str(out), overwrite=True), "normal")
+    index = OutputDirectoryIndex(layout)
+    assert index.find_existing_output(source, output_folder=str(out)) == other
+    for results in ([], [dict(success=True, original_path=source, output_path=other)]):
+        audit = build_task_audit_report(
+            [source], {}, results, output_folder=str(out), output_index=index, min_output_mtime_ns=1_000_000_000,
+        )
+        assert audit.missing_count == 1 and not audit.saved_files
+
+
+def test_freshness_uses_the_expected_spelling_on_case_insensitive_posix(tmp_path, monkeypatch):
+    from manga_translator.output_paths import OutputFileIndex, OutputLayout
+
+    original = _save_dummy_image(tmp_path / "Page.png")
+    alias = str(tmp_path / "page.png")
+    if not os.path.exists(alias):
+        os.link(original, alias)
+    os.utime(original, (9999, 9999))
+    monkeypatch.setattr(os.path, "normcase", lambda path: str(path))
+    # The simulated volume returns one stored spelling, despite accepting both.
+    from manga_translator.output_paths import filename_bucket
+
+    monkeypatch.setattr(OutputFileIndex, "_scan", lambda self, directory: {filename_bucket("Page"): [original]})
+    layout = OutputLayout()
+    layout.capture_output(alias)
+    index = OutputFileIndex()
+    assert index.find(alias) == original
+    assert index.find(alias, min_mtime_ns=1_000_000_000, layout=layout) is None
+
+
+def test_worker_audits_and_gui_reuses_only_verified_image_versions(tmp_path, monkeypatch):
+    from desktop_qt_ui.app_logic import TranslationRunnable
+    from manga_translator import output_paths
+    from manga_translator.output_paths import OutputLayout
+
+    source = _save_dummy_image(tmp_path / "page.png")
+    out = tmp_path / "out"
+    target = _save_dummy_image(out / "page.png")
+    layout = OutputLayout.from_sources({source: None})
+    results = [dict(original_path=source, output_path=target, success=True)]
+    events, completed = [], []
+    worker = SimpleNamespace(
+        _is_running=True, output_layout=layout,
+        audit_options=dict(submitted_files=[source], file_to_folder_map={}, output_folder=str(out),
+                           output_index=OutputDirectoryIndex(layout)),
+        signals=SimpleNamespace(
+            finished=SimpleNamespace(emit=events.append),
+            file_completed=SimpleNamespace(emit=completed.append),
+        ),
+    )
+    event = {"source_path": source, "output_path": target}
+    TranslationRunnable._emit_file_completed(worker, event)
+    assert completed == [event]
+    output_paths._readable_image.cache_clear()
+
+    def no_second_decode(*args):
+        pytest.fail("the confirmed image version was already decoded by the worker")
+
+    monkeypatch.setattr(output_paths, "check_image", no_second_decode)
+    TranslationRunnable._emit_finished(worker, results)
+    ((returned, report),) = events
+    assert returned == results and report.saved_files == (target,)
+    model = FileCatalogModel()
+    model.set_snapshot(build_file_catalog_snapshot([source]))
+    model.prepare_for_task_run([source], overwrite=True, output_layout=layout)
+    assert model.mark_file_translated(source, output_path=target) == (source,)
+    Path(target).write_bytes(b"unverified replacement")
+    assert not model.sync_output_paths({source: target})
+    assert not model.mark_file_translated(source, output_path=target)
+
+
+@pytest.mark.parametrize("other_filename", ["page.jpg", "page.png"])
+def test_separate_runs_cannot_use_an_exact_name_owned_by_another_source(tmp_path, other_filename):
+    from services.export_service import ExportService
+
+    from manga_translator.output_paths import OutputLayout
+    from manga_translator.utils.batch_skip import plan_batch_inputs
+
+    other = _save_dummy_image(tmp_path / "first" / other_filename)
+    current = _save_dummy_image(tmp_path / "second" / "page.png")
+    out = tmp_path / "out"
+    occupied = _save_dummy_image(out / "page.png", "blue")
+    mapping = out / "translation_map.json"
+    mapping.write_text(json.dumps({occupied: other}), encoding="utf-8")
+    info = dict(output_folder=str(out), overwrite=False, output_layout=OutputLayout.from_sources({current: None}))
+    translator = MangaTranslator(params={"translator": "none", "use_gpu": False})
+    assert not plan_batch_inputs(translator, [(current, None)], info).skipped_count
+    assert not build_file_catalog_snapshot([current], output_folder=str(out)).roots[0].translated_count
+    destination = translator._calculate_output_path(current, info, create_dir=False)
+    assert destination != occupied
+    assert ExportService().build_output_path({"app": {"last_output_path": str(out)}}, current) == destination
+    assert translator._save_translated_image(Image.new("RGB", (5, 5)), destination, current, overwrite=False)
+    assert plan_batch_inputs(translator, [(current, None)], info).skipped_count == 1
+    assert json.loads(mapping.read_bytes()) == {occupied: other, destination: current}
+    assert build_task_audit_report([current], {}, [], output_folder=str(out)).saved_files == (destination,)

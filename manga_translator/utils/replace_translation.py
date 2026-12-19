@@ -588,8 +588,14 @@ async def translate_batch_replace_translation(translator, images_with_configs: L
                     # 更新 context 的 text_regions 为匹配后的区域
                     raw_ctx.text_regions = matched_regions
                 
-                    # 执行渲染
-                    img_rendered = await translator._run_text_rendering(config, raw_ctx)
+                    # Rendering releases its input buffers. Keep the clean base
+                    # through publication only when this job saves a project.
+                    base = raw_ctx.img_inpainted if save_info and translator.save_text else None
+                    try:
+                        img_rendered = await translator._run_text_rendering(config, raw_ctx)
+                    finally:
+                        raw_ctx.img_inpainted = base
+                        del base
                 
                     # 使用 dump_image 将渲染后的 numpy 数组转换为 PIL Image
                     raw_ctx.result = dump_image(

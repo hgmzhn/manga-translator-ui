@@ -362,15 +362,16 @@ def test_preloaded_editor_export_skips_txt_to_json_preprocess(monkeypatch, tmp_p
     """编辑器内存直通导出时不应触发 TXT->JSON 预处理写盘，避免与保存竞争或覆盖编辑。"""
     import json as jsonlib
 
-    import desktop_qt_ui.services.workflow_service as workflow_service
     from editor.controller_export_service import ExportJob
+    from services.export_service import ExportService
+
+    import desktop_qt_ui.services.workflow_service as workflow_service
     from manga_translator.config import Config, TranslatorConfig
     from manga_translator.manga_translator import MangaTranslator
     from manga_translator.utils.path_manager import (
         get_json_path,
         get_original_txt_path,
     )
-    from services.export_service import ExportService
 
     image_path = tmp_path / "078 (2).png"
     base_img = Image.new("RGB", (128, 96), "white")
@@ -391,7 +392,7 @@ def test_preloaded_editor_export_skips_txt_to_json_preprocess(monkeypatch, tmp_p
 
     called = []
 
-    def _fake_update(txt_path, target_json, tpl_path):
+    def _fake_update(txt_path, target_json, tpl_path, *, source_path=None):
         called.append((txt_path, target_json))
         return "ok"
 
@@ -442,9 +443,10 @@ def test_atomic_replace_retries_on_transient_windows_access_denied(
     monkeypatch, tmp_path
 ):
     """Windows 下 os.replace 遇到瞬时 WinError 5 应退避重试并成功落盘；永久失败须清理临时文件。"""
-    from manga_translator.utils.path_manager import get_json_path
     from services import export_service as export_service_module
     from services.export_service import ExportService
+
+    from manga_translator.utils.path_manager import get_json_path
 
     src = tmp_path / ".page_translations.json.abc.tmp"
     dst = tmp_path / "page_translations.json"
