@@ -36,7 +36,11 @@ from services import (
     get_translation_service,
 )
 from services.state_manager import AppStateKey
-from services.task_audit_service import OutputDirectoryIndex, build_task_audit_report
+from services.task_audit_service import (
+    OutputDirectoryIndex,
+    build_task_audit_report,
+    capture_output_versions,
+)
 from services.workflow_pipeline_service import resolve_workflow_mode_key
 from utils.asyncio_cleanup import shutdown_event_loop
 from utils.font_list import fonts_directory
@@ -2007,6 +2011,10 @@ class MainAppLogic(QObject):
         failed_count = audit_report.total_issue_count
         skipped_count = audit_report.skipped_count
         all_skipped = skipped_count > 0 and self.saved_files_count == 0 and failed_count == 0
+        missing_projects = sum(
+            r.get("skip_reason") == "existing_output_without_project" for r in (results or ())
+        )
+        project_notice = self._t("existing_outputs_without_project", count=missing_projects) if missing_projects else ""
         all_skipped_message = self._t(
             "all_existing_outputs_skipped_dialog",
             count=skipped_count,
@@ -2032,7 +2040,7 @@ class MainAppLogic(QObject):
                         count=skipped_count,
                     )
                 )
-                self.warning_dialog_requested.emit(all_skipped_message)
+                self.warning_dialog_requested.emit(project_notice or all_skipped_message)
             else:
                 self.state_manager.set_status_message(self._t(
                     "task_completion_status",
@@ -2040,6 +2048,9 @@ class MainAppLogic(QObject):
                     failed=failed_count,
                     skipped=skipped_count,
                 ))
+
+            if project_notice and not all_skipped:
+                self.warning_dialog_requested.emit(project_notice)
 
             # 重置主视图的进度条
             if hasattr(self, 'main_view') and self.main_view:
@@ -2077,12 +2088,12 @@ class MainAppLogic(QObject):
     def resolve_completed_source(self, output_path: str) -> Optional[str]:
         return self.completed_output_sources.get(self._path_key(output_path))
 
-    def _cleanup_archive_paths(self, archive_paths: List[str]):
+    def _cleanup_archive_paths(self, archive_paths: Dict[str, str]):
         from desktop_qt_ui.utils.archive_extractor import cleanup_archive_temp
 
-        for archive_path in archive_paths:
+        for archive_path, directory in archive_paths.items():
             try:
-                cleanup_archive_temp(archive_path)
+                cleanup_archive_temp(archive_path, extracted_dir=directory)
             except Exception as exc:
                 self._ui_log(f"Failed to clean up temporary archive files: {exc}", "WARNING")
 
@@ -2092,7 +2103,7 @@ class MainAppLogic(QObject):
             if self._cleanup_future is not None and not self._cleanup_future.done():
                 return self._cleanup_future
             self._cleanup_future = None
-            archive_paths = list(self.archive_to_temp_map)
+            archive_paths = dict(self.archive_to_temp_map)
             self.archive_to_temp_map.clear()
             if archive_paths and not self._shutdown_started:
                 try:
@@ -3049,6 +3060,7 @@ class TranslationWorker(QObject):
             emit_eta_progress(0, total_images, "处理中")
             if total_images > 0:
                 progress_context["processing_started_at"] = time.perf_counter()
+                capture_output_versions(self.files, save_info, resolve_workflow_mode_key(self.config_dict))
                 images_with_configs = [(file_path, config) for file_path in self.files]
                 contexts = await translator.translate_batch(
                     images_with_configs,

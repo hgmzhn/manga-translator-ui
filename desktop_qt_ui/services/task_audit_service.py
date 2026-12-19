@@ -58,6 +58,23 @@ def resolve_expected_output_path(
     return os.path.abspath(path) if path else None
 
 
+def capture_output_versions(files: Iterable[str], save_info: Mapping[str, Any], workflow_mode: str) -> None:
+    """Snapshot before the backend starts writing, never during the final audit."""
+    if not save_info.get("overwrite", True):
+        return
+    layout = save_info["output_layout"]
+    roots = save_info.get("source_roots", {})
+    for source in files:
+        path = resolve_expected_output_path(
+            source, source_root=roots.get(canonical_path_key(source)),
+            output_folder=save_info.get("output_folder"), output_format=save_info.get("format"),
+            save_to_source_dir=bool(save_info.get("save_to_source_dir")),
+            workflow_mode=workflow_mode, layout=layout,
+        )
+        if path:
+            layout.capture_output(path)
+
+
 class OutputDirectoryIndex(OutputFileIndex):
     """Resolve workflow-specific artifacts against a single task's directory cache."""
 
@@ -88,13 +105,17 @@ class OutputDirectoryIndex(OutputFileIndex):
         if not expected:
             return None
         if workflow_mode in {"export_translation", "export_original"}:
-            return expected if valid_output(expected, min_mtime_ns or 0, allow_empty_text=True) else None
+            return expected if valid_output(
+                expected, min_mtime_ns or 0, allow_empty_text=True, layout=self.layout,
+            ) else None
+        allow_alternate = workflow_mode != "translate_json_only" and (
+            self.layout.allow_other_format(source_path, output_format)
+            if self.layout else normalize_output_format(output_format) is None
+        )
         return self.find(
             expected,
-            allow_other_format=(
-                workflow_mode not in {"export_translation", "export_original", "translate_json_only"}
-                and (self.layout.allow_other_format(source_path, output_format) if self.layout else normalize_output_format(output_format) is None)
-            ),
+            alternate_for=source_path if allow_alternate else None,
+            layout=self.layout,
             min_mtime_ns=min_mtime_ns or 0,
         )
 
@@ -407,7 +428,7 @@ def build_task_audit_report(
         resolved_existing_output: Optional[str] = None
         if reported_output:
             norm_reported = os.path.abspath(os.path.normpath(str(reported_output)))
-            if not verify_disk_outputs or valid_output(norm_reported, minimum, allow_empty_text=text_export):
+            if not verify_disk_outputs or valid_output(norm_reported, minimum, allow_empty_text=text_export, layout=index.layout):
                 resolved_existing_output = norm_reported
 
         if resolved_existing_output is None and verify_disk_outputs:

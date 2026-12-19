@@ -400,7 +400,7 @@ def build_workflow_pipeline(
 
     def append_detection(*, optional: bool = False) -> None:
         title = _t("pipeline_step_detect")
-        if detector_raw.lower() == "none" and import_yolo_labels:
+        if detector_raw.lower() == "none" and import_yolo_labels and mode != "load_text":
             key = "detector.import_yolo_labels"
             detail = _t("label_import_yolo_labels")
             steps.append(WorkflowPipelineStep(
@@ -435,7 +435,7 @@ def build_workflow_pipeline(
             extras.append("YOLO")
         if bool(_field(detector_cfg, "use_sfx_filter", False)):
             extras.append("SFX")
-        if import_yolo_labels:
+        if import_yolo_labels and mode != "load_text":
             extras.append("YOLO-Import")
         detail = detector_raw if not extras else f"{detector_raw} ({'+'.join(extras)})"
         steps.append(

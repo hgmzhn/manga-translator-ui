@@ -5,10 +5,13 @@
 提供统一的文件路径生成和查找功能，支持新的目录结构和向后兼容
 """
 
+import json
 import os
+from functools import lru_cache
 from typing import Optional, Tuple
 
 from manga_translator.image_formats import SUPPORTED_IMAGE_EXTENSIONS
+from manga_translator.output_paths import path_key
 from manga_translator.utils.translation_template import (
     get_translation_output_format,
     normalize_translation_output_format,
@@ -17,6 +20,7 @@ from manga_translator.utils.translation_template import (
 # 工作目录名称常量
 WORK_DIR_NAME = "manga_translator_work"
 JSON_SUBDIR = "json"
+BY_FILENAME_SUBDIR = "by_filename"
 TRANSLATIONS_SUBDIR = "translations"
 ORIGINALS_SUBDIR = "originals"
 YOLO_LABELS_SUBDIR = "yolo_labels"
@@ -148,25 +152,66 @@ def get_legacy_inpainted_path(image_path: str, create_dir: bool = True) -> str:
     return os.path.join(inpainted_dir, f"{base_name}_inpainted{ext}")
 
 
-def get_json_path(image_path: str, create_dir: bool = True) -> str:
-    """
-    获取JSON配置文件的路径
-    
-    Args:
-        image_path: 原图片路径
-        create_dir: 是否自动创建目录
-        
-    Returns:
-        JSON文件的绝对路径
-    """
-    work_dir = get_work_dir(image_path)
-    json_dir = os.path.join(work_dir, JSON_SUBDIR)
-    
+@lru_cache(maxsize=32)
+def _duplicate_stems(directory: str, version: tuple[int, ...]) -> frozenset[str]:
+    """Scan a directory once per version, even for a batch of thousands of pages."""
+    seen, duplicates = set(), set()
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            stem, ext = os.path.splitext(entry.name)
+            if ext.lower() not in SUPPORTED_IMAGE_EXTENSIONS or not entry.is_file():
+                continue
+            key = os.path.normcase(stem)
+            if key in seen:
+                duplicates.add(key)
+            seen.add(key)
+    return frozenset(duplicates)
+
+
+def _shared_stem(source: str) -> bool:
+    directory, name = os.path.split(source)
+    try:
+        info = os.stat(directory)
+        version = (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns)
+        return os.path.normcase(os.path.splitext(name)[0]) in _duplicate_stems(directory, version)
+    except OSError:
+        return False
+
+
+def _owns_project(source: str, project: str) -> bool:
+    """A legacy shared path is safe only for its explicitly recorded page."""
+    try:
+        with open(project, encoding="utf-8-sig") as stream:
+            data = json.load(stream)
+        if not isinstance(data, dict) or len(data) != 1:
+            return False
+        recorded = next(iter(data))
+        return path_key(recorded) == path_key(source) or os.path.normcase(recorded) == os.path.normcase(os.path.basename(source))
+    except (OSError, ValueError):
+        return False
+
+
+def _sidecar_path(image_path: str, subdir: str, suffix: str, create_dir: bool) -> str:
+    """Preserve existing names; isolate ambiguous pages even when processed separately."""
+    source = resolve_original_image_path(image_path)
+    folder, filename = os.path.split(source)
+    directory = os.path.join(folder, WORK_DIR_NAME, subdir)
+    standard = os.path.join(directory, os.path.splitext(filename)[0] + suffix)
+    distinct = os.path.join(directory, BY_FILENAME_SUBDIR, filename + suffix)
+    if os.path.isfile(distinct) or (
+        _shared_stem(source) and not (subdir == JSON_SUBDIR and _owns_project(source, standard))
+    ):
+        path = distinct
+    else:
+        path = standard
     if create_dir:
-        os.makedirs(json_dir, exist_ok=True)
-    
-    base_name = os.path.splitext(os.path.basename(image_path))[0]
-    return os.path.join(json_dir, f"{base_name}_translations.json")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+    return path
+
+
+def get_json_path(image_path: str, create_dir: bool = True) -> str:
+    """Return the project file owned by this specific input image."""
+    return _sidecar_path(image_path, JSON_SUBDIR, "_translations.json", create_dir)
 
 
 def _resolve_text_output_format(output_format: Optional[str] = None) -> str:
@@ -190,15 +235,8 @@ def get_original_txt_path(
     Returns:
         原文导出文件的绝对路径
     """
-    work_dir = get_work_dir(image_path)
-    originals_dir = os.path.join(work_dir, ORIGINALS_SUBDIR)
-    
-    if create_dir:
-        os.makedirs(originals_dir, exist_ok=True)
-    
-    base_name = os.path.splitext(os.path.basename(image_path))[0]
     extension = _resolve_text_output_format(output_format)
-    return os.path.join(originals_dir, f"{base_name}_original.{extension}")
+    return _sidecar_path(image_path, ORIGINALS_SUBDIR, f"_original.{extension}", create_dir)
 
 
 def get_translated_txt_path(
@@ -216,15 +254,8 @@ def get_translated_txt_path(
     Returns:
         译文导出文件的绝对路径
     """
-    work_dir = get_work_dir(image_path)
-    translations_dir = os.path.join(work_dir, TRANSLATIONS_SUBDIR)
-    
-    if create_dir:
-        os.makedirs(translations_dir, exist_ok=True)
-    
-    base_name = os.path.splitext(os.path.basename(image_path))[0]
     extension = _resolve_text_output_format(output_format)
-    return os.path.join(translations_dir, f"{base_name}_translated.{extension}")
+    return _sidecar_path(image_path, TRANSLATIONS_SUBDIR, f"_translated.{extension}", create_dir)
 
 
 def get_yolo_labels_dir(image_path: str, create_dir: bool = True) -> str:
@@ -364,29 +395,17 @@ def find_translated_source_json(target_image_path: str, translated_dir: str) -> 
     return None
 
 
-def find_json_path(image_path: str) -> Optional[str]:
-    """
-    查找JSON配置文件，优先查找新位置，支持向后兼容
-    
-    Args:
-        image_path: 原图片路径
-        
-    Returns:
-        找到的JSON文件路径，如果不存在返回None
-    """
-    original_path = resolve_original_image_path(image_path)
+def json_path_candidates(image_path: str):
+    """Look up the current project first, then a compatible legacy sidecar."""
+    source = resolve_original_image_path(image_path)
+    yield get_json_path(source, create_dir=False)
+    legacy = get_legacy_json_path(source)
+    if not _shared_stem(source) or _owns_project(source, legacy):
+        yield legacy
 
-    # 1. 优先查找新位置
-    new_json_path = get_json_path(original_path, create_dir=False)
-    if os.path.exists(new_json_path):
-        return new_json_path
-    
-    # 2. 向后兼容：查找旧位置（图片同目录）
-    old_json_path = os.path.splitext(original_path)[0] + '_translations.json'
-    if os.path.exists(old_json_path):
-        return old_json_path
-    
-    return None
+
+def find_json_path(image_path: str) -> Optional[str]:
+    return next((path for path in json_path_candidates(image_path) if os.path.isfile(path)), None)
 
 
 def find_inpainted_path(image_path: str) -> Optional[str]:

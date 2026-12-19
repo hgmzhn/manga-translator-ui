@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import errno
+import json
 import os
 import stat
+import tempfile
 import unicodedata
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping
@@ -72,6 +75,7 @@ class OutputLayout:
     def __init__(self, roots: Iterable[str] = (), standalone: Iterable[str] = ()):
         selected = set(roots)
         standalone = tuple(standalone)
+        self._before: dict[str, tuple[int, ...] | None] = {}
         self._name_conflicts: dict[str, str] = {}
         self._directory_aliases: dict[tuple[str, str], bool] = {}
         by_stem = defaultdict(set)
@@ -89,7 +93,30 @@ class OutputLayout:
         )
         self._duplicate_stems = {key for key, parents in by_stem.items() if len(parents) > 1}
 
+        # Independent loose files without a duplicate stem share the output root.
+        # Keep that namespace separate from files routed into folder subdirectories.
+        self._flat_files = {
+            path_key(path) for path in standalone
+            if _candidate_key(os.path.splitext(os.path.basename(path))[0]) not in self._duplicate_stems
+        }
         self.register_files(standalone)
+
+    def capture_output(self, path: str) -> None:
+        """Record the pre-write state for a task or retry round, on the worker."""
+        key = path_key(path)
+        try:
+            self._before[key] = _file_version(os.stat(path))
+        except FileNotFoundError:
+            self._before[key] = None
+        except OSError:
+            self._before.pop(key, None)
+
+    def changed_output(self, path: str) -> bool:
+        key = path_key(path)
+        try:
+            return key in self._before and self._before[key] != _file_version(os.stat(path))
+        except OSError:
+            return False
 
     def register_files(self, files: Iterable[str]) -> None:
         """Index complete sibling sets before looking up alternate image extensions."""
@@ -100,17 +127,25 @@ class OutputLayout:
             if ext.lower() in SUPPORTED_IMAGE_EXTENSIONS:
                 by_stem[_candidate_key(stem)].add(full_path)
         reserved = set(by_stem)
-        for paths in by_stem.values():
-            if len(paths) < 2:
-                continue
-            for path in sorted(paths):
+        flat_reserved = {
+            _candidate_key(os.path.splitext(os.path.basename(path))[0])
+            for paths in by_stem.values() for path in paths if path_key(path) in self._flat_files
+        }
+        for paths in sorted(sorted(group) for group in by_stem.values() if len(group) > 1):
+            for path in paths:
+                flat = path_key(path) in self._flat_files
                 candidate = path
                 number = 2
-                while _candidate_key(candidate) in reserved:
+                while _candidate_key(candidate) in reserved or (
+                    flat and _candidate_key(os.path.basename(candidate)) in flat_reserved
+                ):
                     candidate = f"{path}_{number}"
                     number += 1
                 reserved.add(_candidate_key(candidate))
-                self._name_conflicts[path_key(path)] = os.path.basename(candidate)
+                name = os.path.basename(candidate)
+                if flat:
+                    flat_reserved.add(_candidate_key(name))
+                self._name_conflicts[path_key(path)] = name
 
     def allow_other_format(self, source: str, fmt: str | None) -> bool:
         return normalize_output_format(fmt) is None and path_key(source) not in self._name_conflicts
@@ -183,36 +218,69 @@ def _empty_text_marker(path: str) -> str:
 
 
 def _empty_text_signature(info: os.stat_result) -> bytes:
-    return f"mt-empty-v1 {info.st_ino} {info.st_mtime_ns} {info.st_ctime_ns}".encode("ascii")
+    # A rename changes ctime on POSIX. The file ID and mtime survive publication.
+    return f"mt-empty-v2 {info.st_dev} {info.st_ino} {info.st_mtime_ns}".encode("ascii")
 
 
-def record_empty_text_export(path: str) -> None:
-    """Record a successful zero-length template export without changing its contents."""
-    info = os.stat(path)
-    if info.st_size:
+def write_text_export(path: str, content: str) -> None:
+    """Never truncate a previous export when its empty-page marker cannot be saved."""
+    if content:
+        atomic_write_bytes(path, content.encode("utf-8"))
         return
     marker = _empty_text_marker(path)
-    signature = _empty_text_signature(info)
-    try:
-        with open(marker, "xb") as stream:
-            stream.write(signature)
-    except FileExistsError:
+    previous = None
+    if os.path.lexists(marker):
         if os.path.islink(marker) or not os.path.isfile(marker):
+            raise FileExistsError(marker)
+        with open(marker, "rb") as stream:
+            previous = stream.read(128)
+        if not previous.startswith((b"mt-empty-v1 ", b"mt-empty-v2 ")) or len(previous) == 128:
+            raise FileExistsError(marker)
+
+    with tempfile.NamedTemporaryFile(dir=os.path.dirname(os.path.abspath(path)), delete=False) as stream:
+        staged = stream.name
+    try:
+        signature = _empty_text_signature(os.stat(staged))
+        if previous is None:
+            with open(marker, "xb") as stream:
+                stream.write(signature)
+        else:
+            atomic_write_bytes(marker, signature)
+        try:
+            os.replace(staged, path)
+            staged = None
+        except OSError:
+            if previous is not None:
+                atomic_write_bytes(marker, previous)
+            else:
+                os.unlink(marker)
             raise
-        with open(marker, "r+b") as stream:
-            if not stream.read(12).startswith(b"mt-empty-v1 "):
-                raise FileExistsError(marker)
-            stream.seek(0)
-            stream.write(signature)
-            stream.truncate()
+    finally:
+        if staged:
+            os.unlink(staged)
 
 
-def valid_output(path: str, min_mtime_ns: int = 0, *, allow_empty_text: bool = False) -> bool:
+def _file_version(info: os.stat_result) -> tuple[int, ...]:
+    return info.st_dev, info.st_ino, info.st_ctime_ns, info.st_mtime_ns, info.st_size
+
+
+def _current_output(path: str, modified: int, minimum: int, layout: OutputLayout | None) -> bool:
+    if modified >= minimum:
+        return True
+    # FAT timestamps can round down by up to two seconds. Never grant that
+    # allowance solely on time: an unchanged prior output is still stale.
+    return bool(layout and minimum - modified <= 2_000_000_000 and layout.changed_output(path))
+
+
+def valid_output(
+    path: str, min_mtime_ns: int = 0, *,
+    allow_empty_text: bool = False, layout: OutputLayout | None = None,
+) -> bool:
     if not path:
         return False
     try:
         info = os.stat(path)
-        if not stat.S_ISREG(info.st_mode) or info.st_mtime_ns < min_mtime_ns:
+        if not stat.S_ISREG(info.st_mode) or not _current_output(path, info.st_mtime_ns, min_mtime_ns, layout):
             return False
         if info.st_size > 0:
             return True
@@ -220,16 +288,99 @@ def valid_output(path: str, min_mtime_ns: int = 0, *, allow_empty_text: bool = F
             marker = _empty_text_marker(path)
             if os.path.isfile(marker) and not os.path.islink(marker):
                 with open(marker, "rb") as stream:
-                    return stream.read(128) == _empty_text_signature(info)
+                    legacy = f"mt-empty-v1 {info.st_ino} {info.st_mtime_ns} {info.st_ctime_ns}".encode("ascii")
+                    return stream.read(128) in (_empty_text_signature(info), legacy)
     except (OSError, ValueError):
         pass
     return False
 
 
-def project_repair_image(source: str, save_info: dict) -> str | None:
-    """Reuse an earlier image while reconstructing its missing project metadata."""
-    existing = save_info.get("project_repairs", {}).get(path_key(source))
-    return existing if existing and valid_output(existing) else None
+def valid_project_json(path: str, min_mtime_ns: int = 0, *, layout: OutputLayout | None = None) -> bool:
+    """A truncated JSON file is not a completed project, even if it has a size."""
+    if not valid_output(path, min_mtime_ns, layout=layout):
+        return False
+    try:
+        with open(path, encoding="utf-8-sig") as stream:
+            data = json.load(stream)
+        if not isinstance(data, dict) or not data:
+            return False
+        page = next(iter(data.values()))
+        return isinstance(page, list) or (isinstance(page, dict) and isinstance(page.get("regions"), list))
+    except (OSError, ValueError):
+        return False
+
+
+def atomic_write_bytes(path: str, content: bytes) -> None:
+    """Publish complete metadata only after the same-directory temporary file closes."""
+    target = os.path.realpath(path)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=os.path.dirname(target), suffix=".tmp", delete=False) as stream:
+            temporary = stream.name
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if os.name != "nt" and os.path.isfile(target):
+            os.chmod(temporary, stat.S_IMODE(os.stat(target).st_mode))
+        os.replace(temporary, target)
+        temporary = None
+    finally:
+        if temporary:
+            try:
+                os.unlink(temporary)
+            except FileNotFoundError:
+                pass
+
+
+class ProjectCommit:
+    """Retain the previous bytes until the paired image is successfully installed."""
+
+    def __init__(self):
+        self._installed = None
+        self._previous = None
+
+    def write(self, path: str, data: bytes) -> None:
+        path = os.path.realpath(path)
+        try:
+            with open(path, "rb") as previous:
+                self._previous = previous.read()
+        except FileNotFoundError:
+            self._previous = None
+        atomic_write_bytes(path, data)
+        self._installed = (path, _file_version(os.stat(path)))
+
+    def rollback(self) -> None:
+        if not self._installed:
+            return
+        path, version = self._installed
+        try:
+            if _file_version(os.stat(path)) != version:
+                return  # Another writer has superseded this version.
+            if self._previous is None:
+                os.unlink(path)
+            else:
+                atomic_write_bytes(path, self._previous)
+        except FileNotFoundError:
+            pass
+
+
+def install_image(staged: str, output: str, overwrite: bool) -> None:
+    """Publish a finished image, preserving any competing incremental output."""
+    if overwrite or (os.path.isfile(output) and not os.stat(output).st_size):
+        os.replace(staged, output)
+    elif os.name == "nt":
+        os.rename(staged, output)  # On Windows rename refuses an occupied destination.
+    else:
+        try:
+            os.link(staged, output)
+        except OSError as exc:
+            if exc.errno not in (errno.EPERM, errno.EOPNOTSUPP, errno.ENOSYS):
+                raise
+            # FAT and some network shares have no hard links. Claim an unused
+            # name exclusively before publishing on the same filesystem.
+            with open(output, "xb"):
+                pass
+            os.replace(staged, output)
 
 
 def _candidate_key(name: str) -> str:
@@ -242,9 +393,29 @@ class OutputFileIndex:
 
     def __init__(self):
         self._entries: dict[str, dict[str, list[tuple[str, int]]]] = {}
+        self._sources: dict[str, dict[str, str]] = {}
 
     def clear(self) -> None:
         self._entries.clear()
+        self._sources.clear()
+
+    def _mapped_source(self, path: str) -> str | None:
+        """An alternate extension needs positive evidence from the saver, not just a stem."""
+        directory = os.path.dirname(path)
+        if directory not in self._sources:
+            mapping = {}
+            try:
+                with open(os.path.join(directory, "translation_map.json"), encoding="utf-8") as stream:
+                    raw = json.load(stream)
+                if isinstance(raw, dict):
+                    mapping = {
+                        path_key(output): path_key(source)
+                        for output, source in raw.items() if output and isinstance(source, str) and source
+                    }
+            except (OSError, ValueError):
+                pass
+            self._sources[directory] = mapping
+        return self._sources[directory].get(path_key(path))
 
     def _scan(self, directory: str) -> dict[str, list[tuple[str, int]]]:
         if directory in self._entries:
@@ -267,13 +438,14 @@ class OutputFileIndex:
         return files
 
     def find(
-        self, expected: str, *, allow_other_format: bool = False, min_mtime_ns: int = 0
+        self, expected: str, *, alternate_for: str | None = None, min_mtime_ns: int = 0,
+        layout: OutputLayout | None = None,
     ) -> str | None:
         directory, name = os.path.split(os.path.abspath(expected))
         stem, extension = os.path.splitext(name)
         fallback = []
         for path, modified in self._scan(directory).get(_candidate_key(stem), ()):
-            if modified < min_mtime_ns:
+            if not _current_output(path, modified, min_mtime_ns, layout):
                 continue
             if os.path.basename(path) == name:
                 return path
@@ -281,11 +453,13 @@ class OutputFileIndex:
             try:
                 if ext.lower() == extension.lower() and os.path.samefile(path, expected):
                     return path
-                if not allow_other_format or ext.lower() not in SUPPORTED_IMAGE_EXTENSIONS:
+                if not alternate_for or ext.lower() not in SUPPORTED_IMAGE_EXTENSIONS:
                     continue
                 if candidate_stem != stem and not os.path.samefile(path, os.path.join(directory, stem + ext)):
                     continue
             except OSError:
                 continue
             fallback.append(path)
-        return fallback[0] if len(fallback) == 1 else None
+        if len(fallback) == 1 and self._mapped_source(fallback[0]) == path_key(alternate_for):
+            return fallback[0]
+        return None

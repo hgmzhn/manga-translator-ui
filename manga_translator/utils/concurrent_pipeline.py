@@ -944,10 +944,6 @@ class ConcurrentPipeline:
                                 if not saved or getattr(ctx, "translation_error", None):
                                     ctx.success = False
                                     self._record_failed_image(ctx.image_name)
-                                elif (not ctx.skipped and (self.translator.save_text or self.translator.text_output_file)
-                                      and ctx.text_regions is not None):
-                                    if not self.translator._save_text_to_file(ctx.image_name, ctx, config):
-                                        raise OSError("Failed to save project JSON")
                             else:
                                 ctx.success = True
                         except Exception as save_err:

@@ -28,13 +28,11 @@ import cv2
 import numpy as np
 
 from ..image_formats import SUPPORTED_IMAGE_EXTENSIONS
-from ..output_paths import project_repair_image
 from .generic import (
     Context,
     dump_image,
     imwrite_unicode,
     open_pil_image,
-    save_pil_image,
 )
 from .path_manager import TRANSLATED_IMAGES_SUBDIR, get_work_dir
 from .textblock import TextBlock
@@ -605,67 +603,12 @@ async def translate_batch_replace_translation(translator, images_with_configs: L
             # === 步骤6: 保存结果 ===
             if save_info:
                 try:
-                    # 使用 translator._calculate_output_path 计算输出路径
-                    existing = project_repair_image(image_name, save_info)
-                    final_output_path = existing or translator._calculate_output_path(image_name, save_info)
-                    final_output_dir = os.path.dirname(final_output_path)
-                    
-                    if hasattr(raw_ctx, 'result') and raw_ctx.result is not None:
-                        os.makedirs(final_output_dir, exist_ok=True)
-                        
-                        if not existing:
-                            save_pil_image(
-                                raw_ctx.result,
-                                final_output_path,
-                                source_image=raw_ctx.input,
-                                quality=translator.save_quality,
-                            )
-                            logger.info(f"  -> Saved: {os.path.basename(final_output_path)}")
-
-                        # 标记成功
-                        raw_ctx.success = True
-                        raw_ctx.output_path = final_output_path
-                        raw_ctx.final_output_dir = final_output_dir
-                        
-                        # ✅ 保存后清理result以释放内存
-                        raw_ctx.result = None
-                        
-                        # 只有在非直接粘贴模式下才保存 inpainted 和 JSON
-                        if not config.render.enable_template_alignment:
-                            # 保存修复后的图片（inpainted）到新目录结构
-                            # 与正常翻译流程保持一致
-                            if translator.save_text and hasattr(raw_ctx, 'img_inpainted') and raw_ctx.img_inpainted is not None:
-                                translator._save_inpainted_image(image_name, raw_ctx.img_inpainted)
-                            
-                            # 保存翻译数据JSON
-                            if translator.save_text:
-                                if not translator._save_text_to_file(image_name, raw_ctx, config):
-                                    raise OSError("Failed to save project JSON")
-                        else:
-                            logger.info("  -> [Direct paste mode] Skipping JSON and inpainted image saving")
-                        
-                        # 导出可编辑PSD（如果启用）
-                        if not existing and hasattr(config, 'cli') and hasattr(config.cli, 'export_editable_psd') and config.cli.export_editable_psd:
-                            # 直接粘贴模式下也不导出 PSD（因为没有文本区域数据）
-                            if not config.render.enable_template_alignment:
-                                try:
-                                    from .photoshop_export import (
-                                        get_psd_output_path,
-                                        photoshop_export,
-                                        resolve_photoshop_font,
-                                    )
-                                    psd_path = get_psd_output_path(image_name)
-                                    cli_cfg = getattr(config, 'cli', None)
-                                    default_font = resolve_photoshop_font(config)
-                                    line_spacing = getattr(config.render, 'line_spacing', None) if hasattr(config, 'render') else None
-                                    script_only = getattr(cli_cfg, 'psd_script_only', False)
-                                    photoshop_export(psd_path, raw_ctx, default_font, image_name, translator.verbose, translator._result_path, line_spacing, script_only)
-                                    logger.info(f"  -> ✅ [PSD] Exported editable PSD: {os.path.basename(psd_path)}")
-                                except Exception as psd_err:
-                                    logger.error(f"  PSD export failed: {psd_err}")
-                            else:
-                                logger.info("  -> [Direct paste mode] Skipping PSD export")
-                        
+                    if raw_ctx.result is None:
+                        raise OSError("Replacement did not produce an image")
+                    if (not config.render.enable_template_alignment and translator.save_text
+                            and getattr(raw_ctx, "img_inpainted", None) is not None):
+                        translator._save_inpainted_image(image_name, raw_ctx.img_inpainted)
+                    translator._save_and_cleanup_context(raw_ctx, save_info, config, "REPLACE")
                 except Exception as save_err:
                     logger.error(f"  Save failed: {save_err}")
                     translator._mark_context_failure(raw_ctx, save_err, stage="saving")

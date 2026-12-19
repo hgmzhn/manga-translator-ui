@@ -469,6 +469,7 @@ class FileCatalogModel(QAbstractItemModel):
                 source_path,
                 json_path=norm_json,
                 output_path=norm_output,
+                output_mtime_ns=output_mtime_ns,
             )
         return tuple(updated_paths)
 
@@ -569,28 +570,38 @@ class FileCatalogModel(QAbstractItemModel):
 
     def sync_output_paths(self, output_by_source: dict[str, str]) -> tuple[str, ...]:
         """Only confirmed backend success may supersede a failure, never a disk poll."""
-        accepted = {}
+        accepted, mtimes = {}, {}
         changed = []
         for source, output in output_by_source.items():
-            item = self.item_for_path(source)
-            if not item or item.kind != KIND_IMAGE or item.failed or not output:
+            if not source or not output:
                 continue
-            if item.is_translated and item.output_path and canonical_path_key(item.output_path) == canonical_path_key(output):
+            candidates = [item for item in self._matching_items(source) if not item.failed]
+            if not candidates:
                 continue
             try:
                 info = os.stat(output)
-                if not stat.S_ISREG(info.st_mode) or (info.st_size <= 0 and not (item.requires_output and valid_output(output, allow_empty_text=True))):
+                if not stat.S_ISREG(info.st_mode):
+                    continue
+                if not info.st_size and not (
+                    any(item.requires_output for item in candidates)
+                    and valid_output(output, allow_empty_text=True)
+                ):
                     continue
             except OSError:
                 continue
-            item.output_path = os.path.abspath(output)
-            item.output_mtime_ns = info.st_mtime_ns
-            item.task_status = "translated"
-            item.translated_count = 1
-            accepted[source] = item.output_path
-            changed.append(item)
+            target = os.path.abspath(output)
+            for item in candidates:
+                if item.is_translated and item.output_path == target and item.output_mtime_ns == info.st_mtime_ns:
+                    continue
+                item.output_path = target
+                item.output_mtime_ns = info.st_mtime_ns
+                item.task_status = "translated"
+                item.translated_count = 1
+                accepted[source] = target
+                mtimes[target] = info.st_mtime_ns
+                changed.append(item)
         if accepted:
-            self.snapshot = self.snapshot.with_output_paths(accepted)
+            self.snapshot = self.snapshot.with_output_paths(accepted, mtimes=mtimes)
             self._emit_changes(changed)
         return tuple(item.path for item in changed)
 

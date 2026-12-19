@@ -231,6 +231,7 @@
   "Task Completed": "Task Completed",
   "Translation completed, {count} files saved.\n\nOpen results in editor?": "Translation completed, {count} files saved.\n\nOpen results in editor?",
   "all_existing_outputs_skipped_dialog": "All {count} files were skipped because files with the same names already exist in the output directory. Translation did not start.\n\nSolutions:\n1. Delete the same-named files from the output directory\n2. Or enable ‘Overwrite Existing Files’ under Settings → General",
+  "existing_outputs_without_project": "Kept {count} existing images without a usable project JSON. To create editable projects, back up the images and enable overwrite to regenerate the images and projects together.",
   "all_existing_outputs_skipped_status": "All {count} files were skipped. Delete the same-named files or enable overwrite.",
   "File List Empty": "File List Empty",
   "Please add image files to translate!": "Please add image files to translate!",

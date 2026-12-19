@@ -6,8 +6,8 @@
     "phase0Evidence": "doc/wiki/research/phase0-options-i18n-matrix.md"
   },
   "summary": {
-    "keys": 1600,
-    "exact": 1600,
+    "keys": 1601,
+    "exact": 1601,
     "missingInEnglish": 0,
     "missingInChinese": 0
   },
@@ -5974,6 +5974,12 @@
       "key": "error_output_dir_not_set",
       "en_US": "Error: Output directory not set!",
       "zh_CN": "错误：输出目录未设置！",
+      "status": "exact"
+    },
+    {
+      "key": "existing_outputs_without_project",
+      "en_US": "Kept {count} existing images without a usable project JSON. To create editable projects, back up the images and enable overwrite to regenerate the images and projects together.",
+      "zh_CN": "已保留 {count} 张已有译图，但找不到可用的工程 JSON。若需可编辑工程，请先备份译图，再开启覆盖以同时生成译图和工程文件。",
       "status": "exact"
     },
     {

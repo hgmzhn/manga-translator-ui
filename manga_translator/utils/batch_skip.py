@@ -16,11 +16,11 @@ from ..output_paths import (
     OutputLayout,
     path_key,
     valid_output,
+    valid_project_json,
 )
 from .generic import Context
 from .path_manager import (
     find_json_path,
-    get_json_path,
     get_original_txt_path,
     get_translated_txt_path,
 )
@@ -46,22 +46,24 @@ class BatchInputPlan:
     resume_order: dict[str, int]
     pending_orders: tuple[int, ...] = ()
     skipped_orders: frozenset[int] = field(default_factory=frozenset)
-    project_repairs: dict[str, str] = field(default_factory=dict)
 
     @property
     def skipped_count(self) -> int:
         return len(self.skipped_contexts)
 
     def merge_results(self, processed_contexts: list[Context]) -> list[Context]:
+        # Reserve each skipped occurrence before assigning processed duplicates.
+        # The same path may be submitted with a different config on the next page.
+        skipped = {ctx.batch_input_index: ctx for ctx in self.skipped_contexts}
         positions = defaultdict(deque)
-        for order, item in enumerate(self.source_items):
-            positions[path_key(input_path(item))].append(order)
-
-        def result_order(ctx):
+        for index, item in enumerate(self.source_items):
+            if index not in skipped:
+                positions[path_key(input_path(item))].append(index)
+        results = list(skipped.items())
+        for ctx in processed_contexts:
             queue = positions[path_key(getattr(ctx, "image_name", "") or "")]
-            return queue.popleft() if queue else len(self.source_items)
-
-        return sorted([*self.skipped_contexts, *processed_contexts], key=result_order)
+            results.append((queue.popleft() if queue else len(self.source_items), ctx))
+        return [ctx for _, ctx in sorted(results, key=lambda pair: pair[0])]
 
 
 def input_path(item: Any) -> str:
@@ -128,7 +130,10 @@ def _skip_decision(
         expected_output_path = translator._calculate_output_path(image_path, save_info)
 
     output_path = index.find(
-        expected_output_path, allow_other_format=save_info["output_layout"].allow_other_format(image_path, save_info.get("format"))
+        expected_output_path,
+        alternate_for=image_path if save_info["output_layout"].allow_other_format(
+            image_path, save_info.get("format")
+        ) else None,
     )
     if not output_path:
         return None
@@ -138,9 +143,14 @@ def _skip_decision(
     )
     custom_json = getattr(translator, "text_output_file", None)
     if not direct_paste and (translator.save_text or custom_json):
-        project = custom_json or get_json_path(image_path, create_dir=False)
-        if not valid_output(project):
-            return SkipDecision("repair_project", "Project JSON is missing or empty", output_path)
+        project = custom_json or find_json_path(image_path)
+        if not project or not valid_project_json(project):
+            return SkipDecision(
+                "existing_output_without_project",
+                "Existing image preserved. No matching project JSON is available. "
+                "Enable overwrite to regenerate the image and project together.",
+                output_path,
+            )
 
     translator_type = getattr(getattr(config, "translator", None), "translator", None)
     context_eligible = (
@@ -239,7 +249,6 @@ def plan_batch_inputs(
     pending_items = []
     pending_orders = []
     skipped_contexts = []
-    project_repairs = {}
     source_paths = [normalize_path(input_path(item)) for item in source_items]
     if save_info and "output_layout" not in save_info:
         save_info = dict(save_info, output_layout=OutputLayout(save_info.get("input_folders", ()), source_paths))
@@ -262,9 +271,6 @@ def plan_batch_inputs(
             )
             decision = None
 
-        if decision is not None and decision.reason == "repair_project":
-            project_repairs[path_key(image_path)] = decision.output_path
-            decision = None
         if decision is None:
             pending_items.append(item)
             pending_orders.append(index)
@@ -275,6 +281,7 @@ def plan_batch_inputs(
             success=True,
             skipped=True,
             skip_reason=decision.reason,
+            batch_input_index=index,
             skip_message=decision.message,
             output_path=decision.output_path,
             context_eligible=decision.context_eligible,
@@ -299,7 +306,6 @@ def plan_batch_inputs(
         resume_order=resume_order,
         pending_orders=tuple(pending_orders),
         skipped_orders=frozenset(skipped_orders),
-        project_repairs=project_repairs,
     )
 
 
