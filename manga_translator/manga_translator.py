@@ -135,6 +135,7 @@ from .utils.path_manager import (
     get_json_path,
     get_original_txt_path,
     get_work_image_path,
+    set_inpaint_cache_valid,
 )
 from .utils.translation_text import remove_trailing_period_if_needed
 
@@ -646,6 +647,7 @@ class MangaTranslator:
         mode_label: str = "BATCH",
         source_image: Optional[Image.Image] = None,
         save_project: Optional[Callable[[Callable[[str, bytes], None]], bool]] = None,
+        finish_project: Optional[Callable[[], None]] = None,
     ) -> Optional[bool]:
         """
         保存翻译后的图片到指定路径
@@ -704,6 +706,13 @@ class MangaTranslator:
                             if not save_project(write_locked_project):
                                 raise OSError("Failed to save project JSON")
                         install_image(temporary, target, overwrite)
+                    if finish_project is not None:
+                        try:
+                            finish_project()
+                        except Exception as exc:
+                            raise ProjectRecoveryError(
+                                f"Image saved, but the clean base could not be invalidated: {exc}"
+                            ) from exc
             except FileExistsError:
                 if not overwrite and valid_output(output_path):
                     return occupied_result()
@@ -769,6 +778,18 @@ class MangaTranslator:
                     self._mark_context_failure(ctx, exc, stage="saving")
                     return False
 
+            def finish_replacement():
+                # The project checkpoint still hides this page while the editor
+                # cache is refreshed. It is optional once the old base is excluded.
+                try:
+                    if not self._save_inpainted_image(ctx.image_name, ctx.img_inpainted):
+                        raise OSError("Inpainted image was not saved")
+                except Exception as exc:
+                    set_inpaint_cache_valid(ctx.image_name, False)
+                    ctx.inpainted_regeneration_required = True
+                    logger.warning("Saved %s without a clean base. Inpainting will run again: %s", ctx.image_name, exc)
+
+            refresh_base = write_project and mode_label == "REPLACE" and self.save_text and ctx.img_inpainted is not None
             success = self._save_translated_image(
                 ctx.result,
                 final_output_path,
@@ -777,6 +798,7 @@ class MangaTranslator:
                 mode_label,
                 source_image=ctx.input,
                 save_project=save_project if write_project else None,
+                finish_project=finish_replacement if refresh_base else None,
             )
             if not success and write_project:
                 ctx.json_path = None
@@ -789,11 +811,6 @@ class MangaTranslator:
             elif success:
                 ctx.output_path = final_output_path
                 ctx.success = True
-                if mode_label == "REPLACE" and not direct_paste and self.save_text and ctx.img_inpainted is not None:
-                    try:
-                        self._save_inpainted_image(ctx.image_name, ctx.img_inpainted)
-                    except OSError as exc:
-                        logger.warning(f"Could not save the replacement inpainted image: {exc}")
             else:
                 ctx.output_path = None
                 if not ctx.translation_error:
@@ -1297,13 +1314,31 @@ class MangaTranslator:
     ) -> Optional[str]:
         if inpainted_img is None:
             return None
-        inpainted_path = get_inpainted_path(image_path, create_dir=True)
-        return self._save_image_to_path(
-            inpainted_path,
-            inpainted_img,
-            "Inpainted image",
-            source_image_path=image_path,
-        )
+        staged = None
+        try:
+            destination = get_inpainted_path(image_path, create_dir=True)
+            target = image_target(destination, image_path)
+            with tempfile.NamedTemporaryFile(
+                dir=os.path.dirname(target), suffix=os.path.splitext(destination)[1], delete=False,
+            ) as stream:
+                staged = stream.name
+            if not self._save_image_to_path(staged, inpainted_img, "Inpainted image", source_image_path=image_path):
+                return None
+            if not check_image(staged) or target != image_target(destination, image_path):
+                return None
+            install_image(staged, target, True)
+            staged = None
+            set_inpaint_cache_valid(image_path, True)
+            return destination
+        except (OSError, ValueError) as exc:
+            logger.warning("Could not save inpainted image for %s: %s", image_path, exc)
+            return None
+        finally:
+            if staged:
+                try:
+                    os.unlink(staged)
+                except OSError as exc:
+                    logger.warning("Could not remove staged inpainted image %s: %s", staged, exc)
 
     def _save_work_image(self, image_path: str, image_data, label: str = "Work image") -> Optional[str]:
         """保存编辑器专用的上色/超分底图到 editor_base 目录。"""

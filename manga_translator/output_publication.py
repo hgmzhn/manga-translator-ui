@@ -86,6 +86,10 @@ class ProjectCommit:
         self.installed = path, atomic_write_bytes(path, data)
 
     def __exit__(self, exc_type, exc, tb):
+        if isinstance(exc, ProjectRecoveryError):
+            # The new pixels already exist. Keep the recovery copy and hide the
+            # unconfirmed project instead of rolling it back to unrelated data.
+            return
         if exc_type and self.installed:
             path, identity = self.installed
             if _unchanged(path, identity):

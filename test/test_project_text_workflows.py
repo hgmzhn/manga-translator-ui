@@ -310,3 +310,21 @@ def test_coarse_directory_times_do_not_merge_new_siblings(tmp_path, monkeypatch)
         outputs = [get_path(str(source), create_dir=False) for source in sources]
         assert outputs[0] != outputs[1]
         assert all(Path(output).parent.name == path_manager.BY_FILENAME_SUBDIR for output in outputs)
+
+
+def test_legacy_text_restore_respects_an_interrupted_project(tmp_path):
+    from services.workflow_service import restore_translation_to_text
+
+    from manga_translator.output_paths import pending_project_path
+
+    source = tmp_path / "page.png"
+    _write_history(source, "original", "new")
+    project = Path(get_json_path(str(source)))
+    previous = project.read_bytes()
+    marker = Path(pending_project_path(str(project)))
+    marker.write_bytes(previous)
+    assert not restore_translation_to_text(str(project))
+    assert project.read_bytes() == previous
+    marker.rename(marker.with_suffix(".saved"))
+    assert restore_translation_to_text(str(project))
+    assert json.loads(project.read_bytes())[str(source)]["regions"][0]["text"] == "new"

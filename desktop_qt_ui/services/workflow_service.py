@@ -13,6 +13,7 @@ from manga_translator.image_formats import (
 )
 from manga_translator.output_lock import publication_lock
 from manga_translator.output_paths import (
+    atomic_write_bytes,
     file_version,
     path_key,
     project_page_key,
@@ -57,8 +58,10 @@ def restore_translation_to_text(json_path: str) -> bool:
             logger.warning(f"JSON file not found: {json_path}")
             return False
             
-        # 读取JSON文件
-        with open(json_path, 'r', encoding='utf-8') as f:
+        target = os.path.realpath(json_path)
+        require_complete_project(target)
+        version = file_version(os.stat(target))
+        with open(target, encoding="utf-8-sig") as f:
             data = json.load(f)
         
         modified = False
@@ -93,8 +96,12 @@ def restore_translation_to_text(json_path: str) -> bool:
         
         # 如果有修改，写回文件
         if modified:
-            with open(json_path, 'w', encoding='utf-8') as f:
-                json.dump(data, f, ensure_ascii=False, indent=4)
+            payload = json.dumps(data, ensure_ascii=False, indent=4).encode("utf-8")
+            with publication_lock(target):
+                require_complete_project(target)
+                if os.path.realpath(json_path) != target or file_version(os.stat(target)) != version:
+                    raise OSError("Project changed during text restore")
+                atomic_write_bytes(target, payload)
             
             logger.info(f"Processed {processed_regions} regions in {os.path.basename(json_path)}")
             

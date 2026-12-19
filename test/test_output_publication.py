@@ -72,15 +72,19 @@ def test_replacement_keeps_the_inpaint_until_rendered_page_is_saved(tmp_path, mo
     monkeypatch.setattr(translator, "_run_mask_refinement", refine)
     monkeypatch.setattr(translator, "_run_inpainting", inpaint_page)
     monkeypatch.setattr(translator, "_run_text_rendering", render)
-    monkeypatch.setattr(translator, "_save_inpainted_image", lambda path, data: calls.append(
-        (path, data is inpaint, output.exists(), Path(get_json_path(path, create_dir=False)).exists())
-    ))
+    save_base = translator._save_inpainted_image
+
+    def record_save(path, data):
+        calls.append((path, data is inpaint, output.exists(), Path(get_json_path(path, create_dir=False)).exists()))
+        return save_base(path, data)
+
+    monkeypatch.setattr(translator, "_save_inpainted_image", record_save)
     page, = asyncio.run(replace.translate_batch_replace_translation(
         translator, [(str(source), config)], _save_info(output.parent)
     ))
     assert page.success, page.translation_error
     assert calls == [(str(source), True, True, True)]
-    assert page.img_inpainted is None
+    assert page.img_inpainted is None and not page.inpainted_regeneration_required
 
 
 @pytest.mark.parametrize("legacy", [False, True])
@@ -625,3 +629,81 @@ def test_failed_checkpoint_retirement_reports_incomplete_project_but_keeps_saved
     assert marker.read_bytes() == previous and not find_json_path(str(source))
     with Image.open(ctx.output_path) as saved:
         assert saved.size == (7, 11)
+
+
+@pytest.mark.parametrize("interruption", ["before", "during", "changed"])
+def test_batch_edit_cannot_overwrite_a_pending_or_replaced_project(tmp_path, monkeypatch, interruption):
+    from services import batch_edit_engine as engine
+
+    from manga_translator.output_paths import pending_project_path
+
+    source = str(tmp_path / "page.png")
+    project = get_json_path(source)
+    region = {"texts": ["a"], "lines": [[[0, 0], [2, 0], [2, 4], [0, 4]]], "font_size": 20}
+    saved = json.dumps({source: {"regions": [region]}}).encode()
+    Path(project).write_bytes(saved)
+    marker = Path(pending_project_path(project))
+    scheme = {"actions": [{"type": "set_fields", "fields": {"font_size": 25}}]}
+    selected = [item.key for item in engine.scan_matches([project], scheme).matches]
+    assert selected == [(project, source, 0)]
+    if interruption == "before":
+        marker.write_bytes(saved)
+    else:
+        update = engine.apply_scheme_to_region
+
+        def interrupt(*args):
+            if interruption == "changed":
+                Path(project).write_bytes(saved + b"\n")
+            else:
+                marker.write_bytes(saved)
+            return update(*args)
+
+        monkeypatch.setattr(engine, "apply_scheme_to_region", interrupt)
+    report = engine.apply_matches(selected, scheme)
+    assert report.errors and not report.written_files and not report.changed_regions
+    expected = saved + (b"\n" if interruption == "changed" else b"")
+    assert Path(project).read_bytes() == expected and not engine.has_backup(project)
+    if marker.exists():
+        Path(project + ".bak").write_bytes(b"earlier")
+        assert engine.restore_files([project]).errors
+        assert Path(project).read_bytes() == expected and Path(project + ".bak").read_bytes() == b"earlier"
+
+
+@pytest.mark.parametrize("raised", [False, True])
+def test_failed_replacement_inpaint_cannot_reuse_an_old_base(tmp_path, monkeypatch, raised):
+    import numpy as np
+
+    from manga_translator.utils.path_manager import (
+        find_inpainted_path,
+        find_json_path,
+        get_inpainted_path,
+    )
+
+    source = tmp_path / "page.png"
+    _saved_image(source)
+    previous = Path(get_inpainted_path(str(source)))
+    prior = _saved_image(previous)
+    translator = _translator(save_text=True, save_mask=True, replace_translation=True)
+    config = _config()
+    config.render.enable_template_alignment = False
+    image = Image.new("RGB", (5, 6), "green")
+    base = np.full((6, 5, 3), 50, dtype=np.uint8)
+    ctx = Context(image_name=str(source), input=image, result=image.copy(), text_regions=[],
+                  mask=np.ones((6, 5), dtype=np.uint8), img_inpainted=base)
+
+    def denied(*args, **kwargs):
+        if raised:
+            raise OSError("inpaint cache locked")
+        return None
+
+    with monkeypatch.context() as patch:
+        patch.setattr(translator, "_save_inpainted_image", denied)
+        assert translator._save_and_cleanup_context(ctx, _save_info(tmp_path / "out"), config, "REPLACE")
+    assert ctx.success and ctx.inpainted_regeneration_required
+    assert Path(ctx.output_path).is_file() and find_json_path(str(source))
+    assert previous.read_bytes() == prior and not find_inpainted_path(str(source))
+    # The very next successful refresh may reuse the new clean base.
+    assert translator._save_inpainted_image(str(source), base)
+    assert find_inpainted_path(str(source)) == str(previous)
+    with Image.open(previous) as saved:
+        assert saved.getpixel((0, 0)) == (50, 50, 50)
