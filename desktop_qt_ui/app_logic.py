@@ -39,6 +39,7 @@ from services.state_manager import AppStateKey
 from services.task_audit_service import (
     OutputDirectoryIndex,
     build_task_audit_report,
+    capture_output_versions,
     partition_files_for_folder_execution,
 )
 from services.workflow_pipeline_service import resolve_workflow_mode_key
@@ -60,7 +61,12 @@ from manga_translator.config import (
 from manga_translator.image_formats import (
     OUTPUT_IMAGE_FORMATS,
 )
-from manga_translator.output_paths import OutputLayout, path_key, valid_output
+from manga_translator.output_paths import (
+    OutputLayout,
+    path_key,
+    valid_output,
+    valid_project_json,
+)
 from manga_translator.utils.curl_cffi_transport import (
     GEMINI_CURL_HEADERS,
     OPENAI_CURL_HEADERS,
@@ -68,6 +74,7 @@ from manga_translator.utils.curl_cffi_transport import (
     validate_api_key_for_http_header,
 )
 from manga_translator.utils.openai_compat import resolve_openai_compatible_api_key
+from manga_translator.utils.path_manager import find_json_path
 from manga_translator.utils.system_proxy import (
     gemini_http_options_proxy_args,
     openai_http_client_kwargs,
@@ -2012,6 +2019,10 @@ class MainAppLogic(QObject):
         failed_count = audit_report.total_issue_count
         skipped_count = audit_report.skipped_count
         all_skipped = skipped_count > 0 and self.saved_files_count == 0 and failed_count == 0
+        missing_projects = sum(
+            r.get("skip_reason") == "existing_output_without_project" for r in (results or ())
+        )
+        project_notice = self._t("existing_outputs_without_project", count=missing_projects) if missing_projects else ""
         all_skipped_message = self._t(
             "all_existing_outputs_skipped_dialog",
             count=skipped_count,
@@ -2037,7 +2048,7 @@ class MainAppLogic(QObject):
                         count=skipped_count,
                     )
                 )
-                self.warning_dialog_requested.emit(all_skipped_message)
+                self.warning_dialog_requested.emit(project_notice or all_skipped_message)
             else:
                 self.state_manager.set_status_message(self._t(
                     "task_completion_status",
@@ -2045,6 +2056,9 @@ class MainAppLogic(QObject):
                     failed=failed_count,
                     skipped=skipped_count,
                 ))
+
+            if project_notice and not all_skipped:
+                self.warning_dialog_requested.emit(project_notice)
 
             # 重置主视图的进度条
             if hasattr(self, 'main_view') and self.main_view:
@@ -2082,12 +2096,12 @@ class MainAppLogic(QObject):
     def resolve_completed_source(self, output_path: str) -> Optional[str]:
         return self.completed_output_sources.get(self._path_key(output_path))
 
-    def _cleanup_archive_paths(self, archive_paths: List[str]):
+    def _cleanup_archive_paths(self, archive_paths: Dict[str, str]):
         from desktop_qt_ui.utils.archive_extractor import cleanup_archive_temp
 
-        for archive_path in archive_paths:
+        for archive_path, directory in archive_paths.items():
             try:
-                cleanup_archive_temp(archive_path)
+                cleanup_archive_temp(archive_path, extracted_dir=directory)
             except Exception as exc:
                 self._ui_log(f"Failed to clean up temporary archive files: {exc}", "WARNING")
 
@@ -2097,7 +2111,7 @@ class MainAppLogic(QObject):
             if self._cleanup_future is not None and not self._cleanup_future.done():
                 return self._cleanup_future
             self._cleanup_future = None
-            archive_paths = list(self.archive_to_temp_map)
+            archive_paths = dict(self.archive_to_temp_map)
             self.archive_to_temp_map.clear()
             if archive_paths and not self._shutdown_started:
                 try:
@@ -2521,20 +2535,37 @@ class TranslationWorker(QObject):
             entry = {"original_path": by_key[key]}
             output = self._get_context_value(ctx, "output_path")
             error = self._extract_context_error_message(ctx)
-            if self._get_context_value(ctx, "skipped"):
+            if error:
+                entry.update(success=False, error=error)
+            elif self._get_context_value(ctx, "skipped"):
                 entry.update(
                     success=True, skipped=True, output_path=output,
                     skip_message=self._get_context_value(ctx, "skip_message"),
                     skip_reason=self._get_context_value(ctx, "skip_reason"),
                 )
-            elif error:
-                entry.update(success=False, error=error)
             elif self._get_context_value(ctx, "success") or self._get_context_value(ctx, "result") is not None:
                 entry.update(success=True, output_path=output)
             else:
                 entry.update(success=False, error="Translation result is empty")
+            if entry["success"]:
+                entry["json_path"] = self._get_context_value(ctx, "json_path")
             results[key] = entry
         return results
+
+    @staticmethod
+    def _completion_event(entry):
+        """Use the same project path for live, retried and silently recovered saves."""
+        source = entry["original_path"]
+        output = entry.get("output_path")
+        project = entry.get("json_path")
+        if not project and entry.get("skip_reason") != "existing_output_without_project":
+            project = find_json_path(source)
+        return {
+            "source_path": os.path.abspath(source),
+            "output_path": os.path.abspath(output) if output else None,
+            "json_path": os.path.abspath(project) if project and valid_project_json(project) else None,
+            "skipped": bool(entry.get("skipped")),
+        }
 
     async def _translate_folder_round(
         self, translator, config, files, save_info, offset, total, *, allow_retry,
@@ -2584,11 +2615,14 @@ class TranslationWorker(QObject):
                 "task_report_missing_output_reason", "Output file was not found in the output directory"
             ),
             min_output_mtime_ns=minimum,
-            project_repairs=save_info.get("project_repairs"),
         )
         results = {key: entry for key, entry in raw.items() if entry.get("skipped")}
         for output, source in audit.saved_source_map:
-            results[path_key(source)] = {"success": True, "original_path": source, "output_path": output}
+            key = path_key(source)
+            results[key] = {
+                "success": True, "original_path": source, "output_path": output,
+                "json_path": raw.get(key, {}).get("json_path"),
+            }
         for issue in audit.all_issue_entries:
             interrupted = error and issue.reason_kind == "missing"
             results[path_key(issue.source_path)] = {
@@ -2631,15 +2665,14 @@ class TranslationWorker(QObject):
             end = offset + len(unit.files)
             positions = {path_key(p): i for i, p in enumerate(unit.files)}
             pending = list(unit.files)
-            project_repairs = {}
             final = {}
             progress_context.update(unit_base_skipped=skipped, unit_base_failed=failed)
             for attempt in range(file_retry_count + 1):
                 if not self._is_running:
                     raise asyncio.CancelledError("Task stopped by user.")
-                options = dict(save_info, project_repairs=project_repairs)
+                options = dict(save_info)
                 if attempt:
-                    options.update(overwrite=True, source_positions=tuple(positions[path_key(p)] for p in pending))
+                    options["source_positions"] = tuple(positions[path_key(p)] for p in pending)
                     progress_context.update(
                         retry_anchor_current=end, retry_folder_label=unit.group_label,
                         retry_attempt=attempt, retry_total_attempts=file_retry_count, retry_total_files=len(pending),
@@ -2647,11 +2680,15 @@ class TranslationWorker(QObject):
                     detail = self._retry_detail(progress_context, len(pending))
                     self._log_warning(detail)
                     emit_eta_progress(end, total, detail)
-                minimum = time.time_ns() if options.get("overwrite", True) else 0
+                # A retry must prove any silent save is fresh. Incremental mode still
+                # lets the backend explicitly skip an independently completed page.
+                minimum = time.time_ns() if attempt or options.get("overwrite", True) else 0
+                if minimum:
+                    capture_output_versions(pending, options, workflow_mode_key)
                 hook_completed_keys.clear()
                 progress_context.update(
                     in_retry=bool(attempt), round_keys={path_key(p) for p in pending},
-                    round_minimum=minimum, round_hooks={},
+                    round_minimum=minimum, round_layout=options["output_layout"], round_hooks={},
                 )
                 try:
                     raw, error = await self._translate_folder_round(
@@ -2667,6 +2704,8 @@ class TranslationWorker(QObject):
                 for key, event in progress_context["round_hooks"].items():
                     if key not in raw or not event["success"]:
                         raw[key] = event
+                    elif raw[key]["success"] and not raw[key].get("json_path"):
+                        raw[key]["json_path"] = event.get("json_path")
                 current = self._audit_folder_round(
                     pending, unit.source_root, raw, options, workflow_mode_key, minimum, error,
                 )
@@ -2677,12 +2716,16 @@ class TranslationWorker(QObject):
                     if not entry["success"]:
                         if attempt < file_retry_count and os.path.isfile(source):
                             pending.append(source)
-                    elif not entry.get("skipped") and key not in hook_completed_keys:
-                        # Silent saves and retried failures turn green only after disk verification.
-                        file_completed_signal.emit({
-                            "source_path": source, "output_path": entry["output_path"],
-                            "json_path": None, "skipped": False,
-                        })
+                    elif key not in hook_completed_keys:
+                        # Do not emit a success for a skip without a usable artifact.
+                        if entry.get("skipped") and not (
+                            attempt and valid_output(
+                                entry.get("output_path"),
+                                allow_empty_text=workflow_mode_key in {"export_original", "export_translation"},
+                            )
+                        ):
+                            continue
+                        file_completed_signal.emit(self._completion_event(entry))
                 if not pending:
                     break
 
@@ -3131,26 +3174,20 @@ class TranslationWorker(QObject):
                     output_path = self._get_context_value(ctx, 'output_path')
                     skipped = bool(self._get_context_value(ctx, "skipped", False))
                     if not skipped and not valid_output(
-                        output_path, progress_context["round_minimum"],
+                        output_path, progress_context["round_minimum"], layout=progress_context["round_layout"],
                         allow_empty_text=workflow_mode_key in {"export_original", "export_translation"},
                     ):
                         return
-                    progress_context["round_hooks"][key] = {
-                        "success": True, "original_path": source_path, "output_path": output_path, "skipped": skipped,
+                    event = {
+                        "success": True, "original_path": source_path, "output_path": output_path,
+                        "skipped": skipped, "skip_reason": self._get_context_value(ctx, "skip_reason"),
+                        "json_path": self._get_context_value(ctx, "json_path"),
                     }
+                    progress_context["round_hooks"][key] = event
                     if progress_context["in_retry"]:
                         return
-                    json_path = self._get_context_value(ctx, 'json_path')
-                    if not json_path:
-                        from manga_translator.utils.path_manager import find_json_path
-                        json_path = find_json_path(source_path)
+                    file_completed_signal.emit(self._completion_event(event))
                     hook_completed_keys.add(key)
-                    file_completed_signal.emit({
-                        'source_path': os.path.abspath(os.path.normpath(source_path)),
-                        'output_path': os.path.abspath(os.path.normpath(output_path)) if output_path else None,
-                        'json_path': os.path.abspath(os.path.normpath(json_path)) if json_path else None,
-                        'skipped': bool(self._get_context_value(ctx, 'skipped', False)),
-                    })
                 except Exception:
                     pass
 

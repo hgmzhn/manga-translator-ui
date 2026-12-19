@@ -131,6 +131,11 @@ def write_output_extract_marker(output_base_dir: str, archive_path: str) -> None
         f.write(_normalize_abs_path(archive_path))
 
 
+def _archive_cache_id(archive_path: str) -> str:
+    source = os.path.normcase(os.path.abspath(archive_path))
+    return hashlib.sha256(os.fsencode(source)).hexdigest()[:20]
+
+
 def get_temp_extract_dir(archive_path: str) -> str:
     """获取压缩包的临时解压目录"""
     # 使用系统临时目录下的固定子目录，便于管理
@@ -139,8 +144,7 @@ def get_temp_extract_dir(archive_path: str) -> str:
     
     # Identical archive names and timestamps are common across different series.
     # Keep each source in its own extraction cache, even on case-sensitive filesystems.
-    source = os.path.normcase(os.path.abspath(archive_path))
-    identity = hashlib.sha256(os.fsencode(source)).hexdigest()[:20]
+    identity = _archive_cache_id(archive_path)
     mtime = os.stat(archive_path).st_mtime_ns if os.path.exists(archive_path) else 0
     unique_name = f"{identity}_{mtime}"
 
@@ -468,8 +472,16 @@ def cleanup_temp_archives():
         shutil.rmtree(base_temp, ignore_errors=True)
 
 
-def cleanup_archive_temp(archive_path: str):
-    """清理指定压缩包的临时解压目录"""
-    temp_dir = get_temp_extract_dir(archive_path)
-    if os.path.exists(temp_dir):
+def cleanup_archive_temp(archive_path: str, *, extracted_dir: Optional[str] = None):
+    """Use the captured extraction directory even after the source changes."""
+    temp_dir = os.path.abspath(extracted_dir or get_temp_extract_dir(archive_path))
+    root = os.path.join(tempfile.gettempdir(), "manga_translator_archives")
+    expected = _archive_cache_id(archive_path)
+    if (
+        os.path.realpath(os.path.dirname(temp_dir)) != os.path.realpath(root)
+        or not re.fullmatch(rf"{expected}_-?[0-9]+", os.path.basename(temp_dir))
+        or os.path.islink(temp_dir) or os.path.isjunction(temp_dir)
+    ):
+        raise ValueError("Unexpected archive cache path")
+    if os.path.isdir(temp_dir):
         shutil.rmtree(temp_dir, ignore_errors=True)

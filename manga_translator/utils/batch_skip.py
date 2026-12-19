@@ -7,6 +7,7 @@ import logging
 import os
 from bisect import bisect_right
 from collections import defaultdict, deque
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -14,14 +15,13 @@ from ..config import Translator
 from ..output_paths import (
     OutputFileIndex,
     OutputLayout,
-    ProjectRepair,
     path_key,
     valid_output,
+    valid_project_json,
 )
 from .generic import Context
 from .path_manager import (
     find_json_path,
-    get_json_path,
     get_original_txt_path,
     get_translated_txt_path,
 )
@@ -35,7 +35,6 @@ class SkipDecision:
     message: str
     output_path: str | None
     context_eligible: bool = False
-    repair: ProjectRepair | None = None
 
 
 @dataclass
@@ -48,22 +47,24 @@ class BatchInputPlan:
     resume_order: dict[str, int]
     pending_orders: tuple[int, ...] = ()
     skipped_orders: frozenset[int] = field(default_factory=frozenset)
-    project_repairs: dict[str, ProjectRepair] = field(default_factory=dict)
 
     @property
     def skipped_count(self) -> int:
         return len(self.skipped_contexts)
 
     def merge_results(self, processed_contexts: list[Context]) -> list[Context]:
+        # Reserve each skipped occurrence before assigning processed duplicates.
+        # The same path may be submitted with a different config on the next page.
+        skipped = {ctx.batch_input_index: ctx for ctx in self.skipped_contexts}
         positions = defaultdict(deque)
-        for order, item in enumerate(self.source_items):
-            positions[path_key(input_path(item))].append(order)
-
-        def result_order(ctx):
+        for index, item in enumerate(self.source_items):
+            if index not in skipped:
+                positions[path_key(input_path(item))].append(index)
+        results = list(skipped.items())
+        for ctx in processed_contexts:
             queue = positions[path_key(getattr(ctx, "image_name", "") or "")]
-            return queue.popleft() if queue else len(self.source_items)
-
-        return sorted([*self.skipped_contexts, *processed_contexts], key=result_order)
+            results.append((queue.popleft() if queue else len(self.source_items), ctx))
+        return [ctx for _, ctx in sorted(results, key=lambda pair: pair[0])]
 
 
 def input_path(item: Any) -> str:
@@ -130,7 +131,10 @@ def _skip_decision(
         expected_output_path = translator._calculate_output_path(image_path, save_info)
 
     output_path = index.find(
-        expected_output_path, allow_other_format=save_info["output_layout"].allow_other_format(image_path, save_info.get("format"))
+        expected_output_path,
+        alternate_for=image_path if save_info["output_layout"].allow_other_format(
+            image_path, save_info.get("format")
+        ) else None,
     )
     if not output_path:
         return None
@@ -140,11 +144,13 @@ def _skip_decision(
     )
     custom_json = getattr(translator, "text_output_file", None)
     if not direct_paste and (translator.save_text or custom_json):
-        project = custom_json or get_json_path(image_path, create_dir=False)
-        if not valid_output(project):
+        project = custom_json or find_json_path(image_path)
+        if not project or not valid_project_json(project):
             return SkipDecision(
-                "repair_project", "Project JSON is missing or empty", output_path,
-                repair=ProjectRepair(output_path, project),
+                "existing_output_without_project",
+                "Existing image preserved. No matching project JSON is available. "
+                "Enable overwrite to regenerate the image and project together.",
+                output_path,
             )
 
     translator_type = getattr(getattr(config, "translator", None), "translator", None)
@@ -172,6 +178,7 @@ def _skip_decision(
 
 def _load_resume_pages(
     source_paths: list[str],
+    positions: Sequence[int],
     eligible_skipped_keys: set[str],
     context_size: int,
 ) -> tuple[
@@ -181,10 +188,10 @@ def _load_resume_pages(
     if context_size <= 0 or not eligible_skipped_keys or not source_paths:
         return [], {}
 
-    resume_order = {path_key(image_path): order for order, image_path in enumerate(source_paths)}
+    resume_order = {path_key(image_path): order for order, image_path in zip(positions, source_paths)}
     resume_pages: list[tuple[int, str, list[dict]]] = []
 
-    for order, image_path in enumerate(source_paths):
+    for order, image_path in zip(positions, source_paths):
         if path_key(image_path) not in eligible_skipped_keys:
             continue
         json_path = find_json_path(image_path)
@@ -244,12 +251,9 @@ def plan_batch_inputs(
     pending_items = []
     pending_orders = []
     skipped_contexts = []
-    # The worker owns this folder-scoped registry. A retry can replace partial
-    # results, but must never overwrite an image that predated the first round.
-    project_repairs = (save_info or {}).get("project_repairs", {})
     source_paths = [normalize_path(input_path(item)) for item in source_items]
-    # A retry may contain e.g. pages 2 and 9 without the intervening successes.
-    # Preserve the folder's original positions for both ordered and concurrent batches.
+    # Nonadjacent retries must keep their original positions, including any pages
+    # that appeared on disk and now qualify for incremental skipping.
     positions = (save_info or {}).get("source_positions")
     if positions is None:
         positions = range(len(source_items))
@@ -276,9 +280,6 @@ def plan_batch_inputs(
             )
             decision = None
 
-        if decision is not None and decision.repair is not None:
-            project_repairs[path_key(image_path)] = decision.repair
-            decision = None
         if decision is None:
             pending_items.append(item)
             pending_orders.append(positions[index])
@@ -289,6 +290,7 @@ def plan_batch_inputs(
             success=True,
             skipped=True,
             skip_reason=decision.reason,
+            batch_input_index=index,
             skip_message=decision.message,
             output_path=decision.output_path,
             context_eligible=decision.context_eligible,
@@ -301,6 +303,7 @@ def plan_batch_inputs(
 
     resume_pages, resume_order = _load_resume_pages(
         source_paths,
+        positions,
         eligible_skipped_keys,
         int(getattr(translator, "context_size", 0) or 0),
     )
@@ -313,7 +316,6 @@ def plan_batch_inputs(
         resume_order=resume_order,
         pending_orders=tuple(pending_orders),
         skipped_orders=frozenset(skipped_orders),
-        project_repairs=project_repairs,
     )
 
 

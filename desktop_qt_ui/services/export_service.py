@@ -12,10 +12,25 @@ import os
 import tempfile
 import time
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 import numpy as np
-from manga_translator.image_formats import resolve_pil_image_format
+from editor.document_state import ExportBase
+from editor.image_utils import image_like_to_pil, image_like_to_rgb_array
+from PIL import Image
+from utils.asyncio_cleanup import shutdown_event_loop
+from utils.json_encoder import CustomJSONEncoder
+
+from manga_translator.image_formats import (
+    SUPPORTED_IMAGE_EXTENSIONS,
+    resolve_pil_image_format,
+)
+from manga_translator.output_paths import (
+    OutputLayout,
+    normalize_output_format,
+    path_key,
+)
 from manga_translator.rendering.rich_text import is_redundant_plain_document
 from manga_translator.utils import open_pil_image, save_pil_image
 from manga_translator.utils.path_manager import (
@@ -23,12 +38,6 @@ from manga_translator.utils.path_manager import (
     get_inpainted_path,
     get_json_path,
 )
-from PIL import Image
-
-from editor.document_state import ExportBase
-from editor.image_utils import image_like_to_pil, image_like_to_rgb_array
-from utils.asyncio_cleanup import shutdown_event_loop
-from utils.json_encoder import CustomJSONEncoder
 
 if TYPE_CHECKING:
     from editor.controller_export_service import ExportJob
@@ -82,6 +91,16 @@ class BackendExportResult:
     generated_inpainted_image: Optional[np.ndarray] = None
     error: Optional[str] = None
     inpainted_persisted: bool = False
+
+
+@lru_cache(maxsize=8)
+def _editor_output_layout(directory: str, version: tuple[int, ...]) -> OutputLayout:
+    """Use the same forced-format naming as a batch, once per source directory revision."""
+    with os.scandir(directory) as entries:
+        return OutputLayout(standalone=(
+            entry.path for entry in entries
+            if os.path.splitext(entry.name)[1].lower() in SUPPORTED_IMAGE_EXTENSIONS and entry.is_file()
+        ))
 
 
 class ExportService:
@@ -178,46 +197,46 @@ class ExportService:
         self.logger.info(f"Deleted stale inpainted image: {inpainted_path}")
         return True
 
-    def get_saved_export_directory(self, source_path: str) -> Optional[str]:
-        json_path = find_json_path(source_path)
-        if not json_path:
-            return None
-        metadata = self._read_existing_image_data(
-            json_path,
-            os.path.abspath(source_path),
-        )
+    def _saved_export_info(self, source_path: str) -> tuple[Optional[str], Optional[str]]:
+        project = find_json_path(source_path)
+        if not project:
+            return None, None
+        metadata = self._read_existing_image_data(project, os.path.abspath(source_path))
         saved = metadata.get("last_export_dir")
-        if isinstance(saved, str) and saved.strip():
-            return os.path.normpath(saved.strip())
-        return None
+        path = metadata.get("last_output_path")
+        directory = os.path.normpath(saved) if isinstance(saved, str) and saved.strip() else None
+        output = os.path.normpath(path) if isinstance(path, str) and path.strip() else None
+        return directory, output
+
+    def get_saved_export_directory(self, source_path: str) -> Optional[str]:
+        return self._saved_export_info(source_path)[0]
 
     def build_output_path(self, config: Dict[str, Any], source_path: str) -> str:
-        """Resolve the editor output path from persisted and current configuration."""
+        """Keep the backend's disambiguated filename and protect the source directory."""
+        source_path = os.path.abspath(source_path)
+        parent, name = os.path.split(source_path)
         cli = config.get("cli", {})
-        app = config.get("app", {})
-        output_dir = self.get_saved_export_directory(source_path)
-        if not output_dir and cli.get("save_to_source_dir", False):
-            output_dir = os.path.join(
-                os.path.dirname(source_path),
-                "manga_translator_work",
-                "result",
-            )
+        output_dir, previous = self._saved_export_info(source_path)
         if not output_dir:
-            configured = app.get("last_output_path")
-            output_dir = (
-                configured
-                if configured and os.path.exists(configured)
-                else os.path.dirname(source_path)
-            )
-        os.makedirs(output_dir, exist_ok=True)
-
-        base_name = os.path.splitext(os.path.basename(source_path))[0]
-        output_format = str(cli.get("format") or "").strip().lower()
-        if not output_format or output_format == "不指定":
-            output_format = (
-                os.path.splitext(source_path)[1].lower().lstrip(".") or "png"
-            )
-        return os.path.join(output_dir, f"{base_name}.{output_format}")
+            configured = config.get("app", {}).get("last_output_path")
+            if cli.get("save_to_source_dir", False) or not configured or not os.path.isdir(configured):
+                output_dir = os.path.join(parent, "manga_translator_work", "result")
+            else:
+                output_dir = configured
+        fmt = normalize_output_format(cli.get("format"))
+        info = os.stat(parent)
+        layout = _editor_output_layout(parent, (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns))
+        target = layout.image_path(source_path, output_dir, fmt, False)
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        if previous and path_key(os.path.dirname(previous)) == path_key(os.path.dirname(target)):
+            # A flat batch can reserve a numbered name because of another source
+            # directory. Only reuse a compatible image name in this output folder.
+            stem, ext = os.path.splitext(os.path.basename(previous))
+            numbered = stem.startswith(name + "_") and stem[len(name) + 1:].isdigit()
+            compatible = stem in {name, os.path.splitext(os.path.basename(target))[0]} or numbered
+            if compatible and ext.lower() in SUPPORTED_IMAGE_EXTENSIONS and (not fmt or ext.lower() == "." + fmt):
+                return previous
+        return target
 
     def execute_export_job(self, job: "ExportJob") -> BackendExportResult:
         """Render, persist, and report one worker-owned export job."""
@@ -438,6 +457,10 @@ class ExportService:
             if existing_colorizer and str(existing_colorizer).lower() != "none":
                 target_data["colorizer"] = existing_colorizer
                 self.logger.info(f"Preserving existing colorization information: colorizer={existing_colorizer}")
+
+        previous_output = existing_image_data.get("last_output_path")
+        if isinstance(previous_output, str) and previous_output:
+            target_data.setdefault("last_output_path", previous_output)
 
         if not target_data.get("last_export_dir"):
             existing_export_dir = existing_image_data.get("last_export_dir")

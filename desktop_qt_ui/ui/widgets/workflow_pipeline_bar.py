@@ -25,7 +25,8 @@ class WorkflowPipelineBar(QWidget):
         self._separators: list[QWidget] = []
 
         self._flow = FlowLayout(self, needAni=False)
-        self._flow.setContentsMargins(0, 2, 0, 2)
+        # An empty FlowLayout starts at QSize(-1, -1) on Qt before the first update.
+        self._flow.setContentsMargins(1, 2, 1, 2)
         self._flow.setHorizontalSpacing(4)
         self._flow.setVerticalSpacing(5)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)

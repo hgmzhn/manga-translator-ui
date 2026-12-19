@@ -398,3 +398,13 @@ def test_all_six_locales_contain_pipeline_and_task_report_keys(locale):
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q"]))
+
+
+def test_load_text_does_not_advertise_imported_boxes_as_an_active_detector():
+    config = AppSettings()
+    config.cli.load_text = True
+    config.detector.detector = "none"
+    config.detector.import_yolo_labels = True
+    steps = {s.step_id: s for s in build_workflow_pipeline(config)}
+    assert steps["detect"].kind == "inactive"
+    assert "ocr" not in steps

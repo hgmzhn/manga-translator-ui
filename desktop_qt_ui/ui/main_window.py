@@ -588,9 +588,7 @@ class MainWindow(FluentWindow):
 
     @pyqtSlot()
     def _on_file_sources_changed(self):
-        # A new selection can contain a different archive at the same path.
-        self._archive_results.clear()
-        self._pending_task_failure_markers.clear()
+        # Compare source versions when the next worker snapshot arrives.
         self._request_main_file_snapshot()
 
     @pyqtSlot()
@@ -624,6 +622,11 @@ class MainWindow(FluentWindow):
         if channel != "main" or generation != self._main_catalog_generation:
             return
         self._main_catalog_loading = False
+        previous = self._file_catalog_snapshot
+        self._archive_results = snapshot.unchanged_results(previous, self._archive_results)
+        self._pending_task_failure_markers = snapshot.unchanged_results(
+            previous, self._pending_task_failure_markers,
+        )
         if self._archive_results:
             snapshot = snapshot.with_archive_results(self._archive_results)
         self._file_catalog_snapshot = snapshot
@@ -910,16 +913,16 @@ class MainWindow(FluentWindow):
         json_path = info.get("json_path")
         if not source_path:
             return
-        if not self.main_view.file_list.mark_file_translated(
+        if self.main_view.file_list.mark_file_translated(
             source_path, output_path=output_path, json_path=json_path
         ):
-            return
-        self._pending_task_failure_markers.pop(path_key(source_path), None)
-        self._file_catalog_snapshot = self.main_view.file_list.catalog_model.snapshot
-        if hasattr(self.main_view, "batch_edit_panel"):
-            self.main_view.batch_edit_panel.set_catalog_snapshot(
-                self._file_catalog_snapshot
-            )
+            self._pending_task_failure_markers.pop(path_key(source_path), None)
+            self._file_catalog_snapshot = self.main_view.file_list.catalog_model.snapshot
+            if hasattr(self.main_view, "batch_edit_panel"):
+                self.main_view.batch_edit_panel.set_catalog_snapshot(
+                    self._file_catalog_snapshot
+                )
+        # The editor may have opened an extracted page independently of the archive row.
         if self.editor_logic is not None:
             self.editor_logic.on_file_translated(
                 source_path,

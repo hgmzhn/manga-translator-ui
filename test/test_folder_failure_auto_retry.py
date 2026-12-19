@@ -299,7 +299,7 @@ def test_multi_folder_retries_folder_a_failures_and_missing_before_entering_fold
         [b1, b2],
         [b2],
     ]
-    assert [c[1] for c in calls] == [False, True, False, True]
+    assert [c[1] for c in calls] == [False] * 4
     assert calls[0][2:] == (0, 6)
     assert calls[2][2:] == (4, 6)
 
@@ -654,7 +654,7 @@ def test_end_to_end_do_processing_live_snapshot_progress_and_task_report(tmp_pat
             global_total=None,
         ):
             batch_files = [fp for fp, _ in images_with_configs]
-            tag = "retry" if bool(save_info.get("overwrite")) else "pass1"
+            tag = "retry" if "source_positions" in save_info else "pass1"
             execution_trace.append((tag, [os.path.basename(p) for p in batch_files]))
             contexts = []
             failed_local = 0
@@ -1074,15 +1074,13 @@ def test_retry_settings_build_actual_controls_and_commit_bounded_values():
     ("engine", "extension", "recover"),
     [(Translator.openai, "png", True), (Translator.openai_hq, "jpg", True), (Translator.openai, "png", False)],
 )
-def test_retry_repairs_only_project_json_and_keeps_previous_image(tmp_path, monkeypatch, engine, extension, recover):
+def test_retry_publishes_matching_image_and_project_only_after_both_succeed(tmp_path, monkeypatch, engine, extension, recover):
     from manga_translator.utils.path_manager import get_json_path
 
     source = _create_image(tmp_path / "page.png")
     output = tmp_path / "out"
     output.mkdir()
-    previous = output / f"page.{extension}"
-    previous.write_bytes(b"existing translation")
-    os.utime(previous, (100, 100))
+    target = output / f"page.{extension}"
     worker = _make_worker([source], {source: None}, str(output), overwrite=False)
     translator = MangaTranslator(params={"use_gpu": False, "save_text": True, "filter_text_enabled": False})
     config = Config(translator=TranslatorConfig(translator=engine))
@@ -1097,6 +1095,7 @@ def test_retry_repairs_only_project_json_and_keeps_previous_image(tmp_path, monk
         return ctx
 
     def flaky_json(*args):
+        assert not target.exists()
         writes.append(args[0])
         if len(writes) == 1 or not recover:
             raise PermissionError("temporarily unavailable")
@@ -1111,39 +1110,105 @@ def test_retry_repairs_only_project_json_and_keeps_previous_image(tmp_path, monk
     completed = _DummySignal()
     result, = _run_rounds(
         worker, translator, retries=1, overwrite=False, completed=completed,
-        config=config, output_format=None if extension == "jpg" else "png",
+        config=config, output_format=extension,
     )
     assert writes == [source, source]
-    assert previous.read_bytes() == b"existing translation"
-    assert previous.stat().st_mtime_ns == 100_000_000_000
-    assert list(output.glob("page.*")) == [previous]
+    project = Path(get_json_path(source, create_dir=False))
     assert result["success"] is recover
-    assert Path(get_json_path(source, create_dir=False)).is_file() is recover
+    assert target.is_file() is project.is_file() is recover
     assert len(completed.events) == int(recover)
     if recover:
-        assert result["output_path"] == str(previous)
-        assert completed.events[0][0]["output_path"] == str(previous)
+        assert result["output_path"] == str(target)
+        assert completed.events[0][0]["output_path"] == str(target)
+        assert completed.events[0][0]["json_path"] == str(project)
+        assert next(iter(json.loads(project.read_text(encoding="utf-8")).values()))["last_output_path"] == str(target)
 
 
-def test_audit_repair_requires_fresh_nonempty_json_even_when_backend_is_silent(tmp_path):
-    from manga_translator.output_paths import ProjectRepair
+@pytest.mark.parametrize("extension", ["png", "jpg"])
+def test_incremental_existing_image_without_project_is_not_retranslated(tmp_path, extension):
+    from manga_translator.utils.path_manager import get_json_path
 
     source = _create_image(tmp_path / "page.png")
-    original = _create_image(tmp_path / "out" / "page.png")
-    project = tmp_path / "project.json"
-    repairs = {canonical_path_key(source): ProjectRepair(original, str(project))}
+    output = tmp_path / "out"
+    output.mkdir()
+    previous = output / f"page.{extension}"
+    previous.write_bytes(b"existing translation")
+    (output / "translation_map.json").write_text(json.dumps({str(previous): source}), encoding="utf-8")
+    worker = _make_worker([source], {source: None}, str(output), overwrite=False)
+    translator = MangaTranslator(params={"use_gpu": False, "save_text": True})
+    result, = _run_rounds(worker, translator, overwrite=False, config=Config(), output_format=None)
+    assert result["skipped"] and result["skip_reason"] == "existing_output_without_project"
+    assert result["output_path"] == str(previous)
+    assert previous.read_bytes() == b"existing translation"
+    assert not Path(get_json_path(source, create_dir=False)).exists()
 
-    def audit():
-        return build_task_audit_report(
-            [source], {}, [], output_folder=str(tmp_path / "out"),
-            min_output_mtime_ns=20_000_000_000, project_repairs=repairs,
-        )
 
-    assert audit().missing_count == 1
-    project.write_bytes(b"")
-    assert audit().missing_count == 1
-    project.write_bytes(b"{}")
-    os.utime(project, (10, 10))
-    assert audit().missing_count == 1
-    os.utime(project, (30, 30))
-    assert audit().saved_files == (original,)
+def test_incremental_retry_does_not_overwrite_a_page_saved_between_rounds(tmp_path):
+    source = _create_image(tmp_path / "page.png")
+    output = tmp_path / "out"
+    target = output / "page.png"
+    worker = _make_worker([source], {source: None}, str(output), overwrite=False)
+    calls = []
+    translator = MangaTranslator(params={"use_gpu": False, "save_text": False})
+    completed = _DummySignal()
+
+    class Backend:
+        async def translate_batch(self, items, save_info, **_):
+            calls.append(save_info["overwrite"])
+            if len(calls) == 1:
+                return [Context(image_name=source, translation_error="temporarily unavailable")]
+            output.mkdir(exist_ok=True)
+            target.write_bytes(b"saved independently")
+            plan = plan_batch_inputs(translator, items, save_info)
+            assert not plan.pending_items
+            return plan.skipped_contexts
+
+    result, = _run_rounds(worker, Backend(), overwrite=False, config=Config(), completed=completed)
+    assert calls == [False, False]
+    assert result["success"] and result["skipped"]
+    assert target.read_bytes() == b"saved independently"
+    assert completed.events[0][0]["skipped"] is True
+
+
+def test_retry_uses_round_snapshot_to_distinguish_coarse_timestamps_from_stale_outputs(tmp_path):
+    source = _create_image(tmp_path / "page.png")
+    output = tmp_path / "out"
+    target = Path(_create_image(output / "page.png"))
+    worker = _make_worker([source], {source: None}, str(output))
+    coarse = time.time_ns() - 700_000_000
+    os.utime(target, ns=(coarse, coarse))
+    calls = []
+
+    class Backend:
+        async def translate_batch(self, items, **_):
+            calls.append(items)
+            if len(calls) == 2:
+                target.write_bytes(b"new output with rounded time")
+                os.utime(target, ns=(coarse, coarse))
+            return [Context(image_name=source, success=True, output_path=str(target))]
+
+    result, = _run_rounds(worker, Backend(), retries=2)
+    assert len(calls) == 2
+    assert result["success"] and result["output_path"] == str(target)
+
+
+def test_retry_keeps_original_offsets_for_incrementally_recovered_context(tmp_path):
+    from manga_translator.utils.path_manager import get_json_path
+
+    output = tmp_path / "out"
+    pages = [_create_image(tmp_path / f"{n}.png") for n in (2, 5, 7)]
+    _create_image(output / "5.png")
+    history = {"regions": [{"text": "previous", "translation": "translated"}]}
+    Path(get_json_path(pages[1])).write_text(json.dumps({pages[1]: history}), encoding="utf-8")
+    translator = MangaTranslator(params={"use_gpu": False, "context_size": 2, "save_text": True})
+    config = Config(translator=TranslatorConfig(translator=Translator.openai))
+    items = [(p, config) for p in pages]
+    info = {"output_folder": str(output), "overwrite": False, "source_positions": (1, 4, 6)}
+    plan = plan_batch_inputs(translator, items, info)
+    assert plan.pending_orders == (1, 6)
+    assert plan.skipped_orders == {4}
+    assert plan.resume_pages[0][:2] == (4, pages[1])
+    assert plan.resume_order[canonical_path_key(pages[1])] == 4
+    assert plan.skipped_contexts[0].batch_input_index == 1
+    with pytest.raises(ValueError, match="source_positions"):
+        plan_batch_inputs(translator, items[:-1], info)

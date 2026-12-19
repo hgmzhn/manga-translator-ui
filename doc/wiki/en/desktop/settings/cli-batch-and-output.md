@@ -35,9 +35,13 @@ This setting limits retries for each translation request. The release configurat
 
 #### File Failure Retry Count {#cli-file-retry-count}
 
-Under Settings → General, `cli.file_retry_count` accepts `0` through `10` and defaults to `1`, including for older configurations that omit it. Set `0` to disable extra rounds while keeping folders in submission order. This setting applies to desktop batch tasks.
+Under Settings → General, `cli.file_retry_count` accepts `0` through `10` and defaults to `1`, including for older configurations that omit it. Set `0` to disable extra rounds while keeping the scanner’s natural folder order. For example, Chapter 2 comes before Chapter 10. This setting applies to desktop batch tasks.
 
-With retries enabled, recoverable page failures are recorded even when Ignore Errors is off. Before starting the next folder, the desktop app checks the outputs and retries only failed pages and pages with missing or empty files. A retry may replace a partial artifact for an affected page. Successful pages and incremental skips are left alone. If an existing image only needs a missing project JSON file, retries preserve the image and verify the newly written JSON. Each round preserves the original page positions and resets translation and colorization history. Cancellation stops further rounds. The final report lists only outstanding issues.
+With retries enabled, recoverable page failures are recorded even when Ignore Errors is off. Before starting the next folder, the desktop app checks the outputs and retries only failed pages and pages with missing or empty files. Successful and skipped pages are left alone. Retries respect the original overwrite setting. In incremental mode, a valid output that appears between rounds is preserved.
+
+When saving project JSON, the app publishes a new image only after saving its project. If an existing image has no valid project, incremental mode keeps the image and shows a warning. Enable overwrite and rerun to regenerate the image and its project together.
+
+Each round preserves the original page positions and resets translation and colorization history. Cancellation stops further rounds. The final report lists only outstanding issues.
 
 ![API and file failure retry settings](/images/desktop/folder-retry-settings.png)
 

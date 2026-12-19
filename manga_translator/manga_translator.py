@@ -3,10 +3,11 @@ import asyncio
 import json
 import logging
 import os
+import tempfile
 import time
 import traceback
 import unicodedata
-from typing import Any, List, Optional, Tuple
+from typing import Any, Callable, List, Optional, Tuple
 
 import cv2
 import langcodes
@@ -18,7 +19,14 @@ import torch
 from PIL import Image, ImageFile
 
 from .config import Colorizer, Config, Inpainter, Ocr, Renderer, Translator
-from .output_paths import OutputLayout, project_repair_image, valid_output
+from .image_formats import resolve_pil_image_format
+from .output_paths import (
+    OutputLayout,
+    ProjectCommit,
+    atomic_write_bytes,
+    install_image,
+    valid_output,
+)
 from .server_paths import normalize_server_resource_path
 from .utils import (
     BASE_PATH,
@@ -627,6 +635,7 @@ class MangaTranslator:
         overwrite: bool = True,
         mode_label: str = "BATCH",
         source_image: Optional[Image.Image] = None,
+        save_project: Optional[Callable[[], bool]] = None,
     ) -> Optional[bool]:
         """
         保存翻译后的图片到指定路径
@@ -645,22 +654,44 @@ class MangaTranslator:
             logger.info(f"  -> ⚠️ [{mode_label}] Skipping existing file: {os.path.basename(output_path)}")
             return None
 
+        temporary = None
         try:
+            # An image must not become an incremental skip before its required
+            # metadata has been written. Stage beside the destination on every OS.
+            with tempfile.NamedTemporaryFile(
+                dir=os.path.dirname(os.path.abspath(output_path)),
+                suffix=".tmp", delete=False,
+            ) as stream:
+                temporary = stream.name
             save_pil_image(
-                image,
-                output_path,
-                source_image=source_image,
-                quality=self.save_quality,
+                image, temporary, source_image=source_image,
+                quality=self.save_quality, format=resolve_pil_image_format(output_path),
             )
-            logger.info(f"  -> ✅ [{mode_label}] Saved successfully: {os.path.basename(output_path)}")
-            
-            # 更新翻译映射表
+            if not valid_output(temporary):
+                raise OSError("Image encoder did not produce a complete file")
+            if not overwrite and valid_output(output_path):
+                return None
+            if save_project is not None and not save_project():
+                raise OSError("Failed to save project JSON")
+            try:
+                install_image(temporary, output_path, overwrite)
+            except FileExistsError:
+                if not overwrite and valid_output(output_path):
+                    return None
+                raise
             self._update_translation_map(image_path, output_path)
+            logger.info(f"  -> [{mode_label}] Saved successfully: {os.path.basename(output_path)}")
             return True
-        except Exception as e:
-            logger.error(f"Error saving image to {output_path}: {e}")
+        except Exception as exc:
+            logger.error(f"Error saving image to {output_path}: {exc}")
             return False
-    
+        finally:
+            if temporary:
+                try:
+                    os.unlink(temporary)
+                except FileNotFoundError:
+                    pass
+
     def _save_and_cleanup_context(self, ctx: Context, save_info: dict, config: Config = None, mode_label: str = "BATCH") -> bool:
         """
         统一的保存和清理方法：保存翻译结果、导出PSD并清理内存
@@ -679,20 +710,28 @@ class MangaTranslator:
         
         try:
             overwrite = save_info.get('overwrite', True)
-            existing = project_repair_image(ctx.image_name, save_info)
-            if existing:
-                # Continue to JSON persistence without overwriting the previous image or PSD.
-                ctx.output_path = existing
-                ctx.final_output_dir = os.path.dirname(existing)
-                ctx.result = None
-                ctx.success = True
-                return True
             final_output_path = self._calculate_output_path(ctx.image_name, save_info)
-            # 记录本次输出目录，供 _save_text_to_file 写入 JSON，供编辑器后续导出时回写到同一位置
-            try:
-                ctx.final_output_dir = os.path.dirname(final_output_path)
-            except Exception:
-                pass
+            ctx.final_output_dir = os.path.dirname(final_output_path)
+            ctx.output_path = final_output_path
+            direct_paste = mode_label == "REPLACE" and config.render.enable_template_alignment
+            write_project = (
+                not direct_paste and not ctx.translation_error and ctx.text_regions is not None
+                and (self.save_text or self.text_output_file or mode_label == "LOAD_TEXT")
+                and not getattr(ctx, "editor_export", False)
+                and not getattr(ctx, "load_text_parse_failures", 0)
+            )
+
+            project = ProjectCommit()
+
+            def save_project():
+                try:
+                    if self._save_text_to_file(ctx.image_name, ctx, config, project.write):
+                        return True
+                    raise OSError("Failed to save project JSON")
+                except Exception as exc:
+                    self._mark_context_failure(ctx, exc, stage="saving")
+                    return False
+
             success = self._save_translated_image(
                 ctx.result,
                 final_output_path,
@@ -700,7 +739,11 @@ class MangaTranslator:
                 overwrite,
                 mode_label,
                 source_image=ctx.input,
+                save_project=save_project if write_project else None,
             )
+            if not success and write_project:
+                project.rollback()
+                ctx.json_path = None
             if success is None:
                 ctx.output_path = final_output_path
                 ctx.success = True
@@ -712,14 +755,15 @@ class MangaTranslator:
                 ctx.success = True
             else:
                 ctx.output_path = None
-                self._mark_context_failure(
-                    ctx,
-                    RuntimeError(f"Failed to save output file: {os.path.basename(final_output_path)}"),
-                    stage='saving',
-                )
+                if not ctx.translation_error:
+                    self._mark_context_failure(
+                        ctx,
+                        RuntimeError(f"Failed to save output file: {os.path.basename(final_output_path)}"),
+                        stage='saving',
+                    )
             
             # 导出可编辑PSD（如果启用）
-            if success and config and hasattr(config, 'cli') and hasattr(config.cli, 'export_editable_psd') and config.cli.export_editable_psd:
+            if success and not direct_paste and config and hasattr(config, 'cli') and hasattr(config.cli, 'export_editable_psd') and config.cli.export_editable_psd:
                 try:
                     from .utils.photoshop_export import (
                         get_psd_output_path,
@@ -754,7 +798,10 @@ class MangaTranslator:
             self._mark_context_failure(ctx, exc, stage="saving")
             logger.error(f"Error saving project JSON for {os.path.basename(ctx.image_name)}: {exc}")
 
-    def _save_text_to_file(self, image_path: str, ctx: Context, config: Config = None) -> bool:
+    def _save_text_to_file(
+        self, image_path: str, ctx: Context, config: Config = None,
+        write_json: Callable[[str, bytes], None] = atomic_write_bytes,
+    ) -> bool:
         """保存/回写文本区域到JSON（含translation、font_size等渲染后字段），使用新的目录结构"""
         text_output_file = self.text_output_file
         if not text_output_file:
@@ -955,8 +1002,7 @@ class MangaTranslator:
 
             json_string = json.dumps(data, ensure_ascii=False, indent=4, cls=NumpyEncoder)
 
-            with open(text_output_file, 'wb') as f:
-                f.write(json_string.encode('utf-8'))
+            write_json(text_output_file, json_string.encode("utf-8"))
             ctx.json_path = text_output_file
             logger.info(f"JSON saved to: {text_output_file}")
             return True
@@ -2587,6 +2633,7 @@ class MangaTranslator:
             if input_name:
                 ctx.image_name = input_name
         ctx.success = False
+        ctx.skipped = False
         ctx.translation_error = self._format_pipeline_error_message(stage, error)
         ctx.error = ctx.translation_error
         return ctx
@@ -3956,8 +4003,6 @@ class MangaTranslator:
                 save_info.get("input_folders", ()), (input_path(item) for item in source_items)
             ))
         plan = plan_batch_inputs(self, source_items, save_info)
-        if plan.project_repairs:
-            save_info = dict(save_info, project_repairs=plan.project_repairs)
         images_with_configs = plan.pending_items
         skipped_count = plan.skipped_count
         self.all_page_translations.clear()
@@ -4531,7 +4576,7 @@ class MangaTranslator:
                                         f"{parse_failures} region(s) failed to parse for "
                                         f"{os.path.basename(ctx.image_name)}; skipped JSON write-back to protect the project file"
                                     )
-                                else:
+                                elif not save_info and not ctx.skipped and not ctx.translation_error:
                                     self._write_project_metadata(ctx, config)
 
                             preprocessed_contexts.append((ctx, config))
@@ -4814,7 +4859,7 @@ class MangaTranslator:
                                 self._mark_context_failure(ctx, save_err, stage="saving")
 
                         # 只在save_text或text_output_file启用时保存JSON（包括空的text_regions）
-                        if not getattr(ctx, 'skipped', False) and (self.save_text or self.text_output_file) and hasattr(ctx, 'text_regions') and ctx.text_regions is not None and hasattr(ctx, 'image_name') and ctx.image_name:
+                        if not save_info and not ctx.skipped and not ctx.translation_error and (self.save_text or self.text_output_file) and ctx.text_regions is not None and ctx.image_name:
                             self._write_project_metadata(ctx, config)
 
                         results.append(ctx)
@@ -6187,8 +6232,7 @@ class MangaTranslator:
             # 使用翻译后的路径作为键，确保唯一性
             translation_map[translated_path_norm] = source_path_norm
             
-            with open(map_path, 'w', encoding='utf-8') as f:
-                json.dump(translation_map, f, ensure_ascii=False, indent=4)
+            atomic_write_bytes(map_path, json.dumps(translation_map, ensure_ascii=False, indent=4).encode("utf-8"))
 
         except Exception as e:
             logger.error(f"Failed to update translation map: {e}")
@@ -6473,7 +6517,7 @@ class MangaTranslator:
                     # --- END SAVE LOGIC ---
 
                     # 只在save_text或text_output_file启用时保存JSON（包括空的text_regions）
-                    if not getattr(ctx, 'skipped', False) and (self.save_text or self.text_output_file) and hasattr(ctx, 'text_regions') and ctx.text_regions is not None and hasattr(ctx, 'image_name') and ctx.image_name:
+                    if not save_info and not ctx.skipped and not ctx.translation_error and (self.save_text or self.text_output_file) and ctx.text_regions is not None and ctx.image_name:
                         self._write_project_metadata(ctx, config)
 
                     # ✅ 标记成功

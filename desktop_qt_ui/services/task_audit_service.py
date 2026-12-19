@@ -12,7 +12,6 @@ from typing import Any, Iterable, Mapping, Optional, Sequence
 from manga_translator.output_paths import (
     OutputFileIndex,
     OutputLayout,
-    ProjectRepair,
     normalize_output_format,
     valid_output,
 )
@@ -59,6 +58,21 @@ def resolve_expected_output_path(
     return os.path.abspath(path) if path else None
 
 
+def capture_output_versions(files: Iterable[str], save_info: Mapping[str, Any], workflow_mode: str) -> None:
+    """Snapshot before the backend starts writing, never during the final audit."""
+    layout = save_info["output_layout"]
+    roots = save_info.get("source_roots", {})
+    for source in files:
+        path = resolve_expected_output_path(
+            source, source_root=roots.get(canonical_path_key(source)),
+            output_folder=save_info.get("output_folder"), output_format=save_info.get("format"),
+            save_to_source_dir=bool(save_info.get("save_to_source_dir")),
+            workflow_mode=workflow_mode, layout=layout,
+        )
+        if path:
+            layout.capture_output(path)
+
+
 class OutputDirectoryIndex(OutputFileIndex):
     """Resolve workflow-specific artifacts against a single task's directory cache."""
 
@@ -89,13 +103,17 @@ class OutputDirectoryIndex(OutputFileIndex):
         if not expected:
             return None
         if workflow_mode in {"export_translation", "export_original"}:
-            return expected if valid_output(expected, min_mtime_ns or 0, allow_empty_text=True) else None
+            return expected if valid_output(
+                expected, min_mtime_ns or 0, allow_empty_text=True, layout=self.layout,
+            ) else None
+        allow_alternate = workflow_mode != "translate_json_only" and (
+            self.layout.allow_other_format(source_path, output_format)
+            if self.layout else normalize_output_format(output_format) is None
+        )
         return self.find(
             expected,
-            allow_other_format=(
-                workflow_mode not in {"export_translation", "export_original", "translate_json_only"}
-                and (self.layout.allow_other_format(source_path, output_format) if self.layout else normalize_output_format(output_format) is None)
-            ),
+            alternate_for=source_path if allow_alternate else None,
+            layout=self.layout,
             min_mtime_ns=min_mtime_ns or 0,
         )
 
@@ -349,7 +367,6 @@ def build_task_audit_report(
     output_index: Optional[OutputDirectoryIndex] = None,
     verify_disk_outputs: bool = True,
     min_output_mtime_ns: int | None = None,
-    project_repairs: Mapping[str, ProjectRepair] | None = None,
 ) -> TaskAuditReport:
     """Audit task results against submitted files and actual output folder contents."""
     minimum = min_output_mtime_ns or 0
@@ -481,22 +498,12 @@ def build_task_audit_report(
 
         reported_output = res.get("output_path") if res is not None else None
         resolved_existing_output: Optional[str] = None
-        # A metadata-only repair must produce fresh JSON. The image is deliberately
-        # preserved, so its timestamp must not be compared to the retry start.
-        repair = project_repairs.get(key) if project_repairs else None
-        if repair and verify_disk_outputs:
-            if not valid_output(repair.project, minimum):
-                expected_out = repair.project
-            elif valid_output(repair.image):
-                resolved_existing_output = repair.image
-            elif reported_output and valid_output(reported_output, minimum):
-                resolved_existing_output = reported_output
-        elif reported_output:
+        if reported_output:
             norm_reported = os.path.abspath(os.path.normpath(str(reported_output)))
-            if not verify_disk_outputs or valid_output(norm_reported, minimum, allow_empty_text=text_export):
+            if not verify_disk_outputs or valid_output(norm_reported, minimum, allow_empty_text=text_export, layout=index.layout):
                 resolved_existing_output = norm_reported
 
-        if resolved_existing_output is None and verify_disk_outputs and not repair:
+        if resolved_existing_output is None and verify_disk_outputs:
             resolved_existing_output = index.find_existing_output(
                 source_path,
                 source_root=resolved_root,

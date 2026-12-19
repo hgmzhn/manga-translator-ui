@@ -12,9 +12,12 @@ from manga_translator.image_formats import (
     IMAGE_FILE_GLOB_PATTERNS,
     SUPPORTED_IMAGE_EXTENSIONS,
 )
-from manga_translator.output_paths import record_empty_text_export
+from manga_translator.output_paths import write_text_export
 from manga_translator.runtime_paths import get_application_dir, get_config_path
 from manga_translator.utils.path_manager import (
+    BY_FILENAME_SUBDIR,
+    JSON_SUBDIR,
+    WORK_DIR_NAME,
     find_json_path,
     find_txt_files,
     get_original_txt_path,
@@ -303,6 +306,28 @@ def _render_template_items(items, template_parts, fallback_field: str) -> str:
         formatted_items.append(formatted_item)
     return prefix + separator.join(formatted_items) + suffix
 
+def _project_text_target(project, source_data, output_format, *, original):
+    """Resolve the page inside this project directory; never follow an external JSON key."""
+    directory, filename = os.path.split(os.path.abspath(project))
+    distinct = os.path.basename(directory) == BY_FILENAME_SUBDIR
+    if distinct:
+        directory = os.path.dirname(directory)
+    if directory.endswith(os.path.join(WORK_DIR_NAME, JSON_SUBDIR)):
+        image_dir = os.path.dirname(os.path.dirname(directory))
+        stem = filename.removesuffix("_translations.json")
+        candidates = [stem] if distinct else [stem + ext for ext in SUPPORTED_IMAGE_EXTENSIONS]
+        recorded = os.path.basename(next(iter(source_data), ""))
+        if os.path.splitext(recorded)[0] == stem and not distinct:
+            candidates.insert(0, recorded)
+        for candidate in candidates:
+            source = os.path.join(image_dir, candidate)
+            if os.path.isfile(source):
+                resolve = get_original_txt_path if original else get_translated_txt_path
+                return resolve(source, output_format=output_format)
+    suffix = "original" if original else "translated"
+    return f"{os.path.splitext(project)[0]}_{suffix}.{output_format}"
+
+
 def generate_original_text(
     detailed_json_path: str,
     template_path: str = None,
@@ -353,32 +378,8 @@ def generate_original_text(
             f"will create empty .{output_format} file"
         )
 
-    # 生成输出路径
     if output_path is None:
-        # 从JSON路径推断图片路径
-        json_dir = os.path.dirname(detailed_json_path)
-        json_basename = os.path.basename(detailed_json_path)
-
-        # 检查是否在新目录结构中
-        if json_dir.endswith(os.path.join('manga_translator_work', 'json')):
-            # 推断原图片路径
-            work_dir = os.path.dirname(json_dir)
-            image_dir = os.path.dirname(work_dir)
-            image_name = json_basename.replace('_translations.json', '')
-            for ext in SUPPORTED_IMAGE_EXTENSIONS:
-                image_path = os.path.join(image_dir, image_name + ext)
-                if os.path.exists(image_path):
-                    output_path = get_original_txt_path(
-                        image_path,
-                        output_format=output_format,
-                    )
-                    break
-            if output_path is None:
-                # 如果找不到图片，使用JSON同目录
-                output_path = os.path.splitext(detailed_json_path)[0] + f'_original.{output_format}'
-        else:
-            # 旧格式，使用JSON同目录
-            output_path = os.path.splitext(detailed_json_path)[0] + f'_original.{output_format}'
+        output_path = _project_text_target(detailed_json_path, source_data, output_format, original=True)
 
     # 使用模板格式化输出
     try:
@@ -389,10 +390,7 @@ def generate_original_text(
         )
 
         os.makedirs(os.path.dirname(output_path), exist_ok=True)
-        with open(output_path, 'w', encoding='utf-8') as f:
-            f.write(output_content)
-        if not output_content:
-            record_empty_text_export(output_path)
+        write_text_export(output_path, output_content)
         logger.info(f"Original text exported to: {output_path}")
     except Exception as e:
         return f"Error writing to output file: {e}"
@@ -443,32 +441,8 @@ def generate_translated_text(
     except Exception as e:
         return f"Error reading template file: {e}"
 
-    # 生成输出路径
     if output_path is None:
-        # 从JSON路径推断图片路径
-        json_dir = os.path.dirname(detailed_json_path)
-        json_basename = os.path.basename(detailed_json_path)
-
-        # 检查是否在新目录结构中
-        if json_dir.endswith(os.path.join('manga_translator_work', 'json')):
-            # 推断原图片路径
-            work_dir = os.path.dirname(json_dir)
-            image_dir = os.path.dirname(work_dir)
-            image_name = json_basename.replace('_translations.json', '')
-            for ext in SUPPORTED_IMAGE_EXTENSIONS:
-                image_path = os.path.join(image_dir, image_name + ext)
-                if os.path.exists(image_path):
-                    output_path = get_translated_txt_path(
-                        image_path,
-                        output_format=output_format,
-                    )
-                    break
-            if output_path is None:
-                # 如果找不到图片，使用JSON同目录
-                output_path = os.path.splitext(detailed_json_path)[0] + f'_translated.{output_format}'
-        else:
-            # 旧格式，使用JSON同目录
-            output_path = os.path.splitext(detailed_json_path)[0] + f'_translated.{output_format}'
+        output_path = _project_text_target(detailed_json_path, source_data, output_format, original=False)
 
     # 使用模板格式化输出
     try:
@@ -479,10 +453,7 @@ def generate_translated_text(
         )
 
         os.makedirs(os.path.dirname(output_path), exist_ok=True)
-        with open(output_path, 'w', encoding='utf-8') as f:
-            f.write(output_content)
-        if not output_content:
-            record_empty_text_export(output_path)
+        write_text_export(output_path, output_content)
         logger.info(f"Translated text exported to: {output_path}")
     except Exception as e:
         return f"Error writing to output file: {e}"

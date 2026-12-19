@@ -393,36 +393,29 @@ def test_repeated_page_receives_only_history_from_its_actual_position(tmp_path):
 
 
 @pytest.mark.parametrize("engine", [Translator.openai, Translator.openai_hq])
-def test_incremental_run_repairs_missing_project_without_overwriting_image(tmp_path, monkeypatch, engine):
+def test_historical_image_is_not_paired_with_a_new_translation(tmp_path, monkeypatch, engine):
     source = tmp_path / "page.png"
     Image.new("RGB", (6, 6), "white").save(source)
     out = tmp_path / "out"
     out.mkdir()
     existing = out / "page.jpg"
     existing.write_bytes(b"previous image")
+    (out / "translation_map.json").write_text(json.dumps({str(existing): str(source)}), encoding="utf-8")
     translator = _translator(save_text=True)
     config = Config(translator=TranslatorConfig(translator=engine))
 
-    async def preprocess(image, _config):
-        return Context(image_name=image.name, input=image, text_regions=[])
+    async def must_not_translate(*args, **kwargs):
+        pytest.fail("a previous translation may use a different target language")
 
-    async def render(ctx, _config):
-        ctx.result = ctx.input.copy()
-        return ctx
-
-    monkeypatch.setattr(translator, "_translate_until_translation", preprocess)
-    monkeypatch.setattr(translator, "_complete_translation_pipeline", render)
-    monkeypatch.setattr(translator, "_set_image_context", lambda *_: None)
-    monkeypatch.setattr(translator, "_save_current_image_context", lambda *_: None)
-    monkeypatch.setattr(translator, "_restore_image_context", lambda *_: True)
+    monkeypatch.setattr(translator, "_translate_until_translation", must_not_translate)
     items = [(str(source), config)]
     results = asyncio.run(translator.translate_batch(items, save_info=_save_info(out)))
-    assert len(results) == 1 and results[0].success and not results[0].skipped
+    assert len(results) == 1 and results[0].skipped
+    assert results[0].skip_reason == "existing_output_without_project"
     assert results[0].output_path == str(existing)
     assert existing.read_bytes() == b"previous image"
     assert not (out / source.name).exists()
-    assert Path(get_json_path(str(source), create_dir=False)).is_file()
-    assert plan_batch_inputs(translator, items, _save_info(out)).skipped_count == 1
+    assert not Path(get_json_path(str(source), create_dir=False)).exists()
 
 
 def test_no_json_repair_for_direct_paste(tmp_path):
@@ -457,3 +450,199 @@ def test_project_json_exception_preserves_prior_output_and_reports_file_error(tm
     assert not ctx.success and "read-only" in ctx.translation_error
     assert failed == [ctx] and not completed
     assert image.read_bytes() == b"completed image"
+
+
+def test_incremental_skip_distinguishes_truncated_nonempty_project(tmp_path):
+    source = tmp_path / "page.png"
+    source.write_bytes(b"source")
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / source.name).write_bytes(b"result")
+    project = Path(get_json_path(str(source)))
+    project.write_bytes(b'{"page.png":{"regions":[')
+    translator = _translator(save_text=True)
+    config = _config()
+    items = [(str(source), config)]
+    plan = plan_batch_inputs(translator, items, _save_info(out))
+    assert plan.skipped_contexts[0].skip_reason == "existing_output_without_project"
+    assert project.read_bytes() == b'{"page.png":{"regions":['
+    _write_history(source, "valid", "confirmed")
+    assert plan_batch_inputs(translator, items, _save_info(out)).skipped_contexts[0].skip_reason == "existing_output"
+
+
+def test_project_commit_failure_preserves_previous_json(tmp_path, monkeypatch):
+    import os
+
+    source = tmp_path / "page.png"
+    _write_history(source, "old", "preserved")
+    project = Path(get_json_path(str(source)))
+    original = project.read_bytes()
+    translator = _translator(save_text=True)
+    ctx = Context(image_name=str(source), text_regions=[], success=True)
+    replace = os.replace
+    attempted = []
+
+    def fail_install(temp, dest):
+        if Path(dest) == project:
+            attempted.append(Path(temp))
+            assert Path(temp).parent == project.parent
+            assert json.loads(Path(temp).read_bytes())[str(source)]["regions"] == []
+            raise PermissionError("project is in use")
+        return replace(temp, dest)
+
+    monkeypatch.setattr(os, "replace", fail_install)
+    translator._write_project_metadata(ctx, _config())
+    assert len(attempted) == 1
+    assert not ctx.success and ctx.translation_error
+    assert project.read_bytes() == original
+    assert not attempted[0].exists()
+
+
+def test_same_stem_projects_and_text_exports_have_distinct_owners(tmp_path):
+    from services.file_list_data_service import build_file_catalog_snapshot
+    from services.workflow_service import (
+        generate_original_text,
+        generate_translated_text,
+    )
+
+    from manga_translator.utils.path_manager import find_json_path
+
+    sources = [tmp_path / name for name in ("page.png", "page.jpg", "page.jpg.png")]
+    for source in sources:
+        source.write_bytes(b"source")
+    translator = _translator(save_text=True)
+    out = tmp_path / "out"
+    out.mkdir()
+    for source in sources:
+        (out / source.name).write_bytes(b"preserved")
+        ctx = Context(image_name=str(source), text_regions=[], success=True)
+        translator._write_project_metadata(ctx, _config())
+        assert ctx.success
+    files = [str(p) for p in sources]
+    projects = [find_json_path(p) for p in files]
+    assert len(set(projects)) == len(files)
+    assert [list(json.loads(Path(project).read_bytes())) for project in projects] == [[p] for p in files]
+    assert build_file_catalog_snapshot(files).json_by_file == dict(zip(files, projects))
+    for generate, resolve in (
+        (generate_original_text, get_original_txt_path), (generate_translated_text, get_translated_txt_path),
+    ):
+        outputs = [generate(project) for project in projects]
+        assert outputs == [resolve(p, create_dir=False) for p in files]
+        assert len(set(outputs)) == len(files) and all(Path(p).is_file() for p in outputs)
+    assert plan_batch_inputs(translator, [(p, _config()) for p in files], _save_info(out)).skipped_count == 3
+    sources[1].rename(tmp_path / "moved.jpg")
+    assert find_json_path(files[0]) == projects[0]
+
+
+def test_existing_project_belongs_only_to_its_recorded_source_after_sibling_added(tmp_path):
+    from manga_translator.utils.path_manager import find_json_path
+
+    first, second = tmp_path / "page.jpg", tmp_path / "page.png"
+    first.write_bytes(b"first")
+    _write_history(first, "first", "preserved")
+    original = get_json_path(str(first))
+    second.write_bytes(b"second")
+    assert find_json_path(str(first)) == original
+    assert not find_json_path(str(second))
+    assert get_json_path(str(second), create_dir=False) != original
+    _write_history(second, "second", "new")
+    assert list(json.loads(Path(original).read_bytes())) == [str(first)]
+
+
+@pytest.mark.parametrize("label", ["BATCH", "HQ", "CONCURRENT", "REPLACE", "LOAD_TEXT"])
+def test_project_failure_never_publishes_a_new_image_or_replaces_a_previous_one(tmp_path, monkeypatch, label):
+    source = tmp_path / "page.png"
+    Image.new("RGB", (5, 5), "white").save(source)
+    output = tmp_path / "out"
+    output.mkdir()
+    previous = output / source.name
+    translator = _translator(save_text=False, save_text_file=str(tmp_path / "custom.json"))
+    write_project = translator._save_text_to_file
+
+    def context():
+        image = Image.new("RGB", (5, 5), "white")
+        return Context(image_name=str(source), input=image, result=image.copy(), text_regions=[])
+
+    monkeypatch.setattr(translator, "_save_text_to_file", lambda *_: False)
+    for overwrite in (False, True):
+        if overwrite:
+            previous.write_bytes(b"previous translation")
+        ctx = context()
+        info = dict(_save_info(output), overwrite=overwrite)
+        assert not translator._save_and_cleanup_context(ctx, info, _config(), label)
+        assert ctx.translation_error and not ctx.skipped and not ctx.success
+        if overwrite:
+            assert previous.read_bytes() == b"previous translation"
+        else:
+            assert not previous.exists()
+    monkeypatch.setattr(translator, "_save_text_to_file", write_project)
+    ctx = context()
+    assert translator._save_and_cleanup_context(ctx, info, _config(), label)
+    assert ctx.success and Path(ctx.json_path) == tmp_path / "custom.json"
+    assert json.loads(Path(ctx.json_path).read_bytes())[str(source)]["last_output_path"] == str(previous)
+    assert list(output.glob("*.png")) == [previous]
+
+
+def test_supported_legacy_json_is_accepted_for_incremental_output(tmp_path):
+    source = tmp_path / "page.png"
+    source.write_bytes(b"source")
+    out = tmp_path / "output"
+    out.mkdir()
+    (out / source.name).write_bytes(b"existing")
+    (tmp_path / "page_translations.json").write_text(json.dumps({str(source): {"regions": []}}), encoding="utf-8")
+    plan = plan_batch_inputs(_translator(save_text=True), [(str(source), _config())], _save_info(out))
+    assert plan.skipped_contexts[0].skip_reason == "existing_output"
+    assert not (tmp_path / "manga_translator_work").exists()
+
+
+def test_result_order_matches_each_occurrence_even_if_second_is_skipped(tmp_path):
+    source = str(tmp_path / "a.png")
+    other = str(tmp_path / "b.png")
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "a.png").write_bytes(b"existing")
+    raw = [(source, _config()), (other, _config()), (source, _config())]
+    plan = plan_batch_inputs(_translator(), raw, _save_info(out))
+    # A per-page decision may skip a different occurrence of the same path.
+    plan.skipped_contexts = [plan.skipped_contexts[-1]]
+    plan.skipped_orders = frozenset({2})
+    plan.pending_orders = (0, 1)
+    plan.pending_items = raw[:2]
+    first = Context(image_name=source)
+    middle = Context(image_name=other)
+    assert plan.merge_results([middle, first]) == [first, middle, plan.skipped_contexts[0]]
+
+
+@pytest.mark.parametrize("prior", [False, True])
+def test_late_image_publish_failure_rolls_back_only_its_own_metadata(tmp_path, monkeypatch, prior):
+    import os
+
+    source = tmp_path / "page.png"
+    output = tmp_path / "out"
+    output.mkdir()
+    destination = output / source.name
+    project = Path(get_json_path(str(source)))
+    translator = _translator(save_text=True)
+    old = b'{"old": {"regions": []}}'
+    if prior:
+        project.write_bytes(old)
+        destination.write_bytes(b"old image")
+    image = Image.new("RGB", (6, 6), "white")
+    ctx = Context(image_name=str(source), input=image, result=image.copy(), text_regions=[])
+    replace = os.replace
+
+    def fail_image(temp, target):
+        if Path(target) == destination:
+            assert json.loads(project.read_bytes())[str(source)]["last_output_path"] == str(destination)
+            raise PermissionError("file is open by another program")
+        return replace(temp, target)
+
+    monkeypatch.setattr(os, "replace", fail_image)
+    assert not translator._save_and_cleanup_context(ctx, dict(_save_info(output), overwrite=True), _config())
+    assert ctx.translation_error and not ctx.skipped
+    if prior:
+        assert destination.read_bytes() == b"old image"
+        assert project.read_bytes() == old
+    else:
+        assert not destination.exists() and not project.exists()
+    assert all(p.name == destination.name for p in output.iterdir())
