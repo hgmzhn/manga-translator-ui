@@ -980,3 +980,51 @@ def test_export_result_reports_the_written_base_even_when_marker_cleanup_fails(t
     assert Path(job.output_path).is_file() != marker_failure
     if marker_failure:
         assert "Unrecognized inpaint marker" in result.error and marker.read_bytes() == b"unrelated"
+
+
+@pytest.mark.parametrize("original", [b'{"truncated":', b"\xffbad encoding", b"[]"])
+@pytest.mark.parametrize("installed", [False, True])
+def test_recover_regenerated_single_page_keeps_the_original_unreadable_checkpoint(tmp_path, original, installed):
+    from manga_translator.output_paths import pending_project_path
+    from manga_translator.utils.path_manager import find_json_path
+
+    source = str(tmp_path / "page.png")
+    _saved_image(Path(source))
+    project = Path(get_json_path(source))
+    marker = Path(pending_project_path(str(project)))
+    # Simulate termination on either side of replacing the damaged project.
+    marker.write_bytes(original)
+    project.write_bytes(json.dumps({source: {"regions": []}}).encode() if installed else original)
+    backend = _translator(save_text=True)
+    output = tmp_path / "out"
+    image = Image.new("RGB", (7, 5), "red")
+    ctx = Context(image_name=source, input=image, result=image.copy(), text_regions=[])
+    assert backend._save_and_cleanup_context(ctx, dict(_save_info(output), overwrite=True), _config())
+    assert find_json_path(source) == str(project) and not marker.exists()
+    assert [p.read_bytes() for p in project.parent.glob(".mt-recovered-*.bak")] == [original]
+    assert json.loads(project.read_bytes())[source]["regions"] == []
+    with Image.open(output / "page.png") as result:
+        assert result.size == (7, 5)
+
+
+@pytest.mark.parametrize("custom", [False, True])
+def test_unreadable_checkpoint_cannot_authorize_shared_or_custom_project_recovery(tmp_path, custom):
+    from manga_translator.output_paths import pending_project_path
+
+    source, other = str(tmp_path / "a.png"), str(tmp_path / "b.png")
+    _saved_image(Path(source))
+    project = tmp_path / "custom.json" if custom else Path(get_json_path(source))
+    pages = {source: {"regions": []}}
+    if not custom:
+        pages[other] = {"regions": [], "paint_overlay": "keep"}
+    before = json.dumps(pages).encode()
+    project.write_bytes(before)
+    marker = Path(pending_project_path(str(project)))
+    marker.write_bytes(b"damaged")
+    backend = _translator(save_text=True, save_text_file=str(project) if custom else None)
+    output = tmp_path / "out"
+    image = Image.new("RGB", (7, 5), "red")
+    ctx = Context(image_name=source, input=image, result=image.copy(), text_regions=[])
+    assert not backend._save_and_cleanup_context(ctx, dict(_save_info(output), overwrite=True), _config())
+    assert project.read_bytes() == before and marker.read_bytes() == b"damaged"
+    assert not (output / "a.png").exists()

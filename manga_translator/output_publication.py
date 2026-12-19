@@ -72,11 +72,38 @@ class ProjectCommit:
             return {}
         pages = json.loads(content)
         if not isinstance(pages, dict):
-            raise OSError("Cannot verify the interrupted project")
+            raise ValueError("Cannot verify the interrupted project")
         key = project_page_key(pages, source, sidecar=sidecar, allow_unlabelled=True)
         if key is not None:
             del pages[key]
         return pages
+
+    def _check_recovery(self, pending: str, data: bytes, source: str, sidecar: bool) -> None:
+        """Publishing one page must not confirm another page's unfinished save."""
+        with open(pending, "rb") as stream:
+            checkpoint = stream.read()
+        versions = [data]
+        if self.previous != checkpoint:
+            versions.append(self.previous)
+        try:
+            others = self._other_pages(checkpoint, source, sidecar)
+        except ValueError as exc:
+            # Automatic sidecars can be regenerated from a damaged file. Keep
+            # the original bytes and require every replacement to name just
+            # this page. A custom project may have held unrelated pages.
+            if not sidecar:
+                raise OSError(f"Unreadable shared project checkpoint: {pending}") from exc
+            for version in versions:
+                pages = json.loads(version or b"{}")
+                if (
+                    not isinstance(pages, dict) or len(pages) != 1
+                    or project_page_key(pages, source, sidecar=True) is None
+                ):
+                    raise OSError(f"Cannot confirm the interrupted page: {pending}") from exc
+            return
+        for version in versions:
+            if self._other_pages(version, source, sidecar) != others:
+                raise OSError(f"Another page still needs recovery: {pending}")
 
     def write(self, path: str, data: bytes, *, source: str, sidecar: bool = False) -> None:
         path = os.path.realpath(path)
@@ -93,13 +120,7 @@ class ProjectCommit:
         except FileNotFoundError:
             pass
         if self.interrupted:
-            # Re-publishing B cannot confirm A's pending image. Only retire a
-            # checkpoint when all pages other than this one are unchanged.
-            with open(pending, "rb") as stream:
-                others = self._other_pages(stream.read(), source, sidecar)
-            for version in (self.previous, data):
-                if self._other_pages(version, source, sidecar) != others:
-                    raise OSError(f"Another page still needs recovery: {pending}")
+            self._check_recovery(pending, data, source, sidecar)
         else:
             # A zero-length marker means that there was no previous project.
             self.pending = pending, atomic_write_bytes(pending, self.previous or b"")
