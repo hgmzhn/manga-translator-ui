@@ -34,6 +34,16 @@ If scanning or translation cannot start, the state returns to non-running and re
 
 ### Read progress
 
+Each folder row shows completed pages, the total and any failures while the folder is collapsed. In this example, Chapter 1 has five completed pages and one failure. Chapter 2 has three completed pages. The task card also shows the current pipeline and the incremental skip switch.
+
+![Folder progress, failure counts and active pipeline](/images/desktop/translation/folder-progress.png)
+
+::: details What did the previous folder count mean?
+Earlier versions showed the total file count next to the folder name. The same total is now the denominator in the progress fraction.
+
+![Previous file list with total counts beside the folder names](/images/desktop/translation/file-list-previous.png)
+:::
+
 The progress card shows a detail line, a `current/total (percentage%)` counter, and a progress bar. `current` is the number of original inputs completed or skipped, while `total` is the original scanned count; therefore, existing outputs skipped with overwrite disabled still count toward the total. With no valid total, the display is `0/0 (0%)` rather than a fabricated percentage.
 
 The detail can include “批量处理中” or “并发处理中”, average seconds per image, estimated remaining time, skipped count, and failed count. The controller also writes `[current/total] message` to the state manager. Log output is throttled to roughly once per second, while the first, final, and boundary progress events are logged.
