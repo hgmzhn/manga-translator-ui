@@ -34,6 +34,16 @@ If scanning or translation cannot start, the state returns to non-running and re
 
 ### Read progress
 
+Each folder row shows completed pages, the total and any failures while the folder is collapsed. In this example, Chapter 1 has five completed pages and one failure. Chapter 2 has three completed pages. The task card also shows the current pipeline and the incremental skip switch.
+
+![Folder progress, failure counts and active pipeline](/images/desktop/translation/folder-progress.png)
+
+::: details What did the previous folder count mean?
+Earlier versions showed the total file count next to the folder name. The same total is now the denominator in the progress fraction.
+
+![Previous file list with total counts beside the folder names](/images/desktop/translation/file-list-previous.png)
+:::
+
 The progress card shows a detail line, a `current/total (percentage%)` counter, and a progress bar. `current` is the number of original inputs completed or skipped, while `total` is the original scanned count; therefore, existing outputs skipped with overwrite disabled still count toward the total. With no valid total, the display is `0/0 (0%)` rather than a fabricated percentage.
 
 The detail can include “批量处理中” or “并发处理中”, average seconds per image, estimated remaining time, skipped count, and failed count. The controller also writes `[current/total] message` to the state manager. Log output is throttled to roughly once per second, while the first, final, and boundary progress events are logged.
@@ -48,6 +58,10 @@ The detail can include “批量处理中” or “并发处理中”, average s
 Stopping is cooperative cancellation. It cannot guarantee interruption of an already-issued network request, an uncancellable synchronous model call, or output already written to disk. While stopping, the button cannot be clicked again, and the UI cannot immediately return to start; it remains in the stopping state while background work finishes.
 
 ### Completion or failure
+
+At completion, the app checks each submitted file against backend results and disk artifacts. Old or empty files cannot establish success in overwrite mode. The report groups failures and missing outputs by source folder. Select a row to inspect its paths and error. The copy action exports the affected originals in the background, preserves folder structure and adds suffixes such as `_2` or `_3` on name collisions. Wait for copying to finish before closing the report.
+
+![Folder report in the Chinese UI](/images/desktop/task-report.png)
 
 After completion, the controller collects returned saved paths, then sets status based on success, failure, and skipped counts and resets the progress card. For workflows whose results are meaningful in the editor, the main window refreshes the file snapshot and asks “Translation completed, {count} files saved.\n\nOpen results in editor?”; modes that are not editor-friendly, such as exports, JSON-only, Colorize Only, Upscale Only, and Inpaint Only, do not show this prompt.
 

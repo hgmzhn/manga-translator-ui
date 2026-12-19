@@ -12,23 +12,45 @@ import os
 import tempfile
 import time
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 import numpy as np
-from manga_translator.image_formats import resolve_pil_image_format
+from editor.document_state import ExportBase
+from editor.image_utils import image_like_to_pil, image_like_to_rgb_array
+from PIL import Image
+from utils.asyncio_cleanup import shutdown_event_loop
+from utils.json_encoder import CustomJSONEncoder
+
+from manga_translator.image_formats import (
+    SUPPORTED_IMAGE_EXTENSIONS,
+    resolve_pil_image_format,
+)
+from manga_translator.output_lock import publication_lock
+from manga_translator.output_paths import (
+    OutputFileIndex,
+    OutputLayout,
+    check_image,
+    file_version,
+    normalize_output_format,
+    path_key,
+    project_page_key,
+)
+from manga_translator.output_publication import (
+    mapped_output,
+    preserve_output_mode,
+    publication_target,
+    require_complete_project,
+)
 from manga_translator.rendering.rich_text import is_redundant_plain_document
 from manga_translator.utils import open_pil_image, save_pil_image
 from manga_translator.utils.path_manager import (
     find_json_path,
     get_inpainted_path,
     get_json_path,
+    inpaint_cache_marker,
+    set_inpaint_cache_valid,
 )
-from PIL import Image
-
-from editor.document_state import ExportBase
-from editor.image_utils import image_like_to_pil, image_like_to_rgb_array
-from utils.asyncio_cleanup import shutdown_event_loop
-from utils.json_encoder import CustomJSONEncoder
 
 if TYPE_CHECKING:
     from editor.controller_export_service import ExportJob
@@ -46,6 +68,7 @@ def _atomic_replace_file(
     retry_delays: tuple[float, ...] = _ATOMIC_REPLACE_RETRY_DELAYS,
 ) -> None:
     """Atomically replace dst with src, retrying briefly on Windows access/sharing contention."""
+    preserve_output_mode(src, dst)
     for attempt, delay in enumerate((*retry_delays, None)):
         try:
             os.replace(src, dst)
@@ -71,6 +94,10 @@ def _atomic_replace_file(
             time.sleep(delay)
 
 
+class InpaintMarkerError(OSError):
+    """The clean base was replaced but its stale marker could not be cleared."""
+
+
 @dataclass(frozen=True, slots=True)
 class BackendRenderResult:
     image: Image.Image
@@ -82,6 +109,22 @@ class BackendExportResult:
     generated_inpainted_image: Optional[np.ndarray] = None
     error: Optional[str] = None
     inpainted_persisted: bool = False
+
+
+@lru_cache(maxsize=8)
+def _editor_output_layout(directory: str, version: tuple[int, ...], fmt: str | None):
+    """Cache names reserved by the other pages in this source directory."""
+    with os.scandir(directory) as entries:
+        sources = [
+            entry.path for entry in entries
+            if os.path.splitext(entry.name)[1].lower() in SUPPORTED_IMAGE_EXTENSIONS and entry.is_file()
+        ]
+    layout = OutputLayout(standalone=sources)
+    owners = {
+        os.path.normcase(os.path.basename(layout.image_path(src, None, fmt, True))): path_key(src)
+        for src in sources
+    }
+    return layout, owners
 
 
 class ExportService:
@@ -126,6 +169,7 @@ class ExportService:
                     )
 
             inpainted_path = get_inpainted_path(source_image_path, create_dir=True)
+            target = publication_target(inpainted_path, source_image_path)
             save_quality = (config or {}).get("cli", {}).get("save_quality", 95)
             try:
                 source_image = open_pil_image(
@@ -138,7 +182,7 @@ class ExportService:
             fd, temporary = tempfile.mkstemp(
                 prefix=f".{os.path.basename(inpainted_path)}.",
                 suffix=".tmp",
-                dir=os.path.dirname(inpainted_path),
+                dir=os.path.dirname(target),
             )
             os.close(fd)
             save_pil_image(
@@ -148,8 +192,17 @@ class ExportService:
                 quality=save_quality,
                 format=resolve_pil_image_format(inpainted_path),
             )
-            _atomic_replace_file(temporary, inpainted_path, logger=self.logger)
-            temporary = None
+            if not check_image(temporary):
+                raise OSError("Inpaint encoder did not produce a complete image")
+            with publication_lock(inpaint_cache_marker(source_image_path)):
+                if target != publication_target(inpainted_path, source_image_path):
+                    raise OSError("Inpaint target changed during encoding")
+                _atomic_replace_file(temporary, target, logger=self.logger)
+                temporary = None
+                try:
+                    set_inpaint_cache_valid(source_image_path, True)
+                except OSError as exc:
+                    raise InpaintMarkerError(str(exc)) from exc
             self.logger.info(f"Wrote back exported inpainted image: {inpainted_path}")
             return inpainted_path
         finally:
@@ -171,53 +224,66 @@ class ExportService:
 
     def delete_inpainted_image(self, source_image_path: str) -> bool:
         inpainted_path = get_inpainted_path(source_image_path, create_dir=False)
-        try:
-            os.remove(inpainted_path)
-        except FileNotFoundError:
+        marker = inpaint_cache_marker(source_image_path)
+        if not os.path.isdir(os.path.dirname(marker)):
             return False
+        with publication_lock(marker):
+            try:
+                os.remove(inpainted_path)
+            except FileNotFoundError:
+                return False
         self.logger.info(f"Deleted stale inpainted image: {inpainted_path}")
         return True
 
-    def get_saved_export_directory(self, source_path: str) -> Optional[str]:
-        json_path = find_json_path(source_path)
-        if not json_path:
-            return None
-        metadata = self._read_existing_image_data(
-            json_path,
-            os.path.abspath(source_path),
-        )
+    def _saved_export_info(self, source_path: str) -> tuple[Optional[str], Optional[str]]:
+        project = find_json_path(source_path)
+        if not project:
+            return None, None
+        metadata = self._read_existing_image_data(project, os.path.abspath(source_path))
         saved = metadata.get("last_export_dir")
-        if isinstance(saved, str) and saved.strip():
-            return os.path.normpath(saved.strip())
-        return None
+        path = metadata.get("last_output_path")
+        directory = os.path.normpath(saved) if isinstance(saved, str) and saved.strip() else None
+        output = os.path.normpath(path) if isinstance(path, str) and path.strip() else None
+        return directory, output
+
+    def get_saved_export_directory(self, source_path: str) -> Optional[str]:
+        return self._saved_export_info(source_path)[0]
 
     def build_output_path(self, config: Dict[str, Any], source_path: str) -> str:
-        """Resolve the editor output path from persisted and current configuration."""
+        """Keep the backend's disambiguated filename and protect the source directory."""
+        source_path = os.path.abspath(source_path)
+        parent, name = os.path.split(source_path)
         cli = config.get("cli", {})
-        app = config.get("app", {})
-        output_dir = self.get_saved_export_directory(source_path)
-        if not output_dir and cli.get("save_to_source_dir", False):
-            output_dir = os.path.join(
-                os.path.dirname(source_path),
-                "manga_translator_work",
-                "result",
-            )
+        output_dir, previous = self._saved_export_info(source_path)
         if not output_dir:
-            configured = app.get("last_output_path")
-            output_dir = (
-                configured
-                if configured and os.path.exists(configured)
-                else os.path.dirname(source_path)
-            )
-        os.makedirs(output_dir, exist_ok=True)
-
-        base_name = os.path.splitext(os.path.basename(source_path))[0]
-        output_format = str(cli.get("format") or "").strip().lower()
-        if not output_format or output_format == "不指定":
-            output_format = (
-                os.path.splitext(source_path)[1].lower().lstrip(".") or "png"
-            )
-        return os.path.join(output_dir, f"{base_name}.{output_format}")
+            configured = config.get("app", {}).get("last_output_path")
+            if cli.get("save_to_source_dir", False) or not configured or not os.path.isdir(configured):
+                output_dir = os.path.join(parent, "manga_translator_work", "result")
+            else:
+                output_dir = configured
+        fmt = normalize_output_format(cli.get("format"))
+        info = os.stat(parent)
+        version = (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns)
+        layout, owners = _editor_output_layout(parent, version, fmt)
+        target = layout.image_path(source_path, output_dir, fmt, False)
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        if previous and path_key(os.path.dirname(previous)) == path_key(os.path.dirname(target)):
+            # A flat batch can reserve a numbered name because of another source
+            # directory. Only reuse a compatible image name in this output folder.
+            stem, ext = os.path.splitext(os.path.basename(previous))
+            numbered = stem.startswith(name + "_") and stem[len(name) + 1:].isdigit()
+            # A single-page selection can have a plain name even when a sibling
+            # exists on disk. Respect the project unless a later save reassigned it.
+            compatible = stem in {name, os.path.splitext(name)[0]} or numbered
+            if compatible and ext.lower() in SUPPORTED_IMAGE_EXTENSIONS and (not fmt or ext.lower() == "." + fmt):
+                if path_key(previous) == path_key(target):
+                    return target
+                owner = owners.get(os.path.normcase(os.path.basename(previous)))
+                if owner and owner != path_key(source_path):
+                    return target
+                if OutputFileIndex().belongs_to(previous, source_path):
+                    return previous
+        return target
 
     def execute_export_job(self, job: "ExportJob") -> BackendExportResult:
         """Render, persist, and report one worker-owned export job."""
@@ -298,6 +364,7 @@ class ExportService:
                 job.output_path,
                 job.config,
                 source_image=source_image,
+                source_path=job.source_path,
             )
             self.logger.info(
                 f"Image exported successfully to: {job.output_path} (total {time.perf_counter() - export_started:.2f}s, backend rendering {render_elapsed:.2f}s, saving {time.perf_counter() - save_started:.2f}s)"
@@ -311,7 +378,7 @@ class ExportService:
             self.logger.error(message, exc_info=True)
             return BackendExportResult(
                 error=message,
-                inpainted_persisted=inpainted_persisted,
+                inpainted_persisted=inpainted_persisted or isinstance(error, InpaintMarkerError),
             )
         finally:
             if rendered_image is not None:
@@ -376,14 +443,14 @@ class ExportService:
         )
 
     def _read_existing_image_data(
-        self, json_path: str, image_key: str
+        self, json_path: str, image_key: str,
     ) -> Dict[str, Any]:
         """读取当前图片已有的 JSON 元数据，用于编辑器导出时保留底图来源标志。"""
         if not json_path or not os.path.exists(json_path):
             return {}
 
         try:
-            with open(json_path, "r", encoding="utf-8") as f:
+            with open(json_path, "r", encoding="utf-8-sig") as f:
                 existing_data = json.load(f)
         except Exception as e:
             self.logger.debug(f"Failed to read existing JSON; cannot inherit preprocessing flags: {json_path}: {e}")
@@ -392,25 +459,8 @@ class ExportService:
         if not isinstance(existing_data, dict):
             return {}
 
-        image_data = existing_data.get(image_key)
-        if image_data is None:
-            normalized_image_key = os.path.normcase(os.path.abspath(image_key))
-            for existing_key, existing_value in existing_data.items():
-                if not isinstance(existing_key, str):
-                    continue
-                try:
-                    normalized_existing_key = os.path.normcase(
-                        os.path.abspath(existing_key)
-                    )
-                except Exception:
-                    continue
-                if normalized_existing_key == normalized_image_key:
-                    image_data = existing_value
-                    break
-
-        if image_data is None and existing_data:
-            image_data = next(iter(existing_data.values()))
-
+        key = project_page_key(existing_data, image_key, sidecar=True)
+        image_data = existing_data.get(key)
         return image_data if isinstance(image_data, dict) else {}
 
     def _preserve_existing_preprocess_flags(
@@ -438,6 +488,10 @@ class ExportService:
             if existing_colorizer and str(existing_colorizer).lower() != "none":
                 target_data["colorizer"] = existing_colorizer
                 self.logger.info(f"Preserving existing colorization information: colorizer={existing_colorizer}")
+
+        previous_output = existing_image_data.get("last_output_path")
+        if isinstance(previous_output, str) and previous_output:
+            target_data.setdefault("last_output_path", previous_output)
 
         if not target_data.get("last_export_dir"):
             existing_export_dir = existing_image_data.get("last_export_dir")
@@ -662,17 +716,17 @@ class ExportService:
 
         # load_text模式期望的格式：字典，键为图片路径，值为包含regions的字典
         # image_key 由调用方传入（可以是完整路径或文件名）
-        formatted_data = {image_key: {"regions": save_data}}
+        page = {"regions": save_data}
 
         # 添加超分和上色配置信息
         if config:
             upscale_config = config.get("upscale", {})
             upscale_ratio = upscale_config.get("upscale_ratio", 0)
             if upscale_ratio:
-                formatted_data[image_key]["upscale_ratio"] = upscale_ratio
+                page["upscale_ratio"] = upscale_ratio
                 upscaler = upscale_config.get("upscaler", "")
                 if upscaler:
-                    formatted_data[image_key]["upscaler"] = upscaler
+                    page["upscaler"] = upscaler
                 self.logger.info(
                     f"Recording upscaling information in JSON: ratio={upscale_ratio}, upscaler={upscaler}"
                 )
@@ -680,17 +734,11 @@ class ExportService:
             colorizer_config = config.get("colorizer", {})
             colorizer = colorizer_config.get("colorizer", "")
             if colorizer and colorizer != "none":
-                formatted_data[image_key]["colorizer"] = colorizer
+                page["colorizer"] = colorizer
                 self.logger.info(f"Recording colorization information in JSON: colorizer={colorizer}")
 
-        if preserve_existing_preprocess_flags:
-            existing_image_data = self._read_existing_image_data(json_path, image_key)
-            self._preserve_existing_preprocess_flags(
-                formatted_data[image_key], existing_image_data
-            )
-
         if last_export_dir:
-            formatted_data[image_key]["last_export_dir"] = os.path.normpath(
+            page["last_export_dir"] = os.path.normpath(
                 last_export_dir
             )
 
@@ -704,15 +752,15 @@ class ExportService:
 
             _, encoded_mask = cv2.imencode(".png", mask)
             mask_base64 = base64.b64encode(encoded_mask).decode("utf-8")
-            formatted_data[image_key]["mask_raw"] = mask_base64
-            formatted_data[image_key]["mask_is_refined"] = (
+            page["mask_raw"] = mask_base64
+            page["mask_is_refined"] = (
                 True  # 标记为已精炼的蒙版，跳过后端的蒙版优化
             )
             self.logger.info(
                 "Mask saved as base64 and marked as refined; backend will skip mask refinement"
             )
         if skip_text_replacements:
-            formatted_data[image_key]["skip_text_replacements"] = True
+            page["skip_text_replacements"] = True
 
         # 画笔层/印章层以 base64 PNG 存入 JSON（RGBA），由后端渲染前合成
         for overlay_key, overlay in (
@@ -739,7 +787,7 @@ class ExportService:
             if not ok:
                 self.logger.warning(f"Failed to encode {overlay_key}; skipping write")
                 continue
-            formatted_data[image_key][overlay_key] = base64.b64encode(encoded).decode(
+            page[overlay_key] = base64.b64encode(encoded).decode(
                 "utf-8"
             )
             self.logger.info(f"{overlay_key} saved as base64 PNG")
@@ -749,7 +797,7 @@ class ExportService:
             try:
                 from editor.paste_overlay_state import serialize_paste_overlays
 
-                formatted_data[image_key]["paste_overlays"] = serialize_paste_overlays(
+                page["paste_overlays"] = serialize_paste_overlays(
                     paste_overlays
                 )
                 self.logger.info(f"Saved {len(paste_overlays)} overlays")
@@ -760,8 +808,31 @@ class ExportService:
         self.logger.info(f"Saving region data to: {json_path}")
         self.logger.info(f"Region count: {len(save_data)}")
 
-        output_dir = os.path.dirname(os.path.abspath(json_path))
-        os.makedirs(output_dir, exist_ok=True)
+        target = publication_target(json_path, image_key)
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with publication_lock(target):
+            if target != publication_target(json_path, image_key):
+                raise OSError("Project target changed before save")
+            require_complete_project(target)
+            pages = {}
+            version = None
+            if os.path.exists(target):
+                version = file_version(os.stat(target))
+                with open(target, encoding="utf-8-sig") as stream:
+                    pages = json.load(stream)
+                if not isinstance(pages, dict):
+                    raise ValueError("Expected a project object")
+                key = project_page_key(pages, image_key, sidecar=True, allow_unlabelled=True)
+                if key is not None:
+                    previous = pages.pop(key)
+                    if preserve_existing_preprocess_flags and isinstance(previous, dict):
+                        self._preserve_existing_preprocess_flags(page, previous)
+            pages[image_key] = page
+            self._replace_project(json_path, target, image_key, pages, version)
+
+    def _replace_project(self, json_path, target, image_key, pages, version):
+        """Stage a merged snapshot and reject changes from writers outside the lock."""
+        output_dir = os.path.dirname(target)
         temp_path = None
         try:
             fd, temp_path = tempfile.mkstemp(
@@ -771,7 +842,7 @@ class ExportService:
             )
             with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
                 json.dump(
-                    formatted_data,
+                    pages,
                     f,
                     indent=2,
                     ensure_ascii=False,
@@ -779,7 +850,11 @@ class ExportService:
                 )
                 f.flush()
                 os.fsync(f.fileno())
-            _atomic_replace_file(temp_path, json_path, logger=self.logger)
+            current = file_version(os.stat(target)) if os.path.exists(target) else None
+            if target != publication_target(json_path, image_key) or current != version:
+                raise OSError("Project changed during encoding")
+            require_complete_project(target)
+            _atomic_replace_file(temp_path, target, logger=self.logger)
             temp_path = None
         finally:
             if temp_path and os.path.exists(temp_path):
@@ -794,6 +869,7 @@ class ExportService:
         output_path: str,
         config: Dict[str, Any],
         source_image: Optional[Image.Image] = None,
+        source_path: Optional[str] = None,
     ):
         """
         保存渲染后的图像到文件
@@ -803,7 +879,9 @@ class ExportService:
             output_path: 输出路径
             config: 配置字典
         """
-        temp_output_path = output_path + ".tmp"
+        target = publication_target(output_path, source_path)
+        with tempfile.NamedTemporaryFile(dir=os.path.dirname(target), suffix=".tmp", delete=False) as stream:
+            temp_output_path = stream.name
 
         try:
             save_quality = config.get("cli", {}).get("save_quality", 95)
@@ -816,12 +894,13 @@ class ExportService:
                 format=image_format,
             )
 
-            # 确保文件已写入
-            if not os.path.exists(temp_output_path):
-                raise Exception(f"Temporary file was not created: {temp_output_path}")
-
-            # 原子性替换
-            _atomic_replace_file(temp_output_path, output_path, logger=self.logger)
+            if not check_image(temp_output_path):
+                raise OSError("Image encoder did not produce a complete file")
+            with publication_lock(target):
+                if target != publication_target(output_path, source_path):
+                    raise OSError("Output target changed during encoding")
+                with mapped_output(output_path, source_path):
+                    _atomic_replace_file(temp_output_path, target, logger=self.logger)
             self.logger.info(f"Image saved: {output_path}")
 
         except Exception as e:

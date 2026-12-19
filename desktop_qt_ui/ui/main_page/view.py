@@ -6,9 +6,10 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 from qfluentwidgets import BodyLabel, CaptionLabel, CardWidget, ProgressBar
-
 from services import get_config_service, get_i18n_manager
 from services.update_service import UpdateChecker, UpdateInfo, launch_update_maintenance
+from utils.app_version import get_app_version
+
 from ui.main_page import dynamic_settings as main_view_dynamic
 from ui.main_page import env_management as main_view_env
 from ui.main_page import layout as layout_parts
@@ -31,7 +32,6 @@ from ui.main_page.pages.replacements_page import create_replacements_page
 from ui.main_page.pages.rich_text_rules_page import create_rich_text_rules_page
 from ui.main_page.pages.settings_page import create_settings_page
 from ui.main_page.pages.translation_page import create_translation_page
-from utils.app_version import get_app_version
 
 
 class MainView(QObject):
@@ -119,7 +119,11 @@ class MainView(QObject):
     set_stopping_state = main_view_runtime.set_stopping_state
     _sync_workflow_mode_from_config = main_view_runtime.sync_workflow_mode_from_config
     _on_workflow_mode_changed = main_view_runtime.on_workflow_mode_changed
+    _on_skip_existing_toggled = main_view_runtime.on_skip_existing_toggled
+    _sync_skip_existing_from_config = main_view_runtime.sync_skip_existing_from_config
     _update_workflow_mode_description = main_view_runtime.update_workflow_mode_description
+    refresh_workflow_pipeline = main_view_runtime.refresh_workflow_pipeline
+    navigate_to_setting = main_view_runtime.navigate_to_setting
     update_start_button_text = main_view_runtime.update_start_button_text
 
     def set_navigation_switcher(self, switcher):
@@ -171,6 +175,8 @@ class MainView(QObject):
         # Connect signals for button state management
         self.controller.state_manager.is_translating_changed.connect(self.on_translation_state_changed, type=Qt.ConnectionType.QueuedConnection)
         self.controller.state_manager.current_config_changed.connect(self.update_start_button_text)
+        self.controller.state_manager.current_config_changed.connect(self._sync_skip_existing_from_config)
+        self.controller.state_manager.current_config_changed.connect(self.refresh_workflow_pipeline)
         QTimer.singleShot(100, self.update_start_button_text) # Set initial text
         QTimer.singleShot(100, self._sync_workflow_mode_from_config) # Sync workflow mode dropdown
         QTimer.singleShot(5000, self._maybe_auto_check_updates)
@@ -296,6 +302,8 @@ class MainView(QObject):
         if hasattr(self, "settings_page") and self.settings_page:
             self.settings_page.update()
         self._refresh_api_slot_status_styles()
+        if hasattr(self, "workflow_pipeline_bar") and self.workflow_pipeline_bar:
+            self.workflow_pipeline_bar.apply_theme()
         self.file_list.refresh_empty_state_text()
         self.progress_bar.update()
 
@@ -411,12 +419,23 @@ class MainView(QObject):
         if hasattr(self, "open_button"):
             self.open_button.setText(self._t("Open"))
 
+        if hasattr(self, "skip_existing_label"):
+            self.skip_existing_label.setText(self._t("Skip existing outputs (incremental)"))
+            tooltip = self._t("skip_existing_outputs_tooltip")
+            self.skip_existing_label.setToolTip(tooltip)
+            if hasattr(self, "skip_existing_switch"):
+                self.skip_existing_switch.setToolTip(tooltip)
+                parent_widget = self.skip_existing_switch.parentWidget()
+                if parent_widget is not None:
+                    parent_widget.setToolTip(tooltip)
         if hasattr(self, "workflow_mode_hint_label"):
             self.workflow_mode_hint_label.setText(
                 self._t("Choose translation workflow mode before starting the task.")
             )
         if hasattr(self, "workflow_mode_label"):
             self.workflow_mode_label.setText(self._t("Translation Workflow Mode:"))
+        if hasattr(self, "workflow_pipeline_label"):
+            self.workflow_pipeline_label.setText(self._t("Active Pipeline:"))
         current_index = 0
         if hasattr(self, "workflow_mode_combo"):
             current_index = self.workflow_mode_combo.currentIndex()

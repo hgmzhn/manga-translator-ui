@@ -6,16 +6,27 @@ import json
 import os
 import re
 import threading
+import time
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass, field
-from typing import Iterable, Optional
+from dataclasses import dataclass, field, replace
+from typing import Any, Callable, Iterable, Mapping, Optional
 
-from manga_translator.image_formats import SUPPORTED_IMAGE_EXTENSIONS
-from manga_translator.utils.path_manager import resolve_original_image_path
 from PyQt6.QtCore import QObject, pyqtSignal
 
+from manga_translator.image_formats import SUPPORTED_IMAGE_EXTENSIONS
+from manga_translator.output_paths import (
+    SUPPORTED_ARCHIVE_EXTENSIONS,
+    OutputFileIndex,
+    OutputLayout,
+    file_version,
+    valid_output,
+)
+from manga_translator.utils.path_manager import (
+    json_path_candidates,
+    resolve_original_image_path,
+)
+from services.task_audit_service import OutputDirectoryIndex
 
-SUPPORTED_ARCHIVE_EXTENSIONS = frozenset({".pdf", ".epub", ".cbz", ".cbr", ".zip"})
 SUPPORTED_LIST_EXTENSIONS = frozenset(SUPPORTED_IMAGE_EXTENSIONS) | SUPPORTED_ARCHIVE_EXTENSIONS
 KIND_FOLDER = "folder"
 KIND_IMAGE = "image"
@@ -44,6 +55,15 @@ class FileCatalogNode:
     mtime_ns: int = 0
     size: int = 0
     output_path: Optional[str] = None
+    translated_count: int = 0
+    failed_count: int = 0
+    failed: bool = False
+    failure_message: Optional[str] = None
+    requires_output: bool = False
+    output_mtime_ns: int = 0
+    source_identity: tuple[int, ...] | None = None
+    # Zero when a source-only scan could not inspect this page's output.
+    output_checked_ns: int = field(default=0, compare=False)
 
     @property
     def name(self) -> str:
@@ -80,7 +100,7 @@ class FileCatalogSnapshot:
         coords_map: dict[str, list[tuple[int, ...]]] = {}
 
         def visit(node: FileCatalogNode, coord: tuple[int, ...]) -> None:
-            if node.kind == KIND_IMAGE:
+            if node.kind in {KIND_IMAGE, KIND_ARCHIVE}:
                 node_key = canonical_path_key(node.path)
                 coords_map.setdefault(node_key, []).append(coord)
                 if node.source_path:
@@ -121,6 +141,8 @@ class FileCatalogSnapshot:
                 source_root=node.source_root,
                 mtime_ns=node.mtime_ns,
                 size=node.size,
+                translated_count=sum(child.translated_count for child in children),
+                failed_count=sum(child.failed_count for child in children),
             )
 
         roots = tuple(node for node in (keep_images(root) for root in self.roots) if node is not None)
@@ -145,123 +167,155 @@ class FileCatalogSnapshot:
             warnings=self.warnings,
         )
 
-    def with_file_translated(
-        self,
-        source_path: str,
-        *,
-        json_path: Optional[str] = None,
-        output_path: Optional[str] = None,
+    def _node_at(self, coord: tuple[int, ...]) -> FileCatalogNode:
+        node = self.roots[coord[0]]
+        for row in coord[1:]:
+            node = node.children[row]
+        return node
+
+    def _with_changes(
+        self, changes, *, polling: bool = False, clearing: bool = False, mtimes=None, verified: bool = False,
     ) -> "FileCatalogSnapshot":
-        """在不重新扫描磁盘的情况下，基于路径坐标索引 O(depth) 增量更新单个图片的已翻译元数据。"""
-        if not source_path or not self.roots:
-            return self
-
-        target_key = canonical_path_key(source_path)
-        coords_index = self._get_node_coords_by_key()
-        coords = coords_index.get(target_key)
-        if not coords:
-            return self
-
-        norm_json = os.path.abspath(os.path.normpath(json_path)) if json_path else None
-        norm_output = None
-        if output_path:
-            ext = os.path.splitext(output_path)[1].lower()
-            if ext in SUPPORTED_IMAGE_EXTENSIONS:
-                norm_output = os.path.abspath(os.path.normpath(output_path))
-
-        matched_paths: list[tuple[str, Optional[str]]] = []
-
-        def replace_at(
-            node: FileCatalogNode, rel_coord: tuple[int, ...]
-        ) -> tuple[FileCatalogNode, bool]:
-            if not rel_coord:
-                new_json = norm_json or node.json_path
-                new_output = norm_output or node.output_path
-                matched_paths.append((node.path, node.source_path))
-                if new_json == node.json_path and new_output == node.output_path:
-                    return node, False
-                return (
-                    FileCatalogNode(
-                        path=node.path,
-                        kind=node.kind,
-                        children=node.children,
-                        file_count=node.file_count,
-                        source_path=node.source_path,
-                        json_path=new_json,
-                        source_root=node.source_root,
-                        mtime_ns=node.mtime_ns,
-                        size=node.size,
-                        output_path=new_output,
-                    ),
-                    True,
-                )
-            child_idx = rel_coord[0]
-            if child_idx < 0 or child_idx >= len(node.children):
-                return node, False
-            updated_child, changed = replace_at(
-                node.children[child_idx], rel_coord[1:]
-            )
-            if not changed:
-                return node, False
-            new_children = list(node.children)
-            new_children[child_idx] = updated_child
-            return (
-                FileCatalogNode(
-                    path=node.path,
-                    kind=node.kind,
-                    children=tuple(new_children),
-                    file_count=node.file_count,
-                    source_path=node.source_path,
-                    json_path=node.json_path,
-                    source_root=node.source_root,
-                    mtime_ns=node.mtime_ns,
-                    size=node.size,
-                    output_path=node.output_path,
-                ),
-                True,
-            )
-
-        roots_list = list(self.roots)
-        roots_changed = False
-        for coord in coords:
-            if not coord:
+        """Group edits by tree coordinates so each affected folder is rebuilt only once."""
+        index = self._get_node_coords_by_key()
+        tree = {}
+        for path, values in changes:
+            if not path:
                 continue
-            root_idx = coord[0]
-            if 0 <= root_idx < len(roots_list):
-                updated_root, root_changed = replace_at(
-                    roots_list[root_idx], coord[1:]
-                )
-                if root_changed:
-                    roots_list[root_idx] = updated_root
-                    roots_changed = True
-
-        if not matched_paths and not roots_changed:
+            key = canonical_path_key(path)
+            for coord in index.get(key, ()):
+                # Replay was verified per node. Live events may still update aliases.
+                if verified and canonical_path_key(self._node_at(coord).path) != key:
+                    continue
+                branch = tree
+                for row in coord[:-1]:
+                    branch = branch.setdefault(row, {})
+                branch[coord[-1]] = values
+        if not tree:
             return self
 
-        json_by_file = self.json_by_file
-        if norm_json:
-            json_by_file = dict(self.json_by_file)
-            for node_path, node_source in matched_paths:
-                json_by_file[node_path] = norm_json
-                if node_source:
-                    json_by_file[node_source] = norm_json
+        new_json = {}
 
-        updated_snapshot = FileCatalogSnapshot(
-            generation=self.generation,
-            sources=self.sources,
-            roots=tuple(roots_list),
-            files=self.files,
-            image_files=self.image_files,
-            editor_files=self.editor_files,
-            file_to_folder=self.file_to_folder,
-            source_by_file=self.source_by_file,
-            json_by_file=json_by_file,
-            excluded_folders=self.excluded_folders,
-            excluded_files=self.excluded_files,
-            warnings=self.warnings,
+        def update(nodes, edits):
+            updated = None
+            for row, change in edits.items():
+                node = nodes[row]
+                if node.kind == KIND_FOLDER:
+                    children = update(node.children, change)
+                    if children is node.children:
+                        continue
+                    replacement = replace(
+                        node, children=children,
+                        translated_count=sum(child.translated_count for child in children),
+                        failed_count=sum(child.failed_count for child in children),
+                    )
+                else:
+                    output_path, json_path, failure = change
+                    if polling and node.failed:
+                        continue
+                    if node.kind == KIND_IMAGE and node.requires_output and failure is None and not clearing and (
+                        not output_path or (not verified and not valid_output(output_path, text_output=True))
+                    ):
+                        continue
+                    if json_path:
+                        new_json[node.path] = json_path
+                        if node.source_path:
+                            new_json[node.source_path] = json_path
+                    failed = failure is not None
+                    translated = not failed
+                    if clearing:
+                        translated = bool(node.output_path or (node.json_path and not node.requires_output))
+                    replacement = replace(
+                        node, output_path=output_path or node.output_path,
+                        output_mtime_ns=(mtimes or {}).get(output_path, node.output_mtime_ns),
+                        json_path=json_path or node.json_path,
+                        translated_count=int(translated), failed_count=int(failed),
+                        failed=failed, failure_message=failure or None,
+                    )
+                    if replacement == node:
+                        continue
+                if updated is None:
+                    updated = list(nodes)
+                updated[row] = replacement
+            return tuple(updated) if updated is not None else nodes
+
+        roots = update(self.roots, tree)
+        if roots is self.roots and not new_json:
+            return self
+        result = replace(self, roots=roots, json_by_file=self.json_by_file | new_json if new_json else self.json_by_file)
+        object.__setattr__(result, "_node_coords_by_key", index)
+        return result
+
+    def with_file_translated(
+        self, source_path: str, *, json_path: Optional[str] = None, output_path: Optional[str] = None,
+        output_mtime_ns: int | None = None,
+    ) -> "FileCatalogSnapshot":
+        output = os.path.abspath(output_path) if output_path else None
+        metadata = os.path.abspath(json_path) if json_path else None
+        mtimes = {output: output_mtime_ns} if output and output_mtime_ns is not None else None
+        return self._with_changes([(source_path, (output, metadata, None))], mtimes=mtimes)
+
+    def with_file_failed(
+        self, source_path: str, *, error_message: Optional[str] = None
+    ) -> "FileCatalogSnapshot":
+        return self.with_failures({source_path: error_message or ""})
+
+    def _direct_node(self, path: str) -> FileCatalogNode | None:
+        """Resolve just this spelling, without consulting the disk on the UI thread."""
+        key = canonical_path_key(path)
+        for coord in self._get_node_coords_by_key().get(key, ()):
+            node = self._node_at(coord)
+            if canonical_path_key(node.path) == key:
+                return node
+        return None
+
+    def unchanged_results(
+        self, previous: "FileCatalogSnapshot", results: Mapping, versions: Mapping | None = None,
+        *, completion_time: Callable[[Any], int] | None = None,
+    ) -> dict:
+        """Prefer a task version for this exact path. Aliases keep their own identities."""
+        retained = {}
+        for path, result in results.items():
+            node = self._direct_node(path)
+            if node is None or node.source_identity is None:
+                continue
+            if completion_time and node.output_checked_ns >= completion_time(result):
+                continue
+            key = canonical_path_key(path)
+            if versions and key in versions:
+                recorded = versions[key]
+            else:
+                old = previous._direct_node(path)
+                recorded = old.source_identity if old else None
+            if recorded == node.source_identity:
+                retained[path] = result
+        return retained
+
+    def with_task_completions(self, pages: Mapping) -> "FileCatalogSnapshot":
+        """Replay worker-confirmed updates in one pass over an older in-flight scan."""
+        return self._with_changes(
+            ((path, (output, project, None)) for path, (output, project, _) in pages.items()),
+            polling=True,
+            mtimes={output: mtime for output, _, mtime in pages.values() if output},
+            verified=True,
         )
-        object.__setattr__(updated_snapshot, "_node_coords_by_key", coords_index)
-        return updated_snapshot
+
+    def with_archive_results(self, results: Mapping[str, str | None]) -> "FileCatalogSnapshot":
+        return self._with_changes((path, (None, None, failure)) for path, failure in results.items())
+
+    def with_failures(self, failures: Mapping[str, str]) -> "FileCatalogSnapshot":
+        return self._with_changes((path, (None, None, message.strip())) for path, message in failures.items())
+
+    def without_failures(self, paths: Iterable[str]) -> "FileCatalogSnapshot":
+        return self._with_changes(((path, (None, None, None)) for path in paths), clearing=True)
+
+    def with_output_paths(
+        self, output_by_source: Mapping[str, str], *, mtimes: Mapping[str, int] | None = None,
+    ) -> "FileCatalogSnapshot":
+        return self._with_changes(
+            ((path, (os.path.abspath(output), None, None)) for path, output in output_by_source.items() if output),
+            polling=True, mtimes=mtimes,
+        )
 
 
 class FileCatalogCancelled(RuntimeError):
@@ -276,6 +330,11 @@ class _CatalogBuilder:
         excluded_folders: Iterable[str],
         excluded_files: Iterable[str],
         cancel_event: Optional[threading.Event],
+        *,
+        output_folder: Optional[str] = None,
+        output_format: Optional[str] = None,
+        save_to_source_dir: bool = False,
+        workflow_mode: str = "normal",
     ):
         self.generation = generation
         self.sources = self._normalize_unique(sources)
@@ -284,6 +343,19 @@ class _CatalogBuilder:
         self.excluded_folders = {canonical_path_key(path) for path in self.excluded_folder_paths}
         self.excluded_files = {canonical_path_key(path) for path in self.excluded_file_paths}
         self.cancel_event = cancel_event
+        self.output_folder = (
+            os.path.abspath(os.path.normpath(output_folder))
+            if output_folder
+            else None
+        )
+        self.output_format = output_format
+        self.save_to_source_dir = bool(save_to_source_dir)
+        self.workflow_mode = workflow_mode or "normal"
+        self._output_index = (
+            OutputDirectoryIndex()
+            if (self.output_folder or self.save_to_source_dir or self.workflow_mode in {"export_original", "export_translation", "translate_json_only"})
+            else None
+        )
         self.seen_files: set[str] = set()
         self.visited_folders: set[str] = set()
         self.files: list[str] = []
@@ -295,7 +367,7 @@ class _CatalogBuilder:
         self.json_by_file: dict[str, str] = {}
         self.warnings: list[str] = []
         self._translation_maps: dict[str, dict[str, str]] = {}
-        self._json_indexes: dict[str, tuple[dict[str, str], dict[str, str]]] = {}
+        self._json_index = OutputFileIndex()
 
     @staticmethod
     def _normalize_unique(paths: Iterable[str]) -> tuple[str, ...]:
@@ -358,6 +430,8 @@ class _CatalogBuilder:
     def build(self) -> FileCatalogSnapshot:
         roots: list[FileCatalogNode] = []
         folders, standalone_files = self._root_sources()
+        if self._output_index:
+            self._output_index.layout = OutputLayout(folders, standalone_files)
         for folder in folders:
             node = self._scan_folder(folder, folder)
             if node is not None:
@@ -411,6 +485,9 @@ class _CatalogBuilder:
         except OSError as exc:
             self.warnings.append(f"无法扫描目录 {normalized}: {exc}")
 
+        if self._output_index:
+            self._output_index.layout.register_files(p for p in files if canonical_path_key(p) not in self.excluded_files)
+
         children: list[FileCatalogNode] = []
         for directory in sorted(directories, key=natural_sort_key):
             node = self._scan_folder(directory, source_root)
@@ -433,6 +510,8 @@ class _CatalogBuilder:
             file_count=sum(child.file_count for child in children),
             source_root=source_root,
             mtime_ns=mtime_ns,
+            translated_count=sum(child.translated_count for child in children),
+            failed_count=sum(child.failed_count for child in children),
         )
 
     def _scan_file(self, file_path: str, source_root: Optional[str]) -> Optional[FileCatalogNode]:
@@ -450,7 +529,7 @@ class _CatalogBuilder:
         self.seen_files.add(file_key)
 
         try:
-            stat = os.stat(normalized, follow_symlinks=False)
+            stat = os.stat(normalized)  # Version the page actually read, including explicit symlink targets.
             mtime_ns, size = stat.st_mtime_ns, stat.st_size
         except OSError as exc:
             self.warnings.append(f"无法读取文件 {normalized}: {exc}")
@@ -459,9 +538,36 @@ class _CatalogBuilder:
         kind = KIND_ARCHIVE if extension in SUPPORTED_ARCHIVE_EXTENSIONS else KIND_IMAGE
         source_path: Optional[str] = None
         json_path: Optional[str] = None
+        output_path: Optional[str] = None
+        translated_count = 0
+        output_mtime_ns = 0
+        output_checked_ns = 0
         if kind == KIND_IMAGE:
             source_path = self._resolve_source_path(normalized)
             json_path = self._find_json_path(source_path)
+            if self._output_index is not None:
+                # A scan can straddle many completions. Compare each page with
+                # the time this worker actually started its output check.
+                output_checked_ns = time.perf_counter_ns()
+                output_path = self._output_index.find_existing_output(
+                    normalized,
+                    source_root=source_root,
+                    output_folder=self.output_folder,
+                    output_format=self.output_format,
+                    save_to_source_dir=self.save_to_source_dir,
+                    workflow_mode=self.workflow_mode,
+                )
+            if output_path:
+                # Keep thumbnail invalidation metadata in the worker, off the UI thread.
+                try:
+                    output_mtime_ns = os.stat(output_path).st_mtime_ns
+                except OSError:
+                    output_path = None
+            # Project JSON is editor metadata, not proof of a completed TXT export.
+            if self.workflow_mode in {"export_original", "export_translation", "translate_json_only"}:
+                translated_count = int(bool(output_path))
+            else:
+                translated_count = int(bool(json_path or output_path))
             self.image_files.append(normalized)
             editor_key = canonical_path_key(source_path)
             if editor_key not in self._seen_editor_files:
@@ -483,6 +589,14 @@ class _CatalogBuilder:
             source_root=source_root,
             mtime_ns=mtime_ns,
             size=size,
+            output_path=output_path,
+            output_mtime_ns=output_mtime_ns,
+            requires_output=kind == KIND_IMAGE and self.workflow_mode in {
+                "export_original", "export_translation", "translate_json_only",
+            },
+            source_identity=file_version(stat),
+            output_checked_ns=output_checked_ns,
+            translated_count=translated_count,
         )
 
     def _load_translation_map(self, folder_path: str) -> dict[str, str]:
@@ -512,36 +626,11 @@ class _CatalogBuilder:
             return mapped
         return os.path.abspath(os.path.normpath(resolve_original_image_path(image_path)))
 
-    def _json_index(self, folder_path: str) -> tuple[dict[str, str], dict[str, str]]:
-        folder_key = canonical_path_key(folder_path)
-        cached = self._json_indexes.get(folder_key)
-        if cached is not None:
-            return cached
-
-        old_index: dict[str, str] = {}
-        new_index: dict[str, str] = {}
-
-        def collect(directory: str, target: dict[str, str]) -> None:
-            try:
-                with os.scandir(directory) as entries:
-                    for entry in entries:
-                        if not entry.name.endswith("_translations.json") or not entry.is_file(follow_symlinks=False):
-                            continue
-                        stem = entry.name[: -len("_translations.json")]
-                        target.setdefault(stem.casefold(), os.path.abspath(os.path.normpath(entry.path)))
-            except OSError:
-                return
-
-        collect(folder_path, old_index)
-        collect(os.path.join(folder_path, "manga_translator_work", "json"), new_index)
-        self._json_indexes[folder_key] = (new_index, old_index)
-        return new_index, old_index
-
     def _find_json_path(self, source_path: str) -> Optional[str]:
-        folder = os.path.dirname(source_path)
-        stem = os.path.splitext(os.path.basename(source_path))[0].casefold()
-        new_index, old_index = self._json_index(folder)
-        return new_index.get(stem) or old_index.get(stem)
+        for candidate in json_path_candidates(source_path):
+            if path := self._json_index.find(candidate):
+                return path
+        return None
 
 
 def build_file_catalog_snapshot(
@@ -551,6 +640,10 @@ def build_file_catalog_snapshot(
     excluded_files: Iterable[str] = (),
     generation: int = 0,
     cancel_event: Optional[threading.Event] = None,
+    output_folder: Optional[str] = None,
+    output_format: Optional[str] = None,
+    save_to_source_dir: bool = False,
+    workflow_mode: str = "normal",
 ) -> FileCatalogSnapshot:
     """同步构建函数，供后台线程和小型确定性测试共同使用。"""
     return _CatalogBuilder(
@@ -559,6 +652,10 @@ def build_file_catalog_snapshot(
         excluded_folders,
         excluded_files,
         cancel_event,
+        output_folder=output_folder,
+        output_format=output_format,
+        save_to_source_dir=save_to_source_dir,
+        workflow_mode=workflow_mode,
     ).build()
 
 
@@ -584,6 +681,11 @@ class FileListDataService(QObject):
         sources: Iterable[str],
         excluded_folders: Iterable[str] = (),
         excluded_files: Iterable[str] = (),
+        *,
+        output_folder: Optional[str] = None,
+        output_format: Optional[str] = None,
+        save_to_source_dir: bool = False,
+        workflow_mode: str = "normal",
     ) -> int:
         with self._lock:
             if self._shutdown:
@@ -604,6 +706,10 @@ class FileListDataService(QObject):
             excluded_files=tuple(excluded_files),
             generation=generation,
             cancel_event=cancel_event,
+            output_folder=output_folder,
+            output_format=output_format,
+            save_to_source_dir=save_to_source_dir,
+            workflow_mode=workflow_mode,
         )
         with self._lock:
             self._futures[channel] = future

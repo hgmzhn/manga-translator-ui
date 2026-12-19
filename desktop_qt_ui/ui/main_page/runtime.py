@@ -1,4 +1,6 @@
 from PyQt6.QtCore import QTimer
+from services.workflow_pipeline_service import build_workflow_pipeline
+
 
 def _set_progress_state(self, state: str):
     return
@@ -55,6 +57,129 @@ def update_workflow_mode_description(self, index: int | None = None):
     if hasattr(self, "translation_page_title"):
         self.translation_page_title.setText(self._t(mode_key))
     self.translation_page_subtitle.setText(self._t(tip_key))
+    refresh_workflow_pipeline(self)
+
+
+def refresh_workflow_pipeline(self):
+    """根据当前工作流模式和参数配置刷新翻译页中的可执行流程步骤条。"""
+    pipeline_bar = getattr(self, "workflow_pipeline_bar", None)
+    if pipeline_bar is None:
+        return
+    try:
+        config = self.config_service.get_config()
+    except Exception:
+        return
+
+    display_mappings = {}
+    controller = getattr(self, "controller", None)
+    if controller is not None and hasattr(controller, "get_display_mapping"):
+        for map_key in ("colorizer", "upscaler", "realcugan_model", "translator", "renderer"):
+            try:
+                mapping = controller.get_display_mapping(map_key)
+                if mapping:
+                    display_mappings[map_key] = mapping
+            except Exception:
+                pass
+
+    steps = build_workflow_pipeline(
+        config,
+        translate=self._t,
+        display_mappings=display_mappings,
+    )
+    pipeline_bar.set_steps(steps)
+
+
+def sync_skip_existing_from_config(self):
+    """根据 cli.overwrite 同步翻译页“跳过已有输出（增量翻译）”开关状态。"""
+    switch = getattr(self, "skip_existing_switch", None)
+    if switch is None:
+        return
+    try:
+        overwrite = bool(self.config_service.get_config().cli.overwrite)
+    except Exception:
+        return
+    switch.setCheckedSilently(not overwrite)
+
+
+def on_skip_existing_toggled(self, checked: bool):
+    """切换翻译页增量跳过开关，并与设置页 cli.overwrite 保持双向同步。"""
+    overwrite = not bool(checked)
+    controller = getattr(self, "controller", None)
+    if controller is not None and hasattr(controller, "update_single_config"):
+        controller.update_single_config("cli.overwrite", overwrite)
+    else:
+        config = self.config_service.get_config()
+        config.cli.overwrite = overwrite
+        self.config_service.set_config(config)
+        self.config_service.save_config_file()
+
+    bindings = getattr(self, "_settings_value_bindings", None) or {}
+    overwrite_binding = bindings.get("cli.overwrite")
+    if overwrite_binding is not None:
+        widget = overwrite_binding[0]
+        if hasattr(widget, "setCheckedSilently"):
+            try:
+                widget.setCheckedSilently(overwrite)
+            except RuntimeError:
+                pass
+    refresh_workflow_pipeline(self)
+
+
+def navigate_to_setting(self, full_key: str, tab_id: str | None = None) -> bool:
+    """切换到设置页并定位、滚动并高亮指定的设置项。"""
+    if hasattr(self, "_switch_content_page"):
+        self._switch_content_page("settings")
+
+    if not getattr(self, "_settings_ui_ready", False):
+        try:
+            config = self.config_service.get_config().model_dump()
+            self.set_parameters(config)
+        except Exception:
+            pass
+    if not getattr(self, "_settings_ui_ready", False):
+        self._pending_setting_navigation = (full_key, tab_id)
+        return True
+
+    tab_by_key = getattr(self, "_settings_tab_by_key", {}) or {}
+    rows_by_key = getattr(self, "_settings_rows_by_key", {}) or {}
+    resolved_tab_id = tab_by_key.get(full_key) or tab_id
+
+    route_map = getattr(self, "settings_tab_id_to_route", {}) or {}
+    route_key = route_map.get(resolved_tab_id) if resolved_tab_id else None
+    if route_key:
+        if hasattr(self, "settings_tabs"):
+            try:
+                self.settings_tabs.setCurrentItem(route_key)
+            except Exception:
+                pass
+        switcher = getattr(self, "_switch_settings_tab", None)
+        if callable(switcher):
+            switcher(route_key)
+
+    row = rows_by_key.get(full_key)
+    if row is None:
+        return bool(route_key)
+
+    if hasattr(row, "_activate"):
+        try:
+            row._activate()
+        except RuntimeError:
+            return False
+
+    scroll_area = (getattr(self, "settings_tab_scroll_areas", {}) or {}).get(resolved_tab_id)
+
+    def _scroll_and_focus():
+        try:
+            if scroll_area is not None:
+                scroll_area.ensureWidgetVisible(row, 0, 80)
+            widgets = getattr(row, "_widgets", None) or []
+            if widgets:
+                widgets[0].setFocus()
+        except RuntimeError:
+            pass
+
+    QTimer.singleShot(0, _scroll_and_focus)
+    return True
 
 
 
@@ -110,6 +235,7 @@ def on_translation_state_changed(self, is_translating: bool):
         "add_files_button",
         "add_folder_button",
         "clear_list_button",
+        "skip_existing_switch",
         "env_page",
     ):
         widget = getattr(self, name, None)
@@ -189,6 +315,7 @@ def sync_workflow_mode_from_config(self):
                 self.workflow_mode_combo.setCurrentIndex(0)
         finally:
             self.workflow_mode_combo.blockSignals(False)
+        sync_skip_existing_from_config(self)
         update_workflow_mode_description(self, self.workflow_mode_combo.currentIndex())
     except Exception as e:
         print(f"Error syncing workflow mode: {e}")

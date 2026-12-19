@@ -42,9 +42,16 @@ from editor.rich_text_editing import (
     visible_text_from_document,
 )
 from editor.rich_text_presets import normalize_rich_text_preset
+from utils.json_encoder import CustomJSONEncoder
+
+from manga_translator.output_lock import publication_lock
+from manga_translator.output_paths import file_version
+from manga_translator.output_publication import (
+    preserve_output_mode,
+    require_complete_project,
+)
 from manga_translator.rendering.rich_text import ensure_rich_text_document
 from manga_translator.rendering.rich_text_sync import document_has_styling
-from utils.json_encoder import CustomJSONEncoder
 
 from .batch_edit_schemes import (
     ACTION_REPLACE_TEXT,
@@ -481,7 +488,9 @@ def _sync_translation(
     storage_text = plain_text_to_storage_text(post_text)
     rich = None
     if ops is not None:
-        from manga_translator.rendering.rich_text_sync import sync_region_rich_translation
+        from manga_translator.rendering.rich_text_sync import (
+            sync_region_rich_translation,
+        )
 
         try:
             rich = sync_region_rich_translation(
@@ -885,21 +894,22 @@ def detect_indent(raw: str, default: int = 4) -> int:
 
 
 def read_json_document(json_path: str) -> tuple[Any, int]:
-    with open(json_path, "r", encoding="utf-8") as handle:
+    require_complete_project(json_path)
+    with open(json_path, "r", encoding="utf-8-sig") as handle:
         raw = handle.read()
     return json.loads(raw), detect_indent(raw)
 
 
-def write_json_document(json_path: str, data: Any, indent: int = 4, backup: bool = True) -> Optional[str]:
+def write_json_document(
+    json_path: str, data: Any, indent: int = 4, backup: bool = True, *,
+    expected_version: tuple[int, ...] | None = None,
+) -> Optional[str]:
     """原子写；返回备份路径（未备份时为 ``None``）。
 
     现有链路完全没有备份机制，而批量修改是一次改几十上百个文件的破坏性操作，
     所以默认自带 ``.bak``。
     """
     backup_path = None
-    if backup and os.path.exists(json_path):
-        backup_path = json_path + ".bak"
-        shutil.copy2(json_path, backup_path)
 
     directory = os.path.dirname(os.path.abspath(json_path)) or "."
     handle_fd, temp_path = tempfile.mkstemp(dir=directory, prefix=".batch_edit_", suffix=".tmp")
@@ -908,7 +918,17 @@ def write_json_document(json_path: str, data: Any, indent: int = 4, backup: bool
             json.dump(data, handle, indent=indent, ensure_ascii=False, cls=CustomJSONEncoder)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temp_path, json_path)
+        with publication_lock(json_path):
+            require_complete_project(json_path)
+            if expected_version is not None and file_version(os.stat(json_path)) != expected_version:
+                raise OSError("Project changed during batch edit")
+            if backup and os.path.exists(json_path):
+                backup_path = json_path + ".bak"
+                if os.path.islink(backup_path):
+                    raise OSError("Refusing to overwrite a linked project backup")
+                shutil.copy2(json_path, backup_path)
+            preserve_output_mode(temp_path, json_path)
+            os.replace(temp_path, json_path)
     except BaseException:
         try:
             os.unlink(temp_path)
@@ -988,7 +1008,9 @@ def apply_matches(
     for position, (json_path, pages) in enumerate(sorted(grouped.items()), start=1):
         _check_cancelled(cancel_event)
         try:
-            data, indent = read_json_document(json_path)
+            target = os.path.realpath(json_path)
+            version = file_version(os.stat(target))
+            data, indent = read_json_document(target)
         except (OSError, ValueError) as exc:
             report.errors.append((json_path, str(exc)))
             continue
@@ -1016,7 +1038,9 @@ def apply_matches(
         if not changed:
             continue
         try:
-            backup_path = write_json_document(json_path, data, indent=indent, backup=backup)
+            backup_path = write_json_document(
+                json_path, data, indent=indent, backup=backup, expected_version=version,
+            )
         except OSError as exc:
             report.errors.append((json_path, str(exc)))
             continue
@@ -1067,7 +1091,9 @@ def restore_files(
             report.missing_files.append(json_path)
             continue
         try:
-            os.replace(backup, json_path)
+            with publication_lock(json_path):
+                require_complete_project(json_path)
+                os.replace(backup, json_path)
         except OSError as exc:
             report.errors.append((json_path, str(exc)))
             continue

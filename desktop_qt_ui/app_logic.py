@@ -6,6 +6,7 @@
 import asyncio
 import base64
 import concurrent.futures
+import copy
 import io
 import logging
 import os
@@ -14,6 +15,35 @@ import textwrap
 import time
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
+
+from PIL import Image
+from PyQt6.QtCore import (
+    QObject,
+    QRunnable,
+    Qt,
+    QTimer,
+    pyqtSignal,
+    pyqtSlot,
+)
+from PyQt6.QtWidgets import QFileDialog
+from services import (
+    get_config_service,
+    get_file_service,
+    get_i18n_manager,
+    get_logger,
+    get_preset_service,
+    get_state_manager,
+    get_translation_service,
+)
+from services.state_manager import AppStateKey
+from services.task_audit_service import (
+    OutputDirectoryIndex,
+    build_task_audit_report,
+    capture_output_versions,
+)
+from services.workflow_pipeline_service import resolve_workflow_mode_key
+from utils.asyncio_cleanup import shutdown_event_loop
+from utils.font_list import fonts_directory
 
 from manga_translator.config import (
     Alignment,
@@ -30,6 +60,7 @@ from manga_translator.config import (
 from manga_translator.image_formats import (
     OUTPUT_IMAGE_FORMATS,
 )
+from manga_translator.output_paths import OutputLayout, path_key, valid_output
 from manga_translator.utils.curl_cffi_transport import (
     GEMINI_CURL_HEADERS,
     OPENAI_CURL_HEADERS,
@@ -42,29 +73,6 @@ from manga_translator.utils.system_proxy import (
     openai_http_client_kwargs,
     system_proxy_request_kwargs,
 )
-from PIL import Image
-from PyQt6.QtCore import (
-    QObject,
-    QRunnable,
-    Qt,
-    QTimer,
-    pyqtSignal,
-    pyqtSlot,
-)
-from PyQt6.QtWidgets import QFileDialog
-
-from services import (
-    get_config_service,
-    get_file_service,
-    get_i18n_manager,
-    get_logger,
-    get_preset_service,
-    get_state_manager,
-    get_translation_service,
-)
-from services.state_manager import AppStateKey
-from utils.asyncio_cleanup import shutdown_event_loop
-from utils.font_list import fonts_directory
 
 
 @dataclass
@@ -77,41 +85,8 @@ class AppConfig:
     max_recent_files: int = 10
 
 
-ARCHIVE_EXTRACT_IMAGE_DIRNAME = 'original_images'
-ARCHIVE_EXTRACT_META_FILENAME = '.extract_meta.json'
 _OPENAI_BROWSER_HEADERS = OPENAI_CURL_HEADERS
 _GEMINI_BROWSER_HEADERS = GEMINI_CURL_HEADERS
-
-
-def _resolve_archive_output_dir_from_extracted_image(image_path: str, output_folder: str) -> Optional[str]:
-    """
-    如果 image_path 指向输出目录中的压缩包解压图片，返回对应压缩包输出目录。
-    例如: <output>/A/B/1/original_images/page.png -> <output>/A/B/1
-    """
-    if not image_path or not output_folder:
-        return None
-
-    image_parent = os.path.normpath(os.path.dirname(image_path))
-    if os.path.basename(image_parent) != ARCHIVE_EXTRACT_IMAGE_DIRNAME:
-        return None
-
-    meta_path = os.path.join(image_parent, ARCHIVE_EXTRACT_META_FILENAME)
-    if not os.path.isfile(meta_path):
-        return None
-
-    archive_output_dir = os.path.normpath(os.path.dirname(image_parent))
-    output_root_abs = os.path.normcase(os.path.abspath(output_folder))
-    archive_output_abs = os.path.normcase(os.path.abspath(archive_output_dir))
-
-    try:
-        common = os.path.commonpath([output_root_abs, archive_output_abs])
-    except ValueError:
-        return None
-
-    if common != output_root_abs:
-        return None
-
-    return archive_output_dir
 
 
 class MainAppLogic(QObject):
@@ -122,7 +97,10 @@ class MainAppLogic(QObject):
     config_loaded = pyqtSignal(dict)
     output_path_updated = pyqtSignal(str)
     task_completed = pyqtSignal(list)
+    task_started = pyqtSignal(dict)
+    task_report_ready = pyqtSignal(object)
     file_translated = pyqtSignal(dict)
+    file_failed = pyqtSignal(dict)
     error_dialog_requested = pyqtSignal(str)
     warning_dialog_requested = pyqtSignal(str)
     render_setting_changed = pyqtSignal()
@@ -157,6 +135,13 @@ class MainAppLogic(QObject):
         self._last_progress_log_at = 0.0
         self._task_failures: List[Dict[str, str]] = []
         self._task_failure_keys: set[str] = set()
+        self._active_task_files: List[str] = []
+        self._active_task_file_to_folder_map: Dict[str, Optional[str]] = {}
+        self._active_task_config: Dict[str, Any] = {}
+        self._active_task_started_at_ns: int = 0
+        self._last_task_report = None
+        self._report_archives: dict[int, dict[str, str]] = {}
+        self._waiting_archive_cleanup: list[dict[str, str]] = []
 
         self.source_files: List[str] = [] # Holds both files and folders
         self._source_folders: Dict[str, str] = {}
@@ -318,11 +303,6 @@ class MainAppLogic(QObject):
                 "summary": self._normalize_task_error_summary(raw_error),
             }
         )
-
-    def _record_task_failure_from_result(self, result: Dict[str, Any]):
-        if not result or result.get("success"):
-            return
-        self._record_task_failure(result.get("original_path"), result.get("error"))
 
     def _build_task_failure_dialog_message(self) -> str:
         failed_count = len(self._task_failures)
@@ -1755,6 +1735,7 @@ class MainAppLogic(QObject):
     # region 核心任务逻辑
     def start_file_scanning(self, task_config: dict):
         """启动后台文件扫描任务"""
+        self._last_task_report = None
         self.state_manager.set_translating(True)
         self.state_manager.set_status_message("正在准备文件...")
 
@@ -1766,7 +1747,6 @@ class MainAppLogic(QObject):
             excluded_files=self.excluded_files,
             file_service=self.file_service,
             output_base_dir=task_config.get("app", {}).get("last_output_path", ""),
-            overwrite_extract=bool(task_config.get("cli", {}).get("overwrite", True)),
             finished_callback=lambda *args: self.on_scanning_finished(
                 request_id, task_config, *args
             ),
@@ -1775,6 +1755,9 @@ class MainAppLogic(QObject):
         )
 
         self.current_worker = scanner_worker
+        # The scanner owns this mapping until its future finishes. Cancellation
+        # invalidates its queued callback but must not discard the cache paths.
+        self.archive_to_temp_map = scanner_worker.archive_to_temp_map
 
         def run_after_config_flush():
             if not self.config_service.flush_pending_writes():
@@ -1802,6 +1785,7 @@ class MainAppLogic(QObject):
         archive_map,
         excluded_subfolders,
         excluded_files,
+        output_layout=None,
     ):
         """文件扫描完成，启动翻译任务"""
         if request_id != self._scan_request_id or self._shutdown_started:
@@ -1813,11 +1797,13 @@ class MainAppLogic(QObject):
 
         self.file_to_folder_map = file_map
         self.archive_to_temp_map = archive_map
+        self._flush_archive_cleanup()
         self.excluded_subfolders = excluded_subfolders
         self.excluded_files = excluded_files
         
         # 检查文件列表是否为空
         if not resolved_files:
+            self._cleanup_after_task()
             self._ui_log("No valid image files found; task aborted", "WARNING")
             self.state_manager.set_translating(False)
             self.state_manager.set_status_message("就绪")
@@ -1830,13 +1816,14 @@ class MainAppLogic(QObject):
             return
 
         # 启动真正的翻译任务
-        self._start_translation_worker(resolved_files, task_config)
+        self._start_translation_worker(resolved_files, task_config, output_layout)
 
     def on_scanning_error(self, request_id, error_msg):
         if request_id != self._scan_request_id or self._shutdown_started:
             return
 
         self._scan_future = None
+        self._cleanup_after_task()
         self._ui_log(f"Error scanning files: {error_msg}", "ERROR")
         self.current_worker = None
         self.state_manager.set_translating(False)
@@ -1844,12 +1831,20 @@ class MainAppLogic(QObject):
         from PyQt6.QtWidgets import QMessageBox
         QMessageBox.critical(None, "扫描失败", f"扫描文件时出错:\n{error_msg}")
 
-    def _start_translation_worker(self, files_to_process, task_config):
+    def _start_translation_worker(self, files_to_process, task_config, output_layout=None):
         """启动翻译工作线程（内部方法，由扫描完成后调用）"""
         self.saved_files_count = 0
         self.completed_output_sources.clear()
         self._last_progress_log_at = 0.0
         self._reset_task_failures()
+        self._active_task_files = list(files_to_process or [])
+        self._active_output_layout = output_layout or OutputLayout.from_sources({
+            p: self.file_to_folder_map.get(p) for p in self._active_task_files
+        })
+        self._active_task_file_to_folder_map = dict(self.file_to_folder_map)
+        self._active_task_config = copy.deepcopy(task_config) if isinstance(task_config, dict) else {}
+        self._active_task_started_at_ns = time.time_ns()
+        self._last_task_report = None
         
         # 生成新的任务ID
         self.current_task_id += 1
@@ -1861,12 +1856,17 @@ class MainAppLogic(QObject):
             output_folder=task_config.get("app", {}).get("last_output_path", ""),
             root_dir=self.config_service.root_dir,
             file_to_folder_map=self.file_to_folder_map.copy(),
-            finished_callback=lambda results: self.on_task_finished(results, task_id),
+            output_layout=self._active_output_layout,
+            audit_options=self._task_audit_options(),
+            finished_callback=lambda results, report: self.on_task_finished(results, task_id, report),
             error_callback=lambda error: self.on_task_error(error, task_id),
             progress_callback=lambda current, total, message: self.on_task_progress(
                 current, total, message, task_id
             ),
             file_completed_callback=lambda info: self.on_file_completed(
+                info, task_id
+            ),
+            file_failed_callback=lambda info: self.on_file_failed(
                 info, task_id
             ),
         )
@@ -1879,12 +1879,26 @@ class MainAppLogic(QObject):
             self.current_worker = None
             self.state_manager.set_translating(False)
             self.state_manager.set_status_message("任务启动失败")
+            self._cleanup_after_task()
             self._ui_log(f"Failed to start translation task: {exc}", "ERROR")
             return
 
         self._ui_log(f"Translation task started (task ID: {task_id})")
         self.state_manager.set_translating(True)
         self.state_manager.set_status_message("正在翻译...")
+        cli_cfg = self._active_task_config.get("cli", {})
+        self.task_started.emit({
+            "task_id": task_id,
+            "files": list(self._active_task_files),
+            "file_to_folder_map": dict(self._active_task_file_to_folder_map),
+            "output_layout": self._active_output_layout,
+            "overwrite": bool(cli_cfg.get("overwrite", True)),
+            "started_at_ns": self._active_task_started_at_ns,
+            "output_folder": self._active_task_config.get("app", {}).get("last_output_path", ""),
+            "output_format": cli_cfg.get("format"),
+            "save_to_source_dir": bool(cli_cfg.get("save_to_source_dir", False)),
+            "workflow_mode": resolve_workflow_mode_key(self._active_task_config),
+        })
 
     def start_backend_task(self):
         """
@@ -1956,47 +1970,71 @@ class MainAppLogic(QObject):
         # 启动后台文件扫描
         self.start_file_scanning(config.model_dump())
 
-    def on_task_finished(self, results, task_id):
+    def _task_audit_options(self):
+        """Capture task state and localized messages before dispatching to the worker."""
+        submitted_files = list(getattr(self, "_active_task_files", ()) or ())
+        task_folder_map = getattr(self, "_active_task_file_to_folder_map", None)
+        if task_folder_map is None:
+            task_folder_map = getattr(self, "file_to_folder_map", {}) or {}
+        task_cfg = getattr(self, "_active_task_config", None) or {}
+        cli_cfg = task_cfg.get("cli", {}) if isinstance(task_cfg, dict) else {}
+        app_cfg = task_cfg.get("app", {}) if isinstance(task_cfg, dict) else {}
+        return dict(
+            submitted_files=submitted_files,
+            file_to_folder_map=task_folder_map,
+            output_folder=str(app_cfg.get("last_output_path", "") or ""),
+            output_format=cli_cfg.get("format"),
+            save_to_source_dir=bool(cli_cfg.get("save_to_source_dir", False)),
+            workflow_mode=resolve_workflow_mode_key(task_cfg) if task_cfg else "normal",
+            standalone_label=self._t("task_report_standalone_group"),
+            missing_output_reason=self._t("task_report_missing_output_reason"),
+            verify_disk_outputs=bool(submitted_files),
+            output_index=(
+                OutputDirectoryIndex(self._active_output_layout)
+                if getattr(self, "_active_output_layout", None) else None
+            ),
+            min_output_mtime_ns=(
+                getattr(self, "_active_task_started_at_ns", 0) if cli_cfg.get("overwrite", True) else 0
+            ),
+        )
+
+    def on_task_finished(self, results, task_id, audit_report=None):
         """处理后端已经保存完成的任务结果。"""
         # 检查任务ID是否匹配，防止已停止的任务更新状态
         if task_id != self.current_task_id:
             return
 
         self.current_worker = None
-        saved_files = []
-        skipped_results = [result for result in (results or []) if result.get('skipped')]
-        skipped_count = len(skipped_results)
         if results:
             self._ui_log(f"Translation task completed; received {len(results)} results.")
             for result in results:
-                if result.get('skipped'):
-                    reason = result.get('skip_message') or 'The backend skipped this file'
+                if result.get("skipped"):
+                    reason = result.get("skip_message") or "The backend skipped this file"
                     self._ui_log(f"⏭️ {os.path.basename(result.get('original_path') or '')}: {reason}")
-                    continue
-                if not result.get('success'):
-                    self._record_task_failure_from_result(result)
-                    continue
 
-                output_path = result.get('output_path')
-                if output_path:
-                    normalized_output = os.path.normpath(output_path)
-                    saved_files.append(normalized_output)
-                    original_path = result.get('original_path')
-                    if original_path:
-                        self.completed_output_sources[self._path_key(normalized_output)] = os.path.normpath(
-                            original_path
-                        )
-                    continue
+        if audit_report is None:  # Synchronous callers without a TranslationRunnable.
+            audit_report = build_task_audit_report(results=results or [], **MainAppLogic._task_audit_options(self))
+        self._last_task_report = audit_report
+        # Transfer ownership before any UI signal can start another scan.
+        archives = getattr(self, "archive_to_temp_map", None)
+        if archives:
+            self._report_archives[id(audit_report)] = archives
+            self.archive_to_temp_map = {}
+        for issue in audit_report.all_issue_entries:
+            self._record_task_failure(issue.source_path, issue.error)
+        self.completed_output_sources.clear()
+        for out_path, src_path in audit_report.saved_source_map:
+            self.completed_output_sources[self._path_key(out_path)] = os.path.normpath(src_path)
 
-                self._record_task_failure(
-                    result.get('original_path'),
-                    "The backend reported success but did not return a saved file path",
-                )
-
-        self.saved_files_count = len(saved_files)
-
-        failed_count = len(self._task_failures)
+        saved_files = list(audit_report.saved_files)
+        self.saved_files_count = audit_report.succeeded_count
+        failed_count = audit_report.total_issue_count
+        skipped_count = audit_report.skipped_count
         all_skipped = skipped_count > 0 and self.saved_files_count == 0 and failed_count == 0
+        missing_projects = sum(
+            r.get("skip_reason") == "existing_output_without_project" for r in (results or ())
+        )
+        project_notice = self._t("existing_outputs_without_project", count=missing_projects) if missing_projects else ""
         all_skipped_message = self._t(
             "all_existing_outputs_skipped_dialog",
             count=skipped_count,
@@ -2022,16 +2060,18 @@ class MainAppLogic(QObject):
                         count=skipped_count,
                     )
                 )
-                self.warning_dialog_requested.emit(all_skipped_message)
-            elif failed_count > 0:
-                self.state_manager.set_status_message(f"任务完成，成功处理 {self.saved_files_count} 个文件，失败 {failed_count} 个文件。")
-            elif skipped_count > 0:
-                self.state_manager.set_status_message(
-                    f"任务完成，成功处理 {self.saved_files_count} 个文件，已跳过 {skipped_count} 个文件。"
-                )
+                self.warning_dialog_requested.emit(project_notice or all_skipped_message)
             else:
-                self.state_manager.set_status_message(f"任务完成，成功处理 {self.saved_files_count} 个文件。")
-            
+                self.state_manager.set_status_message(self._t(
+                    "task_completion_status",
+                    succeeded=self.saved_files_count,
+                    failed=failed_count,
+                    skipped=skipped_count,
+                ))
+
+            if project_notice and not all_skipped:
+                self.warning_dialog_requested.emit(project_notice)
+
             # 重置主视图的进度条
             if hasattr(self, 'main_view') and self.main_view:
                 self.main_view.reset_progress()
@@ -2045,53 +2085,76 @@ class MainAppLogic(QObject):
             
             # 使用列表副本发送信号，避免引用问题
             self.task_completed.emit(list(saved_files))
-            if failed_count > 0:
+            report_signal = getattr(self, "task_report_ready", None)
+            has_report_listener = False
+            if report_signal is not None:
+                try:
+                    has_report_listener = self.receivers(report_signal) > 0
+                except Exception:
+                    has_report_listener = False
+                report_signal.emit(audit_report)
+            if failed_count > 0 and not has_report_listener:
                 self.error_dialog_requested.emit(self._build_task_failure_dialog_message())
+            defer_cleanup = bool(audit_report.has_issues and has_report_listener)
         except Exception as e:
+            defer_cleanup = False
             self._ui_log(f"Fatal error updating task completion state or emitting signals: {e}", "ERROR")
             import traceback
             traceback.print_exc()
         
-        QTimer.singleShot(100, self._cleanup_after_task)
+        if archives and not defer_cleanup:
+            self._cleanup_after_task(audit_report)
 
     def resolve_completed_source(self, output_path: str) -> Optional[str]:
         return self.completed_output_sources.get(self._path_key(output_path))
 
-    def _cleanup_archive_paths(self, archive_paths: List[str]):
+    def _cleanup_archive_paths(self, archive_paths: Dict[str, str]):
         from desktop_qt_ui.utils.archive_extractor import cleanup_archive_temp
 
-        for archive_path in archive_paths:
+        for archive_path, directory in archive_paths.items():
             try:
-                cleanup_archive_temp(archive_path)
+                cleanup_archive_temp(archive_path, extracted_dir=directory)
             except Exception as exc:
                 self._ui_log(f"Failed to clean up temporary archive files: {exc}", "WARNING")
 
-    def _cleanup_after_task(self):
-        """在后台清理临时文件；GUI 线程只交接引用。"""
-        try:
-            if self._cleanup_future is not None and not self._cleanup_future.done():
-                return self._cleanup_future
-            self._cleanup_future = None
-            archive_paths = list(self.archive_to_temp_map)
-            self.archive_to_temp_map.clear()
-            if archive_paths and not self._shutdown_started:
-                try:
-                    self._cleanup_future = self._task_executor.submit(
-                        self._cleanup_archive_paths, archive_paths
-                    )
-                except RuntimeError:
-                    pass
+    def _cleanup_after_task(self, report=None):
+        """Release only the directories captured by the task or its queued report."""
+        if report is None:
+            paths, self.archive_to_temp_map = self.archive_to_temp_map, {}
+        else:
+            paths = self._report_archives.pop(id(report), None)
+        if paths:
+            self._waiting_archive_cleanup.append(paths)
+        return self._flush_archive_cleanup()
+
+    def _flush_archive_cleanup(self):
+        # Scans and cleanup share a serial executor. While a scan is in flight
+        # we cannot yet tell which cached directories the next task will reuse.
+        if self._scan_future is not None or self._shutdown_started:
             return self._cleanup_future
-        except Exception as e:
-            if "has been deleted" not in str(e):
-                self._ui_log(f"Error cleaning up task resources: {e}", "WARNING")
-            return None
-    
+        protected = set(self.archive_to_temp_map.values())
+        for pending in self._report_archives.values():
+            protected.update(pending.values())
+        for paths in self._waiting_archive_cleanup:
+            unused = {key: directory for key, directory in paths.items() if directory not in protected}
+            if unused:
+                self._cleanup_future = self._task_executor.submit(self._cleanup_archive_paths, unused)
+
+                def retain_cancelled(future, captured=unused):
+                    if future.cancelled():
+                        self._waiting_archive_cleanup.append(captured)
+
+                self._cleanup_future.add_done_callback(retain_cancelled)
+                protected.update(unused.values())
+        self._waiting_archive_cleanup.clear()
+        return self._cleanup_future
+
     def on_task_error(self, error_message, task_id):
         # 检查任务ID是否匹配，防止已停止的任务更新状态
         if task_id != self.current_task_id:
             return
         
+        self._cleanup_after_task()
         self.state_manager.set_translating(False)
         self.state_manager.set_status_message("任务失败")
         
@@ -2132,6 +2195,15 @@ class MainAppLogic(QObject):
                 source_path
             )
         self.file_translated.emit(dict(info))
+
+    def on_file_failed(self, info: dict, task_id: int):
+        """处理后端单张图片失败的实时通知。"""
+        if task_id != self.current_task_id or self._shutdown_started or not isinstance(info, dict):
+            return
+        source_path = info.get("source_path")
+        if not source_path:
+            return
+        self.file_failed.emit(dict(info))
 
     def stop_task(self) -> bool:
         """停止翻译任务"""
@@ -2189,7 +2261,11 @@ class MainAppLogic(QObject):
             return
         self._scan_future = None
         self._translate_future = None
-        if self._cleanup_future is None:
+        if (
+            self._cleanup_future is None
+            or getattr(self, "archive_to_temp_map", None)
+            or getattr(self, "_waiting_archive_cleanup", None)
+        ):
             self._cleanup_after_task()
         if self._cleanup_future is not None and not self._cleanup_future.done():
             QTimer.singleShot(100, self._cleanup_stopped_task_when_idle)
@@ -2246,7 +2322,12 @@ class MainAppLogic(QObject):
                         self._ui_log(f"Error stopping worker: {e}", "WARNING")
             self.current_worker = None
             self.state_manager.set_translating(False)
+            # Stop queued work first. Release cancelled cleanups and reports that
+            # Qt never delivered only after the active worker has finished.
             self._task_executor.shutdown(wait=True, cancel_futures=True)
+            for paths in (self.archive_to_temp_map, *self._report_archives.values(), *self._waiting_archive_cleanup):
+                if paths:
+                    self._cleanup_archive_paths(paths)
 
             # 关闭缩略图加载线程池
             try:
@@ -2311,13 +2392,15 @@ class TranslationWorker(QObject):
     error = pyqtSignal(str)
     progress = pyqtSignal(int, int, str)
     file_completed = pyqtSignal(dict)
+    file_failed = pyqtSignal(dict)
 
-    def __init__(self, files, config_dict, output_folder, root_dir, file_to_folder_map=None):
+    def __init__(self, files, config_dict, output_folder, root_dir, file_to_folder_map=None, output_layout=None):
         super().__init__()
         self.files = files
         self.config_dict = config_dict
         self.output_folder = output_folder
         self.root_dir = root_dir
+        self.output_layout = output_layout
         self.file_to_folder_map = file_to_folder_map or {}  # 文件到文件夹的映射
         self._is_running = True
         self._current_task = None  # 保存当前运行的异步任务
@@ -2430,65 +2513,6 @@ class TranslationWorker(QObject):
             parts.append(f"已失败 {failed_count} 张")
         return " | ".join(parts)
     
-    def _calculate_output_path(self, image_path: str, save_info: dict) -> str:
-        """
-        计算输出文件的完整路径（用于预检查文件是否存在）
-        
-        Args:
-            image_path: 输入图片的路径
-            save_info: 包含输出配置的字典
-                
-        Returns:
-            str: 计算后的输出文件完整路径
-        """
-        output_folder = save_info.get('output_folder')
-        output_format = save_info.get('format')
-        save_to_source_dir = save_info.get('save_to_source_dir', False)
-        
-        file_path = image_path
-        parent_dir = os.path.normpath(os.path.dirname(file_path))
-        
-        # 检查是否启用了"输出到原图目录"模式
-        if save_to_source_dir:
-            # 输出到原图所在目录的 manga_translator_work/result 子目录
-            final_output_dir = os.path.join(parent_dir, 'manga_translator_work', 'result')
-        else:
-            # 原有逻辑：使用配置的输出目录
-            final_output_dir = output_folder
-            
-            # 检查文件是否来自文件夹
-            source_folder = self.file_to_folder_map.get(image_path)
-            if source_folder:
-                # 检查是否来自压缩包
-                if self.file_service.is_archive_file(source_folder):
-                    archive_output_dir = _resolve_archive_output_dir_from_extracted_image(
-                        image_path, output_folder
-                    )
-                    if archive_output_dir:
-                        final_output_dir = archive_output_dir
-                    else:
-                        archive_name = os.path.splitext(os.path.basename(source_folder))[0]
-                        final_output_dir = os.path.join(output_folder, archive_name)
-                else:
-                    # 文件来自文件夹，保持相对路径结构
-                    relative_path = os.path.relpath(parent_dir, source_folder)
-                    # Normalize path and avoid adding '.' as a directory component
-                    if relative_path == '.':
-                        final_output_dir = os.path.join(output_folder, os.path.basename(source_folder))
-                    else:
-                        final_output_dir = os.path.join(output_folder, os.path.basename(source_folder), relative_path)
-                final_output_dir = os.path.normpath(final_output_dir)
-        
-        # 处理输出文件名和格式
-        base_filename, _ = os.path.splitext(os.path.basename(file_path))
-        if output_format and output_format.strip() and output_format.lower() not in ['none', '不指定']:
-            output_filename = f"{base_filename}.{output_format}"
-        else:
-            output_filename = os.path.basename(file_path)
-        
-        final_output_path = os.path.join(final_output_dir, output_filename)
-        return final_output_path
-
     def stop(self):
         self._log_info("--- Stop request received.")
         self._is_running = False
@@ -2927,6 +2951,27 @@ class TranslationWorker(QObject):
             if hasattr(translator, 'add_file_completed_hook'):
                 translator.add_file_completed_hook(file_completed_hook)
 
+            file_failed_signal = self.file_failed
+
+            def file_failed_hook(ctx):
+                try:
+                    if not self._is_running:
+                        return
+                    source_path = self._get_context_value(ctx, 'image_name')
+                    if not source_path:
+                        return
+                    error_message = self._extract_context_error_message(ctx) or "Translation failed"
+                    file_failed_signal.emit({
+                        'source_path': os.path.abspath(os.path.normpath(source_path)),
+                        'error': error_message,
+                        'summary': self._normalize_error_summary(error_message),
+                    })
+                except Exception:
+                    pass
+
+            if hasattr(translator, 'add_file_failed_hook'):
+                translator.add_file_failed_hook(file_failed_hook)
+
             explicit_keys = {'render', 'upscale', 'translator', 'detector', 'colorizer', 'inpainter', 'ocr'}
             remaining_config = {
                 k: v for k, v in self.config_dict.items() 
@@ -3000,6 +3045,8 @@ class TranslationWorker(QObject):
                 'format': output_format,
                 'overwrite': self.config_dict.get('cli', {}).get('overwrite', True),
                 'input_folders': input_folders,
+                'source_roots': {path_key(p): root for p, root in self.file_to_folder_map.items()},
+                'output_layout': self.output_layout or OutputLayout.from_sources({p: self.file_to_folder_map.get(p) for p in self.files}),
                 'save_to_source_dir': self.config_dict.get('cli', {}).get('save_to_source_dir', False)
             }
 
@@ -3054,6 +3101,7 @@ class TranslationWorker(QObject):
             emit_eta_progress(0, total_images, "处理中")
             if total_images > 0:
                 progress_context["processing_started_at"] = time.perf_counter()
+                capture_output_versions(self.files, save_info, resolve_workflow_mode_key(self.config_dict))
                 images_with_configs = [(file_path, config) for file_path in self.files]
                 contexts = await translator.translate_batch(
                     images_with_configs,
@@ -3238,13 +3286,14 @@ class WorkerSignals(QObject):
     progress = pyqtSignal(str)
     translation_progress = pyqtSignal(int, int, str)
     file_completed = pyqtSignal(object)
+    file_failed = pyqtSignal(object)
 
 
 class FileScannerRunnable(QRunnable):
     """文件扫描任务（线程池版本）"""
 
     def __init__(self, source_files, excluded_subfolders, excluded_files, file_service,
-                 output_base_dir, overwrite_extract,
+                 output_base_dir,
                  finished_callback, error_callback, progress_callback):
         super().__init__()
         self.source_files = source_files
@@ -3252,7 +3301,6 @@ class FileScannerRunnable(QRunnable):
         self.excluded_files = excluded_files.copy()
         self.file_service = file_service
         self.output_base_dir = output_base_dir
-        self.overwrite_extract = overwrite_extract
         self.finished_callback = finished_callback
         self.error_callback = error_callback
         self.progress_callback = progress_callback
@@ -3300,14 +3348,15 @@ class FileScannerRunnable(QRunnable):
 
             from desktop_qt_ui.utils.archive_extractor import (
                 check_output_extract_conflict,
-                clear_output_extract_root,
                 extract_images_from_archive,
                 get_output_extract_dir,
+                get_temp_extract_dir,
                 write_output_extract_marker,
             )
 
             output_base_dir = self.output_base_dir
-            overwrite_extract = self.overwrite_extract
+            # Include empty and fully excluded folders: the catalog uses the same selection.
+            folder_layout = OutputLayout(folders, [*individual_files, *archive_files])
 
             def _is_excluded(file_path: str) -> bool:
                 if MainAppLogic._path_key(file_path) in excluded_file_keys:
@@ -3321,6 +3370,10 @@ class FileScannerRunnable(QRunnable):
                 if not (output_base_dir and os.path.isdir(output_base_dir)):
                     return ''
                 if not scan_root:
+                    subdir = folder_layout.subdirs.get(path_key(archive_path))
+                    stem = os.path.splitext(os.path.basename(archive_path))[0]
+                    if subdir and subdir != stem:
+                        return os.path.join(output_base_dir, subdir)
                     return output_base_dir
 
                 archive_parent = os.path.normpath(os.path.dirname(archive_path))
@@ -3330,7 +3383,7 @@ class FileScannerRunnable(QRunnable):
                 except ValueError:
                     return output_base_dir
 
-                nested_base = os.path.join(output_base_dir, os.path.basename(scan_root_norm))
+                nested_base = os.path.join(output_base_dir, folder_layout.subdirs[path_key(scan_root_norm)])
                 if relative_parent != '.':
                     nested_base = os.path.join(nested_base, relative_parent)
                 return os.path.normpath(nested_base)
@@ -3342,29 +3395,31 @@ class FileScannerRunnable(QRunnable):
                 if norm_archive in processed_archives:
                     return
                 processed_archives.add(norm_archive)
+                folder_layout.capture_source(archive_path)
 
                 try:
                     self._emit_progress(f"Extracting: {os.path.basename(archive_path)}")
                     archive_output_base_dir = _get_archive_output_base_dir(archive_path, scan_root)
                     if archive_output_base_dir:
-                        if check_output_extract_conflict(archive_output_base_dir, archive_path):
-                            if not overwrite_extract:
-                                self._emit_progress(
-                                    f"Skipping extraction (name conflict and overwrite disabled): {os.path.basename(archive_path)}"
-                                )
-                                return
-                            clear_output_extract_root(archive_output_base_dir, archive_path)
+                        # Overwrite governs translations, never another archive's extracted sources.
+                        base = archive_output_base_dir
+                        parent = os.path.basename(os.path.dirname(archive_path)) or "archive"
+                        suffix = 1
+                        while check_output_extract_conflict(archive_output_base_dir, archive_path):
+                            suffix += 1
+                            archive_output_base_dir = os.path.join(base, f"{parent}_{suffix}")
                         extract_dir = get_output_extract_dir(archive_output_base_dir, archive_path)
-                        images, extracted_dir = extract_images_from_archive(archive_path, extract_dir)
+                        images, _ = extract_images_from_archive(archive_path, extract_dir)
                         if images:
                             write_output_extract_marker(archive_output_base_dir, archive_path)
                     else:
-                        images, extracted_dir = extract_images_from_archive(archive_path)
+                        extract_dir = get_temp_extract_dir(archive_path)
+                        self.archive_to_temp_map[archive_path] = extract_dir
+                        images, _ = extract_images_from_archive(archive_path, extract_dir)
 
                     if not self._is_running:
                         return
                     if images:
-                        self.archive_to_temp_map[archive_path] = extracted_dir
                         for img_path in images:
                             resolved_files.append(img_path)
                             self.file_to_folder_map[img_path] = archive_path
@@ -3429,6 +3484,11 @@ class FileScannerRunnable(QRunnable):
                 self.file_to_folder_map[file_path] = None
 
             unique_files = list(dict.fromkeys(resolved_files))
+            folder_layout.register_files(unique_files)
+            for path in unique_files:
+                if not self._is_running:
+                    return
+                folder_layout.capture_source(path)
             if self._is_running:
                 self._emit_finished(
                     unique_files,
@@ -3436,6 +3496,7 @@ class FileScannerRunnable(QRunnable):
                     self.archive_to_temp_map,
                     self.excluded_subfolders,
                     self.excluded_files,
+                    folder_layout,
                 )
             
         except Exception as e:
@@ -3461,18 +3522,22 @@ class TranslationRunnable(QRunnable):
     
     def __init__(self, files, config_dict, output_folder, root_dir, file_to_folder_map,
                  finished_callback, error_callback, progress_callback,
-                 file_completed_callback=None):
+                 file_completed_callback=None, file_failed_callback=None, output_layout=None,
+                 audit_options=None):
         super().__init__()
         self.files = files
         self.config_dict = config_dict
         self.output_folder = output_folder
         self.root_dir = root_dir
+        self.output_layout = output_layout
         self.file_to_folder_map = file_to_folder_map or {}
         self.finished_callback = finished_callback
         self.error_callback = error_callback
-        
+        self.audit_options = audit_options
+
         self.progress_callback = progress_callback # Keep reference just in case
         self.file_completed_callback = file_completed_callback
+        self.file_failed_callback = file_failed_callback
         self._is_running = True
         self._current_task = None
         self._loop = None
@@ -3493,6 +3558,8 @@ class TranslationRunnable(QRunnable):
             self.signals.translation_progress.connect(progress_callback, type=Qt.ConnectionType.QueuedConnection)
         if file_completed_callback:
             self.signals.file_completed.connect(file_completed_callback, type=Qt.ConnectionType.QueuedConnection)
+        if file_failed_callback:
+            self.signals.file_failed.connect(file_failed_callback, type=Qt.ConnectionType.QueuedConnection)
     
     def stop(self):
         """停止任务"""
@@ -3540,7 +3607,7 @@ class TranslationRunnable(QRunnable):
             # 创建并运行任务（复用TranslationWorker的_do_processing逻辑）
             worker = TranslationWorker(
                 self.files, self.config_dict, self.output_folder, 
-                self.root_dir, self.file_to_folder_map
+                self.root_dir, self.file_to_folder_map, self.output_layout
             )
             self._worker = worker
             worker._is_running = self._is_running
@@ -3563,6 +3630,10 @@ class TranslationRunnable(QRunnable):
             worker.progress.connect(lambda c, t, m: self._emit_progress(c, t, m))
             worker.file_completed.connect(
                 self._emit_file_completed,
+                type=Qt.ConnectionType.DirectConnection,
+            )
+            worker.file_failed.connect(
+                self._emit_file_failed,
                 type=Qt.ConnectionType.DirectConnection,
             )
             worker.error.connect(on_worker_error)
@@ -3591,8 +3662,15 @@ class TranslationRunnable(QRunnable):
     
     def _emit_finished(self, results):
         """线程安全地发送完成信号"""
+        if not self._is_running:
+            return
+        args = (results,)
+        if self.audit_options is not None:
+            # Pixel verification and directory scans must finish off the GUI thread.
+            report = build_task_audit_report(results=results or [], **self.audit_options)
+            args = (results, report)
         if self._is_running:
-            self.signals.finished.emit((results,))
+            self.signals.finished.emit(args)
     
     def _emit_error(self, msg):
         """线程安全地发送错误信号"""
@@ -3601,8 +3679,19 @@ class TranslationRunnable(QRunnable):
 
     def _emit_file_completed(self, info):
         """线程安全地发送单文件完成信号"""
+        if not self._is_running:
+            return
+        output = info.get("output_path")
+        mode = (self.audit_options or {}).get("workflow_mode")
+        text_output = mode in {"export_original", "export_translation"}
+        if output and not valid_output(output, text_output=text_output, layout=self.output_layout):
+            return
+        self.signals.file_completed.emit(info)
+
+    def _emit_file_failed(self, info):
+        """线程安全地发送单文件失败信号"""
         if self._is_running:
-            self.signals.file_completed.emit(info)
+            self.signals.file_failed.emit(info)
     
     def _emit_progress(self, current, total, message):
         """线程安全地发送进度信号"""

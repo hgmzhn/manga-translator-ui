@@ -650,186 +650,58 @@ async def queue_size() -> int:
 # Export Endpoints (Original/Translated Text)
 # ============================================================================
 
+def _text_export_response(page: dict, *, original: bool) -> StreamingResponse:
+    from manga_translator.utils.translation_template import (
+        build_text_export_archive,
+        ensure_translation_template_exists,
+    )
+
+    kind = "original" if original else "translated"
+    try:
+        archive = build_text_export_archive(page, ensure_translation_template_exists(), original=original)
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        raise HTTPException(500, detail=f"Error exporting files: {exc}") from exc
+    return StreamingResponse(
+        archive,
+        media_type="application/zip",
+        headers={"Content-Disposition": f"attachment; filename={kind}_export.zip"},
+    )
+
+
 @router.post("/export/original", response_class=StreamingResponse, tags=["api", "export"])
 async def export_original(req: Request, image: UploadFile = File(...), config: str = Form("{}"),
                           user_env_vars: str = Form("{}")):
     """Export original text (ZIP archive: JSON + TXT)"""
-    import json
-    
+
     img = await image.read()
     conf = parse_config(config)
-    
+
     # Verify authentication and get username for preset
     username, _ = await verify_translation_auth(req, conf)
     env_vars = await apply_user_env_vars(user_env_vars, conf, admin_settings, username)
     conf._user_env_vars = env_vars
-    
+
     # Use specified workflow for processing
     ctx = await get_ctx(req, conf, img, "export_original")
-    
-    # Convert result to JSON format
-    translation_data = to_translation(ctx)
-    
-    # Create temporary JSON file (using same format as main translation program)
-    with tempfile.NamedTemporaryFile(mode='w', suffix='.json', delete=False, encoding='utf-8') as tmp_json:
-        # Convert Pydantic model to dict
-        response_dict = translation_data.model_dump()
-        
-        # Build JSON structure same as main translation program
-        json_data = {
-            "temp_image": response_dict
-        }
-        json.dump(json_data, tmp_json, ensure_ascii=False, indent=4)
-        tmp_json_path = tmp_json.name
-    
-    try:
-        # Generate TXT file
-        with tempfile.NamedTemporaryFile(mode='w', suffix='.txt', delete=False, encoding='utf-8') as tmp_txt:
-            tmp_txt_path = tmp_txt.name
-        
-        # Import module directly, avoid triggering other imports in __init__.py
-        import importlib.util
-        workflow_service_path = os.path.join(os.path.dirname(__file__), '..', '..', '..', 
-                                            'desktop_qt_ui', 'services', 'workflow_service.py')
-        workflow_service_path = os.path.abspath(workflow_service_path)
-        
-        spec = importlib.util.spec_from_file_location("workflow_service", workflow_service_path)
-        workflow_service = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(workflow_service)
-        
-        # Get default template
-        template_path = workflow_service.ensure_default_template_exists()
-        if not template_path:
-            raise HTTPException(500, detail="无法创建或找到默认模板文件")
-        
-        ui_generate_original_text = workflow_service.generate_original_text
-        txt_path = ui_generate_original_text(tmp_json_path, template_path=template_path, output_path=tmp_txt_path)
-        
-        if txt_path.startswith("Error"):
-            raise HTTPException(500, detail=txt_path)
-        
-        # Create ZIP file
-        zip_buffer = io.BytesIO()
-        with zipfile.ZipFile(zip_buffer, 'w', zipfile.ZIP_DEFLATED) as zip_file:
-            # Add JSON file
-            with open(tmp_json_path, 'r', encoding='utf-8') as f:
-                json_content = f.read()
-            zip_file.writestr("translation.json", json_content)
-            
-            # Add formatted text file
-            with open(txt_path, 'r', encoding='utf-8') as f:
-                txt_content = f.read()
-            output_format = workflow_service.get_translation_output_format(template_path)
-            zip_file.writestr(f"original.{output_format}", txt_content)
-        
-        # Clean up temporary files
-        os.unlink(tmp_json_path)
-        os.unlink(txt_path)
-        
-        zip_buffer.seek(0)
-        return StreamingResponse(
-            zip_buffer,
-            media_type="application/zip",
-            headers={"Content-Disposition": "attachment; filename=original_export.zip"}
-        )
-    except Exception as e:
-        # Clean up temporary files
-        if os.path.exists(tmp_json_path):
-            os.unlink(tmp_json_path)
-        if 'txt_path' in locals() and os.path.exists(txt_path):
-            os.unlink(txt_path)
-        raise HTTPException(500, detail=f"Error exporting files: {str(e)}")
+    return _text_export_response(to_translation(ctx).model_dump(), original=True)
 
 
 @router.post("/export/translated", response_class=StreamingResponse, tags=["api", "export"])
 async def export_translated(req: Request, image: UploadFile = File(...), config: str = Form("{}"),
                             user_env_vars: str = Form("{}")):
     """Export translated text (ZIP archive: JSON + TXT)"""
-    import json
-    
+
     img = await image.read()
     conf = parse_config(config)
-    
+
     # Verify authentication and get username for preset
     username, _ = await verify_translation_auth(req, conf)
     env_vars = await apply_user_env_vars(user_env_vars, conf, admin_settings, username)
     conf._user_env_vars = env_vars
-    
+
     # Use specified workflow for processing
     ctx = await get_ctx(req, conf, img, "save_json")
-    
-    # Convert result to JSON format
-    translation_data = to_translation(ctx)
-    
-    # Create temporary JSON file (using same format as main translation program)
-    with tempfile.NamedTemporaryFile(mode='w', suffix='.json', delete=False, encoding='utf-8') as tmp_json:
-        # Convert Pydantic model to dict
-        response_dict = translation_data.model_dump()
-        
-        # Build JSON structure same as main translation program
-        json_data = {
-            "temp_image": response_dict
-        }
-        json.dump(json_data, tmp_json, ensure_ascii=False, indent=4)
-        tmp_json_path = tmp_json.name
-    
-    try:
-        # Generate TXT file
-        with tempfile.NamedTemporaryFile(mode='w', suffix='.txt', delete=False, encoding='utf-8') as tmp_txt:
-            tmp_txt_path = tmp_txt.name
-        
-        # Import module directly, avoid triggering other imports in __init__.py
-        import importlib.util
-        workflow_service_path = os.path.join(os.path.dirname(__file__), '..', '..', '..', 
-                                            'desktop_qt_ui', 'services', 'workflow_service.py')
-        workflow_service_path = os.path.abspath(workflow_service_path)
-        
-        spec = importlib.util.spec_from_file_location("workflow_service", workflow_service_path)
-        workflow_service = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(workflow_service)
-        
-        # Get default template
-        template_path = workflow_service.ensure_default_template_exists()
-        if not template_path:
-            raise HTTPException(500, detail="无法创建或找到默认模板文件")
-        
-        ui_generate_translated_text = workflow_service.generate_translated_text
-        txt_path = ui_generate_translated_text(tmp_json_path, template_path=template_path, output_path=tmp_txt_path)
-        
-        if txt_path.startswith("Error"):
-            raise HTTPException(500, detail=txt_path)
-        
-        # Create ZIP file
-        zip_buffer = io.BytesIO()
-        with zipfile.ZipFile(zip_buffer, 'w', zipfile.ZIP_DEFLATED) as zip_file:
-            # Add JSON file
-            with open(tmp_json_path, 'r', encoding='utf-8') as f:
-                json_content = f.read()
-            zip_file.writestr("translation.json", json_content)
-            
-            # Add formatted text file
-            with open(txt_path, 'r', encoding='utf-8') as f:
-                txt_content = f.read()
-            output_format = workflow_service.get_translation_output_format(template_path)
-            zip_file.writestr(f"translated.{output_format}", txt_content)
-        
-        # Clean up temporary files
-        os.unlink(tmp_json_path)
-        os.unlink(txt_path)
-        
-        zip_buffer.seek(0)
-        return StreamingResponse(
-            zip_buffer,
-            media_type="application/zip",
-            headers={"Content-Disposition": "attachment; filename=translated_export.zip"}
-        )
-    except Exception as e:
-        # Clean up temporary files
-        if os.path.exists(tmp_json_path):
-            os.unlink(tmp_json_path)
-        if 'txt_path' in locals() and os.path.exists(txt_path):
-            os.unlink(txt_path)
-        raise HTTPException(500, detail=f"Error exporting files: {str(e)}")
+    return _text_export_response(to_translation(ctx).model_dump(), original=False)
 
 
 @router.post("/export/original/stream", response_class=StreamingResponse, tags=["api", "export", "stream"])

@@ -8,12 +8,10 @@ import os
 import platform
 import subprocess
 import tempfile
-
-# import math
 from typing import Optional
 
-from . import Context
 from ..rendering.rich_text import plain_text_of
+from . import Context
 
 logger = logging.getLogger(__name__)
 
@@ -725,7 +723,7 @@ def photoshop_export(output_file: str, ctx: Context, default_font: str = None, i
         if not image_path or not os.path.exists(image_path):
             raise ValueError(f'Original image path is invalid or the file does not exist: {image_path}')
 
-        from .path_manager import find_work_image_path, get_inpainted_path
+        from .path_manager import find_inpainted_path, find_work_image_path
 
         work_image_path = find_work_image_path(image_path)
         if work_image_path and os.path.exists(work_image_path):
@@ -743,14 +741,14 @@ def photoshop_export(output_file: str, ctx: Context, default_font: str = None, i
             )
             logger.info("Using the current session result as the PSD inpainted image")
         elif image_path:
-            inpainted_path = get_inpainted_path(image_path, create_dir=False)
-            if os.path.exists(inpainted_path):
+            inpainted_path = find_inpainted_path(image_path)
+            if inpainted_path:
                 inpainted_layer_code = INPAINTED_LAYER_TEMPLATE.format(
                     inpainted_file=escape_jsx_path(inpainted_path)
                 )
                 logger.info(f"Falling back to the working directory for the PSD inpainted image: {inpainted_path}")
             else:
-                logger.debug(f"No usable inpainted image found: {inpainted_path}")
+                logger.debug("No usable inpainted image found for %s", image_path)
         
         # 蒙版层 - 不添加
         mask_layer_code = ""
