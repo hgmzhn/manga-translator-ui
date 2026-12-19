@@ -496,7 +496,9 @@ def find_paint_overlay_path(image_path: str) -> Optional[str]:
     return None
 
 
-def find_txt_files(image_path: str) -> Tuple[Optional[str], Optional[str]]:
+def find_txt_files(
+    image_path: str, *, output_format: Optional[str] = None,
+) -> Tuple[Optional[str], Optional[str]]:
     """
     查找当前模板格式的原文和译文导出文件。
     
@@ -506,8 +508,9 @@ def find_txt_files(image_path: str) -> Tuple[Optional[str], Optional[str]]:
     Returns:
         (原文路径, 译文路径)，不存在的返回None
     """
-    original_path = get_original_txt_path(image_path, create_dir=False)
-    translated_path = get_translated_txt_path(image_path, create_dir=False)
+    output_format = _resolve_text_output_format(output_format)
+    original_path = get_original_txt_path(image_path, create_dir=False, output_format=output_format)
+    translated_path = get_translated_txt_path(image_path, create_dir=False, output_format=output_format)
 
     original_exists = original_path if os.path.exists(original_path) else None
     translated_exists = translated_path if os.path.exists(translated_path) else None

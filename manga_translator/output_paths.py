@@ -12,6 +12,7 @@ from collections.abc import Iterable, Mapping
 from functools import lru_cache
 
 from .image_formats import SUPPORTED_IMAGE_EXTENSIONS
+from .output_lock import publication_lock
 
 SUPPORTED_ARCHIVE_EXTENSIONS = frozenset({".pdf", ".epub", ".cbz", ".cbr", ".zip"})
 
@@ -266,10 +267,17 @@ def _empty_text_signature(info: os.stat_result) -> bytes:
 def write_text_export(path: str, content: str) -> None:
     """Never truncate a previous export when its empty-page marker cannot be saved."""
     # Atomic replacement must publish at the target, not replace a user's link.
-    path = os.path.realpath(path)
-    if content:
-        atomic_write_bytes(path, content.encode("utf-8"))
-        return
+    target = os.path.realpath(path)
+    with publication_lock(target):
+        if os.path.realpath(path) != target:
+            raise OSError("Text target changed before save")
+        if content:
+            atomic_write_bytes(target, content.encode("utf-8"))
+        else:
+            _write_empty_text(target)
+
+
+def _write_empty_text(path: str) -> None:
     marker = _empty_text_marker(path)
     previous = None
     if os.path.lexists(marker):
@@ -365,7 +373,7 @@ def _readable_image(path: str, version: tuple[int, ...]) -> bool:
 
 def valid_output(
     path: str, min_mtime_ns: int = 0, *,
-    allow_empty_text: bool = False, layout: OutputLayout | None = None,
+    text_output: bool = False, layout: OutputLayout | None = None,
     verified_only: bool = False,
 ) -> bool:
     if not path:
@@ -375,7 +383,8 @@ def valid_output(
         if not stat.S_ISREG(info.st_mode) or not _current_output(path, info, min_mtime_ns, layout):
             return False
         if info.st_size > 0:
-            if os.path.splitext(path)[1].lower() in SUPPORTED_IMAGE_EXTENSIONS:
+            # Template exports may use any safe extension, even an image suffix.
+            if not text_output and os.path.splitext(path)[1].lower() in SUPPORTED_IMAGE_EXTENSIONS:
                 version = file_version(info)
                 if layout and layout.verified_images.get(path_key(path)) == version:
                     return True
@@ -385,7 +394,7 @@ def valid_output(
                     layout.verified_images[path_key(path)] = version
                 return True
             return True
-        if allow_empty_text:
+        if text_output:
             marker = _empty_text_marker(os.path.realpath(path))
             if os.path.isfile(marker) and not os.path.islink(marker):
                 with open(marker, "rb") as stream:

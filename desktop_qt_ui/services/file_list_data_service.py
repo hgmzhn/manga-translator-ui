@@ -211,7 +211,7 @@ class FileCatalogSnapshot:
                     if polling and node.failed:
                         continue
                     if node.kind == KIND_IMAGE and node.requires_output and failure is None and not clearing and (
-                        not output_path or (not verified and not valid_output(output_path, allow_empty_text=True))
+                        not output_path or (not verified and not valid_output(output_path, text_output=True))
                     ):
                         continue
                     if json_path:

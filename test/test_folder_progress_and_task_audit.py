@@ -996,7 +996,9 @@ def test_intentional_empty_template_export_survives_audit_rescan_and_incremental
     target.write_bytes(b"")
     assert not OutputDirectoryIndex().find_existing_output(source, workflow_mode=mode)
     generate = workflow_service.generate_original_text if original else workflow_service.generate_translated_text
-    assert generate(str(project), output_path=str(target)) == str(target)
+    template = tmp_path / "zero.txt"
+    template.write_text("<original>|<translated>", encoding="utf-8")
+    assert generate(str(project), str(template), output_path=str(target)) == str(target)
     assert target.stat().st_size == 0
     result = dict(original_path=source, output_path=str(target), success=True)
     report = build_task_audit_report([source], {}, [result], workflow_mode=mode)
@@ -1205,7 +1207,9 @@ def test_empty_export_marker_conflict_preserves_previous_text(tmp_path, original
     marker = tmp_path / ".page.txt.mt-empty"
     marker.mkdir()
     generate = generate_original_text if original else generate_translated_text
-    assert generate(str(project), output_path=str(output)).startswith("Error writing")
+    template = tmp_path / "zero.txt"
+    template.write_text("<original>|<translated>", encoding="utf-8")
+    assert generate(str(project), str(template), output_path=str(output)).startswith("Error writing")
     assert output.read_bytes() == b"previous translation"
     assert marker.is_dir()
 
@@ -1370,7 +1374,7 @@ def test_failed_marker_creation_can_be_retried_without_replacing_earlier_text(tm
     assert not marker.exists()
     assert output.read_bytes() == b"earlier text"
     write_text_export(str(output), "")
-    assert valid_output(str(output), allow_empty_text=True)
+    assert valid_output(str(output), text_output=True)
 
 
 @pytest.mark.parametrize("poll", [True, False])
@@ -1449,9 +1453,9 @@ def test_empty_text_follows_the_same_target_as_nonempty_export(tmp_path, monkeyp
         monkeypatch.setattr(os.path, "realpath", resolve)
     write_text_export(str(alias), "")
     assert target.read_bytes() == b""
-    assert valid_output(str(target), allow_empty_text=True)
+    assert valid_output(str(target), text_output=True)
     if linked:
-        assert alias.is_symlink() and valid_output(str(alias), allow_empty_text=True)
+        assert alias.is_symlink() and valid_output(str(alias), text_output=True)
     write_text_export(str(alias), "edited")
     assert target.read_text(encoding="utf-8") == "edited"
     assert alias.is_symlink() if linked else not alias.exists()

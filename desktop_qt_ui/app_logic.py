@@ -3681,7 +3681,9 @@ class TranslationRunnable(QRunnable):
         if not self._is_running:
             return
         output = info.get("output_path")
-        if output and not valid_output(output, allow_empty_text=True, layout=self.output_layout):
+        mode = (self.audit_options or {}).get("workflow_mode")
+        text_output = mode in {"export_original", "export_translation"}
+        if output and not valid_output(output, text_output=text_output, layout=self.output_layout):
             return
         self.signals.file_completed.emit(info)
 

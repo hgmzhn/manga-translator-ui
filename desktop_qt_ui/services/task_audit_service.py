@@ -106,7 +106,7 @@ class OutputDirectoryIndex(OutputFileIndex):
             return None
         if workflow_mode in {"export_translation", "export_original"}:
             return expected if valid_output(
-                expected, min_mtime_ns or 0, allow_empty_text=True, layout=self.layout,
+                expected, min_mtime_ns or 0, text_output=True, layout=self.layout,
             ) else None
         allow_alternate = workflow_mode != "translate_json_only" and (
             self.layout.allow_other_format(source_path, output_format)
@@ -400,7 +400,7 @@ def build_task_audit_report(
             if source_root and _is_archive_path(source_root) and (
                 res.get("skip_reason") == "missing_required_original_text"
                 or not res.get("output_path")
-                or not valid_output(res["output_path"], allow_empty_text=text_export)
+                or not valid_output(res["output_path"], text_output=text_export)
             ):
                 unavailable[group_key] = unavailable.get(group_key, 0) + 1
             continue
@@ -429,7 +429,7 @@ def build_task_audit_report(
         if reported_output:
             norm_reported = os.path.abspath(os.path.normpath(str(reported_output)))
             if not verify_disk_outputs or (
-                valid_output(norm_reported, minimum, allow_empty_text=text_export, layout=index.layout)
+                valid_output(norm_reported, minimum, text_output=text_export, layout=index.layout)
                 and (text_export or workflow_mode == "translate_json_only" or index.belongs_to(norm_reported, source_path))
             ):
                 resolved_existing_output = norm_reported
@@ -478,7 +478,7 @@ def build_task_audit_report(
             skipped_total += 1
             continue
         if res.get("success") and res.get("output_path") and (
-            not verify_disk_outputs or valid_output(str(res["output_path"]), minimum, allow_empty_text=text_export)
+            not verify_disk_outputs or valid_output(str(res["output_path"]), minimum, text_output=text_export)
         ):
             succeeded_total += 1
             saved_files.append(os.path.normpath(str(res["output_path"])))

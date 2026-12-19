@@ -114,7 +114,7 @@ def _skip_decision(
 
     if translator.template and translator.save_text:
         output_path = get_original_txt_path(image_path, create_dir=False)
-        if valid_output(output_path, allow_empty_text=True):
+        if valid_output(output_path, text_output=True):
             return SkipDecision(
                 reason="existing_original_text",
                 message=f"Original text file already exists: {os.path.basename(output_path)}",
@@ -124,7 +124,7 @@ def _skip_decision(
 
     if translator.generate_and_export:
         output_path = get_translated_txt_path(image_path, create_dir=False)
-        if valid_output(output_path, allow_empty_text=True):
+        if valid_output(output_path, text_output=True):
             return SkipDecision(
                 reason="existing_translated_text",
                 message=f"Translation file already exists: {os.path.basename(output_path)}",
@@ -168,7 +168,7 @@ def _skip_decision(
         }
     )
     custom_json = getattr(translator, "text_output_file", None)
-    needs_project = not direct_paste and (translator.save_text or custom_json)
+    needs_project = not direct_paste and (translator.load_text or translator.save_text or custom_json)
     resume = context_eligible and int(getattr(translator, "context_size", 0) or 0) > 0
     regions = None
     if needs_project or resume:

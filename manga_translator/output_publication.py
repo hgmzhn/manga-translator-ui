@@ -8,7 +8,6 @@ import logging
 import os
 import stat
 import tempfile
-import threading
 from contextlib import contextmanager
 
 from .output_paths import (
@@ -21,34 +20,6 @@ from .output_paths import (
 )
 
 logger = logging.getLogger("manga_translator")
-_writer = threading.Lock()
-
-
-@contextmanager
-def publication_lock():
-    """Share one commit lock across local CLI/editor workers. Never unlink a live lock."""
-    user = os.getuid() if hasattr(os, "getuid") else "user"
-    name = os.path.join(tempfile.gettempdir(), f"manga-translator-{user}.lock")
-    with _writer:
-        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
-        with os.fdopen(os.open(name, flags, 0o600), "r+b") as handle:
-            if os.name == "nt":
-                import msvcrt
-
-                msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
-            else:
-                import fcntl
-
-                fcntl.flock(handle, fcntl.LOCK_EX)
-            # Closing the descriptor also releases the lock after an exception.
-            yield
-
-
-def write_project(path: str, data: bytes) -> None:
-    """Standalone JSON writers participate in the same lock as paired saves."""
-    with publication_lock():
-        require_complete_project(path)
-        atomic_write_bytes(path, data)
 
 
 def require_complete_project(path: str) -> None:

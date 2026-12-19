@@ -20,9 +20,11 @@ from PIL import Image, ImageFile
 
 from .config import Colorizer, Config, Inpainter, Ocr, Renderer, Translator
 from .image_formats import resolve_pil_image_format
+from .output_lock import publication_lock
 from .output_paths import (
     OutputFileIndex,
     OutputLayout,
+    atomic_write_bytes,
     check_image,
     project_page_key,
     valid_output,
@@ -32,9 +34,7 @@ from .output_publication import (
     image_target,
     install_image,
     mapped_output,
-    publication_lock,
     require_complete_project,
-    write_project,
 )
 from .server_paths import normalize_server_resource_path
 from .utils import (
@@ -133,7 +133,6 @@ from .utils.path_manager import (
     get_inpainted_path,
     get_json_path,
     get_original_txt_path,
-    get_translated_txt_path,
     get_work_image_path,
 )
 from .utils.translation_text import remove_trailing_period_if_needed
@@ -686,13 +685,22 @@ class MangaTranslator:
             if not check_image(temporary):
                 raise OSError("Image encoder did not produce a complete file")
             try:
-                with publication_lock(), ProjectCommit() as project:
+                projects = []
+                if save_project is not None:
+                    projects.append(os.path.realpath(self.text_output_file or get_json_path(image_path)))
+                with publication_lock(target, *projects), ProjectCommit() as project:
                     if target != image_target(output_path, image_path):
                         raise OSError("Output target changed during encoding")
                     if not overwrite and valid_output(output_path):
                         return occupied_result()
-                    if save_project is not None and not save_project(project.write):
-                        raise OSError("Failed to save project JSON")
+                    if save_project is not None:
+                        def write_locked_project(path, data):
+                            if os.path.realpath(path) != projects[0]:
+                                raise OSError("Project target changed during encoding")
+                            project.write(projects[0], data)
+
+                        if not save_project(write_locked_project):
+                            raise OSError("Failed to save project JSON")
                     with mapped_output(output_path, image_path):
                         install_image(temporary, target, overwrite)
             except FileExistsError:
@@ -830,14 +838,22 @@ class MangaTranslator:
 
     def _save_text_to_file(
         self, image_path: str, ctx: Context, config: Config = None,
-        write_json: Callable[[str, bytes], None] = write_project,
+        write_json: Callable[[str, bytes], None] | None = None,
     ) -> bool:
-        """保存/回写文本区域到JSON（含translation、font_size等渲染后字段），使用新的目录结构"""
-        text_output_file = self.text_output_file
-        if not text_output_file:
-            # 使用新的路径管理器生成JSON路径
-            text_output_file = get_json_path(image_path, create_dir=True)
+        """Serialize the entire read/modify/write when multiple pages share a project."""
+        path = self.text_output_file or get_json_path(image_path)
+        if write_json is not None:  # The paired image writer already holds both locks.
+            return self._write_text_page(image_path, ctx, config, path, write_json)
+        target = os.path.realpath(path)
+        with publication_lock(target):
+            if os.path.realpath(path) != target:
+                raise OSError("Project target changed before save")
+            require_complete_project(target)
+            return self._write_text_page(image_path, ctx, config, target, atomic_write_bytes)
 
+    def _write_text_page(
+        self, image_path: str, ctx: Context, config: Config, text_output_file: str, write_json: Callable,
+    ) -> bool:
         data = {}
         image_key = os.path.abspath(image_path)
 
@@ -912,7 +928,9 @@ class MangaTranslator:
                     raise ValueError("Expected a project object")
                 key = project_page_key(saved, image_key, sidecar=not self.text_output_file, allow_unlabelled=True)
                 if key is not None:
-                    page = saved.pop(key)
+                    page = saved[key]
+                    if key != image_key:
+                        del saved[key]  # Replace a legacy alias with the current absolute path.
                     if isinstance(page, dict):
                         existing = page
                 if self.text_output_file or key is not None:
@@ -1087,10 +1105,8 @@ class MangaTranslator:
             if self.generate_and_export
             else workflow_service.generate_original_text
         )
-        text_path = get_translated_txt_path if self.generate_and_export else get_original_txt_path
         export_label = "translated" if self.generate_and_export else "original"
         template_path = workflow_service.get_template_path_from_config()
-        text_format = workflow_service.get_translation_output_format(template_path)
         display_total = global_total if global_total is not None else len(images_with_configs)
         results: List[Context] = []
 
@@ -1116,15 +1132,12 @@ class MangaTranslator:
             try:
                 if not image_name:
                     raise ValueError("Input image path is unavailable")
-                json_path = find_json_path(image_name)
-                if not json_path:
+                json_path = self.text_output_file or find_json_path(image_name)
+                if not json_path or not os.path.isfile(json_path):
                     raise FileNotFoundError(
                         f"Local project JSON not found for {os.path.basename(image_name)}"
                     )
-                # Legacy projects beside the image must use the same output as
-                # planning, the editor and the final audit.
-                target = text_path(image_name, create_dir=False, output_format=text_format)
-                export_result = generator(json_path, template_path, target)
+                export_result = generator(json_path, template_path, source_path=image_name)
                 if export_result.startswith("Error"):
                     raise OSError(export_result)
                 ctx.success = True
@@ -1162,7 +1175,7 @@ class MangaTranslator:
         imported_yolo_mode_label: str,
         mask_error_mode_label: str,
         empty_regions_mode_label: str,
-        generator_name: str,
+        translated: bool,
         export_log_label: str,
         export_error_label: str,
     ) -> None:
@@ -1207,7 +1220,8 @@ class MangaTranslator:
             template_path = workflow_service.get_template_path_from_config()
             if not template_path or not os.path.isfile(template_path):
                 raise FileNotFoundError(f"Template file not found: {template_path}")
-            export_result = getattr(workflow_service, generator_name)(json_path, template_path)
+            generator = workflow_service.generate_translated_text if translated else workflow_service.generate_original_text
+            export_result = generator(json_path, template_path, source_path=image_name)
             if not export_result or export_result.startswith("Error"):
                 raise OSError(export_result or "No text output was generated")
             ctx.output_path = export_result
@@ -1236,7 +1250,7 @@ class MangaTranslator:
             imported_yolo_mode_label="generate_and_export mode",
             mask_error_mode_label="generate_and_export mode",
             empty_regions_mode_label="Generate-and-export mode",
-            generator_name="generate_translated_text",
+            translated=True,
             export_log_label="Translated text export",
             export_error_label="Failed to export clean text",
         )
@@ -1260,7 +1274,7 @@ class MangaTranslator:
             imported_yolo_mode_label="template mode",
             mask_error_mode_label="template mode",
             empty_regions_mode_label="Template mode",
-            generator_name="generate_original_text",
+            translated=False,
             export_log_label="Original text export",
             export_error_label="Failed to export original text",
         )

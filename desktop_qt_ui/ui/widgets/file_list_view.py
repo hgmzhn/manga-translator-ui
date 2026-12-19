@@ -455,7 +455,7 @@ class FileCatalogModel(QAbstractItemModel):
         output_mtime_ns = 0
         if norm_output:
             if not valid_output(
-                norm_output, allow_empty_text=requires_output,
+                norm_output, text_output=requires_output,
                 layout=self._task_layout, verified_only=self._task_layout is not None,
             ):
                 return ()
@@ -603,7 +603,7 @@ class FileCatalogModel(QAbstractItemModel):
             try:
                 info = os.stat(output)
                 if not valid_output(
-                    output, allow_empty_text=any(item.requires_output for item in candidates),
+                    output, text_output=any(item.requires_output for item in candidates),
                     layout=self._task_layout, verified_only=self._task_layout is not None,
                 ):
                     continue
