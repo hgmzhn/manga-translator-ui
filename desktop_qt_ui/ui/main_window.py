@@ -27,7 +27,11 @@ from services import (
     get_logger,
     get_state_manager,
 )
-from services.file_list_data_service import FileCatalogSnapshot, FileListDataService
+from services.file_list_data_service import (
+    FileCatalogSnapshot,
+    FileListDataService,
+    canonical_path_key,
+)
 from services.task_audit_service import OutputDirectoryIndex, TaskAuditReport
 from services.workflow_pipeline_service import resolve_workflow_mode_key
 from theme_registry import THEME_OPTIONS
@@ -889,6 +893,10 @@ class MainWindow(FluentWindow):
         if not source_path:
             return
         self._pending_task_failure_markers.pop(source_path, None)
+        src_key = canonical_path_key(source_path)
+        for pending_path in list(self._pending_task_failure_markers.keys()):
+            if canonical_path_key(pending_path) == src_key:
+                self._pending_task_failure_markers.pop(pending_path, None)
 
         self._file_catalog_snapshot = self._file_catalog_snapshot.with_file_translated(
             source_path,

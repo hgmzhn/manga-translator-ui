@@ -271,6 +271,17 @@ class TaskAuditReport:
 
 
 @dataclass(frozen=True, slots=True)
+class FolderExecutionUnit:
+    """Ordered execution unit corresponding to one source folder (or standalone files)."""
+
+    group_key: str
+    group_label: str
+    source_root: Optional[str]
+    files: tuple[str, ...]
+    is_folder: bool
+
+
+@dataclass(frozen=True, slots=True)
 class FailedExportResult:
     destination_dir: str
     copied_files: tuple[tuple[str, str], ...]
@@ -369,6 +380,63 @@ def _compute_relative_path(source_path: str, source_root: Optional[str]) -> str:
     return os.path.basename(norm_source) or norm_source
 
 
+def partition_files_for_folder_execution(
+    submitted_files: Sequence[str],
+    file_to_folder_map: Mapping[str, Optional[str]] | None,
+    *,
+    standalone_label: str = "Standalone Files",
+) -> list[FolderExecutionUnit]:
+    """Partition submitted files into sequential folder units while preserving order."""
+    folder_map_by_key: dict[str, Optional[str]] = {}
+    for file_path, root in (file_to_folder_map or {}).items():
+        if file_path:
+            folder_map_by_key[canonical_path_key(file_path)] = (
+                os.path.abspath(os.path.normpath(str(root))) if root else None
+            )
+
+    ordered_entries: list[tuple[str, Optional[str]]] = []
+    seen_keys: set[str] = set()
+    for raw_path in submitted_files or ():
+        if not raw_path:
+            continue
+        file_str = str(raw_path)
+        key = canonical_path_key(file_str)
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        ordered_entries.append((file_str, folder_map_by_key.get(key)))
+
+    if not ordered_entries:
+        return []
+
+    group_meta = _build_group_metadata(
+        [root for _, root in ordered_entries],
+        standalone_label,
+    )
+    unit_order: list[str] = []
+    unit_files: dict[str, list[str]] = {}
+    for file_str, source_root in ordered_entries:
+        gkey = canonical_path_key(source_root) if source_root else _STANDALONE_GROUP_KEY
+        if gkey not in unit_files:
+            unit_order.append(gkey)
+            unit_files[gkey] = []
+        unit_files[gkey].append(file_str)
+
+    units: list[FolderExecutionUnit] = []
+    for gkey in unit_order:
+        group_label, _export_subdir, resolved_root = group_meta[gkey]
+        units.append(
+            FolderExecutionUnit(
+                group_key=gkey,
+                group_label=group_label,
+                source_root=resolved_root,
+                files=tuple(unit_files[gkey]),
+                is_folder=resolved_root is not None,
+            )
+        )
+    return units
+
+
 def build_task_audit_report(
     submitted_files: Sequence[str],
     file_to_folder_map: Mapping[str, Optional[str]] | None,
@@ -383,6 +451,7 @@ def build_task_audit_report(
     fallback_error_reason: str = "Translation failed",
     output_index: Optional[OutputDirectoryIndex] = None,
     verify_disk_outputs: bool = True,
+    min_output_mtime_ns: Optional[int] = None,
 ) -> TaskAuditReport:
     """Audit task results against submitted files and actual output folder contents."""
     folder_map_by_key: dict[str, Optional[str]] = {}
@@ -495,8 +564,14 @@ def build_task_audit_report(
         resolved_existing_output: Optional[str] = None
         if reported_output:
             norm_reported = os.path.abspath(os.path.normpath(str(reported_output)))
-            if not verify_disk_outputs or os.path.isfile(norm_reported):
+            if not verify_disk_outputs:
                 resolved_existing_output = norm_reported
+            else:
+                try:
+                    if os.path.isfile(norm_reported) and os.path.getsize(norm_reported) > 0:
+                        resolved_existing_output = norm_reported
+                except OSError:
+                    pass
 
         if resolved_existing_output is None and verify_disk_outputs:
             resolved_existing_output = index.find_existing_output(
@@ -506,6 +581,7 @@ def build_task_audit_report(
                 output_format=output_format,
                 save_to_source_dir=save_to_source_dir,
                 workflow_mode=workflow_mode,
+                min_mtime_ns=min_output_mtime_ns,
             )
 
         if resolved_existing_output is not None:

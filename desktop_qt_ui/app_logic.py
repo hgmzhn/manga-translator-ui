@@ -64,7 +64,11 @@ from services import (
     get_translation_service,
 )
 from services.state_manager import AppStateKey
-from services.task_audit_service import build_task_audit_report
+from services.task_audit_service import (
+    build_task_audit_report,
+    canonical_path_key,
+    partition_files_for_folder_execution,
+)
 from services.workflow_pipeline_service import resolve_workflow_mode_key
 from utils.asyncio_cleanup import shutdown_event_loop
 from utils.font_list import fonts_directory
@@ -1322,6 +1326,7 @@ class MainAppLogic(QObject):
                     "ai_colorizer_history_pages": self._t("label_ai_colorizer_history_pages"),
                     "verbose": self._t("label_verbose"),
                     "attempts": self._t("label_attempts"),
+                    "file_retry_count": self._t("label_file_retry_count"),
                     "max_requests_per_minute": self._t("label_max_requests_per_minute"),
                     "ignore_errors": self._t("label_ignore_errors"),
                     "use_gpu": self._t("label_use_gpu"),
@@ -2031,6 +2036,13 @@ class MainAppLogic(QObject):
         task_cfg = getattr(self, "_active_task_config", None) or {}
         cli_cfg = task_cfg.get("cli", {}) if isinstance(task_cfg, dict) else {}
         app_cfg = task_cfg.get("app", {}) if isinstance(task_cfg, dict) else {}
+        started_at_ns = int(getattr(self, "_active_task_started_at_ns", 0) or 0)
+        overwrite_enabled = bool(cli_cfg.get("overwrite", True))
+        min_output_mtime_ns = (
+            max(0, started_at_ns - 50_000_000)
+            if overwrite_enabled and started_at_ns > 0
+            else None
+        )
         audit_report = build_task_audit_report(
             submitted_files=submitted_files,
             file_to_folder_map=task_folder_map,
@@ -2042,6 +2054,7 @@ class MainAppLogic(QObject):
             standalone_label=self._t("task_report_standalone_group"),
             missing_output_reason=self._t("task_report_missing_output_reason"),
             verify_disk_outputs=bool(submitted_files),
+            min_output_mtime_ns=min_output_mtime_ns,
         )
         for issue in audit_report.all_issue_entries:
             if issue.reason_kind == "missing":
@@ -2588,6 +2601,380 @@ class TranslationWorker(QObject):
             self._log_warning(f"--- [CLEANUP] Warning: Failed to cleanup: {e}")
 
     @staticmethod
+    def _resolve_file_retry_count(cli_config: Optional[Dict[str, Any]]) -> int:
+        """Resolve per-folder file-failure retry count (default 1, 0 disables retries, clamped to 0..10)."""
+        if not isinstance(cli_config, dict):
+            return 1
+        raw = cli_config.get("file_retry_count", 1)
+        if raw is None or (isinstance(raw, str) and not raw.strip()):
+            return 1
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            return 1
+        return max(0, min(value, 10))
+
+    def _translate_or_default(self, key: str, default: str, **kwargs) -> str:
+        translated = self._t(key, **kwargs)
+        if translated and translated != key:
+            return translated
+        return default.format(**kwargs) if kwargs else default
+
+    def _normalize_batch_contexts(
+        self,
+        contexts,
+        expected_files: List[str],
+    ) -> tuple[Dict[str, Dict[str, Any]], List[Dict[str, Any]]]:
+        """Convert backend Context objects into canonical result dicts keyed by source path."""
+        result_by_key: Dict[str, Dict[str, Any]] = {}
+        unknown_results: List[Dict[str, Any]] = []
+        contexts_list = list(contexts or [])
+        can_pair_by_index = len(contexts_list) == len(expected_files)
+
+        for idx, ctx in enumerate(contexts_list):
+            if not self._is_running:
+                raise asyncio.CancelledError("Task stopped by user.")
+
+            fallback_source = expected_files[idx] if can_pair_by_index else "Unknown"
+            if not ctx:
+                entry = {
+                    "success": False,
+                    "original_path": fallback_source,
+                    "error": "Batch translation returned no context",
+                }
+                if fallback_source != "Unknown":
+                    result_by_key[canonical_path_key(fallback_source)] = entry
+                else:
+                    unknown_results.append(entry)
+                continue
+
+            image_name = self._get_context_value(ctx, "image_name", None)
+            if not image_name or str(image_name) == "Unknown":
+                image_name = fallback_source
+            else:
+                image_name = str(image_name)
+
+            if self._get_context_value(ctx, "skipped"):
+                skip_message = self._get_context_value(
+                    ctx,
+                    "skip_message",
+                    "The backend skipped this file",
+                )
+                entry = {
+                    "success": True,
+                    "original_path": image_name,
+                    "output_path": self._get_context_value(ctx, "output_path"),
+                    "skipped": True,
+                    "skip_reason": self._get_context_value(ctx, "skip_reason"),
+                    "skip_message": skip_message,
+                }
+            else:
+                error_message = self._extract_context_error_message(ctx)
+                if error_message:
+                    entry = {
+                        "success": False,
+                        "original_path": image_name,
+                        "error": error_message,
+                    }
+                elif self._get_context_value(ctx, "success") or self._get_context_value(ctx, "result"):
+                    entry = {"success": True, "original_path": image_name}
+                    output_path = self._get_context_value(ctx, "output_path")
+                    if output_path:
+                        entry["output_path"] = output_path
+                else:
+                    entry = {
+                        "success": False,
+                        "original_path": image_name,
+                        "error": "Translation result is empty",
+                    }
+
+            if image_name and image_name != "Unknown":
+                result_by_key[canonical_path_key(image_name)] = entry
+            else:
+                unknown_results.append(entry)
+
+        return result_by_key, unknown_results
+
+    @staticmethod
+    def _ordered_unit_results(
+        unit_files: tuple[str, ...],
+        result_by_key: Dict[str, Dict[str, Any]],
+        unknown_results: List[Dict[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        ordered: List[Dict[str, Any]] = []
+        seen_keys: set[str] = set()
+        for file_path in unit_files:
+            key = canonical_path_key(file_path)
+            seen_keys.add(key)
+            entry = result_by_key.get(key)
+            if entry is not None:
+                ordered.append(entry)
+        for key, entry in result_by_key.items():
+            if key not in seen_keys:
+                ordered.append(entry)
+        ordered.extend(unknown_results)
+        return ordered
+
+    async def _execute_units_with_folder_retry(
+        self,
+        translator,
+        config,
+        save_info: Dict[str, Any],
+        *,
+        workflow_mode_key: str,
+        file_retry_count: int,
+        progress_context: Dict[str, Any],
+        emit_eta_progress,
+        file_completed_signal,
+        hook_completed_keys: set[str],
+    ) -> List[Dict[str, Any]]:
+        """Execute task folder-by-folder, retrying failed/missing files before moving on."""
+        total_images = len(self.files)
+        if total_images == 0:
+            return []
+
+        standalone_label = self._translate_or_default(
+            "task_report_standalone_group",
+            "Standalone Files",
+        )
+        missing_reason = self._translate_or_default(
+            "task_report_missing_output_reason",
+            "Output file was not found in the output directory",
+        )
+        execution_units = partition_files_for_folder_execution(
+            self.files,
+            self.file_to_folder_map,
+            standalone_label=standalone_label,
+        )
+        if not execution_units:
+            return []
+
+        output_format = save_info.get("format")
+        save_to_source_dir = bool(save_info.get("save_to_source_dir", False))
+        overwrite_mode = bool(save_info.get("overwrite", True))
+
+        all_results: List[Dict[str, Any]] = []
+        completed_offset = 0
+        accumulated_skipped = 0
+        accumulated_failed = 0
+        total_units = len(execution_units)
+
+        for unit_idx, unit in enumerate(execution_units, start=1):
+            if not self._is_running:
+                raise asyncio.CancelledError("Task stopped by user.")
+
+            unit_files = list(unit.files)
+            unit_started_at_ns = time.time_ns()
+            if total_units > 1:
+                self._log_info(
+                    f"📁 Starting folder {unit_idx}/{total_units}: {unit.group_label} ({len(unit_files)} images)"
+                )
+
+            progress_context["in_retry"] = False
+            progress_context["detail"] = "处理中"
+            progress_context["unit_base_skipped"] = accumulated_skipped
+            progress_context["unit_base_failed"] = accumulated_failed
+
+            unit_contexts = await translator.translate_batch(
+                [(file_path, config) for file_path in unit_files],
+                save_info=save_info,
+                global_offset=completed_offset,
+                global_total=total_images,
+            )
+            unit_result_by_key, unit_unknown_results = self._normalize_batch_contexts(
+                unit_contexts,
+                unit_files,
+            )
+            unit_end_offset = min(completed_offset + len(unit_files), total_images)
+
+            if file_retry_count > 0:
+                min_mtime_ns = (
+                    max(0, unit_started_at_ns - 50_000_000) if overwrite_mode else None
+                )
+                unit_file_order = {
+                    canonical_path_key(fp): idx for idx, fp in enumerate(unit_files)
+                }
+
+                for retry_attempt in range(1, file_retry_count + 1):
+                    if not self._is_running:
+                        raise asyncio.CancelledError("Task stopped by user.")
+
+                    current_unit_results = self._ordered_unit_results(
+                        unit.files,
+                        unit_result_by_key,
+                        unit_unknown_results,
+                    )
+                    unit_audit = build_task_audit_report(
+                        submitted_files=unit_files,
+                        file_to_folder_map=self.file_to_folder_map,
+                        results=current_unit_results,
+                        output_folder=self.output_folder,
+                        output_format=output_format,
+                        save_to_source_dir=save_to_source_dir,
+                        workflow_mode=workflow_mode_key,
+                        standalone_label=standalone_label,
+                        missing_output_reason=missing_reason,
+                        verify_disk_outputs=True,
+                        min_output_mtime_ns=min_mtime_ns,
+                    )
+                    for out_path, src_path in unit_audit.saved_source_map:
+                        src_key = canonical_path_key(src_path)
+                        existing = unit_result_by_key.get(src_key)
+                        if existing is None or (existing.get("success") and not existing.get("output_path")):
+                            unit_result_by_key[src_key] = {
+                                "success": True,
+                                "original_path": src_path,
+                                "output_path": out_path,
+                            }
+
+                    if not unit_audit.has_issues:
+                        unit_unknown_results.clear()
+                        break
+
+                    retry_candidates: List[str] = []
+                    seen_retry_keys: set[str] = set()
+                    for entry in unit_audit.all_issue_entries:
+                        src_path = entry.source_path
+                        if not src_path or src_path == "Unknown" or not os.path.isfile(src_path):
+                            continue
+                        src_key = canonical_path_key(src_path)
+                        if src_key in seen_retry_keys:
+                            continue
+                        seen_retry_keys.add(src_key)
+                        retry_candidates.append(src_path)
+                    retry_candidates.sort(
+                        key=lambda p: unit_file_order.get(canonical_path_key(p), len(unit_files))
+                    )
+                    if not retry_candidates:
+                        break
+
+                    retry_detail = self._translate_or_default(
+                        "file_retry_progress_detail",
+                        "Retrying failed files in {folder} ({attempt}/{total_attempts}, {count} left)",
+                        folder=unit.group_label,
+                        attempt=retry_attempt,
+                        total_attempts=file_retry_count,
+                        count=len(retry_candidates),
+                    )
+                    self._log_warning(
+                        f"🔄 [{unit.group_label}] Retrying {len(retry_candidates)} failed/missing image(s) "
+                        f"(attempt {retry_attempt}/{file_retry_count}) before proceeding..."
+                    )
+                    progress_context["in_retry"] = True
+                    progress_context["retry_anchor_current"] = unit_end_offset
+                    progress_context["retry_folder_label"] = unit.group_label
+                    progress_context["retry_attempt"] = retry_attempt
+                    progress_context["retry_total_attempts"] = file_retry_count
+                    progress_context["retry_total_files"] = len(retry_candidates)
+                    progress_context["detail"] = retry_detail
+                    emit_eta_progress(unit_end_offset, total_images, retry_detail)
+
+                    retry_save_info = dict(save_info)
+                    retry_save_info["overwrite"] = True
+                    hook_completed_keys.clear()
+                    try:
+                        retry_contexts = await translator.translate_batch(
+                            [(file_path, config) for file_path in retry_candidates],
+                            save_info=retry_save_info,
+                            global_offset=0,
+                            global_total=len(retry_candidates),
+                        )
+                    finally:
+                        progress_context["in_retry"] = False
+                        progress_context["detail"] = "处理中"
+
+                    retry_by_key, _ = self._normalize_batch_contexts(
+                        retry_contexts,
+                        retry_candidates,
+                    )
+                    recovered_in_round = 0
+                    for src_path in retry_candidates:
+                        src_key = canonical_path_key(src_path)
+                        retried_entry = retry_by_key.get(src_key)
+                        if retried_entry is not None:
+                            unit_result_by_key[src_key] = retried_entry
+                            if retried_entry.get("success") and not retried_entry.get("skipped"):
+                                recovered_in_round += 1
+                                out_path = retried_entry.get("output_path")
+                                if out_path and src_key not in hook_completed_keys:
+                                    file_completed_signal.emit({
+                                        "source_path": os.path.abspath(os.path.normpath(src_path)),
+                                        "output_path": os.path.abspath(os.path.normpath(out_path)),
+                                        "json_path": None,
+                                        "skipped": False,
+                                    })
+
+                    # Post-round disk verification catches silent disk saves and checks remaining issues
+                    post_round_results = self._ordered_unit_results(
+                        unit.files,
+                        unit_result_by_key,
+                        unit_unknown_results,
+                    )
+                    post_audit = build_task_audit_report(
+                        submitted_files=unit_files,
+                        file_to_folder_map=self.file_to_folder_map,
+                        results=post_round_results,
+                        output_folder=self.output_folder,
+                        output_format=output_format,
+                        save_to_source_dir=save_to_source_dir,
+                        workflow_mode=workflow_mode_key,
+                        standalone_label=standalone_label,
+                        missing_output_reason=missing_reason,
+                        verify_disk_outputs=True,
+                        min_output_mtime_ns=min_mtime_ns,
+                    )
+                    for out_path, src_path in post_audit.saved_source_map:
+                        src_key = canonical_path_key(src_path)
+                        existing = unit_result_by_key.get(src_key)
+                        if existing is None or not existing.get("success") or not existing.get("output_path"):
+                            unit_result_by_key[src_key] = {
+                                "success": True,
+                                "original_path": src_path,
+                                "output_path": out_path,
+                            }
+                            if src_key in seen_retry_keys and src_key not in hook_completed_keys:
+                                file_completed_signal.emit({
+                                    "source_path": os.path.abspath(os.path.normpath(src_path)),
+                                    "output_path": os.path.abspath(os.path.normpath(out_path)),
+                                    "json_path": None,
+                                    "skipped": False,
+                                })
+
+                    remaining_issues = post_audit.total_issue_count
+                    if remaining_issues == 0:
+                        unit_unknown_results.clear()
+                        self._log_info(
+                            f"✅ [{unit.group_label}] Recovered all failed/missing images on retry {retry_attempt}/{file_retry_count}."
+                        )
+                        break
+                    self._log_warning(
+                        f"⚠️ [{unit.group_label}] Retry {retry_attempt}/{file_retry_count} finished "
+                        f"({recovered_in_round} recovered, {remaining_issues} still failed/missing)."
+                    )
+
+            final_unit_results = self._ordered_unit_results(
+                unit.files,
+                unit_result_by_key,
+                unit_unknown_results,
+            )
+            all_results.extend(final_unit_results)
+
+            unit_skipped = sum(1 for item in final_unit_results if item.get("skipped"))
+            unit_failed = sum(
+                1 for item in final_unit_results if not item.get("skipped") and not item.get("success")
+            )
+            accumulated_skipped += unit_skipped
+            accumulated_failed += unit_failed
+            completed_offset = unit_end_offset
+            progress_context["skipped_count"] = accumulated_skipped
+            progress_context["failed_count"] = accumulated_failed
+            progress_context["unit_base_skipped"] = accumulated_skipped
+            progress_context["unit_base_failed"] = accumulated_failed
+            emit_eta_progress(completed_offset, total_images, "处理中")
+
+        return all_results
+
+    @staticmethod
     def _build_friendly_error_message(error_message: str, error_traceback: str) -> str:
         """
         根据错误信息构建跟随当前界面语言的友好错误提示。
@@ -2932,6 +3319,14 @@ class TranslationWorker(QObject):
                 "processing_started_at": None,
                 "detail": "处理中",
                 "failed_count": 0,
+                "unit_base_skipped": 0,
+                "unit_base_failed": 0,
+                "in_retry": False,
+                "retry_anchor_current": 0,
+                "retry_folder_label": "",
+                "retry_attempt": 0,
+                "retry_total_attempts": 0,
+                "retry_total_files": 0,
             }
 
             def emit_eta_progress(current: int, total: int, detail: str | None = None):
@@ -2960,14 +3355,37 @@ class TranslationWorker(QObject):
                         if len(parts) >= 4:
                             batch_end = int(parts[2])
                             total = int(parts[3])
+                            if progress_context.get("in_retry"):
+                                retry_total = max(int(progress_context.get("retry_total_files", 0)), 1)
+                                retry_remaining = max(0, retry_total - min(batch_end, retry_total))
+                                retry_detail = self._translate_or_default(
+                                    "file_retry_progress_detail",
+                                    "Retrying failed files in {folder} ({attempt}/{total_attempts}, {count} left)",
+                                    folder=progress_context.get("retry_folder_label", ""),
+                                    attempt=progress_context.get("retry_attempt", 1),
+                                    total_attempts=progress_context.get("retry_total_attempts", 1),
+                                    count=retry_remaining if retry_remaining > 0 else retry_total,
+                                )
+                                emit_eta_progress(
+                                    int(progress_context.get("retry_anchor_current", 0)),
+                                    len(self.files),
+                                    retry_detail,
+                                )
+                                return
                             if len(parts) >= 5:
                                 try:
-                                    progress_context["failed_count"] = max(0, int(parts[4]))
+                                    progress_context["failed_count"] = (
+                                        int(progress_context.get("unit_base_failed", 0))
+                                        + max(0, int(parts[4]))
+                                    )
                                 except (TypeError, ValueError):
                                     pass
                             if len(parts) >= 6:
                                 try:
-                                    progress_context["skipped_count"] = max(0, int(parts[5]))
+                                    progress_context["skipped_count"] = (
+                                        int(progress_context.get("unit_base_skipped", 0))
+                                        + max(0, int(parts[5]))
+                                    )
                                 except (TypeError, ValueError):
                                     pass
                             emit_eta_progress(batch_end, total)
@@ -2977,6 +3395,7 @@ class TranslationWorker(QObject):
             translator.add_progress_hook(progress_hook)
 
             file_completed_signal = self.file_completed
+            hook_completed_keys: set[str] = set()
 
             def file_completed_hook(ctx):
                 try:
@@ -2997,6 +3416,7 @@ class TranslationWorker(QObject):
                     if not json_path:
                         from manga_translator.utils.path_manager import find_json_path
                         json_path = find_json_path(source_path)
+                    hook_completed_keys.add(canonical_path_key(source_path))
                     file_completed_signal.emit({
                         'source_path': os.path.abspath(os.path.normpath(source_path)),
                         'output_path': os.path.abspath(os.path.normpath(output_path)) if output_path else None,
@@ -3143,6 +3563,8 @@ class TranslationWorker(QObject):
                 # TXT导入JSON的预处理已经统一到翻译器入口（manga_translator.py），这里不再需要
 
             total_images = len(self.files)
+            file_retry_count = self._resolve_file_retry_count(cli_config)
+            workflow_mode_key = resolve_workflow_mode_key(self.config_dict)
             progress_context["detail"] = "处理中"
             progress_context["failed_count"] = 0
             self._log_info(f"--- Starting batch processing ({'high-quality mode' if is_hq else 'batch mode'})")
@@ -3150,6 +3572,8 @@ class TranslationWorker(QObject):
                 '📊 Batch processing mode: {total} images in {batches} batches'.format(total=total_images, batches=(total_images + batch_size - 1) // batch_size if batch_size > 0 else total_images)
             )
             self._log_info('🔧 Translation workflow: {mode}'.format(mode=workflow_mode))
+            if file_retry_count > 0:
+                self._log_info(f"🔁 File failure auto-retry: up to {file_retry_count} round(s) per folder")
             self._log_info('📁 Output directory: {dir}'.format(dir=self.output_folder))
             if workflow_tip:
                 self._log_info(workflow_tip)
@@ -3157,64 +3581,38 @@ class TranslationWorker(QObject):
             emit_eta_progress(0, total_images, "处理中")
             if total_images > 0:
                 progress_context["processing_started_at"] = time.perf_counter()
-                images_with_configs = [(file_path, config) for file_path in self.files]
-                contexts = await translator.translate_batch(
-                    images_with_configs,
-                    save_info=save_info,
+                results = await self._execute_units_with_folder_retry(
+                    translator,
+                    config,
+                    save_info,
+                    workflow_mode_key=workflow_mode_key,
+                    file_retry_count=file_retry_count,
+                    progress_context=progress_context,
+                    emit_eta_progress=emit_eta_progress,
+                    file_completed_signal=file_completed_signal,
+                    hook_completed_keys=hook_completed_keys,
                 )
-            else:
-                contexts = []
 
             success_count = 0
             skipped_count = 0
             failed_count = 0
             failed_items = []
-            for ctx in contexts:
-                if not self._is_running:
-                    raise asyncio.CancelledError("Task stopped by user.")
-                if not ctx:
-                    fallback_error = 'Batch translation returned no context'
-                    results.append({'success': False, 'original_path': 'Unknown', 'error': fallback_error})
-                    failed_count += 1
-                    failed_items.append({'file_name': 'Unknown', 'summary': fallback_error})
-                    continue
-
-                image_name = self._get_context_value(ctx, 'image_name', 'Unknown') or 'Unknown'
-                file_name = os.path.basename(image_name)
-                if self._get_context_value(ctx, 'skipped'):
-                    skip_message = self._get_context_value(ctx, 'skip_message', 'The backend skipped this file')
-                    results.append({
-                        'success': True,
-                        'original_path': image_name,
-                        'output_path': self._get_context_value(ctx, 'output_path'),
-                        'skipped': True,
-                        'skip_reason': self._get_context_value(ctx, 'skip_reason'),
-                        'skip_message': skip_message,
-                    })
+            for entry in results:
+                image_name = str(entry.get("original_path") or "Unknown")
+                file_name = os.path.basename(image_name) if image_name != "Unknown" else "Unknown"
+                if entry.get("skipped"):
+                    skip_message = entry.get("skip_message") or "The backend skipped this file"
                     skipped_count += 1
                     self._log_info(f"⏭️ {file_name}: {skip_message}")
-                    continue
-
-                error_message = self._extract_context_error_message(ctx)
-                error_summary = self._normalize_error_summary(error_message)
-                if error_message:
-                    results.append({'success': False, 'original_path': image_name, 'error': error_message})
+                elif not entry.get("success"):
+                    error_message = str(entry.get("error") or "Translation failed")
+                    error_summary = self._normalize_error_summary(error_message)
                     failed_count += 1
-                    failed_items.append({'file_name': file_name, 'summary': error_summary})
+                    failed_items.append({"file_name": file_name, "summary": error_summary})
                     self._log_warning(f"\n⚠️ Translation failed for image {file_name}: {error_summary}")
                     self._log_error(error_message)
-                elif self._get_context_value(ctx, 'success') or self._get_context_value(ctx, 'result'):
-                    result = {'success': True, 'original_path': image_name}
-                    output_path = self._get_context_value(ctx, 'output_path')
-                    if output_path:
-                        result['output_path'] = output_path
-                    results.append(result)
-                    success_count += 1
                 else:
-                    fallback_error = "Translation result is empty"
-                    results.append({'success': False, 'original_path': image_name, 'error': fallback_error})
-                    failed_count += 1
-                    failed_items.append({'file_name': file_name, 'summary': fallback_error})
+                    success_count += 1
 
             if failed_count > 0:
                 self._log_warning(
@@ -3262,8 +3660,6 @@ class TranslationWorker(QObject):
                     del translator
                 if 'results' in locals():
                     del results
-                if 'images_with_configs' in locals():
-                    del images_with_configs
                 
                 from desktop_qt_ui.utils.memory_cleanup import full_memory_cleanup
                 # 使用配置中的卸载模型开关

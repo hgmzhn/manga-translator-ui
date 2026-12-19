@@ -1090,29 +1090,34 @@ def _on_upscale_ratio_changed(self, text, full_key):
 
 def _on_numeric_input_changed(self, text, full_key, value_type, widget=None):
     """统一处理数值类型输入框的变化（支持 int 和 float）"""
+    bounded_int_specs = {
+        "inpainter.blur_radius": ("inpainter", "blur_radius", 0, 200, 0),
+        "cli.file_retry_count": ("cli", "file_retry_count", 0, 10, 1),
+    }
     if not text or not text.strip():
-        if full_key == "inpainter.blur_radius":
-            # 模糊半径空输入重置为默认值 0（自适应）
-            self.setting_changed.emit(full_key, 0)
+        if full_key in bounded_int_specs:
+            _, _, _, _, default_val = bounded_int_specs[full_key]
+            self.setting_changed.emit(full_key, default_val)
             target_widget = widget
             if target_widget is None:
                 binding = getattr(self, "_settings_value_bindings", {}).get(full_key)
                 if binding:
                     target_widget = binding[0]
             if target_widget is not None:
-                target_widget.setText("0")
+                target_widget.setText(str(default_val))
             return
         # 空值 = 使用默认值 (None)
         self.setting_changed.emit(full_key, None)
     else:
         try:
             value = value_type(text)
-            if full_key == "inpainter.blur_radius":
-                if value < 0 or value > 200:
+            if full_key in bounded_int_specs:
+                section_name, field_name, min_val, max_val, default_val = bounded_int_specs[full_key]
+                if value < min_val or value > max_val:
                     current_val = getattr(
-                        getattr(self.config_service.get_config(), "inpainter", None),
-                        "blur_radius",
-                        0,
+                        getattr(self.config_service.get_config(), section_name, None),
+                        field_name,
+                        default_val,
                     )
                     target_widget = widget
                     if target_widget is None:
@@ -1120,7 +1125,7 @@ def _on_numeric_input_changed(self, text, full_key, value_type, widget=None):
                         if binding:
                             target_widget = binding[0]
                     if target_widget is not None:
-                        target_widget.setText(str(current_val if current_val is not None else 0))
+                        target_widget.setText(str(current_val if current_val is not None else default_val))
                     return
             self.setting_changed.emit(full_key, value)
         except ValueError:
@@ -1372,6 +1377,9 @@ def _create_param_widgets(self, data, parent_layout, prefix=""):
             if full_key == "inpainter.blur_radius":
                 widget.setValidator(IntRangeValidator(0, 200, widget, default_val=0))
                 widget.setPlaceholderText("0~200")
+            elif full_key == "cli.file_retry_count":
+                widget.setValidator(IntRangeValidator(0, 10, widget, default_val=1))
+                widget.setPlaceholderText("0~10")
             widget.editingFinished.connect(lambda k=full_key, w=widget: self._on_numeric_input_changed(w.text(), k, float if isinstance(value, float) else int, w))
 
         elif value is None and key in _OPTIONAL_INPUT_KEYS:

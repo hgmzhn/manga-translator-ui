@@ -18,6 +18,7 @@
         "cli.save_text",
         "cli.save_quality",
         "cli.attempts",
+        "cli.file_retry_count",
         "cli.batch_size",
         "cli.batch_concurrent",
         "use_custom_api_params",
