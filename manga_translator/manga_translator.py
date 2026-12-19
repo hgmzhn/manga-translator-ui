@@ -39,7 +39,13 @@ from .utils import (
     sort_regions,
     visualize_textblocks,
 )
-from .utils.batch_skip import BatchInputPlan, input_path, plan_batch_inputs, slice_batch_indices
+from .utils.batch_skip import (
+    BatchInputPlan,
+    input_path,
+    path_key,
+    plan_batch_inputs,
+    slice_batch_indices,
+)
 from .utils.generic import clean_text_for_langid, is_non_linguistic_symbol_char
 from .utils.onnx_runtime import set_onnx_gpu_disabled
 from .utils.text_filter import match_filter
@@ -418,6 +424,7 @@ class MangaTranslator:
 
         self._progress_hooks = []
         self._file_completed_hooks = []
+        self._file_failed_hooks = []
         self._add_logger_hook()
         
         # 取消检查回调（用于Web服务器等场景）
@@ -614,7 +621,9 @@ class MangaTranslator:
         return config
 
 
-    def _calculate_output_path(self, image_path: str, save_info: dict) -> str:
+    def _calculate_output_path(
+        self, image_path: str, save_info: dict, *, create_dir: bool = True
+    ) -> str:
         """
         计算输出文件的完整路径
         
@@ -625,6 +634,7 @@ class MangaTranslator:
                 - input_folders: 输入文件夹集合
                 - format: 输出格式（可选）
                 - save_to_source_dir: 是否输出到原图目录的 manga_translator_work/result 子目录
+            create_dir: 是否立即创建输出目录（预检跳过时可传 False）
                 
         Returns:
             str: 计算后的输出文件完整路径
@@ -650,25 +660,41 @@ class MangaTranslator:
             if archive_output_dir:
                 final_output_dir = archive_output_dir
             else:
-                # 计算相对路径以保持文件夹结构
+                # 计算相对路径以保持文件夹结构（按路径边界与最长前缀匹配，避免 Vol1 误匹配 Vol10 或大小写失配）
+                parent_abs = os.path.abspath(parent_dir)
+                parent_key = os.path.normcase(parent_abs)
+                matched_folder = None
+                matched_len = -1
                 for folder in input_folders:
-                    if parent_dir.startswith(folder):
-                        relative_path = os.path.relpath(parent_dir, folder)
-                        # Normalize path and avoid adding '.' as a directory component
-                        if relative_path == '.':
-                            final_output_dir = os.path.join(output_folder, os.path.basename(folder))
-                        else:
-                            final_output_dir = os.path.join(output_folder, os.path.basename(folder), relative_path)
-                        # Normalize to use consistent separators
-                        final_output_dir = os.path.normpath(final_output_dir)
-                        break
+                    if not folder:
+                        continue
+                    norm_folder = os.path.normpath(folder)
+                    folder_abs = os.path.abspath(norm_folder)
+                    folder_key = os.path.normcase(folder_abs)
+                    try:
+                        if os.path.commonpath([parent_key, folder_key]) == folder_key:
+                            if len(folder_key) > matched_len:
+                                matched_folder = folder_abs
+                                matched_len = len(folder_key)
+                    except ValueError:
+                        continue
+                if matched_folder is not None:
+                    relative_path = os.path.relpath(parent_abs, matched_folder)
+                    # Normalize path and avoid adding '.' as a directory component
+                    if relative_path == '.':
+                        final_output_dir = os.path.join(output_folder, os.path.basename(matched_folder))
+                    else:
+                        final_output_dir = os.path.join(output_folder, os.path.basename(matched_folder), relative_path)
+                    # Normalize to use consistent separators
+                    final_output_dir = os.path.normpath(final_output_dir)
         
-        os.makedirs(final_output_dir, exist_ok=True)
+        if create_dir:
+            os.makedirs(final_output_dir, exist_ok=True)
         
         # 处理输出文件名和格式
         base_filename, _ = os.path.splitext(os.path.basename(file_path))
-        if output_format and output_format.strip() and output_format.lower() != 'none':
-            output_filename = f"{base_filename}.{output_format}"
+        if output_format and output_format.strip() and output_format.lower() not in ('none', '不指定'):
+            output_filename = f"{base_filename}.{output_format.lstrip('.')}"
         else:
             output_filename = os.path.basename(file_path)
         
@@ -697,9 +723,13 @@ class MangaTranslator:
         Returns:
             True when saved, None when a post-plan race created the output, otherwise False.
         """
-        if not overwrite and os.path.exists(output_path):
-            logger.info(f"  -> ⚠️ [{mode_label}] Skipping existing file: {os.path.basename(output_path)}")
-            return None
+        if not overwrite:
+            try:
+                if os.path.isfile(output_path) and os.path.getsize(output_path) > 0:
+                    logger.info(f"  -> ⚠️ [{mode_label}] Skipping existing file: {os.path.basename(output_path)}")
+                    return None
+            except OSError:
+                pass
         
         try:
             save_pil_image(
@@ -1115,6 +1145,7 @@ class MangaTranslator:
 
             results.append(ctx)
             self._notify_file_completed(ctx)
+            self._notify_file_failed(ctx)
             completed = min(global_offset + len(results), display_total)
             failed_count = sum(
                 1 for result in results if getattr(result, 'translation_error', None)
@@ -3881,6 +3912,10 @@ class MangaTranslator:
         """注册单张图片翻译完成回调。"""
         self._file_completed_hooks.append(hook)
 
+    def add_file_failed_hook(self, hook):
+        """注册单张图片翻译失败回调。"""
+        self._file_failed_hooks.append(hook)
+
     def _notify_file_completed(self, ctx: Context):
         """在单张图片成功完成处理或命中已有输出跳过时通知已注册的回调（幂等）。"""
         if ctx is None:
@@ -3901,6 +3936,25 @@ class MangaTranslator:
                 hook(ctx)
             except Exception as exc:
                 logger.debug(f"File completed hook error (ignored): {exc}")
+
+    def _notify_file_failed(self, ctx: Context):
+        """在单张图片失败时通知已注册的回调（幂等）。"""
+        if ctx is None:
+            return
+        if getattr(ctx, 'skipped', False):
+            return
+        has_error = bool(getattr(ctx, 'translation_error', None))
+        explicit_failure = getattr(ctx, 'success', None) is False
+        if not (has_error or explicit_failure):
+            return
+        if getattr(ctx, '_file_failed_notified', False):
+            return
+        ctx._file_failed_notified = True
+        for hook in list(getattr(self, '_file_failed_hooks', ())):
+            try:
+                hook(ctx)
+            except Exception as exc:
+                logger.debug(f"File failed hook error (ignored): {exc}")
     
     def set_cancel_check_callback(self, callback):
         """设置取消检查回调函数"""
@@ -4108,6 +4162,7 @@ class MangaTranslator:
         async def report_completed_image_progress():
             if results:
                 self._notify_file_completed(results[-1])
+                self._notify_file_failed(results[-1])
             if display_total <= 0:
                 return
             completed = min(processing_offset + len(results), display_total)
@@ -4122,6 +4177,8 @@ class MangaTranslator:
             batch_size,
             self._resume_context_pages,
             self._resume_context_order,
+            source_order=getattr(self, "_plan_source_order", None),
+            skipped_orders=getattr(self, "_plan_skipped_orders", None),
         )
         total_batches = len(batch_slices)
 
@@ -6241,6 +6298,7 @@ class MangaTranslator:
         async def report_completed_image_progress():
             if results:
                 self._notify_file_completed(results[-1])
+                self._notify_file_failed(results[-1])
             if display_total <= 0:
                 return
             completed = min(global_offset + len(results), display_total)
@@ -6255,6 +6313,8 @@ class MangaTranslator:
             resolved_batch_size,
             self._resume_context_pages,
             self._resume_context_order,
+            source_order=getattr(self, "_plan_source_order", None),
+            skipped_orders=getattr(self, "_plan_skipped_orders", None),
         )
         total_batches = len(batch_slices)
 
@@ -6510,13 +6570,18 @@ class MangaTranslator:
         self._resume_context_pages = list(plan.resume_pages)
         self._resume_context_cursor = 0
         self._resume_context_order = dict(plan.resume_order)
+        self._plan_source_order = dict(plan.source_order)
+        self._plan_skipped_orders = frozenset(plan.skipped_orders)
 
     def _append_resume_context_before(self, image_path: str) -> None:
         """Append skipped pages that occur before the current source page."""
         if not self._resume_context_pages or not image_path:
             return
-        current_path = os.path.abspath(os.path.normpath(str(image_path)))
-        current_order = self._resume_context_order.get(current_path)
+        current_order = self._resume_context_order.get(path_key(image_path))
+        if current_order is None:
+            current_order = self._resume_context_order.get(
+                os.path.abspath(os.path.normpath(str(image_path)))
+            )
         if current_order is None:
             return
 

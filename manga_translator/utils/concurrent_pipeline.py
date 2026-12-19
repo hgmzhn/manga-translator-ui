@@ -511,6 +511,8 @@ class ConcurrentPipeline:
             len(batch),
             self.translator._resume_context_pages,
             self.translator._resume_context_order,
+            source_order=getattr(self.translator, "_plan_source_order", None),
+            skipped_orders=getattr(self.translator, "_plan_skipped_orders", None),
         )
         if len(batch_slices) > 1:
             for batch_start, batch_end in batch_slices:
@@ -862,6 +864,8 @@ class ConcurrentPipeline:
 
                         with self._results_lock:
                             self._results.append(ctx)
+                        if hasattr(self.translator, '_notify_file_failed'):
+                            self.translator._notify_file_failed(ctx)
                         self.translator._cleanup_context_memory(ctx, keep_result=True)
                         with self._lock:
                             if ctx.image_name in self.base_contexts:
@@ -878,6 +882,8 @@ class ConcurrentPipeline:
                         self._emit_status(f"[Rendering] Skipping failed file {rendered_count}/{self.total_images}: {os.path.basename(ctx.image_name)}")
                         with self._results_lock:
                             self._results.append(ctx)
+                        if hasattr(self.translator, '_notify_file_failed'):
+                            self.translator._notify_file_failed(ctx)
                         self.translator._cleanup_context_memory(ctx, keep_result=True)
                         with self._lock:
                             if ctx.image_name in self.base_contexts:
@@ -962,6 +968,8 @@ class ConcurrentPipeline:
 
                     if hasattr(self.translator, '_notify_file_completed'):
                         self.translator._notify_file_completed(ctx)
+                    if hasattr(self.translator, '_notify_file_failed'):
+                        self.translator._notify_file_failed(ctx)
 
                     # 清理内存 - 调用统一清理函数
                     logger.debug(f"[Rendering] Releasing memory: {ctx.image_name}")
@@ -996,6 +1004,8 @@ class ConcurrentPipeline:
                         self._emit_status(f"[Rendering] Skipping failed file {rendered_count}/{self.total_images}: {os.path.basename(ctx.image_name)}")
                         with self._results_lock:
                             self._results.append(ctx)
+                        if hasattr(self.translator, '_notify_file_failed'):
+                            self.translator._notify_file_failed(ctx)
                         self.translator._cleanup_context_memory(ctx, keep_result=True)
                         with self._lock:
                             if ctx.image_name in self.base_contexts:

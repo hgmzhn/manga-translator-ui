@@ -51,7 +51,7 @@ def _load_reclassify_settings_layout():
         return []
 
 
-def _create_settings_tab_page() -> tuple[QWidget, QWidget]:
+def _create_settings_tab_page() -> tuple[QWidget, QWidget, ScrollArea]:
     tab_content_widget = QWidget()
     tab_layout = QVBoxLayout(tab_content_widget)
     tab_layout.setContentsMargins(0, 0, 0, 0)
@@ -71,7 +71,7 @@ def _create_settings_tab_page() -> tuple[QWidget, QWidget]:
 
     scroll.setWidget(settings_rows_widget)
     scroll.enableTransparentBackground()
-    return tab_content_widget, settings_rows_widget
+    return tab_content_widget, settings_rows_widget, scroll
 
 
 def create_settings_page(self) -> QWidget:
@@ -131,6 +131,7 @@ def create_settings_page(self) -> QWidget:
         for current_route, widget in self.settings_tab_route_widgets.items():
             widget.setVisible(current_route == route_key)
 
+    self._switch_settings_tab = switch_settings_tab
     self.settings_tabs.currentItemChanged.connect(switch_settings_tab)
     settings_body_layout.addWidget(settings_tabs_panel, 3)
 
@@ -161,6 +162,8 @@ def create_settings_page(self) -> QWidget:
     settings_body_layout.addWidget(desc_panel, 1)
 
     self.tab_frames = {}
+    self.settings_tab_scroll_areas = {}
+    self.settings_tab_id_to_route = {}
     self.settings_tab_layout = _load_reclassify_settings_layout()
     self._settings_tabs_use_reclassify = bool(self.settings_tab_layout)
     self.settings_tab_title_keys = []
@@ -183,12 +186,14 @@ def create_settings_page(self) -> QWidget:
             tab_title_key = str(tab.get("title", "")).strip() or "Group"
             tab_display_name = self._t(tab_title_key)
 
-            tab_content_widget, form_host = _create_settings_tab_page()
+            tab_content_widget, form_host, scroll_area = _create_settings_tab_page()
             route_key = _make_settings_route_key(tab_id)
             add_settings_tab(route_key, tab_content_widget, tab_display_name)
             self.settings_tab_title_keys.append(tab_title_key)
             self.settings_tab_title_key_by_route[route_key] = tab_title_key
             self.tab_frames[tab_id] = form_host
+            self.settings_tab_scroll_areas[tab_id] = scroll_area
+            self.settings_tab_id_to_route[tab_id] = route_key
     else:
         tabs_config = [
             ("Application Settings", self._t("Application Settings")),
@@ -197,11 +202,13 @@ def create_settings_page(self) -> QWidget:
             ("Options", self._t("Options")),
         ]
         for tab_key, tab_display_name in tabs_config:
-            tab_content_widget, form_host = _create_settings_tab_page()
+            tab_content_widget, form_host, scroll_area = _create_settings_tab_page()
             route_key = _make_settings_route_key(tab_key)
             add_settings_tab(route_key, tab_content_widget, tab_display_name)
             self.settings_tab_title_keys.append(tab_key)
             self.settings_tab_title_key_by_route[route_key] = tab_key
             self.tab_frames[tab_key] = form_host
+            self.settings_tab_scroll_areas[tab_key] = scroll_area
+            self.settings_tab_id_to_route[tab_key] = route_key
 
     return page

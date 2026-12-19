@@ -175,6 +175,8 @@ async def translate_batch_replace_translation(translator, images_with_configs: L
                 ctx.success = False
                 ctx.translation_error = str(e)
                 results.append(ctx)
+                if hasattr(translator, '_notify_file_failed'):
+                    translator._notify_file_failed(ctx)
                 failed_count += 1
                 await translator._report_progress(f"batch:{global_idx}:{global_idx}:{display_total}:{failed_count}")
                 continue
@@ -204,7 +206,10 @@ async def translate_batch_replace_translation(translator, images_with_configs: L
                 ctx.image_name = image_name
                 ctx.text_regions = []
                 ctx.success = False
+                ctx.translation_error = f"No corresponding translated image found: {os.path.basename(image_name)}"
                 results.append(ctx)
+                if hasattr(translator, '_notify_file_failed'):
+                    translator._notify_file_failed(ctx)
                 failed_count += 1
                 await translator._report_progress(f"batch:{global_idx}:{global_idx}:{display_total}:{failed_count}")
                 continue
@@ -662,6 +667,8 @@ async def translate_batch_replace_translation(translator, images_with_configs: L
             if getattr(raw_ctx, 'success', False) and hasattr(translator, '_notify_file_completed'):
                 translator._notify_file_completed(raw_ctx)
             if not getattr(raw_ctx, 'success', False):
+                if hasattr(translator, '_notify_file_failed'):
+                    translator._notify_file_failed(raw_ctx)
                 failed_count += 1
             await translator._report_progress(f"batch:{global_idx}:{global_idx}:{display_total}:{failed_count}")
             
@@ -680,7 +687,10 @@ async def translate_batch_replace_translation(translator, images_with_configs: L
             ctx.image_name = image_name
             ctx.text_regions = []
             ctx.success = False
+            ctx.translation_error = str(e)
             results.append(ctx)
+            if hasattr(translator, '_notify_file_failed'):
+                translator._notify_file_failed(ctx)
             failed_count += 1
             await translator._report_progress(f"batch:{global_idx}:{global_idx}:{display_total}:{failed_count}")
         finally:

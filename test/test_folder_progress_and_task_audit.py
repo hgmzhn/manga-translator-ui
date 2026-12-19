@@ -1,0 +1,603 @@
+import _bootstrap  # noqa: F401, I001
+
+import os
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from PIL import Image
+from PyQt6.QtCore import QRect
+from PyQt6.QtGui import QImage, QPainter
+from PyQt6.QtWidgets import QApplication, QStyleOptionViewItem
+
+import desktop_qt_ui.app_logic as app_logic_module
+from desktop_qt_ui.app_logic import MainAppLogic
+from manga_translator.manga_translator import MangaTranslator
+from manga_translator.utils import Context
+from services.file_list_data_service import (
+    KIND_FOLDER,
+    build_file_catalog_snapshot,
+)
+from services.i18n_service import I18nManager
+from services.task_audit_service import (
+    OutputDirectoryIndex,
+    build_task_audit_report,
+    export_failed_files,
+)
+from ui.secondary_pages.task_report_dialog import TaskReportDialog
+from ui.widgets.file_list_view import FileCatalogModel
+from ui.widgets.file_workspace import FileWorkspace
+
+_QT_APP = QApplication.instance() or QApplication([])
+LOCALE_DIR = _bootstrap.ROOT / "desktop_qt_ui" / "locales"
+
+
+def _save_dummy_image(path: Path, color: str = "white") -> str:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (12, 12), color).save(path)
+    return str(path)
+
+
+def test_catalog_snapshot_compares_input_and_output_folders_without_json(tmp_path):
+    in_root = tmp_path / "inputs"
+    out_root = tmp_path / "outputs"
+
+    ch1 = in_root / "Chapter1"
+    ch1_sub = ch1 / "extra"
+    ch2 = in_root / "Chapter2"
+
+    p1 = _save_dummy_image(ch1 / "001.png")
+    p2 = _save_dummy_image(ch1 / "002.jpg")
+    p3 = _save_dummy_image(ch1_sub / "003.png")
+    p4 = _save_dummy_image(ch2 / "001.png")
+
+    # Output folder matches exact filename for 001.png and stem-matched extension for 002.jpg -> 002.png
+    out1 = _save_dummy_image(out_root / "Chapter1" / "001.png", "green")
+    out2 = _save_dummy_image(out_root / "Chapter1" / "002.png", "green")
+    _save_dummy_image(out_root / "Chapter2" / "001.png", "green")
+
+    snapshot = build_file_catalog_snapshot(
+        [str(ch1), str(ch2)],
+        output_folder=str(out_root),
+    )
+
+    by_name = {node.name: node for node in snapshot.roots}
+    assert by_name["Chapter1"].file_count == 3
+    assert by_name["Chapter1"].translated_count == 2
+    assert by_name["Chapter2"].file_count == 1
+    assert by_name["Chapter2"].translated_count == 1
+
+    model = FileCatalogModel()
+    model.set_snapshot(snapshot)
+    item1 = model.item_for_path(p1)
+    item2 = model.item_for_path(p2)
+    item3 = model.item_for_path(p3)
+    item4 = model.item_for_path(p4)
+
+    assert item1.is_translated and item1.output_path == os.path.abspath(out1)
+    assert item2.is_translated and item2.output_path == os.path.abspath(out2)
+    assert not item3.is_translated
+    assert item4.is_translated
+
+    # Enforcing explicit output_format="jpg" must NOT match 002.png
+    strict_index = OutputDirectoryIndex()
+    assert strict_index.find_existing_output(
+        p2,
+        source_root=str(ch1),
+        output_folder=str(out_root),
+        output_format="jpg",
+    ) is None
+
+
+def test_folder_progress_propagates_on_translate_fail_overwrite_and_workspace_paint(tmp_path):
+    ch1 = tmp_path / "Vol1"
+    out_root = tmp_path / "out"
+    p1 = _save_dummy_image(ch1 / "01.png")
+    p2 = _save_dummy_image(ch1 / "02.png")
+    p3 = _save_dummy_image(ch1 / "03.png")
+
+    snapshot = build_file_catalog_snapshot([str(ch1)], output_folder=str(out_root))
+    workspace = FileWorkspace()
+    workspace.set_snapshot(snapshot)
+    model = workspace.catalog_model
+
+    folder_item = model.item_for_path(str(ch1))
+    assert folder_item is not None
+    assert folder_item.file_count == 3
+    assert folder_item.translated_count == 0
+    assert folder_item.failed_count == 0
+
+    changed_paths: list[str] = []
+    model.dataChanged.connect(
+        lambda top, _bottom, _roles: changed_paths.append(top.data(256))
+    )
+
+    out1 = _save_dummy_image(out_root / "Vol1" / "01.png", "blue")
+    workspace.mark_file_translated(p1, output_path=out1)
+    assert folder_item.translated_count == 1
+    assert model.item_for_path(p1).is_translated is True
+    assert any(os.path.normcase(p) == os.path.normcase(str(ch1)) for p in changed_paths if p)
+
+    workspace.mark_file_failed(p2, error_message="HTTP 429 rate limit")
+    assert folder_item.failed_count == 1
+    assert model.item_for_path(p2).failed is True
+    assert "429" in str(model.data(model.index_for_path(p2), 3))
+
+    # Overwrite run resets pending items to 0/3 without losing previously found json/output metadata
+    workspace.prepare_for_task_run([p1, p2, p3], overwrite=True)
+    assert folder_item.translated_count == 0
+    assert folder_item.failed_count == 0
+    assert not model.item_for_path(p1).is_translated
+
+    # Output-folder sync updates translated counts cleanly
+    out3 = _save_dummy_image(out_root / "Vol1" / "03.png", "green")
+    workspace.sync_output_paths({p1: out1, p3: out3})
+    assert folder_item.translated_count == 2
+    assert model.item_for_path(p1).is_translated
+    assert model.item_for_path(p3).is_translated
+
+    # Expand folder and paint every row (folder + translated + untranslated/failed tiles)
+    workspace.mark_file_failed(p2, error_message="Failed OCR")
+    workspace.view.workspace_model.toggle_folder(str(ch1))
+    workspace.resize(640, 480)
+    canvas = QImage(640, 480, QImage.Format.Format_ARGB32)
+    painter = QPainter(canvas)
+    try:
+        delegate = workspace.view._delegate
+        wmodel = workspace.view.workspace_model
+        assert wmodel.rowCount() == 4
+        for row in range(wmodel.rowCount()):
+            idx = wmodel.index(row, 0)
+            opt = QStyleOptionViewItem()
+            opt.rect = QRect(0, row * 50, 600, 44 if idx.data(257) == KIND_FOLDER else 180)
+            opt.font = workspace.view.font()
+            delegate.paint(painter, opt, idx)
+    finally:
+        painter.end()
+
+    workspace.close()
+    workspace.deleteLater()
+    _QT_APP.processEvents()
+
+
+def test_task_audit_groups_by_folder_detects_missing_and_exports_without_mixing(tmp_path):
+    # Two distinct parent folders sharing the same leaf folder name ("Vol1") + another folder ("Vol2") + standalone file
+    vol1_a = tmp_path / "SeriesA" / "Vol1"
+    vol1_b = tmp_path / "SeriesB" / "Vol1"
+    vol2 = tmp_path / "Vol2"
+    standalone_dir = tmp_path / "loose"
+    out_root = tmp_path / "output"
+
+    a_ok = _save_dummy_image(vol1_a / "01.png")
+    a_fail = _save_dummy_image(vol1_a / "02.png")
+    a_missing = _save_dummy_image(vol1_a / "sub" / "03.png")
+    b_fail = _save_dummy_image(vol1_b / "02.png")
+    v2_ok = _save_dummy_image(vol2 / "01.png")
+    loose_fail = _save_dummy_image(standalone_dir / "cover.png")
+
+    # Only a_ok and v2_ok have output files on disk (a_missing reported success or dropped, but missing on disk!)
+    out_a_ok = _save_dummy_image(out_root / "Vol1" / "01.png", "green")
+    out_v2_ok = _save_dummy_image(out_root / "Vol2" / "01.png", "green")
+
+    submitted = [a_ok, a_fail, a_missing, b_fail, v2_ok, loose_fail]
+    folder_map = {
+        a_ok: str(vol1_a),
+        a_fail: str(vol1_a),
+        a_missing: str(vol1_a),
+        b_fail: str(vol1_b),
+        v2_ok: str(vol2),
+        loose_fail: None,
+    }
+    results = [
+        {"success": True, "original_path": a_ok, "output_path": out_a_ok},
+        {"success": False, "original_path": a_fail, "error": "429 Too Many Requests"},
+        # a_missing intentionally omitted from results to test input-vs-output comparison!
+        {"success": False, "original_path": b_fail, "error": "Timeout reading API"},
+        {"success": True, "original_path": v2_ok, "output_path": out_v2_ok},
+        {"success": False, "original_path": loose_fail, "error": "Inpainting OOM"},
+    ]
+
+    report = build_task_audit_report(
+        submitted,
+        folder_map,
+        results,
+        output_folder=str(out_root),
+        standalone_label="Standalone Files",
+    )
+
+    assert report.total_files == 6
+    assert report.succeeded_count == 2
+    assert report.failed_count == 3
+    assert report.missing_count == 1
+    assert report.total_issue_count == 4
+    # Vol2 had 0 failures so only 3 groups appear in issue groups: SeriesA/Vol1, SeriesB/Vol1, Standalone
+    assert len(report.groups) == 3
+
+    group_by_root = {g.source_root: g for g in report.groups}
+    group_a = group_by_root[os.path.abspath(str(vol1_a))]
+    group_b = group_by_root[os.path.abspath(str(vol1_b))]
+    group_loose = group_by_root[None]
+
+    # Duplicate folder names must be disambiguated so they never collide or mix
+    assert group_a.group_label != group_b.group_label
+    assert group_a.export_subdir != group_b.export_subdir
+    assert "SeriesA" in group_a.group_label
+    assert "SeriesB" in group_b.group_label
+    assert group_a.failed_count == 1 and group_a.missing_count == 1
+    assert group_b.failed_count == 1 and group_b.missing_count == 0
+    assert group_loose.failed_count == 1
+
+    # Export failed/missing copies preserving directory layout
+    export_dir = tmp_path / "retry_export"
+    export_result = export_failed_files(report, str(export_dir), standalone_subdir="standalone_files")
+
+    assert export_result.copied_count == 4
+    assert not export_result.missing_sources
+    assert not export_result.errors
+
+    expected_a_fail = export_dir / group_a.export_subdir / "02.png"
+    expected_a_missing = export_dir / group_a.export_subdir / "sub" / "03.png"
+    expected_b_fail = export_dir / group_b.export_subdir / "02.png"
+    expected_loose = export_dir / "standalone_files" / "cover.png"
+
+    assert expected_a_fail.is_file()
+    assert expected_a_missing.is_file()
+    assert expected_b_fail.is_file()
+    assert expected_loose.is_file()
+    # Originals remain untouched
+    assert Path(a_fail).is_file()
+    assert Path(a_missing).is_file()
+    assert Path(b_fail).is_file()
+
+
+def test_task_report_dialog_displays_grouped_issues_and_exports(tmp_path):
+    ch1 = tmp_path / "Ch01"
+    ch2 = tmp_path / "Ch02"
+    out_root = tmp_path / "out"
+    export_dest = tmp_path / "exported_failed"
+
+    p1 = _save_dummy_image(ch1 / "001.png")
+    p1_skip = _save_dummy_image(ch1 / "000.png")
+    p2 = _save_dummy_image(ch1 / "002.png")
+    p3 = _save_dummy_image(ch2 / "005.png")
+    out0 = _save_dummy_image(out_root / "Ch01" / "000.png", "green")
+    out1 = _save_dummy_image(out_root / "Ch01" / "001.png", "green")
+
+    report = build_task_audit_report(
+        [p1_skip, p1, p2, p3],
+        {p1_skip: str(ch1), p1: str(ch1), p2: str(ch1), p3: str(ch2)},
+        [
+            {"success": True, "skipped": True, "original_path": p1_skip, "output_path": out0},
+            {"success": True, "original_path": p1, "output_path": out1},
+            {"success": False, "original_path": p2, "error": "Rate limit 429"},
+        ],
+        output_folder=str(out_root),
+    )
+
+    i18n = I18nManager(locale_dir=str(LOCALE_DIR), fallback_locale="zh_CN", config_language="zh_CN")
+    dialog = TaskReportDialog(
+        report,
+        translate=i18n.translate,
+        can_open_editor=True,
+        directory_picker=lambda *_args: str(export_dest),
+    )
+    try:
+        assert dialog.issue_tree.topLevelItemCount() == 2
+        first_group = dialog.issue_tree.topLevelItem(0)
+        second_group = dialog.issue_tree.topLevelItem(1)
+        assert first_group.text(0) == "Ch01"
+        assert first_group.text(1) == "2/3"  # 1 skipped + 1 succeeded out of 3
+        assert first_group.childCount() == 1
+        assert first_group.child(0).text(0) == "002.png"
+        assert second_group.text(0) == "Ch02"
+        assert second_group.childCount() == 1
+        assert second_group.child(0).text(0) == "005.png"
+
+        dialog.export_failed_button.click()
+        _QT_APP.processEvents()
+
+        assert dialog.last_export_result is not None
+        assert dialog.last_export_result.copied_count == 2
+        assert (export_dest / "Ch01" / "002.png").is_file()
+        assert (export_dest / "Ch02" / "005.png").is_file()
+        assert dialog._export_feedback_row.isVisible() or bool(dialog.export_status_label.text())
+    finally:
+        dialog.close()
+        dialog.deleteLater()
+        _QT_APP.processEvents()
+
+
+def test_manga_translator_notify_file_failed_is_idempotent(tmp_path):
+    src = str(tmp_path / "page1.png")
+    translator = MangaTranslator.__new__(MangaTranslator)
+    translator._file_failed_hooks = []
+    events = []
+    translator.add_file_failed_hook(lambda ctx: events.append(ctx))
+
+    ok_ctx = Context(image_name=src, success=True)
+    translator._notify_file_failed(ok_ctx)
+    assert events == []
+
+    skipped_ctx = Context(image_name=src, skipped=True, success=False)
+    translator._notify_file_failed(skipped_ctx)
+    assert events == []
+
+    fail_ctx = Context(image_name=src, success=False, translation_error="Boom")
+    translator._notify_file_failed(fail_ctx)
+    translator._notify_file_failed(fail_ctx)
+    assert len(events) == 1
+    assert events[0] is fail_ctx
+
+
+def test_app_logic_on_task_finished_emits_audit_report_with_missing_output(tmp_path, monkeypatch):
+    ch1 = tmp_path / "Ch01"
+    out_root = tmp_path / "out"
+    p1 = _save_dummy_image(ch1 / "01.png")
+    p2 = _save_dummy_image(ch1 / "02.png")
+    out1 = _save_dummy_image(out_root / "Ch01" / "01.png", "green")
+
+    class _Signal:
+        def __init__(self):
+            self.values = []
+
+        def emit(self, *args):
+            self.values.append(args)
+
+    i18n = I18nManager(locale_dir=str(LOCALE_DIR), fallback_locale="zh_CN", config_language="zh_CN")
+    report_sig = _Signal()
+    err_sig = _Signal()
+    done_sig = _Signal()
+    logic = SimpleNamespace(
+        current_task_id=3,
+        current_worker=object(),
+        saved_files_count=0,
+        completed_output_sources={},
+        _task_failures=[],
+        _task_failure_keys=set(),
+        _active_task_files=[p1, p2],
+        _active_task_file_to_folder_map={p1: str(ch1), p2: str(ch1)},
+        _active_task_config={"app": {"last_output_path": str(out_root)}, "cli": {}},
+        _path_key=MainAppLogic._path_key,
+        _normalize_task_error_summary=lambda msg, limit=160: str(msg)[:limit],
+        _ui_log=lambda *_args: None,
+        _t=i18n.translate,
+        state_manager=SimpleNamespace(
+            set_translating=lambda _v: None,
+            set_status_message=lambda _m: None,
+        ),
+        warning_dialog_requested=_Signal(),
+        error_dialog_requested=err_sig,
+        task_completed=done_sig,
+        task_report_ready=report_sig,
+        receivers=lambda _sig: 1,
+        _cleanup_after_task=lambda: None,
+    )
+    logic._record_task_failure = lambda p, e: MainAppLogic._record_task_failure(logic, p, e)
+    logic._record_task_failure_from_result = lambda r: MainAppLogic._record_task_failure_from_result(logic, r)
+    monkeypatch.setattr(app_logic_module.QTimer, "singleShot", lambda *_args: None)
+
+    MainAppLogic.on_task_finished(
+        logic,
+        [{"success": True, "original_path": p1, "output_path": out1}],
+        task_id=3,
+    )
+
+    assert len(report_sig.values) == 1
+    report = report_sig.values[0][0]
+    assert report.succeeded_count == 1
+    assert report.missing_count == 1
+    assert report.groups[0].group_label == "Ch01"
+    assert report.groups[0].failed_entries[0].relative_path == "02.png"
+    assert err_sig.values == []
+    assert done_sig.values == [([os.path.normpath(out1)],)]
+
+
+def test_incremental_folder_skip_handles_prefix_boundary_stem_match_and_zero_byte_outputs(tmp_path):
+    from manga_translator.config import Config, Translator, TranslatorConfig
+    from manga_translator.utils.batch_skip import input_path, plan_batch_inputs
+
+    in_root = tmp_path / "manga"
+    vol1 = in_root / "Vol1"
+    vol10 = in_root / "Vol10"
+    out_root = tmp_path / "output"
+
+    v1_done = _save_dummy_image(vol1 / "001.jpg")
+    v1_zero = _save_dummy_image(vol1 / "002.png")
+    v1_missing = _save_dummy_image(vol1 / "003.png")
+    v10_done = _save_dummy_image(vol10 / "001.png")
+    v10_missing = _save_dummy_image(vol10 / "002.png")
+
+    # Vol1/001.jpg already translated as Vol1/001.png (unspecified format stem fallback)
+    _save_dummy_image(out_root / "Vol1" / "001.png", "green")
+    # Vol1/002.png has a 0-byte corrupted output file -> MUST NOT be skipped!
+    (out_root / "Vol1" / "002.png").write_bytes(b"")
+    # Vol10/001.png already translated -> must resolve to output/Vol10/001.png (not corrupted by Vol1 prefix!)
+    _save_dummy_image(out_root / "Vol10" / "001.png", "green")
+
+    translator = MangaTranslator(
+        params={"translator": "none", "use_gpu": False, "filter_text_enabled": False}
+    )
+    cfg = Config(translator=TranslatorConfig(translator=Translator.openai))
+    save_info = {
+        "output_folder": str(out_root),
+        "format": None,
+        "overwrite": False,
+        "input_folders": {str(vol1), str(vol10)},
+        "save_to_source_dir": False,
+    }
+    items = [
+        (v1_done, cfg),
+        (v1_zero, cfg),
+        (v1_missing, cfg),
+        (v10_done, cfg),
+        (v10_missing, cfg),
+    ]
+    plan = plan_batch_inputs(translator, items, save_info)
+
+    assert [input_path(item) for item in plan.pending_items] == [
+        v1_zero,
+        v1_missing,
+        v10_missing,
+    ]
+    assert [ctx.image_name for ctx in plan.skipped_contexts] == [
+        v1_done,
+        v10_done,
+    ]
+    assert os.path.normcase(plan.skipped_contexts[1].output_path) == os.path.normcase(
+        str(out_root / "Vol10" / "001.png")
+    )
+
+    # Read-only skip planning must not create directories for completely untranslated folders
+    vol99 = in_root / "Vol99"
+    v99_page = _save_dummy_image(vol99 / "001.png")
+    plan2 = plan_batch_inputs(
+        translator,
+        [(v99_page, cfg)],
+        {
+            **save_info,
+            "input_folders": {str(vol99)},
+        },
+    )
+    assert len(plan2.pending_items) == 1
+    assert not (out_root / "Vol99").exists()
+
+
+def test_incremental_gap_detection_1_to_60_recovers_middle_20_to_30_and_tail_51_to_60(tmp_path, monkeypatch):
+    """Verify non-contiguous gap recovery: 1-19 & 31-50 exist; 20-30 (missing/0-byte) & 51-60 must both run."""
+    import asyncio
+    import json
+
+    from manga_translator.config import Config, Translator, TranslatorConfig
+    from manga_translator.utils.batch_skip import (
+        input_path,
+        plan_batch_inputs,
+        slice_batch_indices,
+    )
+    from manga_translator.utils.concurrent_pipeline import ConcurrentPipeline
+    from manga_translator.utils.path_manager import get_json_path
+
+    folder_a = tmp_path / "FolderA"
+    out_root = tmp_path / "output"
+    all_sources = [_save_dummy_image(folder_a / f"{i:03d}.png") for i in range(1, 61)]
+
+    # 1..19 and 31..50 already have valid non-empty outputs
+    for i in list(range(1, 20)) + list(range(31, 51)):
+        _save_dummy_image(out_root / "FolderA" / f"{i:03d}.png", "green")
+    # Put a 0-byte corrupted file at page 25 (inside the 20..30 gap) -> must still be re-translated and overwritten
+    corrupt_25 = out_root / "FolderA" / "025.png"
+    corrupt_25.write_bytes(b"")
+
+    cfg = Config(translator=TranslatorConfig(translator=Translator.openai))
+    save_info = {
+        "output_folder": str(out_root),
+        "format": None,
+        "overwrite": False,
+        "input_folders": {str(folder_a)},
+        "save_to_source_dir": False,
+    }
+    items = [(path, cfg) for path in all_sources]
+
+    # Case 1: context_size=0 and NO JSON files — gap 20..30 and tail 51..60 MUST both be detected AND never merged into one batch
+    translator_no_ctx = MangaTranslator(
+        params={"translator": "none", "use_gpu": False, "filter_text_enabled": False, "context_size": 0}
+    )
+    plan_no_ctx = plan_batch_inputs(translator_no_ctx, items, save_info)
+    expected_pending = [all_sources[i - 1] for i in list(range(20, 31)) + list(range(51, 61))]
+    expected_skipped = [all_sources[i - 1] for i in list(range(1, 20)) + list(range(31, 51))]
+
+    assert [input_path(it) for it in plan_no_ctx.pending_items] == expected_pending
+    assert [ctx.image_name for ctx in plan_no_ctx.skipped_contexts] == expected_skipped
+    assert len(plan_no_ctx.pending_items) == 21
+    assert len(plan_no_ctx.skipped_contexts) == 39
+
+    slices_no_ctx = slice_batch_indices(
+        plan_no_ctx.pending_items,
+        10,
+        plan_no_ctx.resume_pages,
+        plan_no_ctx.resume_order,
+        source_order=plan_no_ctx.source_order,
+        skipped_orders=plan_no_ctx.skipped_orders,
+    )
+    # Must split cleanly into [20..29] (10), [30] (1), [51..60] (10) — NEVER mixing 30 and 51!
+    assert slices_no_ctx == [(0, 10), (10, 11), (11, 21)]
+
+    # Verify _save_translated_image overwrites 0-byte 025.png even with overwrite=False, while preserving valid 001.png
+    img_ok = Image.new("RGB", (8, 8), "red")
+    try:
+        saved_25 = translator_no_ctx._save_translated_image(
+            img_ok, str(corrupt_25), all_sources[24], overwrite=False
+        )
+        assert saved_25 is True
+        assert corrupt_25.stat().st_size > 0
+
+        existing_01 = out_root / "FolderA" / "001.png"
+        before_bytes = existing_01.read_bytes()
+        skipped_01 = translator_no_ctx._save_translated_image(
+            img_ok, str(existing_01), all_sources[0], overwrite=False
+        )
+        assert skipped_01 is None
+        assert existing_01.read_bytes() == before_bytes
+    finally:
+        img_ok.close()
+    # Restore 025.png to missing for Case 2
+    corrupt_25.unlink()
+
+    # Case 2: context_size=5 with JSON history on skipped pages + ConcurrentPipeline
+    for i in (18, 19, 49, 50):
+        src = all_sources[i - 1]
+        jp = Path(get_json_path(src, create_dir=True))
+        jp.write_text(
+            json.dumps({src: {"regions": [{"text": f"orig-{i}", "translation": f"trans-{i}", "lines": [[[0, 0], [1, 0], [1, 1], [0, 1]]]}]}}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+
+    translator_ctx = MangaTranslator(
+        params={"translator": "none", "use_gpu": False, "filter_text_enabled": False, "context_size": 5}
+    )
+    plan_ctx = plan_batch_inputs(translator_ctx, items, save_info)
+    translator_ctx._prepare_resume_context(plan_ctx)
+
+    observed_batches = []
+
+    async def fake_translate(batch, _batch_size):
+        observed_batches.append((
+            [os.path.basename(ctx.image_name) for ctx, _c in batch],
+            [p[0]["translation"] for p in translator_ctx.all_page_translations if p],
+        ))
+        for ctx, _c in batch:
+            name = os.path.basename(ctx.image_name)
+            translator_ctx.all_page_translations.append([{"text": name, "translation": f"done-{name}"}])
+        return batch
+
+    monkeypatch.setattr(translator_ctx, "_batch_translate_contexts", fake_translate)
+    pipeline = ConcurrentPipeline(translator_ctx, batch_size=10)
+    try:
+        # Simulate ConcurrentPipeline receiving a mixed queue batch spanning 029, 030, 051, 052
+        mixed = [
+            (Context(image_name=all_sources[28], text_regions=[]), cfg),
+            (Context(image_name=all_sources[29], text_regions=[]), cfg),
+            (Context(image_name=all_sources[50], text_regions=[]), cfg),
+            (Context(image_name=all_sources[51], text_regions=[]), cfg),
+        ]
+        asyncio.run(pipeline._process_translation_batch(mixed))
+    finally:
+        pipeline._detection_executor.shutdown(wait=False)
+        pipeline._translation_executor.shutdown(wait=False)
+        pipeline._inpaint_executor.shutdown(wait=False)
+        pipeline._render_executor.shutdown(wait=False)
+
+    assert [b[0] for b in observed_batches] == [
+        ["029.png", "030.png"],
+        ["051.png", "052.png"],
+    ]
+    assert observed_batches[0][1] == ["trans-18", "trans-19"]
+    assert "trans-49" in observed_batches[1][1] and "trans-50" in observed_batches[1][1]
+
+    # Case 3: Folder snapshot UI progress reflects exact 39/60 before incremental run
+    snapshot = build_file_catalog_snapshot([str(folder_a)], output_folder=str(out_root))
+    assert snapshot.roots[0].file_count == 60
+    assert snapshot.roots[0].translated_count == 39
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-q"]))

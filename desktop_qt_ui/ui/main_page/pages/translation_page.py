@@ -1,3 +1,4 @@
+from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QKeySequence
 from PyQt6.QtWidgets import (
     QApplication,
@@ -21,6 +22,8 @@ from qfluentwidgets import (
 )
 
 from ui.widgets.file_workspace import FileWorkspace
+from ui.widgets.toggle_switch import ToggleSwitch
+from ui.widgets.workflow_pipeline_bar import WorkflowPipelineBar
 
 
 class _TranslationPage(QWidget):
@@ -128,15 +131,36 @@ def create_translation_page(self) -> QWidget:
         self._t("Replace Translation"),
     ])
     task_layout.addWidget(self.workflow_mode_combo, 2, 1, 1, 2)
-    self.workflow_mode_hint_label = CaptionLabel(
-        self._t("Choose translation workflow mode before starting the task.")
+    skip_existing_container = QWidget(task_card)
+    skip_existing_layout = QHBoxLayout(skip_existing_container)
+    skip_existing_layout.setContentsMargins(4, 0, 4, 0)
+    skip_existing_layout.setSpacing(6)
+    self.skip_existing_switch = ToggleSwitch(skip_existing_container, checked=False)
+    self.skip_existing_label = CaptionLabel(
+        self._t("Skip existing outputs (incremental)"),
+        skip_existing_container,
     )
-    self.workflow_mode_hint_label.setWordWrap(False)
-    self.workflow_mode_hint_label.setToolTip(self.workflow_mode_hint_label.text())
-    task_layout.addWidget(self.workflow_mode_hint_label, 2, 3, 1, 2)
+    skip_existing_tooltip = self._t("skip_existing_outputs_tooltip")
+    skip_existing_container.setToolTip(skip_existing_tooltip)
+    self.skip_existing_switch.setToolTip(skip_existing_tooltip)
+    self.skip_existing_label.setToolTip(skip_existing_tooltip)
+    skip_existing_layout.addWidget(self.skip_existing_switch, 0)
+    skip_existing_layout.addWidget(self.skip_existing_label, 1)
+    task_layout.addWidget(skip_existing_container, 2, 3, 1, 2)
     self.start_button = PrimaryPushButton(self._t("Start Translation"))
     self.start_button.setFixedHeight(36)
     task_layout.addWidget(self.start_button, 2, 5)
+
+    self.workflow_pipeline_label = CaptionLabel(self._t("Active Pipeline:"))
+    self.workflow_pipeline_label.setContentsMargins(0, 5, 0, 0)
+    task_layout.addWidget(
+        self.workflow_pipeline_label,
+        3,
+        0,
+        alignment=Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop,
+    )
+    self.workflow_pipeline_bar = WorkflowPipelineBar(task_card)
+    task_layout.addWidget(self.workflow_pipeline_bar, 3, 1, 1, 5)
     page_layout.addWidget(task_card, 0)
     self.translation_task_card = task_card
 
@@ -156,5 +180,7 @@ def create_translation_page(self) -> QWidget:
     self.open_button.clicked.connect(self.controller.open_output_folder)
     self.start_button.clicked.connect(self.controller.start_backend_task)
     self.workflow_mode_combo.currentIndexChanged.connect(self._on_workflow_mode_changed)
+    self.skip_existing_switch.checkedChanged.connect(self._on_skip_existing_toggled)
+    self.workflow_pipeline_bar.step_clicked.connect(self.navigate_to_setting)
 
     return page
