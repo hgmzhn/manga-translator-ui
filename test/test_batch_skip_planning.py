@@ -146,7 +146,7 @@ def test_save_race_is_reported_as_skip_without_overwriting(tmp_path):
     [
         ({"template": True, "save_text": True}, "original", "existing_original_text"),
         ({"generate_and_export": True}, "translated", "existing_translated_text"),
-        ({"load_text": True}, "image", "existing_output"),
+        ({"load_text": True}, "image", "existing_output_without_project"),
         ({"colorize_only": True}, "image", "existing_output"),
         ({"upscale_only": True}, "image", "existing_output"),
         ({"inpaint_only": True}, "image", "existing_output"),
@@ -292,7 +292,9 @@ def test_text_export_write_error_is_not_a_success_path(tmp_path, monkeypatch):
     image.write_bytes(b"input")
     ctx = Context(image_name=str(image), text_regions=[])
     monkeypatch.setattr(workflow_service, "get_template_path_from_config", lambda: str(image))
-    monkeypatch.setattr(workflow_service, "generate_original_text", lambda *_: "Error writing to output file: disk full")
+    monkeypatch.setattr(
+        workflow_service, "generate_original_text", lambda *_, **_kw: "Error writing to output file: disk full",
+    )
     asyncio.run(translator._handle_template_and_save_text(ctx, _config()))
     assert not ctx.success and not ctx.output_path
     assert "disk full" in ctx.translation_error
@@ -770,7 +772,7 @@ def test_replacement_inpaint_is_published_only_with_a_matching_result(tmp_path, 
     image = Image.new("RGB", (6, 6), "white")
     ctx = Context(image_name=source, input=image, result=image.copy(), text_regions=[], img_inpainted=object())
     saved = []
-    monkeypatch.setattr(translator, "_save_inpainted_image", lambda path, data: saved.append((path, data)))
+    monkeypatch.setattr(translator, "_save_inpainted_image", lambda path, data: saved.append((path, data)) or path)
     if outcome == "skipped":
         _saved_image(output / "page.png")
     if outcome == "failed":

@@ -1743,6 +1743,7 @@ class MainAppLogic(QObject):
     # region 核心任务逻辑
     def start_file_scanning(self, task_config: dict):
         """启动后台文件扫描任务"""
+        self._last_task_report = None
         self.state_manager.set_translating(True)
         self.state_manager.set_status_message("正在准备文件...")
 
@@ -3952,7 +3953,9 @@ class TranslationRunnable(QRunnable):
         if not self._is_running:
             return
         output = info.get("output_path")
-        if output and not valid_output(output, allow_empty_text=True, layout=self.output_layout):
+        mode = (self.audit_options or {}).get("workflow_mode")
+        text_output = mode in {"export_original", "export_translation"}
+        if output and not valid_output(output, text_output=text_output, layout=self.output_layout):
             return
         self.signals.file_completed.emit(info)
 

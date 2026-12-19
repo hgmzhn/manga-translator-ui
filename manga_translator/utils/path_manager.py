@@ -158,8 +158,9 @@ def get_legacy_inpainted_path(image_path: str, create_dir: bool = True) -> str:
 
 
 @lru_cache(maxsize=32)
-def _duplicate_stems(directory: str, version: tuple[int, ...]) -> dict[str, set[str]]:
+def _image_names(directory: str, version: tuple[int, ...]) -> tuple[set[str], dict[str, set[str]]]:
     """Scan a directory once per version, even for a batch of thousands of pages."""
+    filenames = set()
     seen: dict[str, set[str]] = {}
     duplicates: dict[str, set[str]] = {}
     with os.scandir(directory) as entries:
@@ -169,6 +170,7 @@ def _duplicate_stems(directory: str, version: tuple[int, ...]) -> dict[str, set[
                 continue
             # macOS and network volumes can be case insensitive even though
             # normcase() is a no-op. Only the volume can prove a spelling alias.
+            filenames.add(os.path.normcase(entry.name))
             names = seen.setdefault(filename_bucket(stem), set())
             for prior in names:
                 try:
@@ -177,16 +179,21 @@ def _duplicate_stems(directory: str, version: tuple[int, ...]) -> dict[str, set[
                 except OSError:
                     continue
             names.add(stem)
-    return duplicates
+    return filenames, duplicates
 
 
 def _shared_stem(source: str) -> bool:
     directory, name = os.path.split(source)
     try:
-        info = os.stat(directory)
-        version = (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns)
+        version = file_version(os.stat(directory))
+        filenames, duplicates = _image_names(directory, version)
+        # Coarse directory timestamps can cover multiple writes. A new input
+        # missing from the scan invalidates its negative result for this stem.
+        if os.path.normcase(name) not in filenames and os.path.isfile(source):
+            _image_names.cache_clear()
+            _, duplicates = _image_names(directory, version)
         stem, ext = os.path.splitext(name)
-        aliases = _duplicate_stems(directory, version).get(filename_bucket(stem), ())
+        aliases = duplicates.get(filename_bucket(stem), ())
         for spelling in aliases:
             try:
                 if stem == spelling or os.path.samefile(source, os.path.join(directory, spelling + ext)):
@@ -446,6 +453,30 @@ def find_json_path(image_path: str) -> Optional[str]:
     return next((path for path in json_path_candidates(image_path) if os.path.isfile(path)), None)
 
 
+def _inpaint_marker(image_path: str) -> str:
+    # Keep the marker outside the cache directory, which may itself be read-only.
+    source = resolve_original_image_path(image_path)
+    return os.path.join(get_work_dir(source), f".{os.path.basename(source)}.mt-inpaint-stale")
+
+
+def set_inpaint_cache_valid(image_path: str, valid: bool) -> None:
+    """A failed refresh must not expose an older base to the editor or importer."""
+    marker = _inpaint_marker(image_path)
+    signature = b"mt-inpaint-stale-v1"
+    if valid:
+        if os.path.isfile(marker) and not os.path.islink(marker):
+            with open(marker, "rb") as stream:
+                if stream.read(64) != signature:
+                    return
+            os.unlink(marker)
+    elif not os.path.lexists(marker):
+        os.makedirs(os.path.dirname(marker), exist_ok=True)
+        with open(marker, "xb") as stream:
+            stream.write(signature)
+            stream.flush()
+            os.fsync(stream.fileno())
+
+
 def find_inpainted_path(image_path: str) -> Optional[str]:
     """
     查找修复后的图片文件
@@ -457,7 +488,7 @@ def find_inpainted_path(image_path: str) -> Optional[str]:
         找到的修复后图片路径，如果不存在返回None
     """
     inpainted_path = get_inpainted_path(image_path, create_dir=False)
-    if os.path.exists(inpainted_path):
+    if os.path.isfile(inpainted_path) and not os.path.lexists(_inpaint_marker(image_path)):
         return inpainted_path
     
     return None
@@ -496,7 +527,9 @@ def find_paint_overlay_path(image_path: str) -> Optional[str]:
     return None
 
 
-def find_txt_files(image_path: str) -> Tuple[Optional[str], Optional[str]]:
+def find_txt_files(
+    image_path: str, *, output_format: Optional[str] = None,
+) -> Tuple[Optional[str], Optional[str]]:
     """
     查找当前模板格式的原文和译文导出文件。
     
@@ -506,8 +539,9 @@ def find_txt_files(image_path: str) -> Tuple[Optional[str], Optional[str]]:
     Returns:
         (原文路径, 译文路径)，不存在的返回None
     """
-    original_path = get_original_txt_path(image_path, create_dir=False)
-    translated_path = get_translated_txt_path(image_path, create_dir=False)
+    output_format = _resolve_text_output_format(output_format)
+    original_path = get_original_txt_path(image_path, create_dir=False, output_format=output_format)
+    translated_path = get_translated_txt_path(image_path, create_dir=False, output_format=output_format)
 
     original_exists = original_path if os.path.exists(original_path) else None
     translated_exists = translated_path if os.path.exists(translated_path) else None

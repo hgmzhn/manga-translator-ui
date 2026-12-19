@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import time
 import weakref
 from collections import OrderedDict
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -211,6 +212,7 @@ class _CatalogItem:
         "failed",
         "failure_message",
         "task_status",
+        "completed_ns",
         "source_path",
         "json_path",
         "source_root",
@@ -239,6 +241,7 @@ class _CatalogItem:
         self.failed = bool(getattr(node, "failed", False))
         self.failure_message = getattr(node, "failure_message", None)
         self.task_status = "failed" if self.failed else ""
+        self.completed_ns = 0
         self.parent = parent
         self.row = row
         self.children = [_CatalogItem(child, self, index) for index, child in enumerate(node.children)]
@@ -361,21 +364,25 @@ class FileCatalogModel(QAbstractItemModel):
         completed = {}
         if self._task_active:
             completed = snapshot.unchanged_results(self.snapshot, {
-                item.path: (item.output_path, item.json_path, item.output_mtime_ns)
-                for item in self._image_items if item.task_status == "translated"
+                item.path: item for item in self._image_items
+                if item.task_status == "translated" and item.completed_ns > snapshot.output_scan_started_ns
             })
             if completed:
-                snapshot = snapshot.with_task_completions(completed)
+                snapshot = snapshot.with_task_completions({
+                    path: (item.output_path, item.json_path, item.output_mtime_ns)
+                    for path, item in completed.items()
+                })
         pending = {key for key, item in self._path_items.items() if item.task_status == "pending"}
         self.beginResetModel()
         self.snapshot = snapshot
         self._roots = [_CatalogItem(node, row=index) for index, node in enumerate(snapshot.roots)]
         self._thumbnails.clear()
         self._reindex()
-        for path in completed:
+        for path, previous in completed.items():
             item = self.item_for_path(path)
             if item and not item.failed:
                 item.task_status = "translated"
+                item.completed_ns = previous.completed_ns
         for key in pending:
             item = self._path_items.get(key)
             if item and not item.failed:
@@ -455,7 +462,7 @@ class FileCatalogModel(QAbstractItemModel):
         output_mtime_ns = 0
         if norm_output:
             if not valid_output(
-                norm_output, allow_empty_text=requires_output,
+                norm_output, text_output=requires_output,
                 layout=self._task_layout, verified_only=self._task_layout is not None,
             ):
                 return ()
@@ -475,6 +482,7 @@ class FileCatalogModel(QAbstractItemModel):
             item.failure_message = None
             item.failed_count = 0
             item.task_status = "translated"
+            item.completed_ns = time.perf_counter_ns()
             item.translated_count = 1
             updated_paths.append(item.path)
         self._emit_changes(candidates)
@@ -603,7 +611,7 @@ class FileCatalogModel(QAbstractItemModel):
             try:
                 info = os.stat(output)
                 if not valid_output(
-                    output, allow_empty_text=any(item.requires_output for item in candidates),
+                    output, text_output=any(item.requires_output for item in candidates),
                     layout=self._task_layout, verified_only=self._task_layout is not None,
                 ):
                     continue
@@ -616,6 +624,7 @@ class FileCatalogModel(QAbstractItemModel):
                 item.output_path = target
                 item.output_mtime_ns = info.st_mtime_ns
                 item.task_status = "translated"
+                item.completed_ns = time.perf_counter_ns()
                 item.translated_count = 1
                 accepted[source] = target
                 mtimes[target] = info.st_mtime_ns

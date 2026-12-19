@@ -26,6 +26,7 @@ from manga_translator.image_formats import (
     SUPPORTED_IMAGE_EXTENSIONS,
     resolve_pil_image_format,
 )
+from manga_translator.output_lock import publication_lock
 from manga_translator.output_paths import (
     OutputFileIndex,
     OutputLayout,
@@ -38,7 +39,6 @@ from manga_translator.output_publication import (
     image_target,
     mapped_output,
     preserve_output_mode,
-    publication_lock,
     require_complete_project,
 )
 from manga_translator.rendering.rich_text import is_redundant_plain_document
@@ -260,7 +260,7 @@ class ExportService:
                 owner = owners.get(os.path.normcase(os.path.basename(previous)))
                 if owner and owner != path_key(source_path):
                     return target
-                if OutputFileIndex().mapped_source(previous) in (None, path_key(source_path)):
+                if OutputFileIndex().belongs_to(previous, source_path):
                     return previous
         return target
 
@@ -815,7 +815,7 @@ class ExportService:
                 )
                 f.flush()
                 os.fsync(f.fileno())
-            with publication_lock():
+            with publication_lock(target):
                 if target != os.path.realpath(json_path):
                     raise OSError("Project target changed during encoding")
                 require_complete_project(target)
@@ -861,7 +861,7 @@ class ExportService:
 
             if not check_image(temp_output_path):
                 raise OSError("Image encoder did not produce a complete file")
-            with publication_lock():
+            with publication_lock(target):
                 if target != image_target(output_path, source_path):
                     raise OSError("Output target changed during encoding")
                 with mapped_output(output_path, source_path):

@@ -72,15 +72,19 @@ def test_replacement_keeps_the_inpaint_until_rendered_page_is_saved(tmp_path, mo
     monkeypatch.setattr(translator, "_run_mask_refinement", refine)
     monkeypatch.setattr(translator, "_run_inpainting", inpaint_page)
     monkeypatch.setattr(translator, "_run_text_rendering", render)
-    monkeypatch.setattr(translator, "_save_inpainted_image", lambda path, data: calls.append(
-        (path, data is inpaint, output.exists(), Path(get_json_path(path, create_dir=False)).exists())
-    ))
+    save_base = translator._save_inpainted_image
+
+    def record_save(path, data):
+        calls.append((path, data is inpaint, output.exists(), Path(get_json_path(path, create_dir=False)).exists()))
+        return save_base(path, data)
+
+    monkeypatch.setattr(translator, "_save_inpainted_image", record_save)
     page, = asyncio.run(replace.translate_batch_replace_translation(
         translator, [(str(source), config)], _save_info(output.parent)
     ))
     assert page.success, page.translation_error
     assert calls == [(str(source), True, True, True)]
-    assert page.img_inpainted is None
+    assert page.img_inpainted is None and not page.inpainted_regeneration_required
 
 
 @pytest.mark.parametrize("legacy", [False, True])
@@ -180,7 +184,7 @@ def test_a_later_project_writer_wins_even_before_replace_returns(tmp_path, monke
 
 
 @pytest.mark.parametrize("editor", [False, True])
-def test_changing_an_image_owner_cannot_leave_an_old_alternate_mapping(tmp_path, monkeypatch, editor):
+def test_reusing_a_vacated_path_cannot_leave_an_old_alternate_mapping(tmp_path, monkeypatch, editor):
     import os
 
     from services.export_service import ExportService
@@ -190,8 +194,7 @@ def test_changing_an_image_owner_cannot_leave_an_old_alternate_mapping(tmp_path,
     old, new = str(tmp_path / "page.jpg"), str(tmp_path / "other" / "page.png")
     output = tmp_path / "out"
     output.mkdir()
-    target = output / "page.png"
-    _saved_image(target)
+    target = output / "page.png"  # The old image was removed but its map entry remains.
     mapping = output / "translation_map.json"
     untouched = {str(output / "unrelated.png"): str(tmp_path / "unrelated.png")}
     mapping.write_text(json.dumps({str(target): old, **untouched}), encoding="utf-8")
@@ -230,12 +233,12 @@ def test_overwrite_follows_the_output_symlink_without_replacing_it(tmp_path, edi
     from services.export_service import ExportService
 
     source = str(tmp_path / "source.png")
-    target = tmp_path / "target.png"
+    target = tmp_path / "out" / "target.png"
+    target.parent.mkdir()
     _saved_image(target)
     if os.name == "posix":
         target.chmod(0o664)
     output = tmp_path / "out" / "result.png"
-    output.parent.mkdir()
     try:
         output.symlink_to(target)
     except OSError as exc:
@@ -253,8 +256,9 @@ def test_overwrite_follows_the_output_symlink_without_replacing_it(tmp_path, edi
 
 
 def test_an_interrupted_project_cannot_validate_a_previous_image(tmp_path, monkeypatch):
+    from manga_translator.output_lock import publication_lock
     from manga_translator.output_paths import pending_project_path
-    from manga_translator.output_publication import ProjectCommit, publication_lock
+    from manga_translator.output_publication import ProjectCommit
 
     source = tmp_path / "page.png"
     _saved_image(source)
@@ -265,7 +269,7 @@ def test_an_interrupted_project_cannot_validate_a_previous_image(tmp_path, monke
     project = Path(get_json_path(str(source)))
     previous = project.read_bytes()
     # Leave the durable checkpoint exactly as it is between the two renames.
-    with publication_lock():
+    with publication_lock(str(project)):
         ProjectCommit().write(str(project), json.dumps({str(source): {"regions": []}}).encode())
     checkpoint = Path(pending_project_path(str(project)))
     assert checkpoint.read_bytes() == previous
@@ -365,7 +369,7 @@ def test_failed_image_install_preserves_prior_mapping_and_picture(tmp_path, monk
 
     target = tmp_path / "page.png"
     prior = _saved_image(target)
-    previous = {str(target): str(tmp_path / "other.jpg")}
+    previous = {str(target): "page.jpg"}
     mapping = tmp_path / "translation_map.json"
     mapping.write_text(json.dumps(previous), encoding="utf-8")
     replace = os.replace
@@ -527,72 +531,179 @@ def test_legacy_page_can_be_manually_assigned_to_a_distinct_path(tmp_path):
     assert plan.resume_pages[0][2][0]["translation"] == "restored"
 
 
-@pytest.mark.parametrize("style", ["default", "wrapped", "zero"])
-@pytest.mark.parametrize("translated", [False, True])
-def test_import_accepts_an_empty_export_only_for_a_page_without_text(tmp_path, monkeypatch, style, translated):
-    from services.workflow_service import (
-        generate_original_text,
-        generate_translated_text,
-    )
+@pytest.mark.parametrize("editor", [False, True])
+@pytest.mark.parametrize("alias", ["direct", "link", "target"])
+def test_commit_rejects_a_file_claimed_after_planning_before_project_write(tmp_path, editor, alias):
+    from services.export_service import ExportService
 
-    from manga_translator.utils.translation_template import _write_default_template
+    from manga_translator.output_paths import OutputFileIndex
 
-    source = str(tmp_path / "blank.png")
-    _saved_image(Path(source))
-    project = Path(get_json_path(source))
-    project.write_text(json.dumps({source: {"regions": []}}), encoding="utf-8")
-    template = tmp_path / "template.json"
-    if style == "default":
-        _write_default_template(str(template))
-    elif style == "wrapped":
-        template.write_text("Header\n<original> => <translated>\nFooter", encoding="utf-8")
+    source = str(tmp_path / "input" / "page.jpg")
+    prior_source = str(tmp_path / "other" / "page.jpg")
+    target = tmp_path / "page.png"
+    previous = _saved_image(target)
+    output = recorded = target
+    if alias != "direct":
+        link = tmp_path / "alias.png"
+        try:
+            link.symlink_to(target)
+        except OSError as exc:
+            pytest.skip(f"Symbolic links unavailable: {exc}")
+        if alias == "link":
+            output = link
+        else:
+            recorded = link
+    mapping = tmp_path / "translation_map.json"
+    previous_map = json.dumps({str(recorded): prior_source}).encode()
+    mapping.write_bytes(previous_map)
+    image = Image.new("RGB", (7, 11), "red")
+    writes = []
+    if editor:
+        with pytest.raises(FileExistsError):
+            ExportService()._save_rendered_image(image, str(output), {}, source_path=source)
     else:
-        template.write_text("<original> => <translated>", encoding="utf-8")
-    export = generate_translated_text if translated else generate_original_text
-    path = get_translated_txt_path(source) if translated else get_original_txt_path(source)
-    assert export(str(project), str(template), path) == path
-    assert (Path(path).stat().st_size == 0) is (style == "zero")
-
-    translator = _translator(load_text=True)
-    monkeypatch.setattr(translator, "_get_default_template_path", lambda: str(template))
-    info = dict(_save_info(tmp_path / "out"), overwrite=True)
-    page, = asyncio.run(translator.translate_batch([(source, _config())], save_info=info))
-    assert page.success and not page.translation_error and page.output_path
-    with Image.open(page.output_path) as result:
-        assert result.size == (5, 6)
-
-    # A previously valid empty export must not hide newly recognized text.
-    _write_history(Path(source), "Recognized text", "Translated text")
-    original = project.read_bytes()
-    assert translator._preprocess_load_text_mode([(source, _config())])
-    assert project.read_bytes() == original
+        result = _translator()._save_translated_image(
+            image, str(output), source, overwrite=True, save_project=lambda writer: writes.append(writer) or True,
+        )
+        assert result is False and not writes
+    assert mapping.read_bytes() == previous_map and target.read_bytes() == previous
+    assert not OutputFileIndex().belongs_to(str(output), source)
 
 
-def test_template_override_is_shared_by_export_skip_and_import(tmp_path, monkeypatch):
-    from services import workflow_service
-    from services.task_audit_service import OutputDirectoryIndex
+@pytest.mark.parametrize("editor", [False, True])
+def test_output_symlink_cannot_redirect_a_save_outside_the_selected_directory(tmp_path, editor):
+    from services.export_service import ExportService
 
-    from manga_translator.utils.path_manager import find_txt_files
+    source = str(tmp_path / "page.png")
+    target = tmp_path / "elsewhere.png"
+    prior = _saved_image(target)
+    alias = tmp_path / "out" / "final.png"
+    alias.parent.mkdir()
+    try:
+        alias.symlink_to(target)
+    except OSError as exc:
+        pytest.skip(f"Symbolic links unavailable: {exc}")
+    image = Image.new("RGB", (9, 10), "red")
+    if editor:
+        with pytest.raises(OSError):
+            ExportService()._save_rendered_image(image, str(alias), {}, source_path=source)
+    else:
+        assert _translator()._save_translated_image(image, str(alias), source) is False
+    assert alias.is_symlink() and target.read_bytes() == prior
+    assert not (alias.parent / "translation_map.json").exists()
 
-    source = str(tmp_path / "漫画.png")
-    _saved_image(Path(source))
-    project = Path(get_json_path(source))
-    project.write_text(json.dumps({source: {"regions": []}}), encoding="utf-8")
-    template = tmp_path / "模板.txt"
-    template.write_text('output_format: tr.txt\nHeader\n<original> => <translated>\nFooter', encoding="utf-8")
-    monkeypatch.setenv("MANGA_TEMPLATE_PATH", str(template))
-    exported = workflow_service.generate_original_text(
-        str(project), workflow_service.get_template_path_from_config(),
+
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_failed_checkpoint_retirement_reports_incomplete_project_but_keeps_saved_image(
+    tmp_path, monkeypatch, interrupted,
+):
+    import os
+
+    from manga_translator.output_paths import pending_project_path
+    from manga_translator.utils.path_manager import find_json_path
+
+    source = tmp_path / "page.png"
+    _saved_image(source)
+    _write_history(source, "previous", "text")
+    output = tmp_path / "out"
+    project = Path(get_json_path(str(source)))
+    previous = project.read_bytes()
+    marker = Path(pending_project_path(str(project)))
+    if interrupted:
+        marker.write_bytes(previous)
+    replace, unlink = os.replace, os.unlink
+
+    def deny_retirement(path, *args, **kw):
+        if Path(path) == marker:
+            raise PermissionError("checkpoint locked")
+        return (replace if interrupted else unlink)(path, *args, **kw)
+
+    monkeypatch.setattr(os, "replace" if interrupted else "unlink", deny_retirement)
+    image = Image.new("RGB", (7, 11), "green")
+    ctx = Context(image_name=str(source), input=image, result=image.copy(), text_regions=[])
+    backend = _translator(save_text=True)
+    assert not backend._save_and_cleanup_context(ctx, dict(_save_info(output), overwrite=True), _config())
+    assert not ctx.success and not ctx.json_path and not ctx.result
+    assert "checkpoint locked" in ctx.translation_error
+    assert ctx.output_path == str(output / source.name)
+    assert marker.read_bytes() == previous and not find_json_path(str(source))
+    with Image.open(ctx.output_path) as saved:
+        assert saved.size == (7, 11)
+
+
+@pytest.mark.parametrize("interruption", ["before", "during", "changed"])
+def test_batch_edit_cannot_overwrite_a_pending_or_replaced_project(tmp_path, monkeypatch, interruption):
+    from services import batch_edit_engine as engine
+
+    from manga_translator.output_paths import pending_project_path
+
+    source = str(tmp_path / "page.png")
+    project = get_json_path(source)
+    region = {"texts": ["a"], "lines": [[[0, 0], [2, 0], [2, 4], [0, 4]]], "font_size": 20}
+    saved = json.dumps({source: {"regions": [region]}}).encode()
+    Path(project).write_bytes(saved)
+    marker = Path(pending_project_path(project))
+    scheme = {"actions": [{"type": "set_fields", "fields": {"font_size": 25}}]}
+    selected = [item.key for item in engine.scan_matches([project], scheme).matches]
+    assert selected == [(project, source, 0)]
+    if interruption == "before":
+        marker.write_bytes(saved)
+    else:
+        update = engine.apply_scheme_to_region
+
+        def interrupt(*args):
+            if interruption == "changed":
+                Path(project).write_bytes(saved + b"\n")
+            else:
+                marker.write_bytes(saved)
+            return update(*args)
+
+        monkeypatch.setattr(engine, "apply_scheme_to_region", interrupt)
+    report = engine.apply_matches(selected, scheme)
+    assert report.errors and not report.written_files and not report.changed_regions
+    expected = saved + (b"\n" if interruption == "changed" else b"")
+    assert Path(project).read_bytes() == expected and not engine.has_backup(project)
+    if marker.exists():
+        Path(project + ".bak").write_bytes(b"earlier")
+        assert engine.restore_files([project]).errors
+        assert Path(project).read_bytes() == expected and Path(project + ".bak").read_bytes() == b"earlier"
+
+
+@pytest.mark.parametrize("raised", [False, True])
+def test_failed_replacement_inpaint_cannot_reuse_an_old_base(tmp_path, monkeypatch, raised):
+    import numpy as np
+
+    from manga_translator.utils.path_manager import (
+        find_inpainted_path,
+        find_json_path,
+        get_inpainted_path,
     )
-    assert exported.endswith("_original.tr.txt")
-    assert find_txt_files(source) == (exported, None)
-    assert OutputDirectoryIndex().find_existing_output(source, workflow_mode="export_original") == exported
-    plan = plan_batch_inputs(
-        _translator(template=True, save_text=True), [(source, _config())], _save_info(tmp_path / "out"),
-    )
-    assert plan.skipped_count == 1
 
-    importer = _translator(load_text=True)
-    assert not importer._preprocess_load_text_mode([(source, _config())])
-    Path(exported).write_text("Header", encoding="utf-8")
-    assert importer._preprocess_load_text_mode([(source, _config())])
+    source = tmp_path / "page.png"
+    _saved_image(source)
+    previous = Path(get_inpainted_path(str(source)))
+    prior = _saved_image(previous)
+    translator = _translator(save_text=True, save_mask=True, replace_translation=True)
+    config = _config()
+    config.render.enable_template_alignment = False
+    image = Image.new("RGB", (5, 6), "green")
+    base = np.full((6, 5, 3), 50, dtype=np.uint8)
+    ctx = Context(image_name=str(source), input=image, result=image.copy(), text_regions=[],
+                  mask=np.ones((6, 5), dtype=np.uint8), img_inpainted=base)
+
+    def denied(*args, **kwargs):
+        if raised:
+            raise OSError("inpaint cache locked")
+        return None
+
+    with monkeypatch.context() as patch:
+        patch.setattr(translator, "_save_inpainted_image", denied)
+        assert translator._save_and_cleanup_context(ctx, _save_info(tmp_path / "out"), config, "REPLACE")
+    assert ctx.success and ctx.inpainted_regeneration_required
+    assert Path(ctx.output_path).is_file() and find_json_path(str(source))
+    assert previous.read_bytes() == prior and not find_inpainted_path(str(source))
+    # The very next successful refresh may reuse the new clean base.
+    assert translator._save_inpainted_image(str(source), base)
+    assert find_inpainted_path(str(source)) == str(previous)
+    with Image.open(previous) as saved:
+        assert saved.getpixel((0, 0)) == (50, 50, 50)

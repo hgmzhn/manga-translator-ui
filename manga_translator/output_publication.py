@@ -8,47 +8,20 @@ import logging
 import os
 import stat
 import tempfile
-import threading
 from contextlib import contextmanager
 
 from .output_paths import (
+    OutputOwners,
     atomic_write_bytes,
     check_image,
     file_identity,
     file_version,
     path_key,
     pending_project_path,
+    same_path,
 )
 
 logger = logging.getLogger("manga_translator")
-_writer = threading.Lock()
-
-
-@contextmanager
-def publication_lock():
-    """Share one commit lock across local CLI/editor workers. Never unlink a live lock."""
-    user = os.getuid() if hasattr(os, "getuid") else "user"
-    name = os.path.join(tempfile.gettempdir(), f"manga-translator-{user}.lock")
-    with _writer:
-        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
-        with os.fdopen(os.open(name, flags, 0o600), "r+b") as handle:
-            if os.name == "nt":
-                import msvcrt
-
-                msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
-            else:
-                import fcntl
-
-                fcntl.flock(handle, fcntl.LOCK_EX)
-            # Closing the descriptor also releases the lock after an exception.
-            yield
-
-
-def write_project(path: str, data: bytes) -> None:
-    """Standalone JSON writers participate in the same lock as paired saves."""
-    with publication_lock():
-        require_complete_project(path)
-        atomic_write_bytes(path, data)
 
 
 def require_complete_project(path: str) -> None:
@@ -60,7 +33,10 @@ def require_complete_project(path: str) -> None:
 def image_target(output: str, source: str | None) -> str:
     """Stage and replace on the target volume without destroying an existing symlink."""
     target = os.path.realpath(output)
-    if source and path_key(target) == path_key(os.path.realpath(source)):
+    directory = os.path.realpath(os.path.dirname(os.path.abspath(output)))
+    if not same_path(os.path.dirname(target), directory):
+        raise OSError(f"Output link leaves the selected directory: {output}")
+    if source and same_path(target, os.path.realpath(source)):
         raise ValueError("Refusing to replace the source image")
     if os.path.exists(target) and not os.path.isfile(target):
         raise OSError(f"Output is not a regular file: {output}")
@@ -72,6 +48,10 @@ def _unchanged(path: str, identity: tuple[int, ...]) -> bool:
         return file_identity(os.stat(path, follow_symlinks=False)) == identity
     except FileNotFoundError:
         return False
+
+
+class ProjectRecoveryError(OSError):
+    """The image was published, but the project still needs recovery."""
 
 
 class ProjectCommit:
@@ -106,6 +86,10 @@ class ProjectCommit:
         self.installed = path, atomic_write_bytes(path, data)
 
     def __exit__(self, exc_type, exc, tb):
+        if isinstance(exc, ProjectRecoveryError):
+            # The new pixels already exist. Keep the recovery copy and hide the
+            # unconfirmed project instead of rolling it back to unrelated data.
+            return
         if exc_type and self.installed:
             path, identity = self.installed
             if _unchanged(path, identity):
@@ -118,6 +102,8 @@ class ProjectCommit:
         path, identity = self.pending
         try:
             if not _unchanged(path, identity):
+                if os.path.lexists(path):
+                    raise OSError("Recovery marker changed during save")
                 return
             if self.interrupted:
                 # Retain the original checkpoint across every failed retry. Only
@@ -131,6 +117,10 @@ class ProjectCommit:
             else:
                 os.unlink(path)
         except OSError as error:
+            if exc_type is None:
+                raise ProjectRecoveryError(
+                    f"Image saved, but the project is unavailable. Check {path}: {error}"
+                ) from error
             logger.warning("Could not retire project recovery file %s: %s", path, error)
 
 
@@ -138,6 +128,8 @@ class ProjectCommit:
 def mapped_output(output: str, source: str | None):
     """Invalidate a prior owner before replacing pixels, then record the new one."""
     map_path = os.path.join(os.path.dirname(output), "translation_map.json")
+    if os.path.islink(map_path):
+        raise OSError(f"Refusing to publish through a linked source map: {map_path}")
     damaged = None
     try:
         with open(map_path, "rb") as stream:
@@ -155,11 +147,18 @@ def mapped_output(output: str, source: str | None):
     def save():
         return atomic_write_bytes(map_path, json.dumps(mapping, ensure_ascii=False, indent=4).encode("utf-8"))
 
-    output_key = path_key(output)
-    keys = [key for key in mapping if path_key(key) == output_key]
-    if len(keys) == 1 and source and isinstance(mapping[keys[0]], str) and path_key(mapping[keys[0]]) == path_key(source):
-        yield
-        return
+    owners = OutputOwners(os.path.dirname(output), mapping)
+    keys = owners.keys_for(output)
+    if os.path.isfile(output) and keys:
+        # A separate job may have claimed the path since planning, including
+        # through a case alias or a symlink. Check before writing the project.
+        if not source or any(
+            not isinstance(mapping[key], str) or not same_path(mapping[key], source) for key in keys
+        ):
+            raise FileExistsError(f"Output is owned by another page: {output}")
+        if any(path_key(key) == path_key(output) for key in keys):
+            yield
+            return
     if keys:
         old_image = file_version(os.stat(output)) if os.path.isfile(output) else None
         prior = {key: mapping.pop(key) for key in keys}
@@ -177,6 +176,8 @@ def mapped_output(output: str, source: str | None):
         raise
     if source:
         mapping[os.path.normpath(output)] = os.path.normpath(source)
+        if os.path.islink(output):
+            mapping[os.path.realpath(output)] = os.path.normpath(source)
         try:
             if damaged is not None:
                 with tempfile.NamedTemporaryFile(

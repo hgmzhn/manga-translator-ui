@@ -67,7 +67,7 @@ def get_translation_output_format(template_path: Optional[str] = None) -> str:
     """读取模板配置的导出扩展名；文件缺失或无参数时默认 JSON。"""
     final_path = template_path or resolve_translation_template()
     try:
-        with open(final_path, 'r', encoding='utf-8') as f:
+        with open(final_path, 'r', encoding='utf-8-sig') as f:
             template_string = f.read()
         output_format, _ = parse_translation_template_config(template_string)
         return output_format

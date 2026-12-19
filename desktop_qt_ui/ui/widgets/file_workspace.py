@@ -213,14 +213,11 @@ class _WorkspaceDelegate(QStyledItemDelegate):
 
                 done_clamped = max(0, min(done, total))
                 failed_clamped = max(0, min(failed, total - done_clamped))
-                done_w = int(round(bar_width * (done_clamped / total))) if done_clamped > 0 else 0
-                if done_clamped > 0 and done_w == 0:
-                    done_w = 2
-                fail_w = int(round(bar_width * (failed_clamped / total))) if failed_clamped > 0 else 0
-                if failed_clamped > 0 and fail_w == 0:
-                    fail_w = 2
-                if done_w + fail_w > bar_width:
-                    fail_w = max(0, bar_width - done_w)
+                # Even 1 failure out of hundreds must remain visible after rounding.
+                done_w = max(2, round(bar_width * done_clamped / total)) if done_clamped else 0
+                fail_w = max(2, round(bar_width * failed_clamped / total)) if failed_clamped else 0
+                done_w = min(done_w, bar_width - (2 if fail_w else 0))
+                fail_w = min(fail_w, bar_width - done_w)
 
                 success_color = QColor("#6BCB77" if isDarkTheme() else "#0F9D58")
                 fail_color = QColor("#F87171" if isDarkTheme() else "#DC2626")

@@ -81,9 +81,9 @@ class OutputDirectoryIndex(OutputFileIndex):
         self.layout = layout
 
     def valid_reported_output(self, output, source, mode, minimum=0) -> bool:
-        """Use the same checks for live completions, retry skips and the final report."""
+        """Use the same checks for live completions, incremental skips and the final report."""
         text = mode in {"export_original", "export_translation"}
-        return valid_output(output, minimum, allow_empty_text=text, layout=self.layout) and (
+        return valid_output(output, minimum, text_output=text, layout=self.layout) and (
             text or mode == "translate_json_only" or self.belongs_to(output, source)
         )
 
@@ -111,7 +111,7 @@ class OutputDirectoryIndex(OutputFileIndex):
             return None
         if workflow_mode in {"export_translation", "export_original"}:
             return expected if valid_output(
-                expected, min_mtime_ns or 0, allow_empty_text=True, layout=self.layout,
+                expected, min_mtime_ns or 0, text_output=True, layout=self.layout,
             ) else None
         allow_alternate = workflow_mode != "translate_json_only" and (
             self.layout.allow_other_format(source_path, output_format)
@@ -468,15 +468,18 @@ def build_task_audit_report(
         res = result_by_key.get(key)
 
         if res is not None and res.get("skipped"):
-            skipped_total += 1
-            group_skipped[group_key] += 1
-            if source_root and _is_archive_path(source_root) and (
-                res.get("skip_reason") == "missing_required_original_text"
-                or not res.get("output_path")
-                or not valid_output(res["output_path"], allow_empty_text=text_export)
-            ):
-                unavailable[group_key] = unavailable.get(group_key, 0) + 1
-            continue
+            # A deliberately reused file may predate this run. It must still be
+            # readable and owned by this page when the folder finishes.
+            output = res.get("output_path")
+            if not output or not verify_disk_outputs or index.valid_reported_output(output, source_path, workflow_mode):
+                skipped_total += 1
+                group_skipped[group_key] += 1
+                if source_root and _is_archive_path(source_root) and (
+                    not output or res.get("skip_reason") == "missing_required_original_text"
+                ):
+                    unavailable[group_key] = unavailable.get(group_key, 0) + 1
+                continue
+            res = {"success": False, "reason_kind": "missing", "error": missing_output_reason}
 
         if res is not None and not res.get("success"):
             # A failed retry may have left an artifact from a previous round. Keep
@@ -556,7 +559,7 @@ def build_task_audit_report(
             skipped_total += 1
             continue
         if res.get("success") and res.get("output_path") and (
-            not verify_disk_outputs or valid_output(str(res["output_path"]), minimum, allow_empty_text=text_export)
+            not verify_disk_outputs or valid_output(str(res["output_path"]), minimum, text_output=text_export)
         ):
             succeeded_total += 1
             saved_files.append(os.path.normpath(str(res["output_path"])))
