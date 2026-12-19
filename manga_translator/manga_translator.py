@@ -7,6 +7,7 @@ import tempfile
 import time
 import traceback
 import unicodedata
+from contextlib import nullcontext
 from typing import Any, Callable, List, Optional, Tuple
 
 import cv2
@@ -135,6 +136,7 @@ from .utils.path_manager import (
     get_json_path,
     get_original_txt_path,
     get_work_image_path,
+    inpaint_cache_marker,
     set_inpaint_cache_valid,
 )
 from .utils.translation_text import remove_trailing_period_if_needed
@@ -688,10 +690,15 @@ class MangaTranslator:
             if not check_image(temporary):
                 raise OSError("Image encoder did not produce a complete file")
             try:
-                projects = []
+                lock_paths = []
                 if save_project is not None:
-                    projects.append(os.path.realpath(self.text_output_file or get_json_path(image_path)))
-                with publication_lock(target, *projects), ProjectCommit() as project:
+                    project_path = os.path.realpath(self.text_output_file or get_json_path(image_path))
+                    lock_paths.append(project_path)
+                if finish_project is not None:
+                    # Acquire the clean base lock with the image and project. Nested
+                    # directory locks can deadlock on POSIX when paths coincide.
+                    lock_paths.append(inpaint_cache_marker(image_path, create_dir=True))
+                with publication_lock(target, *lock_paths), ProjectCommit() as project:
                     if target != image_target(output_path, image_path):
                         raise OSError("Output target changed during encoding")
                     if not overwrite and valid_output(output_path):
@@ -699,9 +706,9 @@ class MangaTranslator:
                     with mapped_output(output_path, image_path):
                         if save_project is not None:
                             def write_locked_project(path, data):
-                                if os.path.realpath(path) != projects[0]:
+                                if os.path.realpath(path) != project_path:
                                     raise OSError("Project target changed during encoding")
-                                project.write(projects[0], data)
+                                project.write(project_path, data)
 
                             if not save_project(write_locked_project):
                                 raise OSError("Failed to save project JSON")
@@ -782,7 +789,7 @@ class MangaTranslator:
                 # The project checkpoint still hides this page while the editor
                 # cache is refreshed. It is optional once the old base is excluded.
                 try:
-                    if not self._save_inpainted_image(ctx.image_name, ctx.img_inpainted):
+                    if not self._save_inpainted_image(ctx.image_name, ctx.img_inpainted, locked=True):
                         raise OSError("Inpainted image was not saved")
                 except Exception as exc:
                     set_inpaint_cache_valid(ctx.image_name, False)
@@ -1311,6 +1318,8 @@ class MangaTranslator:
         self,
         image_path: str,
         inpainted_img: np.ndarray,
+        *,
+        locked: bool = False,
     ) -> Optional[str]:
         if inpainted_img is None:
             return None
@@ -1324,11 +1333,14 @@ class MangaTranslator:
                 staged = stream.name
             if not self._save_image_to_path(staged, inpainted_img, "Inpainted image", source_image_path=image_path):
                 return None
-            if not check_image(staged) or target != image_target(destination, image_path):
+            if not check_image(staged):
                 return None
-            install_image(staged, target, True)
-            staged = None
-            set_inpaint_cache_valid(image_path, True)
+            with nullcontext() if locked else publication_lock(inpaint_cache_marker(image_path)):
+                if target != image_target(destination, image_path):
+                    return None
+                install_image(staged, target, True)
+                staged = None
+                set_inpaint_cache_valid(image_path, True)
             return destination
         except (OSError, ValueError) as exc:
             logger.warning("Could not save inpainted image for %s: %s", image_path, exc)

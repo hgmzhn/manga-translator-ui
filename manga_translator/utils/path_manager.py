@@ -12,6 +12,7 @@ from typing import Optional, Tuple
 
 from manga_translator.image_formats import SUPPORTED_IMAGE_EXTENSIONS
 from manga_translator.output_paths import (
+    atomic_write_bytes,
     file_version,
     filename_bucket,
     pending_project_path,
@@ -453,28 +454,31 @@ def find_json_path(image_path: str) -> Optional[str]:
     return next((path for path in json_path_candidates(image_path) if os.path.isfile(path)), None)
 
 
-def _inpaint_marker(image_path: str) -> str:
+def inpaint_cache_marker(image_path: str, *, create_dir: bool = False) -> str:
     # Keep the marker outside the cache directory, which may itself be read-only.
     source = resolve_original_image_path(image_path)
-    return os.path.join(get_work_dir(source), f".{os.path.basename(source)}.mt-inpaint-stale")
+    directory = get_work_dir(source)
+    if create_dir:
+        os.makedirs(directory, exist_ok=True)
+    return os.path.join(directory, f".{os.path.basename(source)}.mt-inpaint-stale")
 
 
 def set_inpaint_cache_valid(image_path: str, valid: bool) -> None:
-    """A failed refresh must not expose an older base to the editor or importer."""
-    marker = _inpaint_marker(image_path)
+    """Update the stale flag while the caller holds the work directory lock."""
+    marker = inpaint_cache_marker(image_path)
     signature = b"mt-inpaint-stale-v1"
     if valid:
-        if os.path.isfile(marker) and not os.path.islink(marker):
-            with open(marker, "rb") as stream:
-                if stream.read(64) != signature:
-                    return
-            os.unlink(marker)
+        if not os.path.lexists(marker):
+            return
+        if os.path.islink(marker) or not os.path.isfile(marker):
+            raise OSError(f"Unexpected inpaint marker: {marker}")
+        with open(marker, "rb") as stream:
+            if stream.read(64) != signature:
+                raise OSError(f"Unrecognized inpaint marker: {marker}")
+        os.unlink(marker)
     elif not os.path.lexists(marker):
         os.makedirs(os.path.dirname(marker), exist_ok=True)
-        with open(marker, "xb") as stream:
-            stream.write(signature)
-            stream.flush()
-            os.fsync(stream.fileno())
+        atomic_write_bytes(marker, signature)
 
 
 def find_inpainted_path(image_path: str) -> Optional[str]:
@@ -488,7 +492,7 @@ def find_inpainted_path(image_path: str) -> Optional[str]:
         找到的修复后图片路径，如果不存在返回None
     """
     inpainted_path = get_inpainted_path(image_path, create_dir=False)
-    if os.path.isfile(inpainted_path) and not os.path.lexists(_inpaint_marker(image_path)):
+    if os.path.isfile(inpainted_path) and not os.path.lexists(inpaint_cache_marker(image_path)):
         return inpainted_path
     
     return None
