@@ -33,9 +33,9 @@ from .output_paths import (
 from .output_publication import (
     ProjectCommit,
     ProjectRecoveryError,
-    image_target,
     install_image,
     mapped_output,
+    publication_target,
     require_complete_project,
 )
 from .server_paths import normalize_server_resource_path
@@ -688,7 +688,7 @@ class MangaTranslator:
         try:
             # An image must not become an incremental skip before its required
             # metadata has been written. Stage beside the destination on every OS.
-            target = image_target(output_path, image_path)
+            target = publication_target(output_path, image_path)
             with tempfile.NamedTemporaryFile(
                 dir=os.path.dirname(target), suffix=".tmp", delete=False,
             ) as stream:
@@ -702,23 +702,25 @@ class MangaTranslator:
             try:
                 lock_paths = []
                 if save_project is not None:
-                    project_path = os.path.realpath(self.text_output_file or get_json_path(image_path))
+                    project_path = self._project_target(self.text_output_file or get_json_path(image_path), image_path)
                     lock_paths.append(project_path)
                 if finish_project is not None:
                     # Acquire the clean base lock with the image and project. Nested
                     # directory locks can deadlock on POSIX when paths coincide.
                     lock_paths.append(inpaint_cache_marker(image_path, create_dir=True))
                 with publication_lock(target, *lock_paths), ProjectCommit() as project:
-                    if target != image_target(output_path, image_path):
+                    if target != publication_target(output_path, image_path):
                         raise OSError("Output target changed during encoding")
                     if not overwrite and valid_output(output_path):
                         return occupied_result()
                     with mapped_output(output_path, image_path):
                         if save_project is not None:
                             def write_locked_project(path, data):
-                                if os.path.realpath(path) != project_path:
+                                if self._project_target(path, image_path) != project_path:
                                     raise OSError("Project target changed during encoding")
-                                project.write(project_path, data)
+                                project.write(
+                                    project_path, data, source=image_path, sidecar=not self.text_output_file,
+                                )
 
                             if not save_project(write_locked_project):
                                 raise OSError("Failed to save project JSON")
@@ -881,6 +883,11 @@ class MangaTranslator:
             self._mark_context_failure(ctx, exc, stage="saving")
             logger.error(f"Error saving project JSON for {os.path.basename(ctx.image_name)}: {exc}")
 
+    def _project_target(self, path: str, source: str) -> str:
+        # An explicitly chosen project can be shared. Automatically discovered
+        # sidecars must stay in the directory chosen by the path manager.
+        return os.path.realpath(path) if self.text_output_file else publication_target(path, source)
+
     def _save_text_to_file(
         self, image_path: str, ctx: Context, config: Config = None,
         write_json: Callable[[str, bytes], None] | None = None,
@@ -889,9 +896,9 @@ class MangaTranslator:
         path = self.text_output_file or get_json_path(image_path)
         if write_json is not None:  # The paired image writer already holds both locks.
             return self._write_text_page(image_path, ctx, config, path, write_json)
-        target = os.path.realpath(path)
+        target = self._project_target(path, image_path)
         with publication_lock(target):
-            if os.path.realpath(path) != target:
+            if self._project_target(path, image_path) != target:
                 raise OSError("Project target changed before save")
             require_complete_project(target)
             return self._write_text_page(image_path, ctx, config, target, atomic_write_bytes)
@@ -1336,7 +1343,7 @@ class MangaTranslator:
         staged = None
         try:
             destination = get_inpainted_path(image_path, create_dir=True)
-            target = image_target(destination, image_path)
+            target = publication_target(destination, image_path)
             with tempfile.NamedTemporaryFile(
                 dir=os.path.dirname(target), suffix=os.path.splitext(destination)[1], delete=False,
             ) as stream:
@@ -1346,7 +1353,7 @@ class MangaTranslator:
             if not check_image(staged):
                 return None
             with nullcontext() if locked else publication_lock(inpaint_cache_marker(image_path)):
-                if target != image_target(destination, image_path):
+                if target != publication_target(destination, image_path):
                     return None
                 install_image(staged, target, True)
                 staged = None

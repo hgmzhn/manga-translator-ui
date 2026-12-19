@@ -270,7 +270,9 @@ def test_an_interrupted_project_cannot_validate_a_previous_image(tmp_path, monke
     previous = project.read_bytes()
     # Leave the durable checkpoint exactly as it is between the two renames.
     with publication_lock(str(project)):
-        ProjectCommit().write(str(project), json.dumps({str(source): {"regions": []}}).encode())
+        ProjectCommit().write(
+            str(project), json.dumps({str(source): {"regions": []}}).encode(), source=str(source), sidecar=True,
+        )
     checkpoint = Path(pending_project_path(str(project)))
     assert checkpoint.read_bytes() == previous
     translator = _translator(save_text=True)
@@ -627,6 +629,7 @@ def test_failed_checkpoint_retirement_reports_incomplete_project_but_keeps_saved
     assert "checkpoint locked" in ctx.translation_error
     assert ctx.output_path == str(output / source.name)
     assert marker.read_bytes() == previous and not find_json_path(str(source))
+    assert not list(project.parent.glob(".mt-recovered-*.bak"))
     with Image.open(ctx.output_path) as saved:
         assert saved.size == (7, 11)
 
@@ -783,3 +786,197 @@ def test_photoshop_script_excludes_a_stale_inpaint_layer(tmp_path, monkeypatch):
         set_inpaint_cache_valid(source, valid)
         photoshop_export(str(tmp_path / "page.psd"), Context(), image_path=source, script_only=True)
         assert (cache.name in script.read_text(encoding="utf-8")) is valid
+
+
+def test_exact_owner_survives_a_directory_scan_error(tmp_path, monkeypatch):
+    import os
+
+    from manga_translator.output_paths import OutputFileIndex
+
+    target = tmp_path / "page.png"
+    prior = _saved_image(target)
+    source = str(tmp_path / "other.jpg")
+    (tmp_path / "translation_map.json").write_text(json.dumps({str(target): source}), encoding="utf-8")
+    scandir = os.scandir
+
+    def deny_listing(path):
+        if Path(path) == tmp_path:
+            raise PermissionError("directory is not listable")
+        return scandir(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "scandir", deny_listing)
+        index = OutputFileIndex()
+        assert index.belongs_to(str(target), source, require_map=True)
+        assert not index.belongs_to(str(target), str(tmp_path / "page.jpg"))
+    assert target.read_bytes() == prior
+
+
+@pytest.mark.parametrize("first", ["real", "alias"])
+def test_publishing_through_a_directory_link_keeps_both_mapping_keys(tmp_path, first):
+    from manga_translator.output_publication import mapped_output
+
+    folder = tmp_path / "real"
+    folder.mkdir()
+    alias = tmp_path / "alias"
+    try:
+        alias.symlink_to(folder, target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"Directory links unavailable: {exc}")
+    target = folder / "Page.png"
+    link = alias / target.name
+    source = str(tmp_path / "Page.jpg")
+    _saved_image(target)
+    mapping = folder / "translation_map.json"
+    mapping.write_text(json.dumps({str(target if first == "real" else link): source}), encoding="utf-8")
+    with mapped_output(str(link), source):
+        _saved_image(link)
+    saved = json.loads(mapping.read_bytes())
+    assert saved[str(target)] == saved[str(link)] == source
+    with pytest.raises(FileExistsError), mapped_output(str(target), str(tmp_path / "Other.jpg")):
+        pytest.fail("foreign owner accepted")
+
+
+def test_text_export_needs_no_directory_listing_and_retains_an_existing_lock_file(tmp_path):
+    import os
+
+    from manga_translator.output_paths import valid_output, write_text_export
+
+    directory = tmp_path / "out"
+    directory.mkdir()
+    target = str(directory / "page.txt")
+    lock = directory / ".mt-publish.lock"
+    if os.name == "posix":
+        directory.chmod(0o300)
+    try:
+        write_text_export(target, "")
+        assert valid_output(target, text_output=True)
+        assert not lock.exists()
+        lock.write_bytes(b"unrelated")
+        write_text_export(target, "complete")
+        assert Path(target).read_bytes() == b"complete"
+        assert lock.read_bytes() == b"unrelated"
+    finally:
+        if os.name == "posix":
+            directory.chmod(0o700)
+
+
+def test_editor_merges_the_current_page_with_the_latest_locked_project(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+
+    from services import export_service
+
+    source = str(tmp_path / "page.png")
+    other = str(tmp_path / "other.png")
+    _saved_image(Path(source))
+    project = Path(get_json_path(source))
+    data = {source: {"regions": [], "upscale_ratio": 2}, other: {"regions": []}}
+    project.write_text(json.dumps(data), encoding="utf-8")
+    lock = export_service.publication_lock
+
+    @contextmanager
+    def update_before_lock(*paths):
+        data[source]["upscale_ratio"] = 4
+        data[other]["paint_overlay"] = "latest"
+        project.write_text(json.dumps(data), encoding="utf-8-sig")
+        with lock(*paths):
+            yield
+
+    monkeypatch.setattr(export_service, "publication_lock", update_before_lock)
+    export_service.ExportService().save_editor_project(source, [], None, {})
+    saved = json.loads(project.read_bytes())
+    assert saved[source]["upscale_ratio"] == 4 and saved[other] == data[other]
+    assert saved[source]["skip_text_replacements"]
+
+
+@pytest.mark.parametrize("editor", [True, False])
+def test_implicit_project_link_cannot_redirect_an_edit_to_another_directory(tmp_path, editor):
+    from services.export_service import ExportService
+
+    source = str(tmp_path / "page.png")
+    _saved_image(Path(source))
+    project = Path(get_json_path(source))
+    external = tmp_path / "elsewhere.json"
+    previous = json.dumps({source: {"regions": [], "last_export_dir": "other"}}).encode()
+    external.write_bytes(previous)
+    try:
+        project.symlink_to(external)
+    except OSError as exc:
+        pytest.skip(f"Symbolic links unavailable: {exc}")
+    if editor:
+        with pytest.raises(OSError, match="directory"):
+            ExportService().save_editor_project(source, [], None, {})
+    else:
+        ctx = Context(image_name=source, text_regions=[], success=True)
+        _translator(save_text=True)._write_project_metadata(ctx, _config())
+        assert not ctx.success
+    assert project.is_symlink() and external.read_bytes() == previous
+
+
+@pytest.mark.parametrize("had_project", [False, True])
+def test_only_the_interrupted_page_may_retire_a_shared_project_checkpoint(tmp_path, had_project):
+    from manga_translator.output_paths import pending_project_path
+    from manga_translator.output_publication import ProjectCommit
+
+    first, second = str(tmp_path / "a.png"), str(tmp_path / "b.png")
+    for path in (first, second):
+        _saved_image(Path(path))
+    project = tmp_path / "book.json"
+    data = {first: {"regions": []}, second: {"regions": [], "paint_overlay": "other"}} if had_project else {}
+    previous = json.dumps(data).encode() if had_project else b""
+    if had_project:
+        project.write_bytes(previous)
+    data[first] = {"regions": [{"text": "unfinished"}]}
+    unfinished = json.dumps(data).encode()
+    ProjectCommit().write(str(project), unfinished, source=first)
+    marker = Path(pending_project_path(str(project)))
+    backend = _translator(save_text=True, save_text_file=str(project))
+    output = tmp_path / "out"
+
+    def save(source):
+        image = Image.new("RGB", (7, 11), "green")
+        ctx = Context(image_name=source, input=image, result=image.copy(), text_regions=[])
+        return backend._save_and_cleanup_context(ctx, dict(_save_info(output), overwrite=True), _config())
+
+    assert not save(second)
+    assert marker.read_bytes() == previous and project.read_bytes() == unfinished
+    assert not (output / "b.png").exists()
+    assert save(first)
+    assert (output / "a.png").is_file() and not marker.exists()
+    assert [p.read_bytes() for p in project.parent.glob(".mt-recovered-*.bak")] == [previous]
+    if had_project:
+        assert json.loads(project.read_bytes())[second] == data[second]
+    assert save(second)
+
+
+@pytest.mark.parametrize("marker_failure", [False, True])
+def test_export_result_reports_the_written_base_even_when_marker_cleanup_fails(tmp_path, monkeypatch, marker_failure):
+    from types import SimpleNamespace
+
+    from services.export_service import BackendRenderResult, ExportService
+
+    from manga_translator.utils.path_manager import (
+        get_inpainted_path,
+        inpaint_cache_marker,
+    )
+
+    source = str(tmp_path / "page.png")
+    _saved_image(Path(source))
+    marker = Path(inpaint_cache_marker(source, create_dir=True))
+    if marker_failure:
+        marker.write_bytes(b"unrelated")
+    service = ExportService()
+    image = Image.new("RGB", (5, 6), "red")
+    job = SimpleNamespace(
+        export_base=SimpleNamespace(kind="backend_inpaint", source_image=image), config={}, source_path=source,
+        output_path=str(tmp_path / "out" / "page.png"), regions=[], paint_overlay=None, stamp_overlay=None, paste_overlays=[],
+    )
+    monkeypatch.setattr(service, "_build_load_text_payload", lambda *a, **kw: {})
+    monkeypatch.setattr(service, "_prepare_translator_params", lambda config: {})
+    monkeypatch.setattr(service, "_execute_backend_render", lambda *a, **kw: BackendRenderResult(image.copy(), image))
+    result = service.execute_export_job(job)
+    assert result.inpainted_persisted and Path(get_inpainted_path(source)).is_file()
+    assert bool(result.error) == marker_failure
+    assert Path(job.output_path).is_file() != marker_failure
+    if marker_failure:
+        assert "Unrecognized inpaint marker" in result.error and marker.read_bytes() == b"unrelated"

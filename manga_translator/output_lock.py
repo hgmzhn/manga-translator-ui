@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import logging
 import os
+import stat
 from contextlib import ExitStack, contextmanager
 
 
@@ -36,13 +38,52 @@ def _directory_lock(directory: str, identity: tuple[int, int]):
         finally:
             api.CloseHandle(handle)
     else:
-        import fcntl
-
-        # Lock the actual directory, not a per-user file in a temporary folder.
-        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+        with _posix_directory_lock(directory):
             yield
+
+
+@contextmanager
+def _posix_directory_lock(directory: str):
+    """Use a known child name so writing requires search, not directory listing."""
+    import fcntl
+
+    path = os.path.join(directory, ".mt-publish.lock")
+    flags = os.O_NOFOLLOW | os.O_NONBLOCK
+    while True:
+        try:
+            fd = os.open(path, flags | os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o666)
+            created = True
+        except FileExistsError:
+            try:
+                fd = os.open(path, flags | os.O_RDONLY)
+            except FileNotFoundError:
+                continue
+            created = False
+        try:
+            held = os.fstat(fd)
+            if not stat.S_ISREG(held.st_mode):
+                raise OSError(f"Unexpected publication lock: {path}")
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            # A waiter may acquire an unlinked inode after the previous owner
+            # has left. Retry on the current name before entering the commit.
+            try:
+                if not os.path.samestat(held, os.lstat(path)):
+                    continue
+            except FileNotFoundError:
+                continue
+            try:
+                yield
+            finally:
+                if created:
+                    try:
+                        current = os.lstat(path)
+                        if not current.st_size and os.path.samestat(current, held):
+                            os.unlink(path)
+                    except FileNotFoundError:
+                        pass
+                    except OSError as exc:
+                        logging.getLogger(__name__).warning("Could not retire lock %s: %s", path, exc)
+            return
         finally:
             os.close(fd)
 

@@ -16,8 +16,8 @@ from .output_paths import (
     check_image,
     file_identity,
     file_version,
-    path_key,
     pending_project_path,
+    project_page_key,
     same_path,
 )
 
@@ -30,7 +30,7 @@ def require_complete_project(path: str) -> None:
         raise OSError(f"Interrupted project save. Check the recovery copy before editing: {pending}")
 
 
-def image_target(output: str, source: str | None) -> str:
+def publication_target(output: str, source: str | None) -> str:
     """Stage and replace on the target volume without destroying an existing symlink."""
     target = os.path.realpath(output)
     directory = os.path.realpath(os.path.dirname(os.path.abspath(output)))
@@ -66,7 +66,19 @@ class ProjectCommit:
     def __enter__(self):
         return self
 
-    def write(self, path: str, data: bytes) -> None:
+    @staticmethod
+    def _other_pages(content: bytes | None, source: str, sidecar: bool) -> dict:
+        if not content:
+            return {}
+        pages = json.loads(content)
+        if not isinstance(pages, dict):
+            raise OSError("Cannot verify the interrupted project")
+        key = project_page_key(pages, source, sidecar=sidecar, allow_unlabelled=True)
+        if key is not None:
+            del pages[key]
+        return pages
+
+    def write(self, path: str, data: bytes, *, source: str, sidecar: bool = False) -> None:
         path = os.path.realpath(path)
         pending = pending_project_path(path)
         self.interrupted = os.path.lexists(pending)
@@ -80,8 +92,16 @@ class ProjectCommit:
                 self.previous = old.read()
         except FileNotFoundError:
             pass
-        # A zero-length marker means that there was no previous project.
-        if not self.interrupted:
+        if self.interrupted:
+            # Re-publishing B cannot confirm A's pending image. Only retire a
+            # checkpoint when all pages other than this one are unchanged.
+            with open(pending, "rb") as stream:
+                others = self._other_pages(stream.read(), source, sidecar)
+            for version in (self.previous, data):
+                if self._other_pages(version, source, sidecar) != others:
+                    raise OSError(f"Another page still needs recovery: {pending}")
+        else:
+            # A zero-length marker means that there was no previous project.
             self.pending = pending, atomic_write_bytes(pending, self.previous or b"")
         self.installed = path, atomic_write_bytes(path, data)
 
@@ -112,7 +132,16 @@ class ProjectCommit:
                     dir=os.path.dirname(path), prefix=".mt-recovered-", suffix=".bak", delete=False,
                 ) as backup:
                     recovered = backup.name
-                os.replace(path, recovered)
+                    placeholder = file_identity(os.fstat(backup.fileno()))
+                try:
+                    os.replace(path, recovered)
+                except OSError:
+                    try:
+                        if _unchanged(recovered, placeholder):
+                            os.unlink(recovered)
+                    except OSError as error:
+                        logger.warning("Could not remove empty backup %s: %s", recovered, error)
+                    raise
                 logger.warning("Preserved an interrupted project backup at %s", recovered)
             else:
                 os.unlink(path)
@@ -149,6 +178,9 @@ def mapped_output(output: str, source: str | None):
 
     owners = OutputOwners(os.path.dirname(output), mapping)
     keys = owners.keys_for(output)
+    # A directory link can change the path even when the image is a regular file.
+    # Consumers may open the image through either spelling.
+    names = (os.path.normpath(output), os.path.realpath(output))
     if os.path.isfile(output) and keys:
         # A separate job may have claimed the path since planning, including
         # through a case alias or a symlink. Check before writing the project.
@@ -156,9 +188,12 @@ def mapped_output(output: str, source: str | None):
             not isinstance(mapping[key], str) or not same_path(mapping[key], source) for key in keys
         ):
             raise FileExistsError(f"Output is owned by another page: {output}")
-        if any(path_key(key) == path_key(output) for key in keys):
+        if all(name in keys for name in names):
             yield
             return
+        # The existing image already belongs to this page. Keep its confirmed
+        # keys while adding the missing spelling after successful publication.
+        keys = set()
     if keys:
         old_image = file_version(os.stat(output)) if os.path.isfile(output) else None
         prior = {key: mapping.pop(key) for key in keys}
@@ -175,9 +210,8 @@ def mapped_output(output: str, source: str | None):
                 logger.warning("Could not restore image source in %s: %s", map_path, exc)
         raise
     if source:
-        mapping[os.path.normpath(output)] = os.path.normpath(source)
-        if os.path.islink(output):
-            mapping[os.path.realpath(output)] = os.path.normpath(source)
+        for name in names:
+            mapping[name] = os.path.normpath(source)
         try:
             if damaged is not None:
                 with tempfile.NamedTemporaryFile(

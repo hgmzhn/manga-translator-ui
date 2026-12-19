@@ -9,7 +9,6 @@ from typing import List, Tuple
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..')))
 from manga_translator.image_formats import (
     IMAGE_FILE_GLOB_PATTERNS,
-    SUPPORTED_IMAGE_EXTENSIONS,
 )
 from manga_translator.output_lock import publication_lock
 from manga_translator.output_paths import (
@@ -20,22 +19,23 @@ from manga_translator.output_paths import (
     valid_output,
     write_text_export,
 )
-from manga_translator.output_publication import require_complete_project
+from manga_translator.output_publication import (
+    publication_target,
+    require_complete_project,
+)
 from manga_translator.runtime_paths import get_config_path
 from manga_translator.utils.path_manager import (
-    BY_FILENAME_SUBDIR,
-    JSON_SUBDIR,
-    WORK_DIR_NAME,
     find_json_path,
     find_txt_files,
     get_original_txt_path,
     get_translated_txt_path,
+    project_source_path,
 )
 from manga_translator.utils.translation_template import (
-    DEFAULT_TRANSLATION_OUTPUT_FORMAT,
     ensure_translation_template_exists,
     get_translation_output_format,
-    parse_translation_template_config,
+    parse_template,
+    render_page_text,
     resolve_translation_template,
 )
 
@@ -58,7 +58,7 @@ def restore_translation_to_text(json_path: str) -> bool:
             logger.warning(f"JSON file not found: {json_path}")
             return False
             
-        target = os.path.realpath(json_path)
+        target = publication_target(json_path, None)
         require_complete_project(target)
         version = file_version(os.stat(target))
         with open(target, encoding="utf-8-sig") as f:
@@ -99,7 +99,7 @@ def restore_translation_to_text(json_path: str) -> bool:
             payload = json.dumps(data, ensure_ascii=False, indent=4).encode("utf-8")
             with publication_lock(target):
                 require_complete_project(target)
-                if os.path.realpath(json_path) != target or file_version(os.stat(target)) != version:
+                if publication_target(json_path, None) != target or file_version(os.stat(target)) != version:
                     raise OSError("Project changed during text restore")
                 atomic_write_bytes(target, payload)
             
@@ -200,145 +200,12 @@ def should_restore_translation_to_text(load_text_enabled: bool, template_enabled
     logger.debug(f"DEBUG: should_restore_translation_to_text - load_text={load_text_enabled}, template={template_enabled}, result={result}")
     return result
 
-def parse_template(template_string: str):
-    """
-    Parses a free-form text template to find prefix, suffix, item_template, and separator.
-    An 'item' is defined as a line containing the <original> placeholder.
-    """
-    _, body = parse_translation_template_config(template_string)
-    return _parse_template_body(body)
-
-
-def _parse_template_body(template_string: str):
-    # Find all lines containing <original>
-    lines = template_string.splitlines(True) # Keep endings to preserve original spacing
-    item_line_indices = [i for i, line in enumerate(lines) if "<original>" in line]
-    logger.debug(f"Found {len(item_line_indices)} lines with <original>: {item_line_indices}")
-
-    if not item_line_indices:
-        raise ValueError("Template must contain at least one '<original>' placeholder.")
-
-    # Define the item_template from the first found item line
-    first_item_line_index = item_line_indices[0]
-    first_item_line = lines[first_item_line_index]
-
-    # 提取item_template：从<original>开始到<translated>结束（不包括前缀空格和后面的逗号等）
-    # 找到<original>的开始位置
-    original_placeholder = "<original>"
-    original_start_index = first_item_line.find(original_placeholder)
-
-    # 找到<translated>的结束位置
-    translated_placeholder = "<translated>"
-    translated_end_index = first_item_line.find(translated_placeholder)
-    if translated_end_index != -1:
-        translated_end_index += len(translated_placeholder)
-        item_template = first_item_line[original_start_index:translated_end_index]
-    else:
-        item_template = first_item_line[original_start_index:]
-
-    # 提取前缀空格（从行首到<original>）
-    leading_spaces = first_item_line[:original_start_index]
-
-    # Define prefix（包含第一个item的前缀空格）
-    prefix_lines = lines[:first_item_line_index]
-    prefix = "".join(prefix_lines) + leading_spaces
-
-    # Define separator and suffix
-    if len(item_line_indices) > 1:
-        # Separator is the content between the end of <translated> and the start of next <original>
-        # This includes trailing characters on the first line (like comma) and content between lines
-        second_item_line_index = item_line_indices[1]
-        second_item_line = lines[second_item_line_index]
-
-        # 从第一行的<translated>结束位置到行尾
-        separator_from_first_line = first_item_line[translated_end_index:]
-
-        # 第一行和第二行之间的内容
-        separator_lines = lines[first_item_line_index + 1 : second_item_line_index]
-        separator_between_lines = "".join(separator_lines)
-
-        # 第二行从行首到<original>开始位置（前缀空格）
-        second_original_start_index = second_item_line.find("<original>")
-        if second_original_start_index > 0:
-            separator_to_second_line = second_item_line[:second_original_start_index]
-        else:
-            separator_to_second_line = ""
-
-        # 组合分隔符
-        separator = separator_from_first_line + separator_between_lines + separator_to_second_line
-
-        # Suffix is the content after the last item line's <translated>
-        last_item_line_index = item_line_indices[-1]
-        last_item_line = lines[last_item_line_index]
-        last_translated_end_index = last_item_line.find(translated_placeholder)
-        if last_translated_end_index != -1:
-            last_translated_end_index += len(translated_placeholder)
-            suffix_from_last_line = last_item_line[last_translated_end_index:]
-        else:
-            suffix_from_last_line = last_item_line
-
-        suffix_lines = lines[last_item_line_index + 1:]
-        suffix = suffix_from_last_line + "".join(suffix_lines)
-    else:
-        # Only one item, so no separator, and suffix is everything after <translated>
-        separator = ""
-        suffix_from_first_line = first_item_line[translated_end_index:]
-        suffix_lines = lines[first_item_line_index + 1:]
-        suffix = suffix_from_first_line + "".join(suffix_lines)
-    
-    logger.debug(f"Parsed template parts: prefix='{prefix.strip()}', separator='{separator.strip()}', suffix='{suffix.strip()}'")
-    logger.debug(f"Item template: '{item_template}'")
-    logger.debug(f"Item template (repr): {repr(item_template)}")
-    logger.debug(f"Prefix (repr): {repr(prefix)}")
-    logger.debug(f"Separator (repr): {repr(separator)}")
-    logger.debug(f"Prefix spaces: {prefix.count(' ')}")
-    logger.debug(f"Separator spaces: {separator.count(' ')}")
-    return prefix, item_template, separator, suffix
-
-
-def _load_template_definition(template_path: str = None):
-    """统一加载输出格式与占位符模板；所有扩展名共用同一套解析逻辑。"""
-    path = template_path or resolve_translation_template()
-    if not path or not os.path.isfile(path):
-        return DEFAULT_TRANSLATION_OUTPUT_FORMAT, None
-    with open(path, encoding="utf-8-sig") as stream:
-        output_format, body = parse_translation_template_config(stream.read())
-    return output_format, _parse_template_body(body)
-
-
-def _render_template_items(items, template_parts, fallback_field: str) -> str:
-    if template_parts is None:
-        return '\n'.join(item[fallback_field] for item in items)
-
-    prefix, item_template, separator, suffix = template_parts
-    if not items:
-        return prefix + suffix
-
-    formatted_items = []
-    for item in items:
-        formatted_item = item_template.replace('<original>', item['original'])
-        formatted_item = formatted_item.replace('<translated>', item['translated'])
-        formatted_items.append(formatted_item)
-    return prefix + separator.join(formatted_items) + suffix
-
 def _project_text_target(project, page_key, output_format, *, original):
     """Resolve the page inside this project directory; never follow an external JSON key."""
-    directory, filename = os.path.split(os.path.abspath(project))
-    distinct = os.path.basename(directory) == BY_FILENAME_SUBDIR
-    if distinct:
-        directory = os.path.dirname(directory)
-    if directory.endswith(os.path.join(WORK_DIR_NAME, JSON_SUBDIR)):
-        image_dir = os.path.dirname(os.path.dirname(directory))
-        stem = filename.removesuffix("_translations.json")
-        candidates = [stem] if distinct else [stem + ext for ext in SUPPORTED_IMAGE_EXTENSIONS]
-        recorded = os.path.basename(page_key.replace("\\", "/"))
-        if os.path.splitext(recorded)[0] == stem and not distinct:
-            candidates.insert(0, recorded)
-        for candidate in candidates:
-            source = os.path.join(image_dir, candidate)
-            if os.path.isfile(source):
-                resolve = get_original_txt_path if original else get_translated_txt_path
-                return resolve(source, output_format=output_format, create_dir=False)
+    source = project_source_path(project, (page_key,))
+    if source:
+        resolve = get_original_txt_path if original else get_translated_txt_path
+        return resolve(source, output_format=output_format, create_dir=False)
     suffix = "original" if original else "translated"
     return f"{os.path.splitext(project)[0]}_{suffix}.{output_format}"
 
@@ -371,20 +238,11 @@ def _generate_project_text(
         regions = page.get("regions") if isinstance(page, dict) else page
         if not isinstance(regions, list):
             return "Error: Could not find 'regions' list in source JSON."
-        items = []
-        for region in regions:
-            text = region.get("text", "").replace("[BR]", "")
-            translation = region.get("translation", "").replace("[BR]", "")
-            if text.strip():
-                items.append({
-                    "original": text,
-                    "translated": text if original and not translation else translation,
-                })
     except Exception as exc:
         return f"Error reading JSON file: {exc}"
 
     try:
-        output_format, template_parts = _load_template_definition(template_path)
+        output_format, content = render_page_text(regions, template_path, original=original)
     except Exception as exc:
         return f"Error reading template file: {exc}"
 
@@ -396,7 +254,6 @@ def _generate_project_text(
             else:
                 output_path = _project_text_target(project, key, output_format, original=original)
         field = "original" if original else "translated"
-        content = _render_template_items(items, template_parts, fallback_field=field)
         os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
         write_text_export(output_path, content)
         logger.info("%s text exported to: %s", field.capitalize(), output_path)
@@ -751,7 +608,7 @@ def safe_update_large_json_from_text(
     except ValueError as e:
         return f"错误：解析模板失败: {e}"
 
-    # _render_template_items emits just the wrapper when there is no source text.
+    # The renderer emits just the wrapper when there is no source text.
     # A zero-byte file additionally requires proof that it was exported intentionally.
     empty_export = (
         text_content == prefix + suffix if text_content
@@ -851,7 +708,7 @@ def safe_update_large_json_from_text(
 
     temp_path = None
     try:
-        target = os.path.realpath(json_file_path)
+        target = publication_target(json_file_path, source_path)
         require_complete_project(target)
         original = os.stat(target)
         start_time = time.time()
@@ -966,7 +823,10 @@ def safe_update_large_json_from_text(
             json.load(verify)
         with publication_lock(target):
             require_complete_project(target)
-            if os.path.realpath(json_file_path) != target or file_version(os.stat(target)) != file_version(original):
+            if (
+                publication_target(json_file_path, source_path) != target
+                or file_version(os.stat(target)) != file_version(original)
+            ):
                 raise OSError("Project changed during text import")
             if os.name != "nt":
                 os.chmod(temp_path, stat.S_IMODE(original.st_mode) & 0o777)
@@ -1030,32 +890,15 @@ def batch_update_directory_translations(
     for json_path in json_files:
         logger.debug(f"Processing file: {json_path}")
 
-        # 从JSON路径推断图片路径，然后使用path_manager获取TXT路径
-        json_dir = os.path.dirname(json_path)
-        json_basename = os.path.basename(json_path)
-
-        # 检查是否在新目录结构中
-        if json_dir.endswith(os.path.join('manga_translator_work', 'json')):
-            # 推断原图片路径
-            work_dir = os.path.dirname(json_dir)
-            image_dir = os.path.dirname(work_dir)
-            image_name = json_basename.replace('_translations.json', '')
-
-            image_path = None
-            for ext in SUPPORTED_IMAGE_EXTENSIONS:
-                candidate = os.path.join(image_dir, image_name + ext)
-                if os.path.exists(candidate):
-                    image_path = candidate
-                    break
-
-            if image_path:
-                txt_path = get_original_txt_path(image_path, create_dir=False, output_format=output_format)
-            else:
-                # 如果找不到图片，使用JSON同目录
-                txt_path = os.path.splitext(json_path)[0] + ".txt"
-        else:
-            # 旧格式，使用JSON同目录
+        image_path = project_source_path(json_path)
+        if not image_path:
+            results.append(f"✗ {os.path.basename(json_path)}: 无法唯一确定工程对应的原图")
+            continue
+        if os.path.dirname(os.path.abspath(json_path)) == os.path.dirname(image_path):
+            # Legacy text files live next to the project.
             txt_path = os.path.splitext(json_path)[0] + ".txt"
+        else:
+            txt_path = get_original_txt_path(image_path, create_dir=False, output_format=output_format)
 
         if not os.path.exists(txt_path):
             logger.warning(f"Could not find matching TXT file for '{os.path.basename(json_path)}', skipping.")
@@ -1063,7 +906,7 @@ def batch_update_directory_translations(
             continue
 
         try:
-            result = safe_update_large_json_from_text(txt_path, json_path, template_path)
+            result = safe_update_large_json_from_text(txt_path, json_path, template_path, source_path=image_path)
             mark = "✓" if result.startswith("成功") else "✗"
             results.append(f"{mark} {os.path.basename(json_path)}: {result}")
         except Exception as e:

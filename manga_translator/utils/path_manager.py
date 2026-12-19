@@ -17,6 +17,7 @@ from manga_translator.output_paths import (
     filename_bucket,
     pending_project_path,
     project_page_key,
+    same_path,
 )
 from manga_translator.utils.translation_template import (
     get_translation_output_format,
@@ -159,9 +160,17 @@ def get_legacy_inpainted_path(image_path: str, create_dir: bool = True) -> str:
 
 
 @lru_cache(maxsize=32)
-def _image_names(directory: str, version: tuple[int, ...]) -> tuple[set[str], dict[str, set[str]]]:
-    """Scan a directory once per version, even for a batch of thousands of pages."""
-    filenames = set()
+def _directory_scanner(directory: str):
+    """Keep one version per directory so a coarse timestamp only invalidates its own cache."""
+    @lru_cache(maxsize=1)
+    def scan(version: tuple[int, ...]):
+        return _image_names(directory)
+
+    return scan
+
+
+def _image_names(directory: str) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
+    filenames: dict[str, set[str]] = {}
     seen: dict[str, set[str]] = {}
     duplicates: dict[str, set[str]] = {}
     with os.scandir(directory) as entries:
@@ -171,7 +180,7 @@ def _image_names(directory: str, version: tuple[int, ...]) -> tuple[set[str], di
                 continue
             # macOS and network volumes can be case insensitive even though
             # normcase() is a no-op. Only the volume can prove a spelling alias.
-            filenames.add(os.path.normcase(entry.name))
+            filenames.setdefault(filename_bucket(entry.name), set()).add(entry.name)
             names = seen.setdefault(filename_bucket(stem), set())
             for prior in names:
                 try:
@@ -187,12 +196,14 @@ def _shared_stem(source: str) -> bool:
     directory, name = os.path.split(source)
     try:
         version = file_version(os.stat(directory))
-        filenames, duplicates = _image_names(directory, version)
-        # Coarse directory timestamps can cover multiple writes. A new input
-        # missing from the scan invalidates its negative result for this stem.
-        if os.path.normcase(name) not in filenames and os.path.isfile(source):
-            _image_names.cache_clear()
-            _, duplicates = _image_names(directory, version)
+        scan = _directory_scanner(directory)
+        filenames, duplicates = scan(version)
+        candidates = filenames.get(filename_bucket(name), ())
+        if name not in candidates and os.path.isfile(source) and not any(
+            same_path(source, os.path.join(directory, spelling)) for spelling in candidates
+        ):
+            scan.cache_clear()
+            _, duplicates = scan(version)
         stem, ext = os.path.splitext(name)
         aliases = duplicates.get(filename_bucket(stem), ())
         for spelling in aliases:
@@ -452,6 +463,45 @@ def json_path_candidates(image_path: str):
 
 def find_json_path(image_path: str) -> Optional[str]:
     return next((path for path in json_path_candidates(image_path) if os.path.isfile(path)), None)
+
+
+def project_source_path(project: str, keys: tuple[str, ...] | None = None) -> str | None:
+    """Resolve a sidecar to one local owner, without following paths supplied by its JSON."""
+    directory, filename = os.path.split(os.path.abspath(project))
+    distinct = os.path.basename(directory) == BY_FILENAME_SUBDIR
+    parent = os.path.dirname(directory) if distinct else directory
+    in_work_dir = parent.endswith(os.path.join(WORK_DIR_NAME, JSON_SUBDIR))
+    folder = os.path.dirname(os.path.dirname(parent)) if in_work_dir else directory
+    stem = filename.removesuffix("_translations.json")
+    try:
+        if keys is None:
+            keys = _project_keys(project, file_version(os.stat(project)))
+        names = {os.path.basename(key.replace("\\", "/")) for key in keys}
+        if len(keys) == 1 and not os.path.splitext(keys[0])[1]:
+            # Only unlabelled legacy projects may infer a name from local files.
+            if distinct and in_work_dir:
+                names = {stem}
+            else:
+                files, _ = _directory_scanner(folder)(file_version(os.stat(folder)))
+                names = {name for group in files.values() for name in group if os.path.splitext(name)[0] == stem}
+
+        owners = set()
+        for name in names:
+            base, extension = os.path.splitext(name)
+            if extension.lower() not in SUPPORTED_IMAGE_EXTENSIONS:
+                continue
+            expected = name if distinct and in_work_dir else base
+            if filename_bucket(expected) != filename_bucket(stem):
+                continue
+            source = os.path.join(folder, name)
+            if not os.path.isfile(source) or project_page_key(keys, source, sidecar=True, allow_unlabelled=True) is None:
+                continue
+            selected = find_json_path(source)
+            if selected and same_path(selected, project):
+                owners.add(source)
+        return next(iter(owners)) if len(owners) == 1 else None
+    except (OSError, ValueError):
+        return None
 
 
 def inpaint_cache_marker(image_path: str, *, create_dir: bool = False) -> str:

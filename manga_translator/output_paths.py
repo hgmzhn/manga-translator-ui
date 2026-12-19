@@ -505,7 +505,9 @@ class OutputOwners:
                 self._names[filename_bucket(os.path.basename(name))].add(name)
         # An old map may record only a symlink, even when the new writer is
         # publishing through its physical filename. Index those links once.
-        if mapping:
+        if not mapping:
+            return
+        try:
             with os.scandir(directory or ".") as entries:
                 for entry in entries:
                     if entry.is_symlink():
@@ -513,6 +515,14 @@ class OutputOwners:
                         if aliases:
                             target = os.path.basename(os.path.realpath(entry.path))
                             self._names[filename_bucket(target)].update(aliases)
+        except OSError:
+            # Search-only directories still allow looking up a known filename.
+            # Keep the exact map even if the optional alias scan was denied.
+            for name in mapping:
+                link = os.path.join(directory, os.path.basename(name))
+                if os.path.islink(link):
+                    target = os.path.basename(os.path.realpath(link))
+                    self._names[filename_bucket(target)].add(name)
 
     def keys_for(self, path: str) -> set[str]:
         names = self._names.get(filename_bucket(os.path.basename(path)), set())
@@ -610,6 +620,10 @@ class OutputFileIndex:
             except OSError:
                 continue
             fallback.append(path)
+        # A different page may have populated the directory cache before this
+        # output appeared. An exact path also works in a search-only directory.
+        if valid_output(expected, min_mtime_ns, layout=layout):
+            return expected
         if len(fallback) == 1 and self.belongs_to(fallback[0], alternate_for, require_map=True):
             return fallback[0] if valid_output(fallback[0], min_mtime_ns, layout=layout) else None
         return None

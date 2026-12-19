@@ -1727,3 +1727,76 @@ def test_folder_progress_renders_a_single_failure_even_after_199_successes(tmp_p
         painter.end()
     # Restrict to the track, excluding the red failure count in the label.
     assert any(canvas.pixelColor(x, 21).name() in {"#dc2626", "#f87171"} for x in range(495, 583))
+
+
+@pytest.mark.parametrize("state", ["empty", "pending", "foreign", "corrupt"])
+def test_json_only_audit_and_catalog_require_a_committed_page(tmp_path, state):
+    from manga_translator.output_paths import pending_project_path
+    from manga_translator.utils.path_manager import get_json_path
+
+    source = _save_dummy_image(tmp_path / "page.png")
+    project = Path(get_json_path(source))
+    key = source if state != "foreign" else str(tmp_path / "other.png")
+    project.write_text("{" if state == "corrupt" else json.dumps({key: {"regions": []}}), encoding="utf-8")
+    if state == "pending":
+        Path(pending_project_path(str(project))).touch()
+    valid = state == "empty"
+    index = OutputDirectoryIndex()
+    mode = "translate_json_only"
+    assert index.valid_reported_output(str(project), source, mode) is valid
+    assert bool(index.find_existing_output(source, workflow_mode=mode)) is valid
+    report = build_task_audit_report(
+        [source], {}, [dict(original_path=source, success=True, output_path=str(project))], workflow_mode=mode,
+    )
+    assert (report.succeeded_count, report.missing_count) == (int(valid), int(not valid))
+    snapshot = build_file_catalog_snapshot([source], workflow_mode=mode)
+    assert snapshot.roots[0].translated_count == int(valid)
+
+
+def test_completion_replay_uses_the_source_seen_by_the_task(tmp_path):
+    from manga_translator.output_paths import OutputLayout, valid_output
+
+    source = _save_dummy_image(tmp_path / "page.png")
+    model = FileCatalogModel()
+    model.set_snapshot(build_file_catalog_snapshot([source]))
+    Image.new("RGB", (17, 13), "red").save(source)
+    layout = OutputLayout.from_sources({source: None})
+    layout.capture_source(source)
+    model.prepare_for_task_run([source], overwrite=True, output_layout=layout)
+    out = tmp_path / "out"
+    scan = build_file_catalog_snapshot([source], output_folder=str(out))
+    target = _save_dummy_image(out / "page.png")
+    assert valid_output(target, layout=layout)
+    assert model.mark_file_translated(source, output_path=target) == (source,)
+    model.set_snapshot(scan)
+    assert model.item_for_path(source).is_translated
+    assert model.snapshot.roots[0].output_path == target
+
+
+@pytest.mark.parametrize("removed", [True, False])
+def test_catalog_compares_each_output_when_its_page_is_scanned(tmp_path, monkeypatch, removed):
+    pages = [_save_dummy_image(tmp_path / name) for name in ("a.png", "b.png")]
+    out = tmp_path / "out"
+    out.mkdir()
+    model = FileCatalogModel()
+    model.set_snapshot(build_file_catalog_snapshot(pages))
+    model.prepare_for_task_run(pages, overwrite=True)
+    find = OutputDirectoryIndex.find_existing_output
+
+    def finish_after_first_check(index, source, **kwargs):
+        found = find(index, source, **kwargs)
+        if source == pages[0]:
+            # Both complete after the first directory enumeration, before page B is inspected.
+            for page in pages:
+                target = _save_dummy_image(out / Path(page).name)
+                assert model.mark_file_translated(page, output_path=target)
+            if removed:
+                (out / "b.png").rename(out / "moved.png")
+        return found
+
+    monkeypatch.setattr(OutputDirectoryIndex, "find_existing_output", finish_after_first_check)
+    scan = build_file_catalog_snapshot(pages, output_folder=str(out))
+    model.set_snapshot(scan)
+    assert model.item_for_path(pages[0]).is_translated
+    assert model.item_for_path(pages[1]).is_translated is not removed
+    assert [bool(node.output_path) for node in model.snapshot.roots] == [True, not removed]

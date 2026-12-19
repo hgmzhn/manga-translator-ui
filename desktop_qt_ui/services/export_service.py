@@ -31,14 +31,15 @@ from manga_translator.output_paths import (
     OutputFileIndex,
     OutputLayout,
     check_image,
+    file_version,
     normalize_output_format,
     path_key,
     project_page_key,
 )
 from manga_translator.output_publication import (
-    image_target,
     mapped_output,
     preserve_output_mode,
+    publication_target,
     require_complete_project,
 )
 from manga_translator.rendering.rich_text import is_redundant_plain_document
@@ -91,6 +92,10 @@ def _atomic_replace_file(
                     delay,
                 )
             time.sleep(delay)
+
+
+class InpaintMarkerError(OSError):
+    """The clean base was replaced but its stale marker could not be cleared."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -164,7 +169,7 @@ class ExportService:
                     )
 
             inpainted_path = get_inpainted_path(source_image_path, create_dir=True)
-            target = image_target(inpainted_path, source_image_path)
+            target = publication_target(inpainted_path, source_image_path)
             save_quality = (config or {}).get("cli", {}).get("save_quality", 95)
             try:
                 source_image = open_pil_image(
@@ -190,11 +195,14 @@ class ExportService:
             if not check_image(temporary):
                 raise OSError("Inpaint encoder did not produce a complete image")
             with publication_lock(inpaint_cache_marker(source_image_path)):
-                if target != image_target(inpainted_path, source_image_path):
+                if target != publication_target(inpainted_path, source_image_path):
                     raise OSError("Inpaint target changed during encoding")
                 _atomic_replace_file(temporary, target, logger=self.logger)
                 temporary = None
-                set_inpaint_cache_valid(source_image_path, True)
+                try:
+                    set_inpaint_cache_valid(source_image_path, True)
+                except OSError as exc:
+                    raise InpaintMarkerError(str(exc)) from exc
             self.logger.info(f"Wrote back exported inpainted image: {inpainted_path}")
             return inpainted_path
         finally:
@@ -231,7 +239,7 @@ class ExportService:
         project = find_json_path(source_path)
         if not project:
             return None, None
-        metadata = self._read_existing_image_data(project, os.path.abspath(source_path), require_match=True)
+        metadata = self._read_existing_image_data(project, os.path.abspath(source_path))
         saved = metadata.get("last_export_dir")
         path = metadata.get("last_output_path")
         directory = os.path.normpath(saved) if isinstance(saved, str) and saved.strip() else None
@@ -370,7 +378,7 @@ class ExportService:
             self.logger.error(message, exc_info=True)
             return BackendExportResult(
                 error=message,
-                inpainted_persisted=inpainted_persisted,
+                inpainted_persisted=inpainted_persisted or isinstance(error, InpaintMarkerError),
             )
         finally:
             if rendered_image is not None:
@@ -435,7 +443,7 @@ class ExportService:
         )
 
     def _read_existing_image_data(
-        self, json_path: str, image_key: str, *, require_match: bool = False,
+        self, json_path: str, image_key: str,
     ) -> Dict[str, Any]:
         """读取当前图片已有的 JSON 元数据，用于编辑器导出时保留底图来源标志。"""
         if not json_path or not os.path.exists(json_path):
@@ -453,8 +461,6 @@ class ExportService:
 
         key = project_page_key(existing_data, image_key, sidecar=True)
         image_data = existing_data.get(key)
-        if image_data is None and existing_data and not require_match:
-            image_data = next(iter(existing_data.values()))
         return image_data if isinstance(image_data, dict) else {}
 
     def _preserve_existing_preprocess_flags(
@@ -710,17 +716,17 @@ class ExportService:
 
         # load_text模式期望的格式：字典，键为图片路径，值为包含regions的字典
         # image_key 由调用方传入（可以是完整路径或文件名）
-        formatted_data = {image_key: {"regions": save_data}}
+        page = {"regions": save_data}
 
         # 添加超分和上色配置信息
         if config:
             upscale_config = config.get("upscale", {})
             upscale_ratio = upscale_config.get("upscale_ratio", 0)
             if upscale_ratio:
-                formatted_data[image_key]["upscale_ratio"] = upscale_ratio
+                page["upscale_ratio"] = upscale_ratio
                 upscaler = upscale_config.get("upscaler", "")
                 if upscaler:
-                    formatted_data[image_key]["upscaler"] = upscaler
+                    page["upscaler"] = upscaler
                 self.logger.info(
                     f"Recording upscaling information in JSON: ratio={upscale_ratio}, upscaler={upscaler}"
                 )
@@ -728,17 +734,11 @@ class ExportService:
             colorizer_config = config.get("colorizer", {})
             colorizer = colorizer_config.get("colorizer", "")
             if colorizer and colorizer != "none":
-                formatted_data[image_key]["colorizer"] = colorizer
+                page["colorizer"] = colorizer
                 self.logger.info(f"Recording colorization information in JSON: colorizer={colorizer}")
 
-        if preserve_existing_preprocess_flags:
-            existing_image_data = self._read_existing_image_data(json_path, image_key)
-            self._preserve_existing_preprocess_flags(
-                formatted_data[image_key], existing_image_data
-            )
-
         if last_export_dir:
-            formatted_data[image_key]["last_export_dir"] = os.path.normpath(
+            page["last_export_dir"] = os.path.normpath(
                 last_export_dir
             )
 
@@ -752,15 +752,15 @@ class ExportService:
 
             _, encoded_mask = cv2.imencode(".png", mask)
             mask_base64 = base64.b64encode(encoded_mask).decode("utf-8")
-            formatted_data[image_key]["mask_raw"] = mask_base64
-            formatted_data[image_key]["mask_is_refined"] = (
+            page["mask_raw"] = mask_base64
+            page["mask_is_refined"] = (
                 True  # 标记为已精炼的蒙版，跳过后端的蒙版优化
             )
             self.logger.info(
                 "Mask saved as base64 and marked as refined; backend will skip mask refinement"
             )
         if skip_text_replacements:
-            formatted_data[image_key]["skip_text_replacements"] = True
+            page["skip_text_replacements"] = True
 
         # 画笔层/印章层以 base64 PNG 存入 JSON（RGBA），由后端渲染前合成
         for overlay_key, overlay in (
@@ -787,7 +787,7 @@ class ExportService:
             if not ok:
                 self.logger.warning(f"Failed to encode {overlay_key}; skipping write")
                 continue
-            formatted_data[image_key][overlay_key] = base64.b64encode(encoded).decode(
+            page[overlay_key] = base64.b64encode(encoded).decode(
                 "utf-8"
             )
             self.logger.info(f"{overlay_key} saved as base64 PNG")
@@ -797,7 +797,7 @@ class ExportService:
             try:
                 from editor.paste_overlay_state import serialize_paste_overlays
 
-                formatted_data[image_key]["paste_overlays"] = serialize_paste_overlays(
+                page["paste_overlays"] = serialize_paste_overlays(
                     paste_overlays
                 )
                 self.logger.info(f"Saved {len(paste_overlays)} overlays")
@@ -808,9 +808,31 @@ class ExportService:
         self.logger.info(f"Saving region data to: {json_path}")
         self.logger.info(f"Region count: {len(save_data)}")
 
-        target = os.path.realpath(json_path)
+        target = publication_target(json_path, image_key)
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with publication_lock(target):
+            if target != publication_target(json_path, image_key):
+                raise OSError("Project target changed before save")
+            require_complete_project(target)
+            pages = {}
+            version = None
+            if os.path.exists(target):
+                version = file_version(os.stat(target))
+                with open(target, encoding="utf-8-sig") as stream:
+                    pages = json.load(stream)
+                if not isinstance(pages, dict):
+                    raise ValueError("Expected a project object")
+                key = project_page_key(pages, image_key, sidecar=True, allow_unlabelled=True)
+                if key is not None:
+                    previous = pages.pop(key)
+                    if preserve_existing_preprocess_flags and isinstance(previous, dict):
+                        self._preserve_existing_preprocess_flags(page, previous)
+            pages[image_key] = page
+            self._replace_project(json_path, target, image_key, pages, version)
+
+    def _replace_project(self, json_path, target, image_key, pages, version):
+        """Stage a merged snapshot and reject changes from writers outside the lock."""
         output_dir = os.path.dirname(target)
-        os.makedirs(output_dir, exist_ok=True)
         temp_path = None
         try:
             fd, temp_path = tempfile.mkstemp(
@@ -820,7 +842,7 @@ class ExportService:
             )
             with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
                 json.dump(
-                    formatted_data,
+                    pages,
                     f,
                     indent=2,
                     ensure_ascii=False,
@@ -828,11 +850,11 @@ class ExportService:
                 )
                 f.flush()
                 os.fsync(f.fileno())
-            with publication_lock(target):
-                if target != os.path.realpath(json_path):
-                    raise OSError("Project target changed during encoding")
-                require_complete_project(target)
-                _atomic_replace_file(temp_path, target, logger=self.logger)
+            current = file_version(os.stat(target)) if os.path.exists(target) else None
+            if target != publication_target(json_path, image_key) or current != version:
+                raise OSError("Project changed during encoding")
+            require_complete_project(target)
+            _atomic_replace_file(temp_path, target, logger=self.logger)
             temp_path = None
         finally:
             if temp_path and os.path.exists(temp_path):
@@ -857,7 +879,7 @@ class ExportService:
             output_path: 输出路径
             config: 配置字典
         """
-        target = image_target(output_path, source_path)
+        target = publication_target(output_path, source_path)
         with tempfile.NamedTemporaryFile(dir=os.path.dirname(target), suffix=".tmp", delete=False) as stream:
             temp_output_path = stream.name
 
@@ -875,7 +897,7 @@ class ExportService:
             if not check_image(temp_output_path):
                 raise OSError("Image encoder did not produce a complete file")
             with publication_lock(target):
-                if target != image_target(output_path, source_path):
+                if target != publication_target(output_path, source_path):
                     raise OSError("Output target changed during encoding")
                 with mapped_output(output_path, source_path):
                     _atomic_replace_file(temp_output_path, target, logger=self.logger)
