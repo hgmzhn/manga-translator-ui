@@ -13,6 +13,7 @@ from manga_translator.output_paths import (
     OutputFileIndex,
     OutputLayout,
     normalize_output_format,
+    read_project_regions,
     valid_output,
 )
 from manga_translator.output_paths import (
@@ -85,9 +86,13 @@ class OutputDirectoryIndex(OutputFileIndex):
     def valid_reported_output(self, output, source, mode, minimum=0) -> bool:
         """Use the same checks for live completions, incremental skips and the final report."""
         text = mode in {"export_original", "export_translation"}
-        return valid_output(output, minimum, text_output=text, layout=self.layout) and (
-            text or mode == "translate_json_only" or self.belongs_to(output, source)
-        )
+        if not valid_output(output, minimum, text_output=text, layout=self.layout):
+            return False
+        if mode == "translate_json_only":
+            expected = get_json_path(source, create_dir=False)
+            sidecar = canonical_path_key(output) == canonical_path_key(expected)
+            return read_project_regions(output, source, sidecar=sidecar) is not None
+        return text or self.belongs_to(output, source)
 
     def find_existing_output(
         self,
@@ -111,11 +116,11 @@ class OutputDirectoryIndex(OutputFileIndex):
         )
         if not expected:
             return None
-        if workflow_mode in {"export_translation", "export_original"}:
-            return expected if valid_output(
-                expected, min_mtime_ns or 0, text_output=True, layout=self.layout,
+        if workflow_mode in {"export_translation", "export_original", "translate_json_only"}:
+            return expected if self.valid_reported_output(
+                expected, source_path, workflow_mode, min_mtime_ns or 0,
             ) else None
-        allow_alternate = workflow_mode != "translate_json_only" and (
+        allow_alternate = (
             self.layout.allow_other_format(source_path, output_format)
             if self.layout else normalize_output_format(output_format) is None
         )

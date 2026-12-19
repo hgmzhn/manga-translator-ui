@@ -363,10 +363,12 @@ class FileCatalogModel(QAbstractItemModel):
         # only the active task's changes for the same source, never across tasks.
         completed = {}
         if self._task_active:
-            completed = snapshot.unchanged_results(self.snapshot, {
-                item.path: item for item in self._image_items
-                if item.task_status == "translated" and item.completed_ns > snapshot.output_scan_started_ns
-            })
+            completed = snapshot.unchanged_results(
+                self.snapshot,
+                {item.path: item for item in self._image_items if item.task_status == "translated"},
+                self._task_layout.source_versions if self._task_layout is not None else None,
+                completion_time=lambda item: item.completed_ns,
+            )
             if completed:
                 snapshot = snapshot.with_task_completions({
                     path: (item.output_path, item.json_path, item.output_mtime_ns)

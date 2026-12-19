@@ -326,13 +326,13 @@ def test_save_does_not_wait_for_inpaint_and_export_still_queues_backend(
     service.shutdown()
 
 
-def test_save_editor_state_invalidates_prefetched_document(monkeypatch, tmp_path):
+@pytest.mark.parametrize("base_failure", [False, True])
+def test_save_editor_state_invalidates_prefetched_document(monkeypatch, tmp_path, base_failure):
     import threading
-
-    from PIL import Image
 
     from editor.controller_document_service import EditorControllerDocumentService
     from editor.document_state import DocumentSnapshot
+    from PIL import Image
     from services import export_service
 
     _PersistenceService.calls.clear()
@@ -360,11 +360,18 @@ def test_save_editor_state_invalidates_prefetched_document(monkeypatch, tmp_path
     )
     doc_service._prefetched_document_versions[key] = 0
 
-    controller = _Controller(source_path)
+    artifact = _ready_artifact()
+    controller = _Controller(source_path, mask=artifact.mask.copy(), display_image=artifact.image)
     controller.document_service = doc_service
     service = EditorControllerExportService(controller)
+    if base_failure:
+        def fail_marker(*args):
+            raise export_service.InpaintMarkerError("marker busy")
 
-    assert service.save_editor_state() is True
+        monkeypatch.setattr(_PersistenceService, "save_inpainted_image", fail_marker)
+
+    assert service.save_editor_state() is not base_failure
+    assert controller.history_service.clean is not base_failure
     assert doc_service._take_prefetched_document(str(source_path)) is None
     assert doc_service._prefetch_key_versions[key] == 1
 

@@ -328,3 +328,128 @@ def test_legacy_text_restore_respects_an_interrupted_project(tmp_path):
     marker.rename(marker.with_suffix(".saved"))
     assert restore_translation_to_text(str(project))
     assert json.loads(project.read_bytes())[str(source)]["regions"][0]["text"] == "new"
+
+
+def test_case_alias_keeps_directory_cache_and_new_input_refreshes_only_its_parent(tmp_path, monkeypatch):
+    import os
+
+    from manga_translator.utils import path_manager
+
+    other = tmp_path / "other"
+    other.mkdir()
+    page = tmp_path / "Page.png"
+    _saved_image(page)
+    _saved_image(other / "A.png")
+    scandir, isfile = os.scandir, os.path.isfile
+    scans = []
+
+    def record(path):
+        scans.append(Path(path))
+        return scandir(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "scandir", record)
+        patch.setattr(os.path, "normcase", lambda path: str(path))
+        patch.setattr(os.path, "samefile", lambda a, b: str(a).casefold() == str(b).casefold())
+        patch.setattr(os.path, "isfile", lambda path: str(path) == str(tmp_path / "page.png") or isfile(path))
+        patch.setattr(path_manager, "file_version", lambda _: (1,))
+        assert not path_manager._shared_stem(str(other / "A.png"))
+        for _ in range(5):
+            assert not path_manager._shared_stem(str(tmp_path / "page.png"))
+        assert scans == [other, tmp_path]
+        _saved_image(tmp_path / "page.jpg")
+        assert path_manager._shared_stem(str(tmp_path / "page.jpg"))
+        assert not path_manager._shared_stem(str(other / "A.png"))
+        assert scans == [other, tmp_path, tmp_path]
+
+
+@pytest.mark.parametrize("state", ["both", "lost-owner", "ambiguous"])
+def test_directory_import_uses_project_owners_and_compound_text_extensions(tmp_path, state):
+    from services.workflow_service import batch_update_directory_translations
+
+    jpg, png = (str(tmp_path / ("page." + ext)) for ext in ("jpg", "png"))
+    template = tmp_path / "template.txt"
+    template.write_text("output_format: tr.txt\n<original>|<translated>", encoding="utf-8")
+    _saved_image(Path(jpg))
+    _write_history(Path(jpg), "same", "old jpg")
+    primary = Path(get_json_path(jpg))
+    jpg_txt = Path(get_original_txt_path(jpg, output_format="tr.txt"))
+    jpg_txt.write_text('{"same": "edited jpg"}', encoding="utf-8")
+    _saved_image(Path(png))
+    if state == "ambiguous":
+        data = json.loads(primary.read_bytes())
+        data[png] = {"regions": [{"text": "same", "translation": "old png"}]}
+        primary.write_text(json.dumps(data), encoding="utf-8")
+    else:
+        _write_history(Path(png), "same", "old png")
+        second = Path(get_json_path(png))
+        assert second.parent.name == "by_filename"
+        Path(get_original_txt_path(png, output_format="tr.txt")).write_text('{"same": "edited png"}', encoding="utf-8")
+    if state == "lost-owner":
+        Path(jpg).rename(tmp_path / "moved.jpg")
+    previous = primary.read_bytes()
+    result = batch_update_directory_translations(str(tmp_path), str(template))
+    if state == "both":
+        assert "2/2" in result
+        assert json.loads(primary.read_bytes())[jpg]["regions"][0]["translation"] == "edited jpg"
+    else:
+        assert ("0/1" if state == "ambiguous" else "1/2") in result
+        assert primary.read_bytes() == previous
+    if state != "ambiguous":
+        assert json.loads(second.read_bytes())[png]["regions"][0]["translation"] == "edited png"
+
+
+@pytest.mark.parametrize("original", [False, True])
+@pytest.mark.parametrize("blank", [False, True])
+def test_web_archive_renders_in_memory_without_desktop_sidecars(tmp_path, original, blank):
+    import zipfile
+
+    from manga_translator.utils.translation_template import build_text_export_archive
+
+    template = tmp_path / "template.txt"
+    template.write_text("output_format: tr.txt\n<original>|<translated>", encoding="utf-8")
+    page = {"regions": [] if blank else [{"text": "日本語", "translation": ""}]}
+    kind = "original" if original else "translated"
+    data = build_text_export_archive(page, str(template), original=original)
+    with zipfile.ZipFile(data) as archive:
+        assert set(archive.namelist()) == {"translation.json", f"{kind}.tr.txt"}
+        assert json.loads(archive.read("translation.json")) == {"temp_image": page}
+        expected = "" if blank else "日本語|" + ("日本語" if original else "")
+        assert archive.read(f"{kind}.tr.txt").decode() == expected
+    assert list(tmp_path.iterdir()) == [template]
+
+
+def test_directory_import_rejects_a_sidecar_redirected_outside_its_directory(tmp_path):
+    from services.workflow_service import batch_update_directory_translations
+
+    source = tmp_path / "page.png"
+    _saved_image(source)
+    _write_history(source, "same", "old")
+    project = Path(get_json_path(str(source)))
+    external = tmp_path / "other.json"
+    previous = project.read_bytes()
+    project.rename(external)
+    try:
+        project.symlink_to(external)
+    except OSError as exc:
+        pytest.skip(f"Symbolic links unavailable: {exc}")
+    template = tmp_path / "template.txt"
+    template.write_text("output_format: tr.txt\n<original>|<translated>", encoding="utf-8")
+    Path(get_original_txt_path(str(source), output_format="tr.txt")).write_text('{"same": "edited"}', encoding="utf-8")
+    result = batch_update_directory_translations(str(tmp_path), str(template))
+    assert "0/1" in result and project.is_symlink()
+    assert external.read_bytes() == previous
+
+
+@pytest.mark.parametrize("body, expected", [
+    ("<original>", "first"),
+    ("<original>|<translated>", "first|last"),
+    ('{\n    "<original>": "<translated>"\n}', '{\n    "first": "last"\n}'),
+])
+def test_shared_renderer_preserves_literal_wrapper_without_duplicating_placeholders(tmp_path, body, expected):
+    from manga_translator.utils.translation_template import render_page_text
+
+    template = tmp_path / "template.txt"
+    template.write_text("output_format: txt\n" + body, encoding="utf-8")
+    page = [{"text": "first", "translation": "last"}]
+    assert render_page_text(page, str(template), original=False) == ("txt", expected)

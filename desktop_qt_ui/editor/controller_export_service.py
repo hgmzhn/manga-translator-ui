@@ -9,7 +9,6 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
 import numpy as np
-
 from services import get_render_parameter_service
 
 from .document_state import ExportBase
@@ -216,17 +215,20 @@ class EditorControllerExportService:
                 stamp_overlay=self.model.get_stamp_overlay_image(),
                 paste_overlays=self.model.get_paste_overlays() or [],
             )
-            if inpainted_image is not None:
-                self._export_service.save_inpainted_image(
-                    source_path, inpainted_image, config
-                )
-            else:
-                self._export_service.delete_inpainted_image(source_path)
-            document_service = getattr(self.controller, "document_service", None)
-            if document_service is not None and hasattr(
-                document_service, "invalidate_prefetched_document"
-            ):
-                document_service.invalidate_prefetched_document(source_path)
+            try:
+                if inpainted_image is not None:
+                    self._export_service.save_inpainted_image(
+                        source_path, inpainted_image, config
+                    )
+                else:
+                    self._export_service.delete_inpainted_image(source_path)
+            finally:
+                # The project is already on disk even if the base or its marker failed.
+                document_service = getattr(self.controller, "document_service", None)
+                if document_service is not None and hasattr(
+                    document_service, "invalidate_prefetched_document"
+                ):
+                    document_service.invalidate_prefetched_document(source_path)
             self.controller.history_service.mark_clean()
             toast_manager = self.controller.get_toast_manager()
             if toast_manager is not None:

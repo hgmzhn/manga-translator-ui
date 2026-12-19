@@ -9,7 +9,7 @@ import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
-from typing import Iterable, Mapping, Optional
+from typing import Any, Callable, Iterable, Mapping, Optional
 
 from PyQt6.QtCore import QObject, pyqtSignal
 
@@ -62,6 +62,8 @@ class FileCatalogNode:
     requires_output: bool = False
     output_mtime_ns: int = 0
     source_identity: tuple[int, ...] | None = None
+    # Zero when a source-only scan could not inspect this page's output.
+    output_checked_ns: int = field(default=0, compare=False)
 
     @property
     def name(self) -> str:
@@ -86,8 +88,6 @@ class FileCatalogSnapshot:
     excluded_folders: tuple[str, ...] = ()
     excluded_files: tuple[str, ...] = ()
     warnings: tuple[str, ...] = ()
-    # Zero means a source-only scan that could not check the output directory.
-    output_scan_started_ns: int = field(default=0, compare=False)
     _node_coords_by_key: Optional[dict[str, tuple[tuple[int, ...], ...]]] = field(
         default=None, init=False, repr=False, compare=False
     )
@@ -260,23 +260,34 @@ class FileCatalogSnapshot:
     ) -> "FileCatalogSnapshot":
         return self.with_failures({source_path: error_message or ""})
 
-    def source_identity(self, path: str) -> tuple[int, ...] | None:
-        """Read the version captured by the catalog worker, without GUI-thread filesystem IO."""
-        for coord in self._get_node_coords_by_key().get(canonical_path_key(path), ()):
+    def _direct_node(self, path: str) -> FileCatalogNode | None:
+        """Resolve just this spelling, without consulting the disk on the UI thread."""
+        key = canonical_path_key(path)
+        for coord in self._get_node_coords_by_key().get(key, ()):
             node = self._node_at(coord)
-            if canonical_path_key(node.path) == canonical_path_key(path):
-                return node.source_identity
+            if canonical_path_key(node.path) == key:
+                return node
         return None
 
     def unchanged_results(
         self, previous: "FileCatalogSnapshot", results: Mapping, versions: Mapping | None = None,
+        *, completion_time: Callable[[Any], int] | None = None,
     ) -> dict:
-        """Prefer the worker's source version, even if the catalog predates a replacement."""
+        """Prefer a task version for this exact path. Aliases keep their own identities."""
         retained = {}
         for path, result in results.items():
+            node = self._direct_node(path)
+            if node is None or node.source_identity is None:
+                continue
+            if completion_time and node.output_checked_ns >= completion_time(result):
+                continue
             key = canonical_path_key(path)
-            recorded = versions[key] if versions and key in versions else previous.source_identity(path)
-            if recorded is not None and self.source_identity(path) == recorded:
+            if versions and key in versions:
+                recorded = versions[key]
+            else:
+                old = previous._direct_node(path)
+                recorded = old.source_identity if old else None
+            if recorded == node.source_identity:
                 retained[path] = result
         return retained
 
@@ -417,8 +428,6 @@ class _CatalogBuilder:
         return tuple(sorted(folders, key=natural_sort_key)), tuple(sorted(files, key=natural_sort_key))
 
     def build(self) -> FileCatalogSnapshot:
-        # On Windows/Python 3.12 monotonic_ns can tie events a full frame apart.
-        output_scan_started_ns = time.perf_counter_ns() if self._output_index is not None else 0
         roots: list[FileCatalogNode] = []
         folders, standalone_files = self._root_sources()
         if self._output_index:
@@ -446,7 +455,6 @@ class _CatalogBuilder:
             excluded_folders=self.excluded_folder_paths,
             excluded_files=self.excluded_file_paths,
             warnings=tuple(self.warnings),
-            output_scan_started_ns=output_scan_started_ns,
         )
 
     def _scan_folder(self, folder_path: str, source_root: str) -> Optional[FileCatalogNode]:
@@ -533,10 +541,14 @@ class _CatalogBuilder:
         output_path: Optional[str] = None
         translated_count = 0
         output_mtime_ns = 0
+        output_checked_ns = 0
         if kind == KIND_IMAGE:
             source_path = self._resolve_source_path(normalized)
             json_path = self._find_json_path(source_path)
             if self._output_index is not None:
+                # A scan can straddle many completions. Compare each page with
+                # the time this worker actually started its output check.
+                output_checked_ns = time.perf_counter_ns()
                 output_path = self._output_index.find_existing_output(
                     normalized,
                     source_root=source_root,
@@ -583,6 +595,7 @@ class _CatalogBuilder:
                 "export_original", "export_translation", "translate_json_only",
             },
             source_identity=file_version(stat),
+            output_checked_ns=output_checked_ns,
             translated_count=translated_count,
         )
 
