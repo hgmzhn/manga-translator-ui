@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import stat
 import weakref
 from collections import OrderedDict
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -56,7 +55,7 @@ from services.file_list_data_service import (
     natural_sort_key,
 )
 
-from manga_translator.output_paths import valid_output
+from manga_translator.output_paths import OutputLayout, valid_output
 
 PATH_ROLE = int(Qt.ItemDataRole.UserRole)
 KIND_ROLE = PATH_ROLE + 1
@@ -292,6 +291,7 @@ class FileCatalogModel(QAbstractItemModel):
         self._thumbnails: dict[str, QPixmap] = {}
         self.snapshot = FileCatalogSnapshot.empty()
         self._task_active = False
+        self._task_layout = None
 
     def index(self, row: int, column: int, parent: QModelIndex = QModelIndex()) -> QModelIndex:
         if column != 0 or row < 0:
@@ -454,7 +454,10 @@ class FileCatalogModel(QAbstractItemModel):
             return ()
         output_mtime_ns = 0
         if norm_output:
-            if not valid_output(norm_output, allow_empty_text=requires_output):
+            if not valid_output(
+                norm_output, allow_empty_text=requires_output,
+                layout=self._task_layout, verified_only=self._task_layout is not None,
+            ):
                 return ()
             try:
                 output_mtime_ns = os.stat(norm_output).st_mtime_ns
@@ -534,9 +537,11 @@ class FileCatalogModel(QAbstractItemModel):
         source_paths: Optional[list[str]] = None,
         *,
         overwrite: bool = False,
+        output_layout: OutputLayout | None = None,
     ) -> None:
         """新任务启动时清理旧失败状态；若覆盖输出，将本轮待处理文件置为进行中待翻译状态。"""
         self._task_active = True
+        self._task_layout = output_layout
         target_keys = (
             {canonical_path_key(path) for path in source_paths if path}
             if source_paths
@@ -576,6 +581,7 @@ class FileCatalogModel(QAbstractItemModel):
     def finish_task_run(self) -> None:
         """Release pending items on cancel or completion without erasing real failures."""
         self._task_active = False
+        self._task_layout = None
         changed = []
         for item in self._image_items:
             if item.task_status == "pending":
@@ -596,11 +602,9 @@ class FileCatalogModel(QAbstractItemModel):
                 continue
             try:
                 info = os.stat(output)
-                if not stat.S_ISREG(info.st_mode):
-                    continue
-                if not info.st_size and not (
-                    any(item.requires_output for item in candidates)
-                    and valid_output(output, allow_empty_text=True)
+                if not valid_output(
+                    output, allow_empty_text=any(item.requires_output for item in candidates),
+                    layout=self._task_layout, verified_only=self._task_layout is not None,
                 ):
                     continue
             except OSError:
@@ -1378,8 +1382,9 @@ class FileListView(TreeView):
         source_paths: Optional[list[str]] = None,
         *,
         overwrite: bool = False,
+        output_layout: OutputLayout | None = None,
     ) -> None:
-        self.catalog_model.prepare_for_task_run(source_paths, overwrite=overwrite)
+        self.catalog_model.prepare_for_task_run(source_paths, overwrite=overwrite, output_layout=output_layout)
         self.viewport().update()
 
     def clear_failure_states(self) -> None:

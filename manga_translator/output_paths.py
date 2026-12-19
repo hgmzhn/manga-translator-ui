@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import errno
 import json
 import os
 import stat
@@ -10,6 +9,7 @@ import tempfile
 import unicodedata
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping
+from functools import lru_cache
 
 from .image_formats import SUPPORTED_IMAGE_EXTENSIONS
 
@@ -76,8 +76,11 @@ class OutputLayout:
         selected = set(roots)
         standalone = tuple(standalone)
         self.source_versions: dict[str, tuple[int, ...] | None] = {}
+        self.verified_images: dict[str, tuple[int, ...]] = {}
         self._before: dict[str, tuple[int, ...] | None] = {}
         self._name_conflicts: dict[str, str] = {}
+        self._reserved_stems: set[str] = set()
+        self._owners = OutputFileIndex()
         self._directory_aliases: dict[tuple[str, str], bool] = {}
         by_stem = defaultdict(set)
         for path in standalone:
@@ -121,10 +124,10 @@ class OutputLayout:
             self._before.pop(key, None)
 
     def changed_output(self, path: str, info: os.stat_result) -> bool | None:
-        """Return None for an uncaptured path, distinct from a confirmed stale file."""
+        """Once a round has a baseline, an uncaptured alternate cannot prove a new write."""
         key = path_key(path)
         if key not in self._before:
-            return None
+            return False if self._before else None
         before = self._before[key]
         if before is None:
             return True
@@ -167,6 +170,7 @@ class OutputLayout:
                 if flat:
                     flat_reserved.add(filename_bucket(name))
                 self._name_conflicts[path_key(path)] = name
+        self._reserved_stems.update(os.path.basename(stem) for stem in reserved)
 
     def allow_other_format(self, source: str, fmt: str | None) -> bool:
         return normalize_output_format(fmt) is None and path_key(source) not in self._name_conflicts
@@ -231,7 +235,23 @@ class OutputLayout:
                 directory = os.path.join(parent, "manga_translator_work", "result")
         else:
             return None
-        return os.path.normpath(os.path.join(directory, filename))
+        target = os.path.normpath(os.path.join(directory, filename))
+        if not os.path.isfile(target) or self._owners.belongs_to(target, source):
+            return target
+
+        # A separate batch may have assigned the exact filename to another
+        # page. Reserve a full-filename variant without taking a sibling's name.
+        base = os.path.basename(source)
+        ext = os.path.splitext(filename)[1]
+        number = 1
+        while True:
+            candidate_stem = base if number == 1 else f"{base}_{number}"
+            number += 1
+            if filename_bucket(candidate_stem) in self._reserved_stems:
+                continue
+            candidate = os.path.normpath(os.path.join(directory, candidate_stem + ext))
+            if not os.path.lexists(candidate) or self._owners.belongs_to(candidate, source, require_map=True):
+                return candidate
 
 
 def _empty_text_marker(path: str) -> str:
@@ -295,6 +315,12 @@ def file_version(info: os.stat_result) -> tuple[int, ...]:
     return info.st_dev, info.st_ino, info.st_ctime_ns, info.st_mtime_ns, info.st_size
 
 
+def file_identity(info: os.stat_result) -> tuple[int, ...]:
+    # A rename changes POSIX ctime. On Windows stat and fstat can disagree
+    # about ctime even on the same open file. Do not use it across handles.
+    return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size
+
+
 def _current_output(path: str, info: os.stat_result, minimum: int, layout: OutputLayout | None) -> bool:
     if minimum <= 0:
         return True
@@ -306,9 +332,41 @@ def _current_output(path: str, info: os.stat_result, minimum: int, layout: Outpu
     return info.st_mtime_ns >= minimum - tolerance
 
 
+def check_image(path: str) -> bool:
+    """Decode the pixels. An access error is not evidence of a corrupt file."""
+    from PIL import Image, UnidentifiedImageError
+
+    with open(path, "rb") as stream:
+        try:
+            with Image.open(stream) as image:
+                image.load()
+        except UnidentifiedImageError:
+            # A missing decoder (notably HEIF/AVIF) must not authorize replacement.
+            ext = os.path.splitext(path)[1].lower()
+            if ext in SUPPORTED_IMAGE_EXTENSIONS and ext not in Image.registered_extensions():
+                raise
+            return False
+        except (SyntaxError, EOFError):
+            return False
+        except OSError as exc:
+            if exc.errno is None and "truncated" in str(exc).lower():
+                return False
+            raise
+        except Image.DecompressionBombError as exc:
+            raise ValueError(str(exc)) from exc
+    return True
+
+
+@lru_cache(maxsize=1024)
+def _readable_image(path: str, version: tuple[int, ...]) -> bool:
+    # Only cache a definitive result for this exact version, never pixels or I/O errors.
+    return check_image(path)
+
+
 def valid_output(
     path: str, min_mtime_ns: int = 0, *,
     allow_empty_text: bool = False, layout: OutputLayout | None = None,
+    verified_only: bool = False,
 ) -> bool:
     if not path:
         return False
@@ -317,6 +375,15 @@ def valid_output(
         if not stat.S_ISREG(info.st_mode) or not _current_output(path, info, min_mtime_ns, layout):
             return False
         if info.st_size > 0:
+            if os.path.splitext(path)[1].lower() in SUPPORTED_IMAGE_EXTENSIONS:
+                version = file_version(info)
+                if layout and layout.verified_images.get(path_key(path)) == version:
+                    return True
+                if verified_only or not _readable_image(path, version):
+                    return False
+                if layout:
+                    layout.verified_images[path_key(path)] = version
+                return True
             return True
         if allow_empty_text:
             marker = _empty_text_marker(os.path.realpath(path))
@@ -329,30 +396,58 @@ def valid_output(
     return False
 
 
-def valid_project_json(
-    path: str, min_mtime_ns: int = 0, *, layout: OutputLayout | None = None, source: str | None = None,
-) -> bool:
-    """A truncated JSON file is not a completed project, even if it has a size."""
-    if not valid_output(path, min_mtime_ns, layout=layout):
-        return False
+def project_page_key(
+    keys: Iterable[str], source: str, *, sidecar: bool = False, allow_unlabelled: bool = False,
+) -> str | None:
+    """Prefer an exact key. Only a page-specific sidecar may follow a moved bundle."""
+    keys = tuple(keys)
+    source_key = path_key(source)
+    for key in keys:
+        if key and path_key(key) == source_key:
+            return key
+    name = os.path.basename(source)
+    for key in keys:
+        recorded = key.replace("\\", "/").rsplit("/", 1)[-1]
+        if key != recorded and not (sidecar and len(keys) == 1):
+            continue
+        if name == recorded:
+            return key
+        if filename_bucket(name) == filename_bucket(recorded):
+            try:
+                if os.path.samefile(source, os.path.join(os.path.dirname(source), recorded)):
+                    return key
+            except (OSError, ValueError):
+                pass
+    if sidecar and allow_unlabelled and len(keys) == 1 and not os.path.splitext(keys[0])[1]:
+        # Only after path resolution has ruled out ambiguous shared sidecars.
+        return keys[0]
+    return None
+
+
+def pending_project_path(project: str) -> str:
+    return os.path.realpath(project) + ".mt-pending"
+
+
+def read_project_regions(path: str, source: str, *, sidecar: bool) -> list | None:
+    """Select the same page for skip validation and context, including legacy region lists."""
+    # An interrupted paired save can leave a readable but unrelated new JSON.
+    if os.path.lexists(pending_project_path(path)):
+        return None
     try:
         with open(path, encoding="utf-8-sig") as stream:
             data = json.load(stream)
-        if not isinstance(data, dict) or not data:
-            return False
-        if source:
-            page = next((
-                value for key, value in data.items()
-                if path_key(key) == path_key(source) or os.path.normcase(key) == os.path.normcase(os.path.basename(source))
-            ), None)
-        else:
-            page = next(iter(data.values()))
-        return isinstance(page, list) or (isinstance(page, dict) and isinstance(page.get("regions"), list))
+        if isinstance(data, dict) and data:
+            key = project_page_key(data, source, sidecar=sidecar, allow_unlabelled=True)
+            page = data.get(key)
+            regions = page.get("regions") if isinstance(page, dict) else page
+            if isinstance(regions, list):
+                return regions
     except (OSError, ValueError):
-        return False
+        pass
+    return None
 
 
-def atomic_write_bytes(path: str, content: bytes) -> None:
+def atomic_write_bytes(path: str, content: bytes) -> tuple[int, ...]:
     """Publish complete metadata only after the same-directory temporary file closes."""
     target = os.path.realpath(path)
     temporary = None
@@ -364,67 +459,16 @@ def atomic_write_bytes(path: str, content: bytes) -> None:
             os.fsync(stream.fileno())
         if os.name != "nt" and os.path.isfile(target):
             os.chmod(temporary, stat.S_IMODE(os.stat(target).st_mode))
+        identity = file_identity(os.stat(temporary))
         os.replace(temporary, target)
         temporary = None
+        return identity
     finally:
         if temporary:
             try:
                 os.unlink(temporary)
             except FileNotFoundError:
                 pass
-
-
-class ProjectCommit:
-    """Retain the previous bytes until the paired image is successfully installed."""
-
-    def __init__(self):
-        self._installed = None
-        self._previous = None
-
-    def write(self, path: str, data: bytes) -> None:
-        path = os.path.realpath(path)
-        try:
-            with open(path, "rb") as previous:
-                self._previous = previous.read()
-        except FileNotFoundError:
-            self._previous = None
-        atomic_write_bytes(path, data)
-        self._installed = (path, file_version(os.stat(path)))
-
-    def rollback(self) -> None:
-        if not self._installed:
-            return
-        path, version = self._installed
-        try:
-            if file_version(os.stat(path)) != version:
-                return  # Another writer has superseded this version.
-            if self._previous is None:
-                os.unlink(path)
-            else:
-                atomic_write_bytes(path, self._previous)
-        except FileNotFoundError:
-            pass
-
-
-def install_image(staged: str, output: str, overwrite: bool) -> None:
-    """Publish a finished image, preserving any competing incremental output."""
-    if overwrite or (os.path.isfile(output) and not os.stat(output).st_size):
-        if os.name != "nt" and os.path.isfile(output) and not os.path.islink(output):
-            os.chmod(staged, stat.S_IMODE(os.stat(output).st_mode) & 0o777)
-        os.replace(staged, output)
-    elif os.name == "nt":
-        os.rename(staged, output)  # On Windows rename refuses an occupied destination.
-    else:
-        try:
-            os.link(staged, output)
-        except OSError as exc:
-            if exc.errno not in (errno.EPERM, errno.EOPNOTSUPP, errno.ENOSYS):
-                raise
-            # FAT and some network shares have no hard links. Claim an unused
-            # name exclusively before publishing on the same filesystem.
-            with open(output, "xb"):
-                pass
-            os.replace(staged, output)
 
 
 def filename_bucket(name: str) -> str:
@@ -436,8 +480,8 @@ class OutputFileIndex:
     """Index nonempty files once per directory, including valid symlink targets."""
 
     def __init__(self):
-        self._entries: dict[str, dict[str, list[tuple[str, os.stat_result]]]] = {}
-        self._sources: dict[str, dict[str, str]] = {}
+        self._entries: dict[str, dict[str, list[str]]] = {}
+        self._sources: dict[str, tuple[tuple[int, ...], dict[str, str]]] = {}
 
     def clear(self) -> None:
         self._entries.clear()
@@ -446,22 +490,36 @@ class OutputFileIndex:
     def mapped_source(self, path: str) -> str | None:
         """Return the normalized source key recorded by the saver, if available."""
         directory = os.path.dirname(path)
-        if directory not in self._sources:
-            mapping = {}
-            try:
-                with open(os.path.join(directory, "translation_map.json"), encoding="utf-8") as stream:
+        map_path = os.path.join(directory, "translation_map.json")
+        try:
+            version = file_version(os.stat(map_path))
+            cached = self._sources.get(directory)
+            if not cached or cached[0] != version:
+                with open(map_path, encoding="utf-8-sig") as stream:
                     raw = json.load(stream)
-                if isinstance(raw, dict):
-                    mapping = {
-                        path_key(output): path_key(source)
-                        for output, source in raw.items() if output and isinstance(source, str) and source
-                    }
-            except (OSError, ValueError):
-                pass
-            self._sources[directory] = mapping
-        return self._sources[directory].get(path_key(path))
+                if not isinstance(raw, dict):
+                    return None
+                mapping = {
+                    path_key(output): path_key(source)
+                    for output, source in raw.items() if output and isinstance(source, str) and source
+                }
+                self._sources[directory] = version, mapping
+            return self._sources[directory][1].get(path_key(path))
+        except (OSError, ValueError):
+            return None
 
-    def _scan(self, directory: str) -> dict[str, list[tuple[str, os.stat_result]]]:
+    def belongs_to(self, output: str, source: str, *, require_map: bool = False) -> bool:
+        owner = self.mapped_source(output)
+        if not owner:
+            return not require_map
+        if owner == path_key(source):
+            return True
+        try:
+            return os.path.samefile(owner, source)
+        except (OSError, ValueError):
+            return False
+
+    def _scan(self, directory: str) -> dict[str, list[str]]:
         if directory in self._entries:
             return self._entries[directory]
         files = defaultdict(list)
@@ -475,7 +533,7 @@ class OutputFileIndex:
                     if not stat.S_ISREG(info.st_mode) or info.st_size <= 0:
                         continue
                     stem = os.path.splitext(entry.name)[0]
-                    files[filename_bucket(stem)].append((entry.path, info))
+                    files[filename_bucket(stem)].append(entry.path)
         except OSError:
             pass
         self._entries[directory] = files
@@ -488,15 +546,14 @@ class OutputFileIndex:
         directory, name = os.path.split(os.path.abspath(expected))
         stem, extension = os.path.splitext(name)
         fallback = []
-        for path, info in self._scan(directory).get(filename_bucket(stem), ()):
-            if not _current_output(path, info, min_mtime_ns, layout):
-                continue
+        for path in self._scan(directory).get(filename_bucket(stem), ()):
             if os.path.basename(path) == name:
-                return path
+                return path if valid_output(expected, min_mtime_ns, layout=layout) else None
             candidate_stem, ext = os.path.splitext(os.path.basename(path))
             try:
                 if ext.lower() == extension.lower() and os.path.samefile(path, expected):
-                    return path
+                    # The pre-write snapshot is keyed by the requested spelling.
+                    return path if valid_output(expected, min_mtime_ns, layout=layout) else None
                 if not alternate_for or ext.lower() not in SUPPORTED_IMAGE_EXTENSIONS:
                     continue
                 if candidate_stem != stem and not os.path.samefile(path, os.path.join(directory, stem + ext)):
@@ -504,6 +561,6 @@ class OutputFileIndex:
             except OSError:
                 continue
             fallback.append(path)
-        if len(fallback) == 1 and self.mapped_source(fallback[0]) == path_key(alternate_for):
-            return fallback[0]
+        if len(fallback) == 1 and self.belongs_to(fallback[0], alternate_for, require_map=True):
+            return fallback[0] if valid_output(fallback[0], min_mtime_ns, layout=layout) else None
         return None

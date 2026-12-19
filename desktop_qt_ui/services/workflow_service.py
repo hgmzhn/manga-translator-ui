@@ -1,4 +1,3 @@
-import glob
 import json
 import logging
 import os
@@ -12,7 +11,15 @@ from manga_translator.image_formats import (
     IMAGE_FILE_GLOB_PATTERNS,
     SUPPORTED_IMAGE_EXTENSIONS,
 )
-from manga_translator.output_paths import write_text_export
+from manga_translator.output_paths import (
+    file_version,
+    project_page_key,
+    write_text_export,
+)
+from manga_translator.output_publication import (
+    publication_lock,
+    require_complete_project,
+)
 from manga_translator.runtime_paths import get_application_dir, get_config_path
 from manga_translator.utils.path_manager import (
     BY_FILENAME_SUBDIR,
@@ -323,7 +330,7 @@ def _project_text_target(project, source_data, output_format, *, original):
             source = os.path.join(image_dir, candidate)
             if os.path.isfile(source):
                 resolve = get_original_txt_path if original else get_translated_txt_path
-                return resolve(source, output_format=output_format)
+                return resolve(source, output_format=output_format, create_dir=False)
     suffix = "original" if original else "translated"
     return f"{os.path.splitext(project)[0]}_{suffix}.{output_format}"
 
@@ -760,8 +767,9 @@ def auto_detect_and_update_translations(
 
 def _load_large_json_optimized(json_file_path: str):
     """优化的大文件JSON加载"""
-    import ijson
     try:
+        import ijson
+
         # 使用ijson进行流式解析，并立即物化为字典
         with open(json_file_path, 'rb') as f:
             return dict(ijson.kvitems(f, ''))
@@ -787,13 +795,15 @@ def _strip_legacy_horizontal_tags(text):
 def safe_update_large_json_from_text(
     text_file_path: str,
     json_file_path: str,
-    template_path: str
+    template_path: str,
+    *,
+    source_path: str | None = None,
 ) -> str:
     """
     安全地更新大型JSON文件，保护原始数据完整性
     """
     logger.debug(f"Starting safe update. TXT: '{os.path.basename(text_file_path)}', JSON: '{os.path.basename(json_file_path)}'")
-    import shutil
+    import stat
     import tempfile
     import time
     
@@ -912,18 +922,11 @@ def safe_update_large_json_from_text(
         if len(normalized_to_original) <= 3:  # 只记录前3个
             logger.debug(f"Normalized mapping: '{original_text}' -> '{normalized}'")
 
-    # 3. 创建临时备份文件
-    backup_path = None
     temp_path = None
     try:
-        # 创建备份
-        # timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        # backup_path = f"{json_file_path}.backup_{timestamp}"
-        # shutil.copy2(json_file_path, backup_path)
-        # logger.info(f"创建备份: {os.path.basename(backup_path)}")
-
-        # 4. 使用内存优化的方式加载和更新JSON
-        pass
+        target = os.path.realpath(json_file_path)
+        require_complete_project(target)
+        original = os.stat(target)
         start_time = time.time()
         
         # 对于大文件使用流式处理以减少内存占用
@@ -932,7 +935,7 @@ def safe_update_large_json_from_text(
             source_data = _load_large_json_optimized(json_file_path)
         else:
             logger.debug(f"Loading JSON file into memory: {os.path.basename(json_file_path)}")
-            with open(json_file_path, 'r', encoding='utf-8') as f:
+            with open(target, 'r', encoding='utf-8-sig') as f:
                 source_data = json.load(f)
         
         load_time = time.time() - start_time
@@ -941,8 +944,14 @@ def safe_update_large_json_from_text(
         # 5. 更新翻译内容
         logger.debug("Updating translations in memory.")
         updated_count = 0
-        image_key = next(iter(source_data.keys()), None)
-        
+        if not isinstance(source_data, dict) or not source_data:
+            return "错误：JSON文件格式不正确，找不到页面数据"
+        if source_path:
+            image_key = project_page_key(source_data, source_path, sidecar=True, allow_unlabelled=True)
+        elif len(source_data) == 1:
+            image_key = next(iter(source_data))
+        else:
+            return "错误：工程中有多个页面，无法确定导入目标"
         if not image_key or 'regions' not in source_data[image_key]:
             return "错误：JSON文件格式不正确，找不到regions数据"
 
@@ -993,9 +1002,9 @@ def safe_update_large_json_from_text(
 
         # 6. 写回文件（使用临时文件确保原子性）
         logger.debug("Writing updated data to temporary file.")
-        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', delete=False, 
-                                       dir=os.path.dirname(json_file_path), 
-                                       suffix='.tmp') as temp_file:
+        with tempfile.NamedTemporaryFile(
+            mode='w', encoding='utf-8', delete=False, dir=os.path.dirname(target), suffix='.tmp',
+        ) as temp_file:
             temp_path = temp_file.name
             
             # 使用优化的JSON编码器
@@ -1010,86 +1019,34 @@ def safe_update_large_json_from_text(
                     return super().default(obj)
             
             start_time = time.time()
-            json.dump(source_data, temp_file, ensure_ascii=False, indent=4, 
-                     cls=OptimizedJSONEncoder)
-        
-        write_time = time.time() - start_time
-        logger.info(f"Temporary file written in {write_time:.2f} seconds")
+            json.dump(source_data, temp_file, ensure_ascii=False, indent=4, cls=OptimizedJSONEncoder)
+            temp_file.flush()
+            os.fsync(temp_file.fileno())
 
-        # 7. 原子性替换原文件
-        logger.debug(f"Atomically moving temporary file to final destination: {os.path.basename(json_file_path)}")
-        if os.name == 'nt':  # Windows
-            # Windows需要先删除目标文件
-            if os.path.exists(json_file_path):
-                os.remove(json_file_path)
-        
-        shutil.move(temp_path, json_file_path)
-        temp_path = None  # 标记已经移动，避免重复删除
-        
-        # 8. 清理内存
-        logger.debug("Clearing source data from memory.")
         del source_data
-        pass
-        # 9. 验证文件完整性
-        try:
-            logger.debug("Verifying integrity of written JSON file.")
-            with open(json_file_path, 'r', encoding='utf-8') as f:
-                json.load(f)
-            logger.info("File integrity verification passed")
-        except Exception:
-            # 如果验证失败，恢复备份
-            logger.error("File integrity check failed! Restoring backup.")
-            if backup_path and os.path.exists(backup_path):
-                shutil.copy2(backup_path, json_file_path)
-                return "错误：文件写入后验证失败，已恢复备份。请检查磁盘空间和文件权限。"
-        
-        # 10. 清理旧备份（可选，保留最近3个备份）
-        try:
-            logger.debug("Cleaning up old backups.")
-            backup_pattern = f"{json_file_path}.backup_*"
-            backup_files = sorted(glob.glob(backup_pattern), reverse=True)
-            for old_backup in backup_files[3:]:  # 保留最近3个备份
-                try:
-                    os.remove(old_backup)
-                    logger.debug(f"Deleting old backup: {os.path.basename(old_backup)}")
-                except Exception:
-                    pass
-        except Exception:
-            pass
-
+        with open(temp_path, encoding="utf-8") as verify:
+            json.load(verify)
+        with publication_lock():
+            require_complete_project(target)
+            if os.path.realpath(json_file_path) != target or file_version(os.stat(target)) != file_version(original):
+                raise OSError("Project changed during text import")
+            if os.name != "nt":
+                os.chmod(temp_path, stat.S_IMODE(original.st_mode) & 0o777)
+            os.replace(temp_path, target)
+            temp_path = None
+        write_time = time.time() - start_time
         return f"成功更新 {updated_count} 条翻译 (总时间: {load_time + update_time + write_time:.2f}秒)"
-
     except Exception as e:
-        # 错误恢复
-        error_msg = f"错误：更新过程中出现异常: {e}"
-        backup_recovery = "not attempted"
-        
-        # 清理临时文件
-        if temp_path and os.path.exists(temp_path):
-            try:
-                logger.debug(f"Cleaning up temporary file: {temp_path}")
-                os.remove(temp_path)
-            except Exception:
-                pass
-        
-        # 尝试恢复备份
-        if backup_path and os.path.exists(backup_path):
-            try:
-                logger.warning("Exception occurred, attempting to restore backup.")
-                shutil.copy2(backup_path, json_file_path)
-                error_msg += " (已恢复备份文件)"
-                backup_recovery = "restored"
-            except Exception:
-                error_msg += " (备份恢复失败，请手动恢复)"
-                backup_recovery = "failed"
-        
-        logger.error("Error updating translations: %s (backup recovery: %s)", e, backup_recovery)
-        return error_msg
-
+        logger.error("Error updating translations: %s", e)
+        return f"错误：更新过程中出现异常: {e}"
     finally:
-        # 强制垃圾回收
-        logger.debug("Running final garbage collection.")
-        pass
+        if temp_path:
+            try:
+                os.unlink(temp_path)
+            except OSError as exc:
+                logger.warning("Could not remove staged translation file: %s", exc)
+
+
 def batch_update_directory_translations(
     directory_path: str,
     template_path: str = None,

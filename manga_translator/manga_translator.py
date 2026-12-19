@@ -21,11 +21,20 @@ from PIL import Image, ImageFile
 from .config import Colorizer, Config, Inpainter, Ocr, Renderer, Translator
 from .image_formats import resolve_pil_image_format
 from .output_paths import (
+    OutputFileIndex,
     OutputLayout,
-    ProjectCommit,
-    atomic_write_bytes,
-    install_image,
+    check_image,
+    project_page_key,
     valid_output,
+)
+from .output_publication import (
+    ProjectCommit,
+    image_target,
+    install_image,
+    mapped_output,
+    publication_lock,
+    require_complete_project,
+    write_project,
 )
 from .server_paths import normalize_server_resource_path
 from .utils import (
@@ -636,7 +645,7 @@ class MangaTranslator:
         overwrite: bool = True,
         mode_label: str = "BATCH",
         source_image: Optional[Image.Image] = None,
-        save_project: Optional[Callable[[], bool]] = None,
+        save_project: Optional[Callable[[Callable[[str, bytes], None]], bool]] = None,
     ) -> Optional[bool]:
         """
         保存翻译后的图片到指定路径
@@ -651,36 +660,45 @@ class MangaTranslator:
         Returns:
             True when saved, None when a post-plan race created the output, otherwise False.
         """
-        if not overwrite and valid_output(output_path):
-            logger.info(f"  -> ⚠️ [{mode_label}] Skipping existing file: {os.path.basename(output_path)}")
+        def occupied_result():
+            if not OutputFileIndex().belongs_to(output_path, image_path):
+                logger.error("Output was claimed by another page: %s", output_path)
+                return False
+            logger.info(f"  -> [{mode_label}] Skipping existing file: {os.path.basename(output_path)}")
             return None
+
+        if not overwrite and valid_output(output_path):
+            return occupied_result()
 
         temporary = None
         try:
             # An image must not become an incremental skip before its required
             # metadata has been written. Stage beside the destination on every OS.
+            target = image_target(output_path, image_path)
             with tempfile.NamedTemporaryFile(
-                dir=os.path.dirname(os.path.abspath(output_path)),
-                suffix=".tmp", delete=False,
+                dir=os.path.dirname(target), suffix=".tmp", delete=False,
             ) as stream:
                 temporary = stream.name
             save_pil_image(
                 image, temporary, source_image=source_image,
                 quality=self.save_quality, format=resolve_pil_image_format(output_path),
             )
-            if not valid_output(temporary):
+            if not check_image(temporary):
                 raise OSError("Image encoder did not produce a complete file")
-            if not overwrite and valid_output(output_path):
-                return None
-            if save_project is not None and not save_project():
-                raise OSError("Failed to save project JSON")
             try:
-                install_image(temporary, output_path, overwrite)
+                with publication_lock(), ProjectCommit() as project:
+                    if target != image_target(output_path, image_path):
+                        raise OSError("Output target changed during encoding")
+                    if not overwrite and valid_output(output_path):
+                        return occupied_result()
+                    if save_project is not None and not save_project(project.write):
+                        raise OSError("Failed to save project JSON")
+                    with mapped_output(output_path, image_path):
+                        install_image(temporary, target, overwrite)
             except FileExistsError:
                 if not overwrite and valid_output(output_path):
-                    return None
+                    return occupied_result()
                 raise
-            self._update_translation_map(image_path, output_path)
             logger.info(f"  -> [{mode_label}] Saved successfully: {os.path.basename(output_path)}")
             return True
         except Exception as exc:
@@ -710,6 +728,13 @@ class MangaTranslator:
         """
         if not save_info or not ctx.result:
             return False
+        if ctx.translation_error or getattr(ctx, "success", None) is False:
+            # A failed import can provide a preview copy of the source. It must
+            # never become a completed output on disk, even in overwrite mode.
+            ctx.success = False
+            ctx.output_path = None
+            ctx.result = None
+            return False
         
         try:
             overwrite = save_info.get('overwrite', True)
@@ -718,17 +743,15 @@ class MangaTranslator:
             ctx.output_path = final_output_path
             direct_paste = mode_label == "REPLACE" and config.render.enable_template_alignment
             write_project = (
-                not direct_paste and not ctx.translation_error and ctx.text_regions is not None
+                not direct_paste and ctx.text_regions is not None
                 and (self.save_text or self.text_output_file or mode_label == "LOAD_TEXT")
                 and not getattr(ctx, "editor_export", False)
                 and not getattr(ctx, "load_text_parse_failures", 0)
             )
 
-            project = ProjectCommit()
-
-            def save_project():
+            def save_project(write_json):
                 try:
-                    if self._save_text_to_file(ctx.image_name, ctx, config, project.write):
+                    if self._save_text_to_file(ctx.image_name, ctx, config, write_json):
                         return True
                     raise OSError("Failed to save project JSON")
                 except Exception as exc:
@@ -745,7 +768,6 @@ class MangaTranslator:
                 save_project=save_project if write_project else None,
             )
             if not success and write_project:
-                project.rollback()
                 ctx.json_path = None
             if success is None:
                 ctx.output_path = final_output_path
@@ -808,7 +830,7 @@ class MangaTranslator:
 
     def _save_text_to_file(
         self, image_path: str, ctx: Context, config: Config = None,
-        write_json: Callable[[str, bytes], None] = atomic_write_bytes,
+        write_json: Callable[[str, bytes], None] = write_project,
     ) -> bool:
         """保存/回写文本区域到JSON（含translation、font_size等渲染后字段），使用新的目录结构"""
         text_output_file = self.text_output_file
@@ -879,20 +901,30 @@ class MangaTranslator:
             'original_height': original_height
         }
 
-        preserved_skip_font_scaling = getattr(ctx, 'skip_font_scaling', None)
-        if preserved_skip_font_scaling is None and os.path.exists(text_output_file):
+        # One read, one page. A custom project can contain other pages whose
+        # overlays, output directories and text must survive this save.
+        existing = {}
+        if os.path.isfile(text_output_file):
             try:
-                with open(text_output_file, 'r', encoding='utf-8') as f:
-                    existing_data = json.load(f)
-                if existing_data and len(existing_data.values()) > 0:
-                    existing_image_data = next(iter(existing_data.values()))
-                    if isinstance(existing_image_data, dict) and 'skip_font_scaling' in existing_image_data:
-                        preserved_skip_font_scaling = _parse_skip_font_scaling_flag(
-                            existing_image_data.get('skip_font_scaling'),
-                            default=True,
-                        )
-            except Exception as e:
-                logger.warning(f"Failed to preserve skip_font_scaling from existing JSON {text_output_file}: {e}")
+                with open(text_output_file, encoding="utf-8-sig") as stream:
+                    saved = json.load(stream)
+                if not isinstance(saved, dict):
+                    raise ValueError("Expected a project object")
+                key = project_page_key(saved, image_key, sidecar=not self.text_output_file, allow_unlabelled=True)
+                if key is not None:
+                    page = saved.pop(key)
+                    if isinstance(page, dict):
+                        existing = page
+                if self.text_output_file or key is not None:
+                    data = saved
+            except ValueError:
+                if self.text_output_file:
+                    raise  # An unreadable multi-page file cannot be safely merged.
+                logger.warning("Regenerating invalid project: %s", text_output_file)
+
+        preserved_skip_font_scaling = getattr(ctx, 'skip_font_scaling', None)
+        if preserved_skip_font_scaling is None and 'skip_font_scaling' in existing:
+            preserved_skip_font_scaling = _parse_skip_font_scaling_flag(existing['skip_font_scaling'], default=True)
 
         # 导出原文 / 仅翻译(JSON)：后续导入渲染应重新执行智能排版，不继承旧字号。
         if (self.template and self.save_text) or self.translate_json_only:
@@ -950,24 +982,12 @@ class MangaTranslator:
             except Exception as e:
                 logger.error(f"Failed to encode mask to base64: {e}")
 
-        # 保留编辑器写入的画笔/印章图层（后端回写不生产这两个键，避免覆盖丢失）
-        if os.path.exists(text_output_file):
-            try:
-                with open(text_output_file, 'r', encoding='utf-8') as f:
-                    existing_data = json.load(f)
-                if existing_data and len(existing_data.values()) > 0:
-                    existing_image_data = next(iter(existing_data.values()))
-                    if isinstance(existing_image_data, dict):
-                        for overlay_key in ('paint_overlay', 'stamp_overlay', 'paste_overlay'):
-                            overlay_value = existing_image_data.get(overlay_key)
-                            if isinstance(overlay_value, str) and overlay_value:
-                                data_to_save[overlay_key] = overlay_value
-                        # 复数贴片列表（可编辑贴片）原样保留，避免后端回写时丢数据
-                        paste_overlays_value = existing_image_data.get('paste_overlays')
-                        if isinstance(paste_overlays_value, list):
-                            data_to_save['paste_overlays'] = list(paste_overlays_value)
-            except Exception as e:
-                logger.debug(f"Failed to preserve overlay layers from existing JSON {text_output_file}: {e}")
+        for overlay_key in ('paint_overlay', 'stamp_overlay', 'paste_overlay'):
+            value = existing.get(overlay_key)
+            if isinstance(value, str) and value:
+                data_to_save[overlay_key] = value
+        if isinstance(existing.get('paste_overlays'), list):
+            data_to_save['paste_overlays'] = existing['paste_overlays']
 
         # 记录本次主翻译流程的输出目录，编辑器再次导出时回写到原目录
         final_output_dir = getattr(ctx, 'final_output_dir', None)
@@ -976,23 +996,10 @@ class MangaTranslator:
             data_to_save['last_export_dir'] = final_output_dir
         if output_path and isinstance(output_path, str):
             data_to_save['last_output_path'] = output_path
-        elif os.path.exists(text_output_file):
-            # 本轮没有写图（例如仅导出 JSON 模式），保留已有的 last_export_dir
-            try:
-                with open(text_output_file, 'r', encoding='utf-8') as f:
-                    existing_data = json.load(f)
-                if existing_data and len(existing_data.values()) > 0:
-                    existing_image_data = next(iter(existing_data.values()))
-                    if isinstance(existing_image_data, dict):
-                        if 'last_export_dir' not in data_to_save:
-                            preserved_dir = existing_image_data.get('last_export_dir')
-                            if preserved_dir:
-                                data_to_save['last_export_dir'] = preserved_dir
-                        preserved_output = existing_image_data.get('last_output_path')
-                        if preserved_output:
-                            data_to_save['last_output_path'] = preserved_output
-            except Exception as e:
-                logger.debug(f"Failed to preserve last_export_dir from existing JSON {text_output_file}: {e}")
+        else:
+            for field in ("last_export_dir", "last_output_path"):
+                if existing.get(field):
+                    data_to_save.setdefault(field, existing[field])
 
         data[image_key] = data_to_save
 
@@ -1344,93 +1351,39 @@ class MangaTranslator:
             logger.error(f"Failed to save {label.lower()}: {e}")
             return None
 
-    def _preprocess_load_text_mode(self, images_with_configs: List[tuple]):
-        """
-        load_text模式预处理：自动从TXT文件导入翻译到JSON
-        这个方法在翻译开始前统一执行，确保CLI和UI都能使用
-        """
-        try:
-            from manga_translator.utils.path_manager import (
-                find_json_path,
-                find_txt_files,
-            )
-            
-            # 收集需要处理的图片路径（跳过已注册内存直通载荷的编辑器导出，
-            # 避免后台导出重写磁盘 JSON 并与编辑器保存发生文件锁/覆盖竞争）
-            preloaded_payloads = getattr(self, '_preloaded_load_text_payloads', None) or {}
-            image_paths = []
-            for image, config in images_with_configs:
-                image_path = None
-                if hasattr(image, 'name') and image.name:
-                    image_path = image.name
-                elif isinstance(image, (str, os.PathLike)):
-                    image_path = os.fspath(image)
+    def _preprocess_load_text_mode(self, images_with_configs: List[tuple]) -> dict[str, str]:
+        """Keep per-page import errors separate from pages with no TXT to import."""
+        from .utils.path_manager import find_txt_files
 
-                if not image_path:
+        failures = {}
+        preloaded = getattr(self, '_preloaded_load_text_payloads', None) or {}
+        for item in images_with_configs:
+            image_path = input_path(item)
+            if not image_path or image_path in preloaded:
+                continue
+            try:
+                project = find_json_path(image_path)
+                if not project:
                     continue
-                if image_path in preloaded_payloads:
-                    logger.debug(
-                        f"Skipping TXT to JSON import for preloaded editor export: {os.path.basename(image_path)}"
-                    )
+                original, translated = find_txt_files(image_path)
+                text = original or translated
+                if not text or (os.path.getsize(text) == 0 and valid_output(text, allow_empty_text=True)):
                     continue
-                image_paths.append(image_path)
-            
-            if not image_paths:
-                return
+                template = self._get_default_template_path()
+                if not template:
+                    raise FileNotFoundError("Translation template not found")
+                from desktop_qt_ui.services.workflow_service import (
+                    safe_update_large_json_from_text,
+                )
 
-            # 获取默认模板路径
-            template_path = self._get_default_template_path()
-            if not template_path or not os.path.exists(template_path):
-                logger.warning("Template file not found, skipping TXT to JSON import")
-                return
-            
-            # 批量处理TXT导入
-            success_count = 0
-            skip_count = 0
-            
-            for image_path in image_paths:
-                try:
-                    # 查找JSON和TXT文件
-                    json_path = find_json_path(image_path)
-                    original_txt_path, translated_txt_path = find_txt_files(image_path)
-                    
-                    # 如果没有JSON文件，跳过（稍后会报错）
-                    if not json_path:
-                        skip_count += 1
-                        continue
-                    
-                    # 优先使用原文TXT，其次使用翻译TXT
-                    txt_path = original_txt_path if original_txt_path else translated_txt_path
-                    
-                    if not txt_path:
-                        skip_count += 1
-                        continue
-                    
-                    # 执行TXT到JSON的导入
-                    from desktop_qt_ui.services.workflow_service import (
-                        safe_update_large_json_from_text,
-                    )
-                    result = safe_update_large_json_from_text(txt_path, json_path, template_path)
-                    
-                    if not result.startswith("错误"):
-                        success_count += 1
-                        logger.debug(f"Imported TXT to JSON: {os.path.basename(image_path)}")
-                    
-                except Exception as e:
-                    logger.debug(f"Failed to import TXT for {os.path.basename(image_path)}: {e}")
-                    continue
-            
-            if success_count > 0:
-                logger.info(f"TXT to JSON import completed: {success_count} successful, {skip_count} skipped")
-            elif skip_count > 0:
-                logger.debug(f"No TXT files found for import ({skip_count} images)")
-                
-        except ImportError as e:
-            logger.warning(f"Cannot import workflow_service, skipping TXT to JSON import: {e}")
-        except Exception as e:
-            logger.warning(f"Error during TXT to JSON import: {e}")
+                result = safe_update_large_json_from_text(text, project, template, source_path=image_path)
+                if result.startswith("错误"):
+                    raise ValueError(result)
+            except Exception as exc:
+                failures[path_key(image_path)] = str(exc)
+                logger.error("Failed to import text for %s: %s", image_path, exc)
+        return failures
 
-    
     def _get_default_template_path(self) -> Optional[str]:
         """获取默认模板文件路径"""
         try:
@@ -1619,6 +1572,7 @@ class MangaTranslator:
             text_file_path = find_json_path(image_path)
 
             if not text_file_path:
+                require_complete_project(get_json_path(image_path, create_dir=False))
                 # 检查旧的TXT格式
                 base_path, _ = os.path.splitext(image_path)
                 text_file_path_txt = base_path + '_translations.txt'
@@ -1633,20 +1587,18 @@ class MangaTranslator:
 
             try:
                 # Force UTF-8 encoding to handle potential file encoding issues
-                with open(text_file_path, 'r', encoding='utf-8') as f:
+                with open(text_file_path, 'r', encoding='utf-8-sig') as f:
                     data = json.load(f)
             except Exception as e:
                 logger.error(f"Failed to read or parse translation file {text_file_path}: {e}")
                 return None, None, False, True, False, 0
 
-            # Don't check the image key. Assume the user knows what they are doing
-            # and that the first entry in the JSON is the one they want to load.
-            if not data or len(data.values()) == 0:
-                logger.warning(f"JSON file {text_file_path} is empty or invalid.")
+            if not isinstance(data, dict) or not data:
                 return None, None, False, True, False, 0
-
-            # Get the first value from the dictionary, regardless of the key.
-            image_data = next(iter(data.values()))
+            key = project_page_key(data, image_path, sidecar=True, allow_unlabelled=True)
+            image_data = data.get(key)
+            if isinstance(image_data, dict) and not isinstance(image_data.get("regions"), list):
+                return None, None, False, True, False, 0
         mask_is_refined = False
         skip_font_scaling = True
         skip_text_replacements = False
@@ -4051,21 +4003,7 @@ class MangaTranslator:
             )
             return plan.merge_results(contexts)
 
-        if self.load_text:
-            preloaded_payloads = getattr(self, '_preloaded_load_text_payloads', None) or {}
-            has_disk_load_text = False
-            for img, _ in images_with_configs:
-                img_path = None
-                if hasattr(img, 'name') and img.name:
-                    img_path = img.name
-                elif isinstance(img, (str, os.PathLike)):
-                    img_path = os.fspath(img)
-                if img_path and img_path not in preloaded_payloads:
-                    has_disk_load_text = True
-                    break
-            if has_disk_load_text:
-                logger.info("Load text mode detected: Auto-importing translations from TXT to JSON...")
-                self._preprocess_load_text_mode(images_with_configs)
+        import_failures = self._preprocess_load_text_mode(images_with_configs) if self.load_text else {}
 
         if self.replace_translation:
             logger.info("Replace translation mode detected: Will extract translations from translated images")
@@ -4237,6 +4175,9 @@ class MangaTranslator:
                             self._set_image_context(config, image)
                             image_name = image.name if hasattr(image, 'name') else None
                             
+                            if image_name and path_key(image_name) in import_failures:
+                                raise ValueError(import_failures[path_key(image_name)])
+
                             # 直接处理 load_text 模式，不调用 translate() 避免无限循环
                             ctx = Context()
                             ctx.input = image
@@ -4268,6 +4209,9 @@ class MangaTranslator:
                             if loaded_regions is None:
                                 json_path = os.path.splitext(image_name)[0] + '_translations.json' if image_name else 'unknown'
                                 raise FileNotFoundError(f"Translation file not found or invalid: {json_path}")
+
+                            if region_parse_failures and save_info:
+                                raise ValueError(f"{region_parse_failures} project region(s) failed to parse")
 
                             # 如果regions是空列表，记录日志但继续处理（渲染原图）
                             if not loaded_regions:
@@ -4608,7 +4552,7 @@ class MangaTranslator:
                             ctx.text_regions = []
                             if hasattr(image, 'name'):
                                 ctx.image_name = image.name
-                            ctx.translation_error = str(e)
+                            self._mark_context_failure(ctx, e)
                             fallback_result = None
                             try:
                                 fallback_result = image.copy()
@@ -6227,32 +6171,6 @@ class MangaTranslator:
                 region.translation = original_translation
         
         return region.translation
-
-    def _update_translation_map(self, source_path: str, translated_path: str):
-        """在输出目录创建或更新 translation_map.json"""
-        try:
-            output_dir = os.path.dirname(translated_path)
-            map_path = os.path.join(output_dir, 'translation_map.json')
-            
-            # 规范化路径以确保一致性
-            source_path_norm = os.path.normpath(source_path)
-            translated_path_norm = os.path.normpath(translated_path)
-
-            translation_map = {}
-            if os.path.exists(map_path):
-                with open(map_path, 'r', encoding='utf-8') as f:
-                    try:
-                        translation_map = json.load(f)
-                    except json.JSONDecodeError:
-                        logger.warning(f"Could not decode {map_path}, creating a new one.")
-            
-            # 使用翻译后的路径作为键，确保唯一性
-            translation_map[translated_path_norm] = source_path_norm
-            
-            atomic_write_bytes(map_path, json.dumps(translation_map, ensure_ascii=False, indent=4).encode("utf-8"))
-
-        except Exception as e:
-            logger.error(f"Failed to update translation map: {e}")
 
     async def _translate_batch_replace_translation(self, images_with_configs: List[tuple], save_info: dict = None, global_offset: int = 0, global_total: int = None) -> List[Context]:
         """

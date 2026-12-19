@@ -164,6 +164,12 @@ class FileCatalogSnapshot:
             warnings=self.warnings,
         )
 
+    def _node_at(self, coord: tuple[int, ...]) -> FileCatalogNode:
+        node = self.roots[coord[0]]
+        for row in coord[1:]:
+            node = node.children[row]
+        return node
+
     def _with_changes(
         self, changes, *, polling: bool = False, clearing: bool = False, mtimes=None, verified: bool = False,
     ) -> "FileCatalogSnapshot":
@@ -173,7 +179,11 @@ class FileCatalogSnapshot:
         for path, values in changes:
             if not path:
                 continue
-            for coord in index.get(canonical_path_key(path), ()):
+            key = canonical_path_key(path)
+            for coord in index.get(key, ()):
+                # Replay was verified per node. Live events may still update aliases.
+                if verified and canonical_path_key(self._node_at(coord).path) != key:
+                    continue
                 branch = tree
                 for row in coord[:-1]:
                     branch = branch.setdefault(row, {})
@@ -250,9 +260,7 @@ class FileCatalogSnapshot:
     def source_identity(self, path: str) -> tuple[int, ...] | None:
         """Read the version captured by the catalog worker, without GUI-thread filesystem IO."""
         for coord in self._get_node_coords_by_key().get(canonical_path_key(path), ()):
-            node = self.roots[coord[0]]
-            for row in coord[1:]:
-                node = node.children[row]
+            node = self._node_at(coord)
             if canonical_path_key(node.path) == canonical_path_key(path):
                 return node.source_identity
         return None

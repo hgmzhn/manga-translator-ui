@@ -11,7 +11,12 @@ from functools import lru_cache
 from typing import Optional, Tuple
 
 from manga_translator.image_formats import SUPPORTED_IMAGE_EXTENSIONS
-from manga_translator.output_paths import filename_bucket, path_key
+from manga_translator.output_paths import (
+    file_version,
+    filename_bucket,
+    pending_project_path,
+    project_page_key,
+)
 from manga_translator.utils.translation_template import (
     get_translation_output_format,
     normalize_translation_output_format,
@@ -153,10 +158,10 @@ def get_legacy_inpainted_path(image_path: str, create_dir: bool = True) -> str:
 
 
 @lru_cache(maxsize=32)
-def _duplicate_stems(directory: str, version: tuple[int, ...]) -> frozenset[str]:
+def _duplicate_stems(directory: str, version: tuple[int, ...]) -> dict[str, set[str]]:
     """Scan a directory once per version, even for a batch of thousands of pages."""
     seen: dict[str, set[str]] = {}
-    duplicates = set()
+    duplicates: dict[str, set[str]] = {}
     with os.scandir(directory) as entries:
         for entry in entries:
             stem, ext = os.path.splitext(entry.name)
@@ -168,11 +173,11 @@ def _duplicate_stems(directory: str, version: tuple[int, ...]) -> frozenset[str]
             for prior in names:
                 try:
                     if stem == prior or os.path.samefile(entry.path, os.path.join(directory, prior + ext)):
-                        duplicates.update((stem, prior))
+                        duplicates.setdefault(filename_bucket(stem), set()).update((stem, prior))
                 except OSError:
                     continue
             names.add(stem)
-    return frozenset(duplicates)
+    return duplicates
 
 
 def _shared_stem(source: str) -> bool:
@@ -180,22 +185,38 @@ def _shared_stem(source: str) -> bool:
     try:
         info = os.stat(directory)
         version = (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns)
-        return os.path.splitext(name)[0] in _duplicate_stems(directory, version)
+        stem, ext = os.path.splitext(name)
+        aliases = _duplicate_stems(directory, version).get(filename_bucket(stem), ())
+        for spelling in aliases:
+            try:
+                if stem == spelling or os.path.samefile(source, os.path.join(directory, spelling + ext)):
+                    return True
+            except OSError:
+                continue
     except OSError:
-        return False
+        pass
+    return False
 
 
-def _owns_project(source: str, project: str) -> bool:
-    """A legacy shared path is safe only for its explicitly recorded page."""
+@lru_cache(maxsize=256)
+def _project_keys(project: str, version: tuple[int, ...]) -> tuple[str, ...]:
+    # Do not retain potentially large masks, regions or overlay data in the catalog.
+    with open(project, encoding="utf-8-sig") as stream:
+        data = json.load(stream)
+    return tuple(data) if isinstance(data, dict) else ()
+
+
+def _project_owner(source: str, project: str) -> bool | None:
+    """None means an old unlabelled or unreadable project, not a known different page."""
     try:
-        with open(project, encoding="utf-8-sig") as stream:
-            data = json.load(stream)
-        if not isinstance(data, dict) or len(data) != 1:
+        keys = _project_keys(project, file_version(os.stat(project)))
+        if project_page_key(keys, source, sidecar=True) is not None:
+            return True
+        if any(os.path.splitext(key)[1].lower() in SUPPORTED_IMAGE_EXTENSIONS for key in keys):
             return False
-        recorded = next(iter(data))
-        return path_key(recorded) == path_key(source) or os.path.normcase(recorded) == os.path.normcase(os.path.basename(source))
     except (OSError, ValueError):
-        return False
+        pass
+    return None
 
 
 def _sidecar_path(image_path: str, subdir: str, suffix: str, create_dir: bool) -> str:
@@ -205,18 +226,16 @@ def _sidecar_path(image_path: str, subdir: str, suffix: str, create_dir: bool) -
     directory = os.path.join(folder, WORK_DIR_NAME, subdir)
     standard = os.path.join(directory, os.path.splitext(filename)[0] + suffix)
     distinct = os.path.join(directory, BY_FILENAME_SUBDIR, filename + suffix)
-    path = standard
     if os.path.isfile(distinct):
-        path = distinct
-    elif _shared_stem(source):
-        # A sibling can appear after a user has edited an existing text export.
-        # Keep the shared files for their recorded owner only. Never infer an
-        # owner from the text itself, or override a newer per-filename sidecar.
-        project = os.path.join(folder, WORK_DIR_NAME, JSON_SUBDIR, os.path.splitext(filename)[0] + "_translations.json")
-        if subdir != JSON_SUBDIR and not os.path.isfile(project):
-            project = get_legacy_json_path(source)
-        if not os.path.isfile(standard) or not _owns_project(source, project):
-            path = distinct
+        return distinct
+    project = os.path.join(folder, WORK_DIR_NAME, JSON_SUBDIR, os.path.splitext(filename)[0] + "_translations.json")
+    if not os.path.isfile(project):
+        project = get_legacy_json_path(source)
+    owner = _project_owner(source, project)
+    # A sibling can be added or removed after the user has edited their text.
+    # Do not reassign its files, even if the recorded source has since moved.
+    separate = owner is False or (_shared_stem(source) and (not owner or not os.path.isfile(standard)))
+    path = distinct if separate else standard
     if create_dir:
         os.makedirs(os.path.dirname(path), exist_ok=True)
     return path
@@ -411,9 +430,15 @@ def find_translated_source_json(target_image_path: str, translated_dir: str) -> 
 def json_path_candidates(image_path: str):
     """Look up the current project first, then a compatible legacy sidecar."""
     source = resolve_original_image_path(image_path)
-    yield get_json_path(source, create_dir=False)
+    project = get_json_path(source, create_dir=False)
+    if os.path.lexists(pending_project_path(project)):
+        return
+    yield project
     legacy = get_legacy_json_path(source)
-    if not _shared_stem(source) or _owns_project(source, legacy):
+    if os.path.lexists(pending_project_path(legacy)):
+        return
+    owner = _project_owner(source, legacy)
+    if owner is True or (owner is None and not _shared_stem(source)):
         yield legacy
 
 

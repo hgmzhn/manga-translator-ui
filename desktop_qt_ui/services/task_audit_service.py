@@ -428,7 +428,10 @@ def build_task_audit_report(
         resolved_existing_output: Optional[str] = None
         if reported_output:
             norm_reported = os.path.abspath(os.path.normpath(str(reported_output)))
-            if not verify_disk_outputs or valid_output(norm_reported, minimum, allow_empty_text=text_export, layout=index.layout):
+            if not verify_disk_outputs or (
+                valid_output(norm_reported, minimum, allow_empty_text=text_export, layout=index.layout)
+                and (text_export or workflow_mode == "translate_json_only" or index.belongs_to(norm_reported, source_path))
+            ):
                 resolved_existing_output = norm_reported
 
         if resolved_existing_output is None and verify_disk_outputs:
