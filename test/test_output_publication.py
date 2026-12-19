@@ -180,7 +180,7 @@ def test_a_later_project_writer_wins_even_before_replace_returns(tmp_path, monke
 
 
 @pytest.mark.parametrize("editor", [False, True])
-def test_changing_an_image_owner_cannot_leave_an_old_alternate_mapping(tmp_path, monkeypatch, editor):
+def test_reusing_a_vacated_path_cannot_leave_an_old_alternate_mapping(tmp_path, monkeypatch, editor):
     import os
 
     from services.export_service import ExportService
@@ -190,8 +190,7 @@ def test_changing_an_image_owner_cannot_leave_an_old_alternate_mapping(tmp_path,
     old, new = str(tmp_path / "page.jpg"), str(tmp_path / "other" / "page.png")
     output = tmp_path / "out"
     output.mkdir()
-    target = output / "page.png"
-    _saved_image(target)
+    target = output / "page.png"  # The old image was removed but its map entry remains.
     mapping = output / "translation_map.json"
     untouched = {str(output / "unrelated.png"): str(tmp_path / "unrelated.png")}
     mapping.write_text(json.dumps({str(target): old, **untouched}), encoding="utf-8")
@@ -230,12 +229,12 @@ def test_overwrite_follows_the_output_symlink_without_replacing_it(tmp_path, edi
     from services.export_service import ExportService
 
     source = str(tmp_path / "source.png")
-    target = tmp_path / "target.png"
+    target = tmp_path / "out" / "target.png"
+    target.parent.mkdir()
     _saved_image(target)
     if os.name == "posix":
         target.chmod(0o664)
     output = tmp_path / "out" / "result.png"
-    output.parent.mkdir()
     try:
         output.symlink_to(target)
     except OSError as exc:
@@ -366,7 +365,7 @@ def test_failed_image_install_preserves_prior_mapping_and_picture(tmp_path, monk
 
     target = tmp_path / "page.png"
     prior = _saved_image(target)
-    previous = {str(target): str(tmp_path / "other.jpg")}
+    previous = {str(target): "page.jpg"}
     mapping = tmp_path / "translation_map.json"
     mapping.write_text(json.dumps(previous), encoding="utf-8")
     replace = os.replace
@@ -526,3 +525,103 @@ def test_legacy_page_can_be_manually_assigned_to_a_distinct_path(tmp_path):
     plan = plan_batch_inputs(translator, [(str(page), _config())], _save_info(out))
     assert plan.skipped_contexts[0].skip_reason == "existing_output"
     assert plan.resume_pages[0][2][0]["translation"] == "restored"
+
+
+@pytest.mark.parametrize("editor", [False, True])
+@pytest.mark.parametrize("alias", ["direct", "link", "target"])
+def test_commit_rejects_a_file_claimed_after_planning_before_project_write(tmp_path, editor, alias):
+    from services.export_service import ExportService
+
+    from manga_translator.output_paths import OutputFileIndex
+
+    source = str(tmp_path / "input" / "page.jpg")
+    prior_source = str(tmp_path / "other" / "page.jpg")
+    target = tmp_path / "page.png"
+    previous = _saved_image(target)
+    output = recorded = target
+    if alias != "direct":
+        link = tmp_path / "alias.png"
+        try:
+            link.symlink_to(target)
+        except OSError as exc:
+            pytest.skip(f"Symbolic links unavailable: {exc}")
+        if alias == "link":
+            output = link
+        else:
+            recorded = link
+    mapping = tmp_path / "translation_map.json"
+    previous_map = json.dumps({str(recorded): prior_source}).encode()
+    mapping.write_bytes(previous_map)
+    image = Image.new("RGB", (7, 11), "red")
+    writes = []
+    if editor:
+        with pytest.raises(FileExistsError):
+            ExportService()._save_rendered_image(image, str(output), {}, source_path=source)
+    else:
+        result = _translator()._save_translated_image(
+            image, str(output), source, overwrite=True, save_project=lambda writer: writes.append(writer) or True,
+        )
+        assert result is False and not writes
+    assert mapping.read_bytes() == previous_map and target.read_bytes() == previous
+    assert not OutputFileIndex().belongs_to(str(output), source)
+
+
+@pytest.mark.parametrize("editor", [False, True])
+def test_output_symlink_cannot_redirect_a_save_outside_the_selected_directory(tmp_path, editor):
+    from services.export_service import ExportService
+
+    source = str(tmp_path / "page.png")
+    target = tmp_path / "elsewhere.png"
+    prior = _saved_image(target)
+    alias = tmp_path / "out" / "final.png"
+    alias.parent.mkdir()
+    try:
+        alias.symlink_to(target)
+    except OSError as exc:
+        pytest.skip(f"Symbolic links unavailable: {exc}")
+    image = Image.new("RGB", (9, 10), "red")
+    if editor:
+        with pytest.raises(OSError):
+            ExportService()._save_rendered_image(image, str(alias), {}, source_path=source)
+    else:
+        assert _translator()._save_translated_image(image, str(alias), source) is False
+    assert alias.is_symlink() and target.read_bytes() == prior
+    assert not (alias.parent / "translation_map.json").exists()
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_failed_checkpoint_retirement_reports_incomplete_project_but_keeps_saved_image(
+    tmp_path, monkeypatch, interrupted,
+):
+    import os
+
+    from manga_translator.output_paths import pending_project_path
+    from manga_translator.utils.path_manager import find_json_path
+
+    source = tmp_path / "page.png"
+    _saved_image(source)
+    _write_history(source, "previous", "text")
+    output = tmp_path / "out"
+    project = Path(get_json_path(str(source)))
+    previous = project.read_bytes()
+    marker = Path(pending_project_path(str(project)))
+    if interrupted:
+        marker.write_bytes(previous)
+    replace, unlink = os.replace, os.unlink
+
+    def deny_retirement(path, *args, **kw):
+        if Path(path) == marker:
+            raise PermissionError("checkpoint locked")
+        return (replace if interrupted else unlink)(path, *args, **kw)
+
+    monkeypatch.setattr(os, "replace" if interrupted else "unlink", deny_retirement)
+    image = Image.new("RGB", (7, 11), "green")
+    ctx = Context(image_name=str(source), input=image, result=image.copy(), text_regions=[])
+    backend = _translator(save_text=True)
+    assert not backend._save_and_cleanup_context(ctx, dict(_save_info(output), overwrite=True), _config())
+    assert not ctx.success and not ctx.json_path and not ctx.result
+    assert "checkpoint locked" in ctx.translation_error
+    assert ctx.output_path == str(output / source.name)
+    assert marker.read_bytes() == previous and not find_json_path(str(source))
+    with Image.open(ctx.output_path) as saved:
+        assert saved.size == (7, 11)

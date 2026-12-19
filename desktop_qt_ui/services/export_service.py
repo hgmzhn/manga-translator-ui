@@ -260,7 +260,7 @@ class ExportService:
                 owner = owners.get(os.path.normcase(os.path.basename(previous)))
                 if owner and owner != path_key(source_path):
                     return target
-                if OutputFileIndex().mapped_source(previous) in (None, path_key(source_path)):
+                if OutputFileIndex().belongs_to(previous, source_path):
                     return previous
         return target
 

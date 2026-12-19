@@ -283,3 +283,30 @@ def test_import_text_skip_requires_a_matching_complete_project(tmp_path, project
         "existing_output" if project_state == "valid" else "existing_output_without_project"
     )
     assert (output / source.name).read_bytes() == previous
+
+
+def test_coarse_directory_times_do_not_merge_new_siblings(tmp_path, monkeypatch):
+    import os
+
+    from manga_translator.utils import path_manager
+
+    # Reproduce a filesystem that does not update directory metadata between writes.
+    previous = tmp_path / "old.png"
+    _saved_image(previous)
+    before = tmp_path.stat()
+    stat = os.stat
+
+    def coarse(path, *args, **kwargs):
+        if isinstance(path, (str, os.PathLike)) and Path(path) == tmp_path:
+            return before
+        return stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", coarse)
+    assert not path_manager._shared_stem(str(previous))
+    sources = [tmp_path / name for name in ("漫画-Γ.png", "漫画-Γ.jpg")]
+    for source in sources:
+        _saved_image(source)
+    for get_path in [get_json_path, get_original_txt_path, get_translated_txt_path]:
+        outputs = [get_path(str(source), create_dir=False) for source in sources]
+        assert outputs[0] != outputs[1]
+        assert all(Path(output).parent.name == path_manager.BY_FILENAME_SUBDIR for output in outputs)

@@ -31,6 +31,7 @@ from .output_paths import (
 )
 from .output_publication import (
     ProjectCommit,
+    ProjectRecoveryError,
     image_target,
     install_image,
     mapped_output,
@@ -693,15 +694,15 @@ class MangaTranslator:
                         raise OSError("Output target changed during encoding")
                     if not overwrite and valid_output(output_path):
                         return occupied_result()
-                    if save_project is not None:
-                        def write_locked_project(path, data):
-                            if os.path.realpath(path) != projects[0]:
-                                raise OSError("Project target changed during encoding")
-                            project.write(projects[0], data)
-
-                        if not save_project(write_locked_project):
-                            raise OSError("Failed to save project JSON")
                     with mapped_output(output_path, image_path):
+                        if save_project is not None:
+                            def write_locked_project(path, data):
+                                if os.path.realpath(path) != projects[0]:
+                                    raise OSError("Project target changed during encoding")
+                                project.write(projects[0], data)
+
+                            if not save_project(write_locked_project):
+                                raise OSError("Failed to save project JSON")
                         install_image(temporary, target, overwrite)
             except FileExistsError:
                 if not overwrite and valid_output(output_path):
@@ -709,6 +710,8 @@ class MangaTranslator:
                 raise
             logger.info(f"  -> [{mode_label}] Saved successfully: {os.path.basename(output_path)}")
             return True
+        except ProjectRecoveryError:
+            raise
         except Exception as exc:
             logger.error(f"Error saving image to {output_path}: {exc}")
             return False
@@ -822,6 +825,14 @@ class MangaTranslator:
             ctx.result = None
             
             return bool(ctx.success)
+        except ProjectRecoveryError as exc:
+            # Keep the path of the published image for the report. The project
+            # must not be advertised to the editor until recovery is complete.
+            ctx.result = None
+            ctx.json_path = None
+            self._mark_context_failure(ctx, exc, stage="saving")
+            logger.error("%s", exc)
+            return False
         except Exception as e:
             logger.error(f"Error in _save_and_cleanup_context: {e}")
             self._mark_context_failure(ctx, e, stage='saving')

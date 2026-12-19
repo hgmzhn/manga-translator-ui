@@ -485,19 +485,61 @@ def filename_bucket(name: str) -> str:
     return unicodedata.normalize("NFC", name).casefold()
 
 
+def same_path(first: str, second: str) -> bool:
+    if path_key(first) == path_key(second):
+        return True
+    try:
+        return os.path.samefile(first, second)
+    except (OSError, ValueError):
+        return False
+
+
+class OutputOwners:
+    """Index recorded names, but confirm aliases against the filesystem before use."""
+
+    def __init__(self, directory: str, mapping: dict):
+        self.mapping = mapping
+        self._names = defaultdict(set)
+        for name in mapping:
+            if name:
+                self._names[filename_bucket(os.path.basename(name))].add(name)
+        # An old map may record only a symlink, even when the new writer is
+        # publishing through its physical filename. Index those links once.
+        if mapping:
+            with os.scandir(directory or ".") as entries:
+                for entry in entries:
+                    if entry.is_symlink():
+                        aliases = self._names.get(filename_bucket(entry.name))
+                        if aliases:
+                            target = os.path.basename(os.path.realpath(entry.path))
+                            self._names[filename_bucket(target)].update(aliases)
+
+    def keys_for(self, path: str) -> set[str]:
+        names = self._names.get(filename_bucket(os.path.basename(path)), set())
+        if os.path.islink(path):
+            target = os.path.basename(os.path.realpath(path))
+            names = names.union(self._names.get(filename_bucket(target), ()))
+        return {name for name in names if same_path(name, path)}
+
+    def sources(self, path: str) -> set[str]:
+        return {
+            path_key(self.mapping[name]) for name in self.keys_for(path)
+            if isinstance(self.mapping[name], str) and self.mapping[name]
+        }
+
+
 class OutputFileIndex:
     """Index nonempty files once per directory, including valid symlink targets."""
 
     def __init__(self):
         self._entries: dict[str, dict[str, list[str]]] = {}
-        self._sources: dict[str, tuple[tuple[int, ...], dict[str, str]]] = {}
+        self._sources: dict[str, tuple[tuple[int, ...], OutputOwners]] = {}
 
     def clear(self) -> None:
         self._entries.clear()
         self._sources.clear()
 
-    def mapped_source(self, path: str) -> str | None:
-        """Return the normalized source key recorded by the saver, if available."""
+    def _mapped_sources(self, path: str) -> set[str]:
         directory = os.path.dirname(path)
         map_path = os.path.join(directory, "translation_map.json")
         try:
@@ -507,26 +549,19 @@ class OutputFileIndex:
                 with open(map_path, encoding="utf-8-sig") as stream:
                     raw = json.load(stream)
                 if not isinstance(raw, dict):
-                    return None
-                mapping = {
-                    path_key(output): path_key(source)
-                    for output, source in raw.items() if output and isinstance(source, str) and source
-                }
-                self._sources[directory] = version, mapping
-            return self._sources[directory][1].get(path_key(path))
+                    return set()
+                self._sources[directory] = version, OutputOwners(directory, raw)
+            return self._sources[directory][1].sources(path)
         except (OSError, ValueError):
-            return None
+            return set()
+
+    def mapped_source(self, path: str) -> str | None:
+        owners = self._mapped_sources(path)
+        return next(iter(owners)) if len(owners) == 1 else None
 
     def belongs_to(self, output: str, source: str, *, require_map: bool = False) -> bool:
-        owner = self.mapped_source(output)
-        if not owner:
-            return not require_map
-        if owner == path_key(source):
-            return True
-        try:
-            return os.path.samefile(owner, source)
-        except (OSError, ValueError):
-            return False
+        owners = self._mapped_sources(output)
+        return all(same_path(owner, source) for owner in owners) if owners else not require_map
 
     def _scan(self, directory: str) -> dict[str, list[str]]:
         if directory in self._entries:
@@ -561,8 +596,13 @@ class OutputFileIndex:
             candidate_stem, ext = os.path.splitext(os.path.basename(path))
             try:
                 if ext.lower() == extension.lower() and os.path.samefile(path, expected):
-                    # The pre-write snapshot is keyed by the requested spelling.
-                    return path if valid_output(expected, min_mtime_ns, layout=layout) else None
+                    # Apply the overwrite cutoff to the requested spelling, then
+                    # share that verified version with the filename returned by scandir.
+                    if not valid_output(expected, min_mtime_ns, layout=layout):
+                        return None
+                    if layout and (version := layout.verified_images.get(path_key(expected))):
+                        layout.verified_images[path_key(path)] = version
+                    return path
                 if not alternate_for or ext.lower() not in SUPPORTED_IMAGE_EXTENSIONS:
                     continue
                 if candidate_stem != stem and not os.path.samefile(path, os.path.join(directory, stem + ext)):

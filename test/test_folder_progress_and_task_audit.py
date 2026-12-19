@@ -1581,8 +1581,18 @@ def test_freshness_uses_the_expected_spelling_on_case_insensitive_posix(tmp_path
     layout = OutputLayout()
     layout.capture_output(alias)
     index = OutputFileIndex()
-    assert index.find(alias) == original
+    assert index.find(alias, layout=layout) == original
     assert index.find(alias, min_mtime_ns=1_000_000_000, layout=layout) is None
+    source = _save_dummy_image(tmp_path / "source.jpg")
+    foreign = _save_dummy_image(tmp_path / "foreign.jpg")
+    (tmp_path / "translation_map.json").write_text(json.dumps({original: source}), encoding="utf-8")
+    assert index.belongs_to(alias, source, require_map=True)
+    assert not index.belongs_to(alias, foreign)
+    from manga_translator.output_paths import valid_output
+
+    assert valid_output(original, layout=layout, verified_only=True)
+    Image.new("RGB", (5, 5), "blue").save(original)
+    assert not valid_output(original, layout=layout, verified_only=True)
 
 
 def test_worker_audits_and_gui_reuses_only_verified_image_versions(tmp_path, monkeypatch):
