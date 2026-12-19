@@ -29,9 +29,15 @@ The formal local CLI entry point is `manga_translator/args.py`: `python -m manga
 
 The “Verbose Logging” toggle is on Settings → General. Qt UI always creates `result/log_<timestamp>.txt` at startup, even when this toggle is off. Enabling it raises console output to DEBUG level and creates a per-image debug folder containing cached intermediate input, detection/OCR, inpainting, and rendering artifacts. Results are unchanged, but the extra files can be numerous and consume substantial disk space; use it only for troubleshooting. Default: `false`.
 
-#### Retry Attempts {#cli-attempts}
+#### API Retry Attempts {#cli-attempts}
 
-“Retry Attempts” is an integer input. It sets how many times a translation request is retried after failure; `-1` means unlimited. It applies only to the translation/API request layer, not to a general detector/OCR/render retry, and it is not the high-quality retry. Default: `3`.
+This setting limits retries for each translation request. The release configuration defaults to `3`. With `-1`, a request can retry indefinitely. Choose a finite value to let file retries and later folders proceed after a persistent API failure.
+
+#### File Failure Retry Count {#cli-file-retry-count}
+
+Under Settings → General, `cli.file_retry_count` accepts `0` through `10` and defaults to `1`, including for older configurations that omit it. Set `0` to disable extra rounds while keeping folders in submission order. This setting applies to desktop batch tasks.
+
+With retries enabled, recoverable page failures are recorded even when Ignore Errors is off. Before starting the next folder, the desktop app checks the outputs and retries only failed pages and pages with missing or empty files. A retry may replace a partial artifact for an affected page. Successful pages and incremental skips are left alone. Each round preserves the original page positions and resets translation and colorization history. Cancellation stops further rounds. The final report lists only outstanding issues.
 
 #### Ignore Errors {#cli-ignore-errors}
 

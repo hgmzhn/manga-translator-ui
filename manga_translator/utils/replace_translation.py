@@ -28,7 +28,13 @@ import cv2
 import numpy as np
 
 from ..image_formats import SUPPORTED_IMAGE_EXTENSIONS
-from .generic import Context, dump_image, imwrite_unicode, open_pil_image, save_pil_image
+from .generic import (
+    Context,
+    dump_image,
+    imwrite_unicode,
+    open_pil_image,
+    save_pil_image,
+)
 from .path_manager import TRANSLATED_IMAGES_SUBDIR, get_work_dir
 from .textblock import TextBlock
 
@@ -630,7 +636,8 @@ async def translate_batch_replace_translation(translator, images_with_configs: L
                             
                             # 保存翻译数据JSON
                             if translator.save_text:
-                                translator._save_text_to_file(image_name, raw_ctx, config)
+                                if not translator._save_text_to_file(image_name, raw_ctx, config):
+                                    raise OSError("Failed to save project JSON")
                         else:
                             logger.info("  -> [Direct paste mode] Skipping JSON and inpainted image saving")
                         
@@ -658,7 +665,7 @@ async def translate_batch_replace_translation(translator, images_with_configs: L
                         
                 except Exception as save_err:
                     logger.error(f"  Save failed: {save_err}")
-                    raw_ctx.success = False
+                    translator._mark_context_failure(raw_ctx, save_err, stage="saving")
             else:
                 # 没有 save_info 也标记成功（可能是预览模式）
                 raw_ctx.success = True

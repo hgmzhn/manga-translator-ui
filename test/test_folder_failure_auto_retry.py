@@ -1,7 +1,8 @@
+import _bootstrap  # noqa: I001
+
 import asyncio
 import json
 import os
-import sys
 import time
 from pathlib import Path
 from string import Formatter
@@ -12,15 +13,13 @@ from PIL import Image
 from pydantic import ValidationError
 from PyQt6.QtWidgets import QApplication
 
-REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-DESKTOP_UI_ROOT = os.path.join(REPO_ROOT, "desktop_qt_ui")
-for path in (REPO_ROOT, DESKTOP_UI_ROOT):
-    if path not in sys.path:
-        sys.path.insert(0, path)
-
-import app_logic as app_logic_mod
-from app_logic import MainAppLogic, TranslationWorker
+import desktop_qt_ui.app_logic as app_logic_mod
+from desktop_qt_ui.app_logic import MainAppLogic, TranslationWorker
 from core.config_models import AppSettings, CliSettings
+from manga_translator.config import Config, Translator, TranslatorConfig
+from manga_translator.manga_translator import MangaTranslator
+from manga_translator.utils import Context
+from manga_translator.utils.batch_skip import plan_batch_inputs, slice_batch_indices
 from services.file_list_data_service import build_file_catalog_snapshot
 from services.i18n_service import I18nManager
 from services.task_audit_service import (
@@ -32,11 +31,9 @@ from ui.main_page.dynamic_settings import _on_numeric_input_changed
 from ui.secondary_pages.task_report_dialog import TaskReportDialog
 
 
-def _ensure_qapp() -> QApplication:
-    app = QApplication.instance()
-    if app is None:
-        app = QApplication([])
-    return app
+REPO_ROOT = str(_bootstrap.ROOT)
+DESKTOP_UI_ROOT = os.path.join(REPO_ROOT, "desktop_qt_ui")
+_QT_APP = QApplication.instance() or QApplication([])
 
 
 def _create_image(path: Path, color: tuple[int, int, int] = (80, 140, 210)) -> str:
@@ -596,7 +593,6 @@ def test_incremental_skipped_files_not_retried_and_cancellation_halts_retry(tmp_
 
 def test_end_to_end_do_processing_live_snapshot_progress_and_task_report(tmp_path, monkeypatch):
     """Full end-to-end simulation of _do_processing -> live hooks -> FileCatalogSnapshot -> TaskReportDialog."""
-    _ensure_qapp()
     i18n = I18nManager(
         locale_dir=os.path.join(DESKTOP_UI_ROOT, "locales"),
         fallback_locale="zh_CN",
@@ -618,7 +614,7 @@ def test_end_to_end_do_processing_live_snapshot_progress_and_task_report(tmp_pat
     loose = _create_image(tmp_path / "cover.png")
 
     # Pre-existing incremental output for a_files[0]
-    existing_a1 = _create_image(out_dir / "Vol01" / "001.png", (36, 152, 88))
+    existing_a1 = _create_image(out_dir / "SeriesA_Vol01" / "001.png", (36, 152, 88))
 
     submitted = a_files + b_files + c_files + [loose]
     file_map = {
@@ -675,16 +671,7 @@ def test_end_to_end_do_processing_live_snapshot_progress_and_task_report(tmp_pat
                 attempts_per_file[key] = attempts_per_file.get(key, 0) + 1
                 n = attempts_per_file[key]
 
-                src_root = file_map[fp]
-                if src_root is None:
-                    out_p = out_dir / Path(fp).name
-                else:
-                    rel = os.path.relpath(fp, src_root)
-                    # Distinguish SeriesB output folder in test by parent name to simulate separate outputs
-                    subdir = "Vol01" if src_root == str(dir_a) else (
-                        "Vol01_B" if src_root == str(dir_b) else "Vol02"
-                    )
-                    out_p = out_dir / subdir / rel
+                out_p = Path(MangaTranslator._calculate_output_path(None, fp, save_info, create_dir=False))
 
                 if fp == a_files[0] and not save_info.get("overwrite"):
                     skipped_local += 1
@@ -842,6 +829,11 @@ def test_end_to_end_do_processing_live_snapshot_progress_and_task_report(tmp_pat
     assert any("重试 Vol01 (SeriesA) 失败文件（第 1/1 次" in m for _c, _t, m in progress_history)
     assert any("重试 Vol01 (SeriesB) 失败文件（第 1/1 次" in m for _c, _t, m in progress_history)
 
+    assert any("剩余 0 张）" in m for _c, _t, m in progress_history)
+    assert (out_dir / "SeriesA_Vol01" / "002.png").is_file()
+    assert (out_dir / "SeriesB_Vol01" / "002.png").is_file()
+    assert "app" not in config_dict["cli"]
+
     # Live FileCatalogSnapshot: recovered files flipped back to green translated, ONLY a_files[3] stayed failed
     vol_a_node = next(n for n in snapshot.roots if canonical_path_key(n.path) == canonical_path_key(str(dir_a)))
     vol_b_node = next(n for n in snapshot.roots if canonical_path_key(n.path) == canonical_path_key(str(dir_b)))
@@ -901,3 +893,152 @@ def test_end_to_end_do_processing_live_snapshot_progress_and_task_report(tmp_pat
     assert dlg.issue_tree.topLevelItem(0).childCount() == 1
     assert dlg.issue_tree.topLevelItem(0).child(0).text(0) == "004.png"
     dlg.close()
+
+
+def _run_rounds(worker, translator, *, retries=2, overwrite=True, progress=None, completed=None, config=None):
+    return asyncio.run(worker._execute_units_with_folder_retry(
+        translator, config or SimpleNamespace(),
+        {"output_folder": worker.output_folder, "format": "png", "overwrite": overwrite},
+        workflow_mode_key="normal", file_retry_count=retries,
+        progress_context=progress if progress is not None else _base_progress_context(),
+        emit_eta_progress=lambda *_: None,
+        file_completed_signal=completed or _DummySignal(), hook_completed_keys=set(),
+    ))
+
+
+def test_retry_preserves_completed_pages_order_and_isolates_history_after_exceptions(tmp_path):
+    a, b, out = tmp_path / "A", tmp_path / "B", tmp_path / "out"
+    pages = [_create_image(a / f"{i}.png") for i in range(4)]
+    other = _create_image(b / "1.png")
+    worker = _make_worker(pages + [other], {p: str(Path(p).parent) for p in pages + [other]}, str(out))
+    batches = []
+    histories = []
+
+    class Backend:
+        ignore_errors = False
+        history = "old"
+
+        def _clear_colorizer_history(self):
+            histories.append(self.history)
+            self.history = None
+
+        async def translate_batch(self, items, save_info, **_):
+            batch = [p for p, _ in items]
+            batches.append(batch)
+            self.history = batch[0]
+            if len(batches) == 1:
+                for p in (pages[0], pages[2]):
+                    _create_image(out / "A" / Path(p).name)
+                raise TimeoutError("transient error after writing two files")
+            if len(batches) == 2:
+                raise ConnectionError("retry failed")
+            if len(batches) == 3:
+                plan = plan_batch_inputs(self, items, save_info)
+                assert plan.pending_orders == (1, 3)
+                assert list(plan.source_order.values()) == [1, 3]
+                assert slice_batch_indices(
+                    plan.pending_items, 8, plan.resume_pages, plan.resume_order,
+                    pending_orders=plan.pending_orders,
+                ) == [(0, 1), (1, 2)]
+            assert self.ignore_errors
+            for p in batch:
+                _create_image(out / Path(p).parent.name / Path(p).name)
+            return []
+
+    backend = Backend()
+    results = _run_rounds(worker, backend)
+    assert batches == [pages, pages[1::2], pages[1::2], [other]]
+    assert histories == ["old", pages[0], pages[1], pages[1]]
+    assert not backend.ignore_errors
+    assert [r["original_path"] for r in results] == pages + [other]
+    assert all(r["success"] for r in results)
+
+
+def test_retry_verifies_current_artifact_and_never_promotes_unrelated_or_stale_files(tmp_path):
+    src, out = tmp_path / "src", tmp_path / "out"
+    a, b, c, d = [_create_image(src / f"{i}.png") for i in range(4)]
+    rogue = _create_image(tmp_path / "unrelated.png")
+    pages = [a, b, c, d]
+    mapping = dict.fromkeys(pages, str(src))
+    worker = _make_worker(pages, mapping, str(out))
+    completed = _DummySignal()
+    calls = []
+
+    class Backend:
+        async def translate_batch(self, items, **_):
+            batch = [p for p, _ in items]
+            calls.append(batch)
+            old = out / "src" / "1.png"
+            if len(calls) == 1:
+                _create_image(old)
+                os.utime(old, (time.time() - 100, time.time() - 100))
+                return [SimpleNamespace(image_name=p, translation_error="write failed") for p in pages]
+            _create_image(out / "src" / "0.png")  # successful save with no returned context
+            empty = out / "src" / "2.png"
+            empty.write_bytes(b"")
+            return [
+                SimpleNamespace(image_name=b, success=True, output_path=str(old)),
+                SimpleNamespace(image_name=c, success=True, output_path=str(empty)),
+                SimpleNamespace(image_name=d, translation_error="still broken"),
+                SimpleNamespace(image_name=rogue, translation_error="out of scope"),
+            ]
+
+    results = _run_rounds(worker, Backend(), retries=1, overwrite=False, completed=completed)
+    assert calls == [pages, pages]
+    assert [r["original_path"] for r in results] == pages
+    assert [r["success"] for r in results] == [True, False, False, False]
+    assert [e[0]["source_path"] for e in completed.events] == [a]
+    report = build_task_audit_report(pages, mapping, results, output_folder=str(out))
+    assert (report.succeeded_count, report.failed_count, report.missing_count) == (1, 1, 2)
+
+
+@pytest.mark.parametrize("error", [asyncio.CancelledError(), ValueError("invalid configuration")])
+def test_fatal_errors_and_cancellation_do_not_retry_or_leak_backend_state(tmp_path, error):
+    src = _create_image(tmp_path / "page.png")
+    worker = _make_worker([src], {src: None}, str(tmp_path / "out"))
+
+    class Backend:
+        ignore_errors = False
+        calls = 0
+
+        async def translate_batch(self, items, **_):
+            self.calls += 1
+            raise error
+
+    backend = Backend()
+    with pytest.raises(type(error)):
+        _run_rounds(worker, backend)
+    assert backend.calls == 1
+    assert not backend.ignore_errors
+
+
+@pytest.mark.parametrize("engine", [Translator.openai, Translator.openai_hq])
+def test_real_translation_batch_exhausted_api_is_per_file_and_later_folder_runs(tmp_path, monkeypatch, engine):
+    pages = [_create_image(tmp_path / folder / "001.png") for folder in ("A", "B")]
+    worker = _make_worker(pages, {p: str(Path(p).parent) for p in pages}, str(tmp_path / "out"))
+    translator = MangaTranslator(params={"use_gpu": False, "batch_size": 1, "filter_text_enabled": False})
+    assert not translator.ignore_errors
+    attempted, failed = [], []
+
+    async def preprocessed(image, _config):
+        return Context(input=image, image_name=image.name, text_regions=[SimpleNamespace(text=image.name)])
+
+    async def prompts(_config, ctx):
+        return ctx
+
+    async def exhausted(texts, *_args, **_kwargs):
+        attempted.extend(texts)
+        raise RuntimeError("API retries exhausted")
+
+    monkeypatch.setattr(translator, "_set_image_context", lambda *_: None)
+    monkeypatch.setattr(translator, "_save_current_image_context", lambda *_: None)
+    monkeypatch.setattr(translator, "_translate_until_translation", preprocessed)
+    monkeypatch.setattr(translator, "_load_and_prepare_prompts", prompts)
+    monkeypatch.setattr(translator, "_batch_translate_texts", exhausted)
+    translator.add_file_failed_hook(lambda ctx: failed.append(ctx.image_name))
+    config = Config(translator=TranslatorConfig(translator=engine))
+    results = _run_rounds(worker, translator, retries=1, config=config)
+    assert attempted == failed == [pages[0], pages[0], pages[1], pages[1]]
+    assert [r["original_path"] for r in results] == pages
+    assert all(not r["success"] and "API retries exhausted" in r["error"] for r in results)
+    assert not translator.ignore_errors

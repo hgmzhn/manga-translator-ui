@@ -401,6 +401,15 @@ def build_workflow_pipeline(
 
     def append_detection(*, optional: bool = False) -> None:
         title = _t("pipeline_step_detect")
+        if detector_raw.lower() == "none" and import_yolo_labels:
+            key = "detector.import_yolo_labels"
+            detail = _t("label_import_yolo_labels")
+            steps.append(WorkflowPipelineStep(
+                step_id="detect", label=title, detail=detail,
+                tooltip=_build_tooltip(_t, title, detail, TAB_DETECTION, key),
+                target_setting_key=key, target_tab_id=TAB_DETECTION, kind="core",
+            ))
+            return
         if detector_raw.lower() == "none" or (optional and not import_yolo_labels):
             setting_key = "detector.import_yolo_labels" if optional else "detector.detector"
             steps.append(
@@ -444,7 +453,7 @@ def build_workflow_pipeline(
 
     def append_ocr() -> None:
         title = _t("pipeline_step_ocr")
-        if detector_raw.lower() == "none":
+        if detector_raw.lower() == "none" and not import_yolo_labels:
             steps.append(
                 WorkflowPipelineStep(
                     step_id="ocr",
@@ -816,7 +825,7 @@ def build_workflow_pipeline(
         if not export_from_local_json:
             append_local_json_modifier()
     elif mode == "export_original":
-        if export_from_local_json:
+        if export_from_local_json and save_text:
             title = _t("pipeline_step_read_json")
             steps.append(
                 WorkflowPipelineStep(

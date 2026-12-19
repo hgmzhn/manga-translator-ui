@@ -8,6 +8,7 @@ import pytest
 from PIL import Image
 from PyQt6.QtCore import QRect
 from PyQt6.QtGui import QImage, QPainter
+from PyQt6.QtTest import QSignalSpy
 from PyQt6.QtWidgets import QApplication, QStyleOptionViewItem
 
 import desktop_qt_ui.app_logic as app_logic_module
@@ -36,6 +37,105 @@ def _save_dummy_image(path: Path, color: str = "white") -> str:
     path.parent.mkdir(parents=True, exist_ok=True)
     Image.new("RGB", (12, 12), color).save(path)
     return str(path)
+
+
+def test_archive_marker_and_case_sensitive_names_match_the_saver(tmp_path):
+    from manga_translator.utils.batch_skip import plan_batch_inputs
+
+    output = tmp_path / "out"
+    src = _save_dummy_image(output / "Vol" / "original_images" / "page.png")
+    inside = _save_dummy_image(output / "Vol" / "page.png")
+    opts = dict(output_folder=str(output))
+    info = dict(opts, overwrite=False)
+    translator = MangaTranslator(params={"translator": "none", "use_gpu": False})
+    assert OutputDirectoryIndex().find_existing_output(src, **opts) is None
+    assert not plan_batch_inputs(translator, [(src, None)], info).skipped_count
+
+    (Path(src).parent / ".extract_meta.json").write_text("{}", encoding="utf-8")
+    assert OutputDirectoryIndex().find_existing_output(src, **opts) == inside
+    assert plan_batch_inputs(translator, [(src, None)], info).skipped_count == 1
+
+    other = _save_dummy_image(tmp_path / "Straße.png")
+    _save_dummy_image(output / "STRASSE.png")
+    # Unicode casefold() conflates these independent files even on Windows.
+    assert not (output / "Straße.png").exists()
+    assert OutputDirectoryIndex().find_existing_output(other, **opts) is None
+    assert not plan_batch_inputs(translator, [(other, None)], info).skipped_count
+
+
+def test_same_named_roots_have_distinct_and_consistent_output_paths(tmp_path):
+    from manga_translator.utils.batch_skip import plan_batch_inputs
+
+    roots = [tmp_path / series / "Vol" for series in ("A", "B")]
+    files = [_save_dummy_image(root / "01.png") for root in roots]
+    mapping = dict(zip(files, map(str, roots)))
+    output = tmp_path / "out"
+    info = dict(output_folder=str(output), input_folders=set(mapping.values()), overwrite=False)
+    translator = MangaTranslator(params={"translator": "none", "use_gpu": False})
+    targets = [translator._calculate_output_path(p, info, create_dir=False) for p in files]
+    assert targets[0] != targets[1]
+    assert not output.exists()
+    _save_dummy_image(Path(targets[0]))
+    plan = plan_batch_inputs(translator, [(p, None) for p in files], info)
+    assert plan.pending_items == [(files[1], None)]
+    audit = build_task_audit_report(files, mapping, [], output_folder=str(output))
+    assert audit.saved_files == (targets[0],)
+    assert audit.all_issue_entries[0].expected_output_path == targets[1]
+    snapshot = build_file_catalog_snapshot(list(mapping.values()), output_folder=str(output))
+    assert [root.translated_count for root in snapshot.roots] == [1, 0]
+
+
+def test_ambiguous_stems_do_not_claim_unrelated_outputs(tmp_path):
+    out = tmp_path / "out"
+    src = _save_dummy_image(tmp_path / "a.jpg")
+    for name in ("a.png", "a.webp"):
+        _save_dummy_image(out / name)
+    assert OutputDirectoryIndex().find_existing_output(src, output_folder=str(out)) is None
+    assert OutputDirectoryIndex().find_existing_output(
+        src, output_folder=str(out), output_format="png"
+    ) == str(out / "a.png")
+
+
+def test_archive_scan_keeps_conflicting_output_and_separates_same_names(tmp_path, monkeypatch):
+    from zipfile import ZipFile
+
+    from desktop_qt_ui.app_logic import FileScannerRunnable
+
+    paths = []
+    for series in ("A", "B"):
+        source = _save_dummy_image(tmp_path / series / "page.png")
+        archive = tmp_path / series / "Volume.cbz"
+        with ZipFile(archive, "w") as z:
+            z.write(source, "page.png")
+        paths.append(str(archive))
+    output = tmp_path / "out"
+    previous = Path(_save_dummy_image(output / "Volume" / "unrelated.png"))
+    scanner = FileScannerRunnable(
+        paths, set(), set(),
+        SimpleNamespace(is_archive_file=lambda _: True, _natural_sort_key=str),
+        str(output), None, None, None,
+    )
+    from desktop_qt_ui.utils import archive_extractor
+    monkeypatch.setattr(archive_extractor, "clear_output_extract_root", lambda *_: pytest.fail("must preserve existing output"))
+    scanner.run()
+    assert previous.is_file()
+    assert set(scanner.file_to_folder_map.values()) == set(paths)
+    assert len(scanner.file_to_folder_map) == 2
+    assert all(Path(p).is_file() for p in scanner.file_to_folder_map)
+
+
+def test_text_workflow_completion_requires_its_own_artifact(tmp_path):
+    from manga_translator.utils.path_manager import get_json_path, get_original_txt_path
+
+    src = _save_dummy_image(tmp_path / "a.png")
+    Path(get_json_path(src)).write_text("{}", encoding="utf-8")
+    before = build_file_catalog_snapshot([src], workflow_mode="export_original")
+    model = FileCatalogModel()
+    model.set_snapshot(before)
+    assert not model.item_for_path(src).is_translated
+    Path(get_original_txt_path(src)).write_text("hello", encoding="utf-8")
+    model.set_snapshot(build_file_catalog_snapshot([src], workflow_mode="export_original"))
+    assert model.item_for_path(src).is_translated
 
 
 def test_catalog_snapshot_compares_input_and_output_folders_without_json(tmp_path):
@@ -160,6 +260,69 @@ def test_folder_progress_propagates_on_translate_fail_overwrite_and_workspace_pa
     _QT_APP.processEvents()
 
 
+def test_polling_cannot_clear_failures_or_restore_old_output_after_directory_change(tmp_path):
+    folder, out = tmp_path / "chapter", tmp_path / "out"
+    a, b = [_save_dummy_image(folder / name) for name in ("1.png", "2.png")]
+    first = _save_dummy_image(out / "chapter" / "1.png")
+    second = _save_dummy_image(out / "chapter" / "2.png")
+    model = FileCatalogModel()
+    model.set_snapshot(build_file_catalog_snapshot([str(folder)], output_folder=str(out)))
+    model.prepare_for_task_run([a, b], overwrite=True)
+    model.mark_file_failed(a, error_message="JSON write failed")
+    Path(second).write_bytes(b"")
+    assert not model.sync_output_paths({a: first, b: second})
+    assert model.item_for_path(a).failed
+    assert model.item_for_path(str(folder)).translated_count == 0
+    _save_dummy_image(Path(second))
+    model.finish_task_run()
+    assert model.item_for_path(str(folder)).translated_count == 1
+    assert model.item_for_path(a).failed
+    model.mark_file_translated(a, output_path=first)
+    assert not model.item_for_path(a).json_path
+    assert model.item_for_path(str(folder)).translated_count == 2
+    model.set_snapshot(build_file_catalog_snapshot([str(folder)], output_folder=str(tmp_path / "empty")))
+    assert not model.item_for_path(a).output_path
+    assert model.item_for_path(str(folder)).translated_count == 0
+
+
+def test_archive_counts_as_one_item_after_audit_even_with_mixed_folder_and_rescan(tmp_path):
+    folder = tmp_path / "chapter"
+    image = _save_dummy_image(folder / "cover.png")
+    archive = folder / "volume.cbz"
+    archive.write_bytes(b"archive")
+    pages = [_save_dummy_image(tmp_path / "extracted" / name) for name in ("1.png", "2.png")]
+    mapped = dict.fromkeys(pages, str(archive))
+    skipped = {"original_path": pages[0], "skipped": True}
+    failed = {"original_path": pages[1], "success": False, "error": "bad page"}
+    report = build_task_audit_report(pages, mapped, [skipped, failed])
+    snapshot = build_file_catalog_snapshot([str(folder)])
+    model = FileCatalogModel()
+    model.set_snapshot(snapshot.with_archive_results(report.archive_results))
+    root = model.item_for_path(str(folder))
+    assert (root.file_count, root.translated_count, root.failed_count) == (2, 0, 1)
+    assert model.item_for_path(str(archive)).failure_message == "bad page"
+    model.prepare_for_task_run([image], overwrite=True)
+    report = build_task_audit_report(pages, mapped, [skipped, {"original_path": pages[1], "skipped": True}])
+    model.set_snapshot(snapshot.with_archive_results(report.archive_results))
+    root = model.item_for_path(str(folder))
+    assert (root.translated_count, root.failed_count) == (1, 0)
+    model.mark_file_translated(image, output_path=image)
+    assert root.translated_count == root.file_count == 2
+
+
+def test_batch_snapshot_updates_do_not_mutate_siblings_or_revive_failed_files(tmp_path):
+    folder = tmp_path / "chapter"
+    paths = [_save_dummy_image(folder / part / name) for part in ("a", "b") for name in ("1.png", "2.png")]
+    snapshot = build_file_catalog_snapshot([str(folder)])
+    marked = snapshot.with_failures({paths[0]: "bad", paths[1]: "missing"})
+    assert marked.roots[0].children[1] is snapshot.roots[0].children[1]
+    synced = marked.with_output_paths(dict(zip(paths, paths)))
+    assert snapshot.roots[0].failed_count == 0
+    assert synced.roots[0].failed_count == 2
+    assert synced.roots[0].translated_count == 2
+    assert synced.with_file_translated(paths[0], output_path=paths[0]).roots[0].failed_count == 1
+
+
 def test_task_audit_groups_by_folder_detects_missing_and_exports_without_mixing(tmp_path):
     # Two distinct parent folders sharing the same leaf folder name ("Vol1") + another folder ("Vol2") + standalone file
     vol1_a = tmp_path / "SeriesA" / "Vol1"
@@ -250,6 +413,24 @@ def test_task_audit_groups_by_folder_detects_missing_and_exports_without_mixing(
     assert Path(b_fail).is_file()
 
 
+def test_export_preserves_existing_targets_even_across_runs(tmp_path):
+    source = _save_dummy_image(tmp_path / "source" / "page.png")
+    destination = tmp_path / "output"
+    original = Path(_save_dummy_image(destination / "page.png", "green"))
+    before = original.read_bytes()
+    report = build_task_audit_report([source], {}, [], output_folder="")
+
+    for suffix in (2, 3):
+        result = export_failed_files(report, str(destination))
+        assert original.read_bytes() == before
+        assert result.copied_files == ((source, str(destination / f"page_{suffix}.png")),)
+        assert Path(result.copied_files[0][1]).read_bytes() == Path(source).read_bytes()
+
+    blocked = export_failed_files(report, str(original))
+    assert blocked.errors and not blocked.copied_files
+    assert original.read_bytes() == before
+
+
 def test_task_report_dialog_displays_grouped_issues_and_exports(tmp_path):
     ch1 = tmp_path / "Ch01"
     ch2 = tmp_path / "Ch02"
@@ -293,14 +474,25 @@ def test_task_report_dialog_displays_grouped_issues_and_exports(tmp_path):
         assert second_group.childCount() == 1
         assert second_group.child(0).text(0) == "005.png"
 
+        finished = QSignalSpy(dialog.export_finished)
         dialog.export_failed_button.click()
-        _QT_APP.processEvents()
+        assert not dialog.export_failed_button.isEnabled()
+        assert finished.wait(5000)
+        assert dialog.export_failed_button.isEnabled()
 
         assert dialog.last_export_result is not None
         assert dialog.last_export_result.copied_count == 2
         assert (export_dest / "Ch01" / "002.png").is_file()
         assert (export_dest / "Ch02" / "005.png").is_file()
         assert dialog._export_feedback_row.isVisible() or bool(dialog.export_status_label.text())
+
+        # An invalid destination must clear feedback from the preceding success.
+        dialog.export_failed_to(str(export_dest / "Ch01" / "002.png"))
+        assert dialog.last_export_result is None
+        assert finished.wait(5000)
+        assert dialog.last_export_result.errors
+        assert dialog.open_exported_button.isHidden()
+        assert str(export_dest) not in dialog.export_status_label.text()
     finally:
         dialog.close()
         dialog.deleteLater()
@@ -347,6 +539,7 @@ def test_app_logic_on_task_finished_emits_audit_report_with_missing_output(tmp_p
     report_sig = _Signal()
     err_sig = _Signal()
     done_sig = _Signal()
+    statuses = []
     logic = SimpleNamespace(
         current_task_id=3,
         current_worker=object(),
@@ -363,7 +556,7 @@ def test_app_logic_on_task_finished_emits_audit_report_with_missing_output(tmp_p
         _t=i18n.translate,
         state_manager=SimpleNamespace(
             set_translating=lambda _v: None,
-            set_status_message=lambda _m: None,
+            set_status_message=statuses.append,
         ),
         warning_dialog_requested=_Signal(),
         error_dialog_requested=err_sig,
@@ -373,12 +566,12 @@ def test_app_logic_on_task_finished_emits_audit_report_with_missing_output(tmp_p
         _cleanup_after_task=lambda: None,
     )
     logic._record_task_failure = lambda p, e: MainAppLogic._record_task_failure(logic, p, e)
-    logic._record_task_failure_from_result = lambda r: MainAppLogic._record_task_failure_from_result(logic, r)
     monkeypatch.setattr(app_logic_module.QTimer, "singleShot", lambda *_args: None)
 
     MainAppLogic.on_task_finished(
         logic,
-        [{"success": True, "original_path": p1, "output_path": out1}],
+        [{"success": True, "original_path": p1, "output_path": out1},
+         {"success": True, "original_path": p2}],
         task_id=3,
     )
 
@@ -388,8 +581,29 @@ def test_app_logic_on_task_finished_emits_audit_report_with_missing_output(tmp_p
     assert report.missing_count == 1
     assert report.groups[0].group_label == "Ch01"
     assert report.groups[0].failed_entries[0].relative_path == "02.png"
+    assert "失败 1 个文件" in statuses[-1]
     assert err_sig.values == []
     assert done_sig.values == [([os.path.normpath(out1)],)]
+
+
+def test_audit_requires_current_nonempty_outputs_and_ignores_unsubmitted_paths(tmp_path):
+    paths = [_save_dummy_image(tmp_path / "src" / f"{n}.png") for n in range(4)]
+    output = tmp_path / "out"
+    targets = [Path(_save_dummy_image(output / f"{n}.png")) for n in range(4)]
+    targets[0].write_bytes(b"")
+    for f in targets[1:3]:
+        os.utime(f, (10, 10))
+    results = [
+        {"success": True, "original_path": paths[i], "output_path": str(targets[i])} for i in (0, 1)
+    ] + [{"success": False, "original_path": str(tmp_path / "foreign.png")}]
+    report = build_task_audit_report(
+        paths, {}, results, output_folder=str(output), min_output_mtime_ns=20_000_000_000
+    )
+    assert report.total_files == 4
+    assert report.saved_files == (str(targets[3]),)
+    assert [item.source_path for item in report.all_issue_entries] == paths[:3]
+    incremental = build_task_audit_report(paths, {}, [], output_folder=str(output), min_output_mtime_ns=None)
+    assert incremental.succeeded_count == 3
 
 
 def test_incremental_folder_skip_handles_prefix_boundary_stem_match_and_zero_byte_outputs(tmp_path):

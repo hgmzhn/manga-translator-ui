@@ -1,6 +1,6 @@
 from PyQt6.QtCore import QTimer
-
 from services.workflow_pipeline_service import build_workflow_pipeline
+
 
 def _set_progress_state(self, state: str):
     return

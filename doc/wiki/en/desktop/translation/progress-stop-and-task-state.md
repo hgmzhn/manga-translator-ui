@@ -49,6 +49,10 @@ Stopping is cooperative cancellation. It cannot guarantee interruption of an alr
 
 ### Completion or failure
 
+At completion, the app checks each submitted file against backend results and disk artifacts. Old or empty files cannot establish success in overwrite mode. The report groups failures and missing outputs by source folder. Select a row to inspect its paths and error. The copy action exports the affected originals in the background, preserves folder structure and adds suffixes such as `_2` or `_3` on name collisions. Wait for copying to finish before closing the report.
+
+![Folder report in the Chinese UI](/images/desktop/task-report.png)
+
 After completion, the controller collects returned saved paths, then sets status based on success, failure, and skipped counts and resets the progress card. For workflows whose results are meaningful in the editor, the main window refreshes the file snapshot and asks “Translation completed, {count} files saved.\n\nOpen results in editor?”; modes that are not editor-friendly, such as exports, JSON-only, Colorize Only, Upscale Only, and Inpaint Only, do not show this prompt.
 
 On failure, the state becomes “任务失败”, progress is reset, and a “Translation Error” dialog opens. The dialog shows a friendly error summary and offers “Open log folder”. A partially failed batch keeps successful results while reporting success and failure counts. When every input is skipped because an output already exists, this is not treated as an API translation failure; the warning suggests deleting same-named files or enabling overwrite.

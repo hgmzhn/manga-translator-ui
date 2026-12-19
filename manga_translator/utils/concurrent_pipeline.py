@@ -505,20 +505,18 @@ class ConcurrentPipeline:
         """处理一个翻译批次"""
         if not batch:
             return
-        batch_items = [(ctx.image_name, config) for ctx, config in batch]
-        batch_slices = slice_batch_indices(
-            batch_items,
+        if len(batch) == 1:
+            return await self._translate_segment(batch)
+        for start, end in slice_batch_indices(
+            [(ctx.image_name, config) for ctx, config in batch],
             len(batch),
             self.translator._resume_context_pages,
             self.translator._resume_context_order,
             source_order=getattr(self.translator, "_plan_source_order", None),
-            skipped_orders=getattr(self.translator, "_plan_skipped_orders", None),
-        )
-        if len(batch_slices) > 1:
-            for batch_start, batch_end in batch_slices:
-                await self._process_translation_batch(batch[batch_start:batch_end])
-            return
+        ):
+            await self._translate_segment(batch[start:end])
 
+    async def _translate_segment(self, batch: List[tuple]):
         self.translator._append_resume_context_before(batch[0][0].image_name)
         
         logger.info(f"[Translation] Translating a batch of {len(batch)} images")
@@ -917,12 +915,6 @@ class ConcurrentPipeline:
                             render_alpha=getattr(ctx, 'img_render_alpha', None),
                         )
                     
-                    self.stats['rendering'] += 1
-                    rendered_count += 1
-                    
-                    # ✅ 发送状态日志（每完成一张图）
-                    self._emit_status(f"[Rendering] Completed {rendered_count}/{self.total_images}: {os.path.basename(ctx.image_name)}")
-                    
                     # 保存
                     if ctx.result is not None:
                         logger.info(f"[Rendering] ctx.result set, type: {type(ctx.result)}")
@@ -945,24 +937,29 @@ class ConcurrentPipeline:
                                         inpainted_snapshot = None
                                 
                                 # 保存翻译结果和导出PSD
-                                self.translator._save_and_cleanup_context(ctx, save_info, config, "CONCURRENT")
-                                
-                                if (self.translator.save_text or self.translator.text_output_file) and ctx.text_regions is not None:
-                                    self.translator._save_text_to_file(ctx.image_name, ctx, config)
+                                saved = self.translator._save_and_cleanup_context(ctx, save_info, config, "CONCURRENT")
+                                if not saved or getattr(ctx, "translation_error", None):
+                                    ctx.success = False
+                                    self._record_failed_image(ctx.image_name)
+                                elif (not ctx.skipped and (self.translator.save_text or self.translator.text_output_file)
+                                      and ctx.text_regions is not None):
+                                    if not self.translator._save_text_to_file(ctx.image_name, ctx, config):
+                                        raise OSError("Failed to save project JSON")
                             else:
-                                logger.warning("[Rendering] No save_info, skipping save")
-                            
-                            ctx.success = True
-                                    
+                                ctx.success = True
                         except Exception as save_err:
                             logger.error(f"[Rendering] Failed to save {os.path.basename(ctx.image_name)}: {save_err}")
                             logger.error(traceback.format_exc())
                             ctx = self.translator._mark_context_failure(ctx, save_err, stage='saving')
                             self._record_failed_image(ctx.image_name)
                     else:
-                        logger.error("[Rendering] ctx.result is None!")
+                        self.translator._mark_context_failure(ctx, RuntimeError("Empty render result"), stage="rendering")
+                        self._record_failed_image(ctx.image_name)
                     
-                    # 添加到结果列表
+                    # Publish completion after saving, so progress and callbacks agree.
+                    self.stats["rendering"] += 1
+                    rendered_count += 1
+                    self._emit_status(f"[Rendering] Completed {rendered_count}/{self.total_images}: {os.path.basename(ctx.image_name)}")
                     with self._results_lock:
                         self._results.append(ctx)
 

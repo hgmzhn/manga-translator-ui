@@ -6,8 +6,8 @@
     "phase0Evidence": "doc/wiki/research/phase0-options-i18n-matrix.md"
   },
   "summary": {
-    "keys": 1517,
-    "exact": 1517,
+    "keys": 1603,
+    "exact": 1603,
     "missingInEnglish": 0,
     "missingInChinese": 0
   },
@@ -286,6 +286,12 @@
       "key": "Actions",
       "en_US": "Actions",
       "zh_CN": "操作",
+      "status": "exact"
+    },
+    {
+      "key": "Active Pipeline:",
+      "en_US": "Pipeline:",
+      "zh_CN": "处理流程:",
       "status": "exact"
     },
     {
@@ -577,6 +583,12 @@
       "status": "exact"
     },
     {
+      "key": "Apply body style to ruby text",
+      "en_US": "Apply body style to ruby text",
+      "zh_CN": "将主体样式应用到注音文本",
+      "status": "exact"
+    },
+    {
       "key": "Apply rich text style to matched text",
       "en_US": "Apply rich text style to matched text",
       "zh_CN": "给命中文字加富文本样式",
@@ -739,6 +751,12 @@
       "status": "exact"
     },
     {
+      "key": "Blur Amount",
+      "en_US": "Blur Amount",
+      "zh_CN": "模糊强度",
+      "status": "exact"
+    },
+    {
       "key": "Bold",
       "en_US": "Bold",
       "zh_CN": "加粗",
@@ -777,7 +795,7 @@
     {
       "key": "Brush Size:",
       "en_US": "Brush Size:",
-      "zh_CN": "笔刷大小:",
+      "zh_CN": "画笔大小:",
       "status": "exact"
     },
     {
@@ -895,6 +913,12 @@
       "status": "exact"
     },
     {
+      "key": "Clear Selected",
+      "en_US": "Clear Selected",
+      "zh_CN": "清除选中",
+      "status": "exact"
+    },
+    {
       "key": "Clear Stamp Layer",
       "en_US": "Clear Stamp Layer",
       "zh_CN": "清除印章层",
@@ -922,6 +946,12 @@
       "key": "Clone Stamp Hint",
       "en_US": "Clone stamp: right-click to sample, left-drag to paint",
       "zh_CN": "仿制印章：右键取样，左键拖动涂抹",
+      "status": "exact"
+    },
+    {
+      "key": "Close",
+      "en_US": "Close",
+      "zh_CN": "关闭",
       "status": "exact"
     },
     {
@@ -1036,6 +1066,12 @@
       "key": "Contains Filter",
       "en_US": "Contains Filter",
       "zh_CN": "包含过滤",
+      "status": "exact"
+    },
+    {
+      "key": "Convert Text Box to Perspective",
+      "en_US": "Convert Text Box to Perspective",
+      "zh_CN": "转换为透视框",
       "status": "exact"
     },
     {
@@ -1228,6 +1264,12 @@
       "key": "Description",
       "en_US": "Description",
       "zh_CN": "说明",
+      "status": "exact"
+    },
+    {
+      "key": "Deselect All",
+      "en_US": "Deselect All",
+      "zh_CN": "取消全选",
       "status": "exact"
     },
     {
@@ -1513,6 +1555,12 @@
       "status": "exact"
     },
     {
+      "key": "Eraser Size:",
+      "en_US": "Eraser Size:",
+      "zh_CN": "橡皮擦大小:",
+      "status": "exact"
+    },
+    {
       "key": "Eraser Tool",
       "en_US": "Eraser Tool",
       "zh_CN": "橡皮擦工具",
@@ -1600,6 +1648,12 @@
       "key": "Export current rendered image",
       "en_US": "Export current rendered image",
       "zh_CN": "导出当前渲染的图片",
+      "status": "exact"
+    },
+    {
+      "key": "Failed",
+      "en_US": "Failed",
+      "zh_CN": "失败",
       "status": "exact"
     },
     {
@@ -1978,6 +2032,12 @@
       "key": "Index:",
       "en_US": "Index:",
       "zh_CN": "索引：",
+      "status": "exact"
+    },
+    {
+      "key": "Inherit",
+      "en_US": "Inherit",
+      "zh_CN": "继承",
       "status": "exact"
     },
     {
@@ -3055,6 +3115,12 @@
       "status": "exact"
     },
     {
+      "key": "Radial",
+      "en_US": "Radial",
+      "zh_CN": "径向",
+      "status": "exact"
+    },
+    {
       "key": "Raw Edit",
       "en_US": "Raw Edit",
       "zh_CN": "源码编辑",
@@ -3268,6 +3334,12 @@
       "key": "Reset",
       "en_US": "Reset",
       "zh_CN": "重置",
+      "status": "exact"
+    },
+    {
+      "key": "Reset Text Box to Rectangle",
+      "en_US": "Reset Text Box to Rectangle",
+      "zh_CN": "重置为矩形框",
       "status": "exact"
     },
     {
@@ -3703,6 +3775,12 @@
       "status": "exact"
     },
     {
+      "key": "Shake Distance",
+      "en_US": "Shake Distance",
+      "zh_CN": "抖动位移",
+      "status": "exact"
+    },
+    {
       "key": "Show Boxes Only",
       "en_US": "Show Boxes Only",
       "zh_CN": "只显示框线",
@@ -3790,6 +3868,12 @@
       "key": "Skill",
       "en_US": "Skill",
       "zh_CN": "技能",
+      "status": "exact"
+    },
+    {
+      "key": "Skip existing outputs (incremental)",
+      "en_US": "Skip existing outputs (incremental)",
+      "zh_CN": "跳过已输出（增量翻译）",
       "status": "exact"
     },
     {
@@ -4561,6 +4645,12 @@
       "status": "exact"
     },
     {
+      "key": "Uniform",
+      "en_US": "Uniform",
+      "zh_CN": "均匀",
+      "status": "exact"
+    },
+    {
       "key": "Unknown",
       "en_US": "Unknown",
       "zh_CN": "未知",
@@ -4708,6 +4798,12 @@
       "key": "Vertical",
       "en_US": "Vertical",
       "zh_CN": "竖排",
+      "status": "exact"
+    },
+    {
+      "key": "Vertical Shake",
+      "en_US": "Vertical Shake",
+      "zh_CN": "上下抖动",
       "status": "exact"
     },
     {
@@ -5125,6 +5221,12 @@
       "status": "exact"
     },
     {
+      "key": "desc_cli_file_retry_count",
+      "en_US": "When a task processes folders in sequence, maximum retry rounds for failed or missing-output files after finishing a folder and before moving to the next folder (0 disables retries, default is 1). Only files still failed or missing after retries enter the final report.",
+      "zh_CN": "单次任务按文件夹顺序处理时，每个文件夹完成最后一个文件、准备进入下一个文件夹前，自动核对失败或输出目录遗漏的文件并重新翻译的最大轮次（0 表示不重试，默认为 1）。重试后仍失败或遗漏的文件才会进入最终结果汇报。",
+      "status": "exact"
+    },
+    {
       "key": "desc_cli_format",
       "en_US": "Output image format. Choose PNG, JPG/JPEG/JFIF, WebP, AVIF, BMP, TIFF/TIF, HEIC/HEIF, or leave empty to keep the original format.",
       "zh_CN": "输出图片格式。可选 PNG、JPG/JPEG/JFIF、WebP、AVIF、BMP、TIFF/TIF、HEIC/HEIF，或留空保持原格式。",
@@ -5252,8 +5354,8 @@
     },
     {
       "key": "desc_detector_detector",
-      "en_US": "Text detection algorithm. default uses DBNet+ResNet34; ctd is manga-specific; craft is general text detection.",
-      "zh_CN": "文本检测算法。default 使用 DBNet+ResNet34；ctd 专门针对漫画文本；craft 通用文本检测。",
+      "en_US": "Text detection algorithm. default uses DBNet+ResNet34; ctd is manga-specific; craft is general text detection; koharu_layout_highres is a high-resolution instance segmentation model (outputs block-level text+SFX with native SFX filtering, bubble mask reuse, and panel sorting; no YOLO assisted detection needed; best paired with block/multi-line OCRs: hayai_ocr, mocr, paddleocr_vl, openai_ocr, gemini_ocr; single-line OCRs such as 48px/48px_ctc/32px/paddleocr are also supported via automatic glyph-projection line splitting; recommended text_threshold is 0.25–0.35).",
+      "zh_CN": "文本检测算法。default 使用 DBNet+ResNet34；ctd 专门针对漫画文本；craft 通用文本检测；koharu_layout_highres 为高分版面实例分割模型（输出整块对白+拟声词，原生内置拟声词过滤、气泡掩码复用与分镜排序，无需开启 YOLO 辅助检测；推荐搭配块级/多行 OCR：hayai_ocr、mocr、paddleocr_vl、openai_ocr、gemini_ocr；选用 48px/48px_ctc/32px/paddleocr 等单行 OCR 时也会自动按字形投影切行识别；文本阈值推荐设为 0.25~0.35）。",
       "status": "exact"
     },
     {
@@ -5270,14 +5372,14 @@
     },
     {
       "key": "desc_detector_sfx_filter_include_bubble_text",
-      "en_US": "When enabled, text inside bubbles also goes through the SFX filter. When disabled, bubble text is always preserved.",
-      "zh_CN": "开启后，气泡内文本也参与拟声词过滤；关闭时，气泡内文本无条件保留。",
+      "en_US": "Takes effect only when SFX Filter is enabled.\n\n• Other detectors: when disabled, text inside bubbles is exempt from SFX filtering; when enabled, bubble text also goes through the SFX filter.\n• koharu_layout_highres: regular dialogue text is always preserved, and this option only controls detections classified as onomatopoeia—when disabled, onomatopoeia fully inside bubbles is exempt while onomatopoeia visibly protruding outside bubble boundaries is still filtered; when enabled, in-bubble onomatopoeia is filtered as well.",
+      "zh_CN": "仅在开启“拟声词过滤”时生效。\n\n• 其他检测器：关闭本项时，气泡内文本免于拟声词过滤；开启后，气泡内文本也参与拟声词过滤。\n• koharu_layout_highres：普通对白文本始终保留，本项只控制模型识别为拟声词的内容——关闭本项时，完整在气泡内的拟声词免于过滤，明显突出气泡边界的拟声词仍会被过滤；开启本项后，气泡内的拟声词也会被过滤。",
       "status": "exact"
     },
     {
       "key": "desc_detector_text_threshold",
-      "en_US": "Text detection confidence threshold (0-1). Higher is stricter, may miss text.",
-      "zh_CN": "文本检测置信度阈值 (0-1)。越高越严格，可能漏检。",
+      "en_US": "Text detection confidence threshold (0-1). Higher is stricter and may miss text. For koharu_layout_highres, 0.25–0.35 is recommended (closer to the model's training distribution; the generic 0.5 default may miss weaker dialogue or titles).",
+      "zh_CN": "文本检测置信度阈值 (0-1)。越高越严格，可能漏检；使用 koharu_layout_highres 时推荐设为 0.25~0.35（更贴合模型训练分布，默认 0.5 容易漏检弱对白/标题）。",
       "status": "exact"
     },
     {
@@ -5288,14 +5390,14 @@
     },
     {
       "key": "desc_detector_use_sfx_filter",
-      "en_US": "Filter main-detector boxes that are neither wrapped by a YOLO other box nor overlap another YOLO OBB box at the configured threshold. Requires YOLO detection.",
-      "zh_CN": "过滤既未被 YOLO other 框包裹、也未与其他 YOLO OBB 检测框达到重叠阈值的主检测框。需同时启用 YOLO 辅助检测。",
+      "en_US": "Filter sound-effect (SFX) boxes. With koharu_layout_highres this works natively using its onomatopoeia/bubble masks without YOLO assisted detection; other detectors require YOLO assisted detection.",
+      "zh_CN": "过滤拟声词检测框。使用 koharu_layout_highres 时可直接按模型原生拟声词类别与自带气泡掩码过滤（无需开启 YOLO 辅助检测）；其他检测器需同时启用 YOLO 辅助检测。",
       "status": "exact"
     },
     {
       "key": "desc_detector_use_yolo_obb",
-      "en_US": "Use YOLO oriented bounding boxes for assisted detection, improving text detection accuracy.",
-      "zh_CN": "使用 YOLO 有向边界框辅助检测，提高文本检测准确率。",
+      "en_US": "Use YOLO oriented bounding boxes for assisted detection, improving text detection accuracy (automatically skipped when using koharu_layout_highres).",
+      "zh_CN": "使用 YOLO 有向边界框辅助检测，提高文本检测准确率（使用 koharu_layout_highres 时会自动跳过）。",
       "status": "exact"
     },
     {
@@ -5330,8 +5432,8 @@
     },
     {
       "key": "desc_inpainter_inpainter",
-      "en_US": "Image inpainting algorithm. lama_large has best quality (recommended); lama_mpe is fast; flux2-klein uses FLUX.2 Klein 4B with higher quality but significantly higher VRAM and speed requirements; default uses AOT.",
-      "zh_CN": "图像修复算法。lama_large 效果最好（推荐）；lama_mpe 速度快；flux2-klein 使用 FLUX.2 Klein 4B，质量高但显存和速度要求更高；default 使用 AOT。",
+      "en_US": "Image inpainting algorithm. lama_large has best quality (recommended); lama_mpe is fast; flux2-klein uses FLUX.2 Klein 4B with higher quality but significantly higher VRAM and speed requirements; blur is frosted glass Gaussian blur; default uses AOT.",
+      "zh_CN": "图像修复算法。lama_large 效果最好（推荐）；lama_mpe 速度快；flux2-klein 使用 FLUX.2 Klein 4B，质量高但显存和速度要求更高；blur 为毛玻璃高斯模糊；default 使用 AOT。",
       "status": "exact"
     },
     {
@@ -5354,8 +5456,8 @@
     },
     {
       "key": "desc_inpainter_solid_fill_pure_bubbles",
-      "en_US": "Match each text region to a model-detected bubble, shrink the model mask proportionally, then subtract the dilated raw text mask. If the remaining background is nearly solid, fill it directly and skip inpainting. Model misses are left for the inpainting model.",
-      "zh_CN": "使用气泡模型匹配文本所在气泡，先将模型蒙版按比例内缩，再扣除膨胀后的原始文字蒙版；剩余背景接近纯色时直接填色并跳过修复模型。模型未命中时交给修复模型处理。",
+      "en_US": "Use the bubble model to match text regions and detect near-solid backgrounds; direct filling is limited to the intersection of the refined repair mask and bubble mask, and filled areas skip the inpainting model. Bubble misses or empty intersections remain for the inpainting model.",
+      "zh_CN": "使用气泡模型匹配文本所在气泡并判断背景是否接近纯色；实际填色仅限于优化修复蒙版与气泡蒙版的交集，填色后跳过对应区域的修复模型。模型未命中或交集为空时交给修复模型处理。",
       "status": "exact"
     },
     {
@@ -5708,8 +5810,8 @@
     },
     {
       "key": "desc_translator_keep_lang",
-      "en_US": "After text regions are merged, filter which regions continue through later processing by detected source language. Non-matching regions stay unchanged and are not inpainted, translated, or rendered. Set this to No Filter to disable the feature.",
-      "zh_CN": "文本框合并完成后，按识别出的源语言过滤后续处理区域；不匹配的区域会保持原图，不擦除、不翻译、不渲染。设为“不过滤”则禁用此功能。",
+      "en_US": "After text regions are merged, filter which regions continue through later processing by the source language's writing system (same-script languages such as English/Spanish/French/German or Russian/Ukrainian are grouped together, and pure Han characters are shared across Chinese and Japanese). Non-matching regions stay unchanged and are not inpainted, translated, or rendered. Set this to No Filter to disable the feature.",
+      "zh_CN": "文本框合并完成后，按源语言所属文字体系过滤后续处理区域（同文字体系语种如英/西/法/德或俄/乌不互相区分，纯汉字在中日文间共用）；不匹配的区域会保持原图，不擦除、不翻译、不渲染。设为“不过滤”则禁用此功能。",
       "status": "exact"
     },
     {
@@ -5881,6 +5983,18 @@
       "status": "exact"
     },
     {
+      "key": "file_retry_progress_detail",
+      "en_US": "Retrying failed files in {folder} ({attempt}/{total_attempts}, {count} left)",
+      "zh_CN": "重试 {folder} 失败文件（第 {attempt}/{total_attempts} 次，剩余 {count} 张）",
+      "status": "exact"
+    },
+    {
+      "key": "folder_progress_failed",
+      "en_US": "Failed {count}",
+      "zh_CN": "失败 {count}",
+      "status": "exact"
+    },
+    {
       "key": "folder_scan_result",
       "en_US": "Found in folder",
       "zh_CN": "从文件夹中找到",
@@ -5924,20 +6038,20 @@
     },
     {
       "key": "friendly_error_br_markers",
-      "en_US": "Error: AI line break check failed\n\nDetails:\n   The AI failed to correctly add line break markers [BR] during translation, so the process still failed after multiple retries.\n\nSolutions (choose one):\n   1. Turn off AI Line Break Check (recommended)\n      - Location: Settings → Typesetting → AI Line Break Check\n      - Description: Allows the AI to omit line break markers in rare cases\n\n   2. Increase Retry Count\n      - Location: Settings → General → Retry Count\n      - Recommendation: Set it to 10 or higher (-1 means unlimited retries)\n\n   3. Switch translation models\n      - Some models understand line break markers better\n      - Recommendation: Try gpt-5.2, gemini-3-pro, or grok-4.2\n\n   4. Turn off AI Line Break Auto Text Expansion\n      - Location: Settings → Typesetting → AI Line Break Auto Text Expansion\n      - Description: Uses traditional automatic line wrapping (which may result in less precise typesetting)\n\n   5. Reduce the batch size\n      - Location: Settings → General → Batch Size\n      - Recommendation: Reduce the batch size (for example, from 3 to 1 or 2)\n      - Description: The less text processed in each batch, the easier it is for the AI to correctly add line break markers\n\n",
-      "zh_CN": "错误原因：AI断句检查失败\n\n详细说明：\n   AI翻译时未能正确添加断句标记 [BR]，导致多次重试后仍然失败。\n\n解决方案（选择其一）：\n   1. 关闭「AI断句检查」选项（推荐）\n      - 位置：设置 → 排版 → AI断句检查\n      - 说明：允许AI在少数情况下不添加断句标记\n\n   2. 增加「重试次数」\n      - 位置：设置 → 通用 → 重试次数\n      - 建议：设置为 10 或更高（-1 表示无限重试）\n\n   3. 更换翻译模型\n      - 某些模型对断句标记的理解更好\n      - 建议：尝试 gpt-5.2、gemini-3-pro 或 grok-4.2\n\n   4. 关闭「AI断句自动扩大文字」功能\n      - 位置：设置 → 排版 → AI断句自动扩大文字\n      - 说明：使用传统的自动换行（可能导致排版不够精确）\n\n   5. 减小批量大小\n      - 位置：设置 → 通用 → 批量大小\n      - 建议：将批量大小减小（如从 3 减到 1 或 2）\n      - 说明：批量处理的文本越少，AI越容易正确添加断句标记\n\n",
+      "en_US": "Error: AI line break check failed\n\nDetails:\n   The AI failed to correctly add line break markers [BR] during translation, so the process still failed after multiple retries.\n\nSolutions (choose one):\n   1. Turn off AI Line Break Check (recommended)\n      - Location: Settings → Typesetting → AI Line Break Check\n      - Description: Allows the AI to omit line break markers in rare cases\n\n   2. Increase API Retry Attempts\n      - Location: Settings → General → API Retry Attempts\n      - Recommendation: Set it to 10 or higher (-1 means unlimited retries)\n\n   3. Switch translation models\n      - Some models understand line break markers better\n      - Recommendation: Try gpt-5.2, gemini-3-pro, or grok-4.2\n\n   4. Turn off AI Line Break Auto Text Expansion\n      - Location: Settings → Typesetting → AI Line Break Auto Text Expansion\n      - Description: Uses traditional automatic line wrapping (which may result in less precise typesetting)\n\n   5. Reduce the batch size\n      - Location: Settings → General → Batch Size\n      - Recommendation: Reduce the batch size (for example, from 3 to 1 or 2)\n      - Description: The less text processed in each batch, the easier it is for the AI to correctly add line break markers\n\n",
+      "zh_CN": "错误原因：AI断句检查失败\n\n详细说明：\n   AI翻译时未能正确添加断句标记 [BR]，导致多次重试后仍然失败。\n\n解决方案（选择其一）：\n   1. 关闭「AI断句检查」选项（推荐）\n      - 位置：设置 → 排版 → AI断句检查\n      - 说明：允许AI在少数情况下不添加断句标记\n\n   2. 增加「API重试次数」\n      - 位置：设置 → 通用 → API重试次数\n      - 建议：设置为 10 或更高（-1 表示无限重试）\n\n   3. 更换翻译模型\n      - 某些模型对断句标记的理解更好\n      - 建议：尝试 gpt-5.2、gemini-3-pro 或 grok-4.2\n\n   4. 关闭「AI断句自动扩大文字」功能\n      - 位置：设置 → 排版 → AI断句自动扩大文字\n      - 说明：使用传统的自动换行（可能导致排版不够精确）\n\n   5. 减小批量大小\n      - 位置：设置 → 通用 → 批量大小\n      - 建议：将批量大小减小（如从 3 减到 1 或 2）\n      - 说明：批量处理的文本越少，AI越容易正确添加断句标记\n\n",
       "status": "exact"
     },
     {
       "key": "friendly_error_colorizer_unsupported",
-      "en_US": "Error: The current model does not support colorization\n\nSolutions:\n   1. Switch colorizers: Under Colorization Model, select Manga Colorization v2 or another available colorizer\n      - Location: Settings → Mode-Specific → Colorization → Colorization Model\n   2. Turn off colorization: Under Colorization Model, select None (none, no colorization)\n      - Location: Settings → Mode-Specific → Colorization → Colorization Model\n   3. To continue using OpenAI/Gemini for colorization, select a model that supports image output/image editing under API Management → Colorization\n\n",
-      "zh_CN": "错误原因：当前模型不支持上色\n\n解决方案：\n   1. 切换上色器：在「上色模型」选择 Manga Colorization v2 或其它可用上色器\n      - 位置：设置 → 模式相关 → 上色 → 上色模型\n   2. 关闭上色：在「上色模型」选择「无」（none，不上色）\n      - 位置：设置 → 模式相关 → 上色 → 上色模型\n   3. 继续使用 OpenAI/Gemini 上色时，在 API 管理 → 上色 中换一个支持图片输出/图片编辑的模型\n\n",
+      "en_US": "Error: The current model does not support colorization\n\nSolutions:\n   1. When using local colorization, do not select OpenAI Colorizer or Gemini Colorizer\n      - Location: Settings → Mode-Specific → Colorization Model\n   2. When using online AI colorization, check the corresponding API configuration\n      - Location: API Management → Colorization\n      - Confirm that the API address, API channel, and model support image generation/editing",
+      "zh_CN": "错误原因：当前模型不支持上色\n\n解决方案：\n   1. 使用本地上色时，不要选择「OpenAI Colorizer」或「Gemini Colorizer」\n      - 位置：设置 → 模式相关 → 上色模型\n      - 这两个选项需要在线 API 支持图片输出/图片编辑\n   2. 使用在线 AI 上色时，检查对应的 API 配置\n      - 位置：API 管理 → 上色\n      - 确认 API 地址、API 通道和模型支持图片生成/编辑\n\n",
       "status": "exact"
     },
     {
       "key": "friendly_error_content_filter",
-      "en_US": "Error: Content blocked by safety policies\n\nDetails:\n   The AI detected content that may violate usage policies.\n\nSolutions:\n   1. Check the image content\n      - The API may refuse to process certain sensitive content\n\n   2. Switch translators\n      - Try another translator (such as Gemini or DeepL)\n\n   3. Increase Retry Count\n      - Location: Settings → General → Retry Count\n      - Retrying may sometimes resolve temporary filtering issues\n\n",
-      "zh_CN": "错误原因：内容被安全策略拦截\n\n详细说明：\n   AI检测到内容可能违反使用政策。\n\n解决方案：\n   1. 检查图片内容\n      - 某些敏感内容可能被API拒绝处理\n\n   2. 更换翻译器\n      - 尝试使用其他翻译器（如 Gemini、DeepL）\n\n   3. 增加重试次数\n      - 位置：设置 → 通用 → 重试次数\n      - 有时重试可以解决临时的过滤问题\n\n",
+      "en_US": "Error: Content blocked by safety policies\n\nDetails:\n   The AI detected content that may violate usage policies.\n\nSolutions:\n   1. Check the image content\n      - The API may refuse to process certain sensitive content\n\n   2. Switch translators\n      - Try another translator (such as Gemini or DeepL)\n\n   3. Increase API Retry Attempts\n      - Location: Settings → General → API Retry Attempts\n      - Retrying may sometimes resolve temporary filtering issues\n\n",
+      "zh_CN": "错误原因：内容被安全策略拦截\n\n详细说明：\n   AI检测到内容可能违反使用政策。\n\n解决方案：\n   1. 检查图片内容\n      - 某些敏感内容可能被API拒绝处理\n\n   2. 更换翻译器\n      - 尝试使用其他翻译器（如 Gemini、DeepL）\n\n   3. 增加API重试次数\n      - 位置：设置 → 通用 → API重试次数\n      - 有时重试可以解决临时的过滤问题\n\n",
       "status": "exact"
     },
     {
@@ -5972,20 +6086,26 @@
     },
     {
       "key": "friendly_error_http_500",
-      "en_US": "Error: Internal server error (HTTP 500)\n\nDetails:\n   The API server encountered an internal error. This is usually a temporary issue.\n\nSolutions:\n   1. Increase Retry Count (recommended)\n      - Location: Settings → General → Retry Count\n      - Recommendation: Set it to 10 or higher\n      - Server errors are usually temporary, so retrying may succeed\n\n   2. Try again later\n      - Wait a few minutes for the server to recover\n\n   3. Check the API service status\n      - OpenAI: https://status.openai.com/\n      - Check for a widespread service outage\n\n",
-      "zh_CN": "错误原因：服务器内部错误 (HTTP 500)\n\n详细说明：\n   API服务器遇到内部错误，这通常是临时问题。\n\n解决方案：\n   1. 增加重试次数（推荐）\n      - 位置：设置 → 通用 → 重试次数\n      - 建议：设置为 10 或更高\n      - 服务器错误通常是临时的，重试可能成功\n\n   2. 稍后重试\n      - 等待几分钟，让服务器恢复正常\n\n   3. 检查API服务状态\n      - OpenAI: https://status.openai.com/\n      - 查看是否有大规模服务中断\n\n",
+      "en_US": "Error: Internal server error (HTTP 500)\n\nDetails:\n   The API server encountered an internal error. This is usually a temporary issue.\n\nSolutions:\n   1. Increase API Retry Attempts (recommended)\n      - Location: Settings → General → API Retry Attempts\n      - Recommendation: Set it to 10 or higher\n      - Server errors are usually temporary, so retrying may succeed\n\n   2. Try again later\n      - Wait a few minutes for the server to recover\n\n   3. Check the API service status\n      - OpenAI: https://status.openai.com/\n      - Check for a widespread service outage\n\n",
+      "zh_CN": "错误原因：服务器内部错误 (HTTP 500)\n\n详细说明：\n   API服务器遇到内部错误，这通常是临时问题。\n\n解决方案：\n   1. 增加API重试次数（推荐）\n      - 位置：设置 → 通用 → API重试次数\n      - 建议：设置为 10 或更高\n      - 服务器错误通常是临时的，重试可能成功\n\n   2. 稍后重试\n      - 等待几分钟，让服务器恢复正常\n\n   3. 检查API服务状态\n      - OpenAI: https://status.openai.com/\n      - 查看是否有大规模服务中断\n\n",
       "status": "exact"
     },
     {
       "key": "friendly_error_http_gateway",
-      "en_US": "Error: Gateway/service unavailable (HTTP {code})\n\nDetails:\n   - 502: The gateway received an invalid response\n   - 503: The service is temporarily unavailable (usually due to maintenance or overload)\n   - 504: Gateway timeout\n\nSolutions:\n   1. Wait and try again (recommended)\n      - These errors are usually temporary\n      - Wait 5-10 minutes, then translate again\n\n   2. Increase Retry Count\n      - Location: Settings → General → Retry Count\n      - Recommendation: Set it to 10 or higher\n\n   3. Check the API service status\n      - Visit the API provider's status page\n      - OpenAI: https://status.openai.com/\n\n   4. Change the API address\n      - If you are using a third-party API relay, try a different address\n\n",
-      "zh_CN": "错误原因：网关/服务不可用 (HTTP {code})\n\n详细说明：\n   - 502: 网关接收到无效响应\n   - 503: 服务暂时不可用（通常是维护或过载）\n   - 504: 网关超时\n\n解决方案：\n   1. 等待后重试（推荐）\n      - 这些错误通常是临时的\n      - 等待5-10分钟后重新翻译\n\n   2. 增加重试次数\n      - 位置：设置 → 通用 → 重试次数\n      - 建议：设置为 10 或更高\n\n   3. 检查API服务状态\n      - 访问API提供商的状态页面\n      - OpenAI: https://status.openai.com/\n\n   4. 更换API地址\n      - 如果使用第三方API中转，尝试更换地址\n\n",
+      "en_US": "Error: Gateway/service unavailable (HTTP {code})\n\nDetails:\n   - 502: The gateway received an invalid response\n   - 503: The service is temporarily unavailable (usually due to maintenance or overload)\n   - 504: Gateway timeout\n\nSolutions:\n   1. Wait and try again (recommended)\n      - These errors are usually temporary\n      - Wait 5-10 minutes, then translate again\n\n   2. Increase API Retry Attempts\n      - Location: Settings → General → API Retry Attempts\n      - Recommendation: Set it to 10 or higher\n\n   3. Check the API service status\n      - Visit the API provider's status page\n      - OpenAI: https://status.openai.com/\n\n   4. Change the API address\n      - If you are using a third-party API relay, try a different address\n\n",
+      "zh_CN": "错误原因：网关/服务不可用 (HTTP {code})\n\n详细说明：\n   - 502: 网关接收到无效响应\n   - 503: 服务暂时不可用（通常是维护或过载）\n   - 504: 网关超时\n\n解决方案：\n   1. 等待后重试（推荐）\n      - 这些错误通常是临时的\n      - 等待5-10分钟后重新翻译\n\n   2. 增加API重试次数\n      - 位置：设置 → 通用 → API重试次数\n      - 建议：设置为 10 或更高\n\n   3. 检查API服务状态\n      - 访问API提供商的状态页面\n      - OpenAI: https://status.openai.com/\n\n   4. 更换API地址\n      - 如果使用第三方API中转，尝试更换地址\n\n",
       "status": "exact"
     },
     {
       "key": "friendly_error_language_unsupported",
       "en_US": "Error: The translator does not support the current language\n\nSolutions:\n   1. Switch translators\n      - Location: Settings → Translation → Translator\n      - Recommendation: Use a translator that supports more languages (such as OpenAI or Gemini)\n\n   2. Check the target language setting\n      - Location: Settings → Translation → Target Language\n      - Make sure the selected language is supported by the current translator\n\n",
       "zh_CN": "错误原因：翻译器不支持当前语言\n\n解决方案：\n   1. 更换翻译器\n      - 位置：设置 → 翻译 → 翻译器\n      - 建议：使用支持更多语言的翻译器（如 OpenAI、Gemini）\n\n   2. 检查目标语言设置\n      - 位置：设置 → 翻译 → 目标语言\n      - 确认选择的语言被当前翻译器支持\n\n",
+      "status": "exact"
+    },
+    {
+      "key": "friendly_error_local_model_missing",
+      "en_US": "Error: Local model file is missing\n\nDetails:\n   The model weights could not be found at the path shown in the raw error details.\n\nSolutions:\n   1. Check that the model file exists at that path and that the directory and filename are correct.\n   2. Download or reinstall the required model file and place it in the specified directory.\n   3. Alternatively, select an installed model in Settings and run the task again.\n\n",
+      "zh_CN": "错误原因：本地模型文件缺失\n\n详细说明：\n   无法在原始错误信息指定的路径找到模型权重文件。\n\n解决方案：\n   1. 检查该路径下的模型文件是否存在，目录和文件名是否正确。\n   2. 下载或重新安装对应的模型文件，并放入指定目录。\n   3. 或者在设置中切换为已安装的模型，再重新运行任务。\n\n",
       "status": "exact"
     },
     {
@@ -5996,14 +6116,20 @@
     },
     {
       "key": "friendly_error_multimodal_unsupported",
-      "en_US": "Error: The model does not support multimodal input\n\nDetails:\n   The High Quality Translator (OpenAI High Quality Translation or Gemini High Quality Translation) is currently selected.\n   These translators need to send images to the AI for analysis, but the current model does not support image input.\n\nSolutions (choose one):\n   1. Switch to a standard translator (recommended)\n      - Location: Settings → Translation → Translator\n      - Change OpenAI High Quality Translation to OpenAI\n      - Change Gemini High Quality Translation to Google Gemini\n      - Description: Standard translators do not need to send images; they only translate text\n\n   2. Switch to a model that supports multimodal input\n      - OpenAI: gpt-5.2, gpt-5.2-mini\n      - Gemini: gemini-3-pro, gemini-3-flash\n      - Grok: grok-4.2\n      - Note: DeepSeek models do not support multimodal input\n\n",
-      "zh_CN": "错误原因：模型不支持多模态输入\n\n详细说明：\n   当前使用的是「高质量翻译器」（OpenAI高质量翻译 或 Gemini高质量翻译），\n   这些翻译器需要发送图片给AI进行分析，但当前模型不支持图片输入。\n\n解决方案（选择其一）：\n   1. 切换到普通翻译器（推荐）\n      - 位置：设置 → 翻译 → 翻译器\n      - 将「OpenAI高质量翻译」改为「OpenAI」\n      - 将「Gemini高质量翻译」改为「Google Gemini」\n      - 说明：普通翻译器不需要发送图片，只翻译文本\n\n   2. 更换为支持多模态的模型\n      - OpenAI: gpt-5.2、gpt-5.2-mini\n      - Gemini: gemini-3-pro、gemini-3-flash\n      - Grok: grok-4.2\n      - 注意：DeepSeek模型不支持多模态\n\n",
+      "en_US": "Error: The model does not support multimodal input\n\nDetails:\n   The High Quality Translator needs to send images to an online API for analysis, but the selected model does not support image input.\n\nSolutions (choose one):\n   1. Do not select OpenAI High Quality Translation or Gemini High Quality Translation when the model does not support image input\n      - Location: Settings → Translation → Translator\n   2. When using High Quality Translation, check whether the online API supports image input\n      - Location: API Management → Translation",
+      "zh_CN": "错误原因：模型不支持多模态输入\n\n详细说明：\n   当前「高质量翻译器」需要发送图片给在线 API 分析，但所用模型不支持图片输入。\n\n解决方案（选择其一）：\n   1. 不要选择需要图片输入的「OpenAI高质量翻译」或「Gemini高质量翻译」\n      - 位置：设置 → 翻译 → 翻译器\n   2. 使用高质量翻译时，检查在线 API 是否支持图片输入\n      - 位置：API 管理 → 翻译\n\n",
       "status": "exact"
     },
     {
       "key": "friendly_error_network",
       "en_US": "Error: Network connection or Host resolution failed\n\nDetails:\n   Could not connect to the API server, possibly because of a network error, timeout, or Host / DNS resolution failure.\n\nSolutions:\n   1. Check the network connection\n      - Make sure the computer can access the internet\n\n   2. Try enabling the system proxy\n      - Location: About App → App Preferences → Use System Proxy\n\n   3. Check that the API address is correct\n      - Location: API Management → Corresponding Feature Page → API Address\n      - Default: https://api.openai.com/v1\n\n",
       "zh_CN": "错误原因：网络连接或 Host 解析失败\n\n详细说明：\n   无法连接到API服务器，可能是网络异常、超时，或 Host / DNS 解析失败。\n\n解决方案：\n   1. 检查网络连接\n      - 确认电脑可以正常访问互联网\n\n   2. 尝试开启系统代理\n      - 位置：关于应用 → 应用偏好 → 使用系统代理\n\n   3. 检查API地址是否正确\n      - 位置：API 管理 → 对应功能页 → API 地址\n      - 默认值：https://api.openai.com/v1\n\n",
+      "status": "exact"
+    },
+    {
+      "key": "friendly_error_ocr_unavailable",
+      "en_US": "Error: The current OCR model or API candidates are unavailable\n\nDetails:\n   The current OCR model may not exist, may not support image recognition, or no OCR API candidate is available.\n\nSolutions (choose one):\n   1. When using local OCR, do not select OpenAI OCR or Gemini OCR\n      - Location: Settings → OCR → OCR Model\n   2. When using online OCR, check the corresponding API configuration\n      - Location: API Management → OCR\n      - Check the API key, API address, model, and API channel, then use Test Current Page",
+      "zh_CN": "错误原因：当前 OCR 模型或 API 候选不可用\n\n详细说明：\n   当前 OCR 模型不存在、不支持图片识别，或 OCR API 候选不可用。\n\n解决方案（选择其一）：\n   1. 使用本地 OCR 时，不要选择「OpenAI OCR」或「Gemini OCR」\n      - 位置：设置 → OCR → OCR模型\n   2. 使用在线 OCR 时，检查对应的 API 配置\n      - 位置：API 管理 → 文字识别\n      - 检查 API 密钥、API 地址、模型和 API 通道，并使用「测试当前页」\n\n",
       "status": "exact"
     },
     {
@@ -6014,8 +6140,8 @@
     },
     {
       "key": "friendly_error_renderer_unsupported",
-      "en_US": "Error: The current model does not support rendering\n\nSolutions:\n   1. Switch Renderer to Default (default, the local default renderer)\n      - Location: Settings → Typesetting → Renderer\n   2. To continue using AI rendering, select a model that supports image output/image editing under API Management → Rendering\n\n",
-      "zh_CN": "错误原因：当前模型不支持渲染\n\n解决方案：\n   1. 将「渲染器」切换为「Default」（default，本地默认渲染器）\n      - 位置：设置 → 排版 → 渲染器\n   2. 继续使用 AI 渲染时，在 API 管理 → 渲染 中换一个支持图片输出/图片编辑的模型\n\n",
+      "en_US": "Error: The current model does not support rendering\n\nSolutions:\n   1. When using local rendering, do not select OpenAI Renderer or Gemini Renderer\n      - Location: Settings → Typesetting → Renderer\n      - These two options require an online API that supports image output/editing\n   2. When using online AI rendering, check the corresponding API configuration\n      - Location: API Management → Rendering\n      - Confirm that the API address, API channel, and model support image generation/editing",
+      "zh_CN": "错误原因：当前模型不支持渲染\n\n解决方案：\n   1. 使用本地渲染时，不要选择「OpenAI Renderer」或「Gemini Renderer」\n      - 位置：设置 → 排版 → 渲染器\n      - 这两个选项需要在线 API 支持图片输出/图片编辑\n   2. 使用在线 AI 渲染时，检查对应的 API 配置\n      - 位置：API 管理 → 渲染\n      - 确认 API 地址、API 通道和模型支持图片生成/编辑\n\n",
       "status": "exact"
     },
     {
@@ -6026,14 +6152,14 @@
     },
     {
       "key": "friendly_error_translation_count",
-      "en_US": "Error: Translation count mismatch\n\nDetails:\n   The number of translations returned by the AI does not match the number of source texts.\n   This usually happens because the AI combines multiple texts into one translation or omits some text.\n\nSolutions (choose one):\n   1. Increase Retry Count (recommended)\n      - Location: Settings → General → Retry Count\n      - Recommendation: Set it to 10 or higher (-1 means unlimited retries)\n      - Description: Multiple retries can usually get the AI to return the correct number of translations\n\n   2. Switch translation models\n      - Some models follow instructions more reliably\n      - Recommendation: Try gpt-5.2, gemini-3-pro, or grok-4.2\n\n   3. Reduce the batch size\n      - Location: Settings → General → Batch Size\n      - Recommendation: Reduce the batch size (for example, from 3 to 1 or 2)\n      - Description: The less text processed in each batch, the less likely the AI is to make mistakes\n\n",
-      "zh_CN": "错误原因：翻译数量不匹配\n\n详细说明：\n   AI返回的翻译条数与原文条数不一致。\n   这通常是因为AI将多条文本合并翻译，或漏掉了某些文本。\n\n解决方案（选择其一）：\n   1. 增加「重试次数」（推荐）\n      - 位置：设置 → 通用 → 重试次数\n      - 建议：设置为 10 或更高（-1 表示无限重试）\n      - 说明：多次重试通常能让AI返回正确数量的翻译\n\n   2. 更换翻译模型\n      - 某些模型对指令的遵循能力更强\n      - 建议：尝试 gpt-5.2、gemini-3-pro 或 grok-4.2\n\n   3. 减小批量大小\n      - 位置：设置 → 通用 → 批量大小\n      - 建议：将批量大小减小（如从 3 减到 1 或 2）\n      - 说明：批量处理的文本越少，AI越不容易出错\n\n",
+      "en_US": "Error: Translation count mismatch\n\nDetails:\n   The number of translations returned by the AI does not match the number of source texts.\n   This usually happens because the AI combines multiple texts into one translation or omits some text.\n\nSolutions (choose one):\n   1. Increase API Retry Attempts (recommended)\n      - Location: Settings → General → API Retry Attempts\n      - Recommendation: Set it to 10 or higher (-1 means unlimited retries)\n      - Description: Multiple retries can usually get the AI to return the correct number of translations\n\n   2. Switch translation models\n      - Some models follow instructions more reliably\n      - Recommendation: Try gpt-5.2, gemini-3-pro, or grok-4.2\n\n   3. Reduce the batch size\n      - Location: Settings → General → Batch Size\n      - Recommendation: Reduce the batch size (for example, from 3 to 1 or 2)\n      - Description: The less text processed in each batch, the less likely the AI is to make mistakes\n\n",
+      "zh_CN": "错误原因：翻译数量不匹配\n\n详细说明：\n   AI返回的翻译条数与原文条数不一致。\n   这通常是因为AI将多条文本合并翻译，或漏掉了某些文本。\n\n解决方案（选择其一）：\n   1. 增加「API重试次数」（推荐）\n      - 位置：设置 → 通用 → API重试次数\n      - 建议：设置为 10 或更高（-1 表示无限重试）\n      - 说明：多次重试通常能让AI返回正确数量的翻译\n\n   2. 更换翻译模型\n      - 某些模型对指令的遵循能力更强\n      - 建议：尝试 gpt-5.2、gemini-3-pro 或 grok-4.2\n\n   3. 减小批量大小\n      - 位置：设置 → 通用 → 批量大小\n      - 建议：将批量大小减小（如从 3 减到 1 或 2）\n      - 说明：批量处理的文本越少，AI越不容易出错\n\n",
       "status": "exact"
     },
     {
       "key": "friendly_error_translation_quality",
-      "en_US": "Error: Translation quality check failed\n\nDetails:\n   The translation returned by the AI has quality issues, such as empty translations, merged translations, or suspicious symbols.\n\nSolutions (choose one):\n   1. Increase Retry Count (recommended)\n      - Location: Settings → General → Retry Count\n      - Recommendation: Set it to 10 or higher (-1 means unlimited retries)\n\n   2. Switch translation models\n      - Some models provide more consistent translation quality\n      - Recommendation: Try gpt-5.2, gemini-3-pro, or grok-4.2\n\n   3. Reduce the batch size\n      - Location: Settings → General → Batch Size\n      - Recommendation: Reduce the batch size (for example, from 3 to 1 or 2)\n      - Description: The less text processed in each batch, the more consistent the AI's translation quality\n\n",
-      "zh_CN": "错误原因：翻译质量检查失败\n\n详细说明：\n   AI返回的翻译存在质量问题，如空翻译、合并翻译或可疑符号。\n\n解决方案（选择其一）：\n   1. 增加「重试次数」（推荐）\n      - 位置：设置 → 通用 → 重试次数\n      - 建议：设置为 10 或更高（-1 表示无限重试）\n\n   2. 更换翻译模型\n      - 某些模型翻译质量更稳定\n      - 建议：尝试 gpt-5.2、gemini-3-pro 或 grok-4.2\n\n   3. 减小批量大小\n      - 位置：设置 → 通用 → 批量大小\n      - 建议：将批量大小减小（如从 3 减到 1 或 2）\n      - 说明：批量处理的文本越少，AI翻译质量越稳定\n\n",
+      "en_US": "Error: Translation quality check failed\n\nDetails:\n   The translation returned by the AI has quality issues, such as empty translations, merged translations, or suspicious symbols.\n\nSolutions (choose one):\n   1. Increase API Retry Attempts (recommended)\n      - Location: Settings → General → API Retry Attempts\n      - Recommendation: Set it to 10 or higher (-1 means unlimited retries)\n\n   2. Switch translation models\n      - Some models provide more consistent translation quality\n      - Recommendation: Try gpt-5.2, gemini-3-pro, or grok-4.2\n\n   3. Reduce the batch size\n      - Location: Settings → General → Batch Size\n      - Recommendation: Reduce the batch size (for example, from 3 to 1 or 2)\n      - Description: The less text processed in each batch, the more consistent the AI's translation quality\n\n",
+      "zh_CN": "错误原因：翻译质量检查失败\n\n详细说明：\n   AI返回的翻译存在质量问题，如空翻译、合并翻译或可疑符号。\n\n解决方案（选择其一）：\n   1. 增加「API重试次数」（推荐）\n      - 位置：设置 → 通用 → API重试次数\n      - 建议：设置为 10 或更高（-1 表示无限重试）\n\n   2. 更换翻译模型\n      - 某些模型翻译质量更稳定\n      - 建议：尝试 gpt-5.2、gemini-3-pro 或 grok-4.2\n\n   3. 减小批量大小\n      - 位置：设置 → 通用 → 批量大小\n      - 建议：将批量大小减小（如从 3 减到 1 或 2）\n      - 说明：批量处理的文本越少，AI翻译质量越稳定\n\n",
       "status": "exact"
     },
     {
@@ -6410,8 +6536,8 @@
     },
     {
       "key": "label_attempts",
-      "en_US": "Retry Attempts",
-      "zh_CN": "重试次数",
+      "en_US": "API Retry Attempts",
+      "zh_CN": "API重试次数",
       "status": "exact"
     },
     {
@@ -6580,6 +6706,12 @@
       "key": "label_extract_glossary",
       "en_US": "Auto Extract Glossary",
       "zh_CN": "自动提取新术语",
+      "status": "exact"
+    },
+    {
+      "key": "label_file_retry_count",
+      "en_US": "File Failure Retry Count",
+      "zh_CN": "文件失败重试次数",
       "status": "exact"
     },
     {
@@ -7267,6 +7399,12 @@
       "status": "exact"
     },
     {
+      "key": "lang_PER",
+      "en_US": "Persian",
+      "zh_CN": "波斯语",
+      "status": "exact"
+    },
+    {
       "key": "lang_POL",
       "en_US": "Polish",
       "zh_CN": "波兰语",
@@ -7603,6 +7741,210 @@
       "status": "exact"
     },
     {
+      "key": "pipeline_note_ai_renderer_skips_inpaint",
+      "en_US": "AI renderer automatically skips the local inpainting stage.",
+      "zh_CN": "AI 渲染器会自动跳过本地修复阶段。",
+      "status": "exact"
+    },
+    {
+      "key": "pipeline_note_mc2_denoise",
+      "en_US": "Manga Colorization v2 runs FFDNet denoising before colorizing; disable colorizer or adjust denoise sigma if not needed.",
+      "zh_CN": "Manga Colorization v2 在上色前会执行 FFDNet 去噪；不需要可关闭上色或调整降噪强度。",
+      "status": "exact"
+    },
+    {
+      "key": "pipeline_note_optional_active",
+      "en_US": "This optional step is currently enabled and will run automatically; click to disable it if not needed.",
+      "zh_CN": "该附加步骤当前已开启，将在本次任务中自动执行；若不需要可点击前往关闭以提升速度。",
+      "status": "exact"
+    },
+    {
+      "key": "pipeline_note_optional_inactive",
+      "en_US": "Currently off. Click to open Settings and enable or configure it.",
+      "zh_CN": "当前未开启，点击可前往设置中开启或调整。",
+      "status": "exact"
+    },
+    {
+      "key": "pipeline_note_realcugan_denoise",
+      "en_US": "The selected Real-CUGAN model includes denoising and increases per-page processing time.",
+      "zh_CN": "当前选择的 Real-CUGAN 模型包含降噪处理，会增加每页处理耗时。",
+      "status": "exact"
+    },
+    {
+      "key": "pipeline_note_select_colorizer",
+      "en_US": "No colorizer model is selected yet. Click to configure.",
+      "zh_CN": "当前尚未选择上色模型，点击前往设置。",
+      "status": "exact"
+    },
+    {
+      "key": "pipeline_note_select_upscale_ratio",
+      "en_US": "Upscale ratio is currently disabled. Click to configure.",
+      "zh_CN": "当前尚未设置超分倍数，点击前往设置。",
+      "status": "exact"
+    },
+    {
+      "key": "pipeline_note_translator_none",
+      "en_US": "Translator is currently set to None; text will not be translated.",
+      "zh_CN": "当前翻译器设为无，不会输出译文文本。",
+      "status": "exact"
+    },
+    {
+      "key": "pipeline_step_click_hint",
+      "en_US": "Click to jump to Settings -> {tab} ({config_key}) to adjust or toggle",
+      "zh_CN": "点击跳转到「设置 → {tab}」（{config_key}）进行修改或开关",
+      "status": "exact"
+    },
+    {
+      "key": "pipeline_step_colorize",
+      "en_US": "Colorize",
+      "zh_CN": "上色",
+      "status": "exact"
+    },
+    {
+      "key": "pipeline_step_concurrent",
+      "en_US": "Concurrent",
+      "zh_CN": "并发流水线",
+      "status": "exact"
+    },
+    {
+      "key": "pipeline_step_denoise",
+      "en_US": "Denoise",
+      "zh_CN": "去噪",
+      "status": "exact"
+    },
+    {
+      "key": "pipeline_step_detect",
+      "en_US": "Detect",
+      "zh_CN": "检测",
+      "status": "exact"
+    },
+    {
+      "key": "pipeline_step_export_original_txt",
+      "en_US": "Export Original TXT",
+      "zh_CN": "导出原文",
+      "status": "exact"
+    },
+    {
+      "key": "pipeline_step_export_psd",
+      "en_US": "Export PSD",
+      "zh_CN": "导出 PSD",
+      "status": "exact"
+    },
+    {
+      "key": "pipeline_step_export_translated_txt",
+      "en_US": "Export Translated TXT",
+      "zh_CN": "导出译文",
+      "status": "exact"
+    },
+    {
+      "key": "pipeline_step_import_text",
+      "en_US": "Import Text",
+      "zh_CN": "导入译文",
+      "status": "exact"
+    },
+    {
+      "key": "pipeline_step_inpaint",
+      "en_US": "Inpaint",
+      "zh_CN": "修复",
+      "status": "exact"
+    },
+    {
+      "key": "pipeline_step_local_json_export",
+      "en_US": "Local JSON Export",
+      "zh_CN": "本地 JSON 导出",
+      "status": "exact"
+    },
+    {
+      "key": "pipeline_step_not_configured",
+      "en_US": "Not Set",
+      "zh_CN": "未启用",
+      "status": "exact"
+    },
+    {
+      "key": "pipeline_step_ocr",
+      "en_US": "OCR",
+      "zh_CN": "OCR",
+      "status": "exact"
+    },
+    {
+      "key": "pipeline_step_off",
+      "en_US": "Off",
+      "zh_CN": "未开启",
+      "status": "exact"
+    },
+    {
+      "key": "pipeline_step_paste_translation",
+      "en_US": "Direct Paste",
+      "zh_CN": "直接粘贴译文",
+      "status": "exact"
+    },
+    {
+      "key": "pipeline_step_psd_script_only",
+      "en_US": "Script Only",
+      "zh_CN": "仅脚本",
+      "status": "exact"
+    },
+    {
+      "key": "pipeline_step_read_json",
+      "en_US": "Read JSON",
+      "zh_CN": "读取 JSON",
+      "status": "exact"
+    },
+    {
+      "key": "pipeline_step_render",
+      "en_US": "Render",
+      "zh_CN": "排版渲染",
+      "status": "exact"
+    },
+    {
+      "key": "pipeline_step_revert_upscale",
+      "en_US": "Revert Upscale",
+      "zh_CN": "还原超分",
+      "status": "exact"
+    },
+    {
+      "key": "pipeline_step_skip_existing",
+      "en_US": "Incremental Skip",
+      "zh_CN": "增量跳过已输出",
+      "status": "exact"
+    },
+    {
+      "key": "pipeline_step_skipped",
+      "en_US": "Skipped",
+      "zh_CN": "已跳过",
+      "status": "exact"
+    },
+    {
+      "key": "pipeline_step_translate",
+      "en_US": "Translate",
+      "zh_CN": "翻译",
+      "status": "exact"
+    },
+    {
+      "key": "pipeline_step_upscale",
+      "en_US": "Upscale",
+      "zh_CN": "超分",
+      "status": "exact"
+    },
+    {
+      "key": "pipeline_step_upscale_denoise",
+      "en_US": "Upscale/Denoise",
+      "zh_CN": "超分/去噪",
+      "status": "exact"
+    },
+    {
+      "key": "pipeline_step_white_fill",
+      "en_US": "White Fill",
+      "zh_CN": "智能涂白",
+      "status": "exact"
+    },
+    {
+      "key": "pipeline_step_write_json",
+      "en_US": "Write JSON",
+      "zh_CN": "写回 JSON",
+      "status": "exact"
+    },
+    {
       "key": "placeholder_paste_key",
       "en_US": "Paste your key",
       "zh_CN": "粘贴你的密钥",
@@ -7750,6 +8092,174 @@
       "key": "results_cleared",
       "en_US": "Translation results cleared",
       "zh_CN": "翻译结果已清空",
+      "status": "exact"
+    },
+    {
+      "key": "skip_existing_outputs_tooltip",
+      "en_US": "Compare input and output folders before starting, skip existing non-empty outputs, and incrementally translate only missing files with automatic context resume (equivalent to turning off Settings -> General -> Overwrite).",
+      "zh_CN": "开启后自动比对输入与输出目录，跳过已存在的非空同名输出，仅对未输出文件进行增量翻译并自动恢复上下文（等同于关闭「设置 → 通用 → 覆盖已存在文件」）。",
+      "status": "exact"
+    },
+    {
+      "key": "task_completion_status",
+      "en_US": "Task complete. Succeeded {succeeded}, failed {failed}, skipped {skipped}.",
+      "zh_CN": "任务完成，成功处理 {succeeded} 个文件，失败 {failed} 个文件，跳过 {skipped} 个文件。",
+      "status": "exact"
+    },
+    {
+      "key": "task_report_col_item",
+      "en_US": "Folder / File",
+      "zh_CN": "文件夹 / 文件",
+      "status": "exact"
+    },
+    {
+      "key": "task_report_col_reason",
+      "en_US": "Reason",
+      "zh_CN": "原因摘要",
+      "status": "exact"
+    },
+    {
+      "key": "task_report_col_status",
+      "en_US": "Status",
+      "zh_CN": "状态",
+      "status": "exact"
+    },
+    {
+      "key": "task_report_detail_expected_output",
+      "en_US": "Expected Output",
+      "zh_CN": "预期输出",
+      "status": "exact"
+    },
+    {
+      "key": "task_report_detail_header",
+      "en_US": "Selected Item Details:",
+      "zh_CN": "选中项详情：",
+      "status": "exact"
+    },
+    {
+      "key": "task_report_detail_source",
+      "en_US": "Source File",
+      "zh_CN": "源文件",
+      "status": "exact"
+    },
+    {
+      "key": "task_report_export_busy",
+      "en_US": "Copying failed files…",
+      "zh_CN": "正在复制失败文件…",
+      "status": "exact"
+    },
+    {
+      "key": "task_report_export_errors",
+      "en_US": "({count} file(s) failed to copy)",
+      "zh_CN": "（{count} 个文件复制出错）",
+      "status": "exact"
+    },
+    {
+      "key": "task_report_export_failed_files",
+      "en_US": "Copy Failed Files To...",
+      "zh_CN": "复制失败文件到...",
+      "status": "exact"
+    },
+    {
+      "key": "task_report_export_missing_sources",
+      "en_US": "({count} source file(s) no longer exist and were skipped)",
+      "zh_CN": "（{count} 个源文件已不存在，已跳过）",
+      "status": "exact"
+    },
+    {
+      "key": "task_report_export_same_path",
+      "en_US": "Skipped {count} file(s) already at the destination.",
+      "zh_CN": "已跳过 {count} 个与源文件路径相同的文件。",
+      "status": "exact"
+    },
+    {
+      "key": "task_report_export_success",
+      "en_US": "Copied {count} failed/missing file(s) preserving folder structure to: {path}",
+      "zh_CN": "已按原文件夹结构复制 {count} 个失败/遗漏文件到：{path}",
+      "status": "exact"
+    },
+    {
+      "key": "task_report_missing_output_reason",
+      "en_US": "Expected output file was not found in the output directory (missing or failed to save).",
+      "zh_CN": "输出目录中未找到对应的翻译输出文件（可能在处理过程中遗漏或保存失败）",
+      "status": "exact"
+    },
+    {
+      "key": "task_report_open_editor",
+      "en_US": "Open in Editor",
+      "zh_CN": "在编辑器中打开",
+      "status": "exact"
+    },
+    {
+      "key": "task_report_open_exported_folder",
+      "en_US": "Open Export Folder",
+      "zh_CN": "打开导出目录",
+      "status": "exact"
+    },
+    {
+      "key": "task_report_select_export_dir",
+      "en_US": "Select destination folder for failed file copies",
+      "zh_CN": "选择用于保存失败文件副本的目标文件夹",
+      "status": "exact"
+    },
+    {
+      "key": "task_report_standalone_folder",
+      "en_US": "standalone_files",
+      "zh_CN": "单独文件",
+      "status": "exact"
+    },
+    {
+      "key": "task_report_standalone_group",
+      "en_US": "Standalone Files",
+      "zh_CN": "单独文件",
+      "status": "exact"
+    },
+    {
+      "key": "task_report_status_failed",
+      "en_US": "Failed",
+      "zh_CN": "失败",
+      "status": "exact"
+    },
+    {
+      "key": "task_report_status_missing",
+      "en_US": "Missing Output",
+      "zh_CN": "遗漏（未找到输出）",
+      "status": "exact"
+    },
+    {
+      "key": "task_report_summary_failed",
+      "en_US": "Failed {count}",
+      "zh_CN": "失败 {count} 张",
+      "status": "exact"
+    },
+    {
+      "key": "task_report_summary_missing",
+      "en_US": "Missing Output {count}",
+      "zh_CN": "遗漏 {count} 张",
+      "status": "exact"
+    },
+    {
+      "key": "task_report_summary_skipped",
+      "en_US": "Skipped {count}",
+      "zh_CN": "跳过 {count} 张",
+      "status": "exact"
+    },
+    {
+      "key": "task_report_summary_succeeded",
+      "en_US": "Succeeded {count}",
+      "zh_CN": "成功 {count} 张",
+      "status": "exact"
+    },
+    {
+      "key": "task_report_summary_total",
+      "en_US": "Total {count}",
+      "zh_CN": "总计 {count} 张",
+      "status": "exact"
+    },
+    {
+      "key": "task_report_title",
+      "en_US": "Task Completion Report",
+      "zh_CN": "任务结果汇报",
       "status": "exact"
     },
     {
@@ -9052,6 +9562,12 @@
       "key": "{count} malformed regions skipped",
       "en_US": "{count} malformed regions skipped",
       "zh_CN": "跳过 {count} 个结构异常的区域",
+      "status": "exact"
+    },
+    {
+      "key": "{count} selected",
+      "en_US": "{count} selected",
+      "zh_CN": "已选中 {count} 项",
       "status": "exact"
     },
     {

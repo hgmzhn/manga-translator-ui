@@ -14,11 +14,9 @@ from qfluentwidgets import (
     PushButton,
     ScrollArea,
     SegmentedWidget,
-    SimpleCardWidget,
     StrongBodyLabel,
     TitleLabel,
 )
-
 from utils.resource_helper import resource_path
 
 

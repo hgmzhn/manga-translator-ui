@@ -20,12 +20,12 @@ from qfluentwidgets import (
 )
 from qfluentwidgets import LineEdit as FluentLineEdit
 from qfluentwidgets import PushButton as QPushButton
+from utils.font_list import FontComboBox, set_system_fonts_enabled
 
 from ui.widgets.hover_hint import set_hover_hint
 from ui.widgets.toggle_switch import ToggleSwitch
 from ui.widgets.wheel_filter import NoWheelComboBox as QComboBox
 from ui.widgets.widget_cleanup import clear_layout
-from utils.font_list import FontComboBox, set_system_fonts_enabled
 
 
 class IntRangeValidator(QIntValidator):
@@ -291,7 +291,6 @@ def _clear_layout_widgets(layout, *, restore_stretch: bool = False):
 
 def _env_group_structure_signature(active_api_groups: dict, current_env_values: dict) -> str:
     from manga_translator.api_key_rotation import get_rotation_slot_count
-
     from ui.main_page.env_management import API_ROTATION_UI_MAX_SLOTS
 
     slot_counts = {}

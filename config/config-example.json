@@ -137,6 +137,7 @@
   "cli": {
     "verbose": false,
     "attempts": 3,
+    "file_retry_count": 1,
     "ignore_errors": false,
     "use_gpu": true,
     "disable_onnx_gpu": false,

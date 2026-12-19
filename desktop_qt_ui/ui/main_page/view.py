@@ -6,9 +6,10 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 from qfluentwidgets import BodyLabel, CaptionLabel, CardWidget, ProgressBar
-
 from services import get_config_service, get_i18n_manager
 from services.update_service import UpdateChecker, UpdateInfo, launch_update_maintenance
+from utils.app_version import get_app_version
+
 from ui.main_page import dynamic_settings as main_view_dynamic
 from ui.main_page import env_management as main_view_env
 from ui.main_page import layout as layout_parts
@@ -31,7 +32,6 @@ from ui.main_page.pages.replacements_page import create_replacements_page
 from ui.main_page.pages.rich_text_rules_page import create_rich_text_rules_page
 from ui.main_page.pages.settings_page import create_settings_page
 from ui.main_page.pages.translation_page import create_translation_page
-from utils.app_version import get_app_version
 
 
 class MainView(QObject):
