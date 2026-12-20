@@ -13,6 +13,7 @@ from __future__ import annotations
 import os
 from typing import Callable, Optional
 
+from manga_translator.utils.path_manager import find_json_path
 from PyQt6.QtCore import QAbstractTableModel, QModelIndex, Qt, QTimer, pyqtSignal
 from PyQt6.QtWidgets import (
     QAbstractItemView,
@@ -807,15 +808,11 @@ class BatchEditPanel(CardWidget):
             return None
         if not current:
             return None
-        current_json = self._json_by_file.get(
-            os.path.abspath(current)
-        ) or self._json_by_file.get(current)
-        if not current_json:
-            current_key = os.path.normcase(os.path.realpath(current))
-            for img_path, json_path in self._json_by_file.items():
-                if json_path and os.path.normcase(os.path.realpath(img_path)) == current_key:
-                    current_json = json_path
-                    break
+        current_json = (
+            self._json_by_file.get(os.path.abspath(current))
+            or self._json_by_file.get(current)
+            or find_json_path(current)
+        )
         if not current_json:
             return None
         target_keys = {os.path.normcase(os.path.realpath(path)) for path in target_paths if path}

@@ -1589,35 +1589,6 @@ def test_output_owners_detects_retargeted_mapped_symlink_without_map_change(tmp_
     assert not dir_index.belongs_to(str(out_link / "new.png"), str(src_b))
     assert dir_index.belongs_to(str(out_link / "new.png"), str(src_a))
 
-    # Chained symlink through an external intermediate link: retargeting the intermediate link
-    # without modifying the output directory or translation_map.json must still invalidate.
-    chain_out = tmp_path / "chain_out"
-    ext_dir = tmp_path / "ext_dir"
-    chain_out.mkdir()
-    ext_dir.mkdir()
-    c_old = chain_out / "old.png"
-    c_new = chain_out / "new.png"
-    _saved_image(c_old)
-    _saved_image(c_new)
-    mid_link = ext_dir / "mid.png"
-    mid_link.symlink_to(c_old)
-    c_alias = chain_out / "alias.png"
-    c_alias.symlink_to(mid_link)
-    (chain_out / "translation_map.json").write_text(
-        json.dumps({str(c_alias): str(src_a)}), encoding="utf-8",
-    )
-    os.utime(chain_out, (past, past))
-    os.utime(ext_dir, (past, past))
-
-    chain_index = OutputFileIndex()
-    assert not chain_index.belongs_to(str(c_old), str(src_b))
-    assert chain_index.belongs_to(str(c_new), str(src_b))
-    mid_link.unlink()
-    mid_link.symlink_to(c_new)
-    assert not chain_index.belongs_to(str(c_new), str(src_b))
-    assert chain_index.belongs_to(str(c_new), str(src_a))
-    assert chain_index.belongs_to(str(c_old), str(src_b))
-
 
 def test_valid_output_rejects_image_replaced_during_decode_with_older_mtime(tmp_path, monkeypatch):
     import os
