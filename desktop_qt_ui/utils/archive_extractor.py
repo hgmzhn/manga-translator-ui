@@ -15,6 +15,7 @@ import zipfile
 from typing import List, Optional, Tuple
 
 from manga_translator.image_formats import SUPPORTED_IMAGE_EXTENSIONS
+from manga_translator.output_paths import file_version
 
 # 支持的压缩包/文档格式
 ARCHIVE_EXTENSIONS = {'.pdf', '.epub', '.cbz', '.cbr', '.zip'}
@@ -53,12 +54,28 @@ def get_output_extract_marker_path(output_base_dir: str, archive_path: str) -> s
 def _normalize_abs_path(path: str) -> str:
     return os.path.normcase(os.path.abspath(path))
 
+def _archive_version(info: os.stat_result) -> str:
+    # Keep the cache name short on Windows. Distinguish replacements even
+    # when the size and timestamp of the new archive match the previous one.
+    return hashlib.sha256(repr(file_version(info)).encode("ascii")).hexdigest()[:20]
+
+
 def _build_extract_meta(archive_path: str) -> dict:
+    info = os.stat(archive_path)
     return {
-        'archive_path': _normalize_abs_path(archive_path),
-        'archive_mtime': int(os.path.getmtime(archive_path)) if os.path.exists(archive_path) else 0,
-        'archive_size': int(os.path.getsize(archive_path)) if os.path.exists(archive_path) else 0,
+        "archive_path": _normalize_abs_path(archive_path),
+        "archive_mtime": int(info.st_mtime),
+        "archive_size": info.st_size,
+        "archive_version": _archive_version(info),
     }
+
+
+def _matches_extract_meta(cached: Optional[dict], expected: dict) -> bool:
+    if cached and "archive_version" not in cached:
+        # Legacy extractions recorded only the path, whole seconds and size.
+        return cached == {k: v for k, v in expected.items() if k != "archive_version"}
+    return cached == expected
+
 
 def _get_extract_meta_path(output_dir: str) -> str:
     return os.path.join(output_dir, EXTRACT_META_FILENAME)
@@ -76,11 +93,11 @@ def _read_extract_meta(output_dir: str) -> Optional[dict]:
         return None
     return None
 
-def _write_extract_meta(output_dir: str, archive_path: str) -> None:
+def _write_extract_meta(output_dir: str, metadata: dict) -> None:
     os.makedirs(output_dir, exist_ok=True)
     meta_path = _get_extract_meta_path(output_dir)
     with open(meta_path, 'w', encoding='utf-8') as f:
-        json.dump(_build_extract_meta(archive_path), f, ensure_ascii=False, indent=2)
+        json.dump(metadata, f, ensure_ascii=False, indent=2)
 
 def _clear_extract_output_dir(output_dir: str) -> None:
     if os.path.exists(output_dir):
@@ -88,34 +105,27 @@ def _clear_extract_output_dir(output_dir: str) -> None:
     os.makedirs(output_dir, exist_ok=True)
 
 def check_output_extract_conflict(output_base_dir: str, archive_path: str) -> bool:
-    """
-    检查同名解压目录是否和当前压缩包冲突。
-    True 表示存在冲突（同名目录但来源不是当前 archive_path）。
-    """
+    """Keep extracted originals available to earlier reports after an archive changes."""
     root_dir = get_output_extract_root(output_base_dir, archive_path)
     if not os.path.isdir(root_dir):
         return False
 
     marker_path = get_output_extract_marker_path(output_base_dir, archive_path)
-    if not os.path.exists(marker_path):
-        # 兼容旧版本：尝试读取解压目录元数据判断来源
-        extract_dir = get_output_extract_dir(output_base_dir, archive_path)
-        cached_meta = _read_extract_meta(extract_dir)
-        if cached_meta and cached_meta.get('archive_path') == _normalize_abs_path(archive_path):
-            return False
-        # 没有可用元数据时保守视为冲突，避免误复用同名目录
-        return True
-
+    extract_dir = get_output_extract_dir(output_base_dir, archive_path)
     try:
-        with open(marker_path, 'r', encoding='utf-8') as f:
-            recorded_source = f.read().strip()
-    except Exception:
+        if os.path.exists(marker_path):
+            with open(marker_path, encoding="utf-8") as stream:
+                recorded = stream.read().strip()
+            if not recorded or _normalize_abs_path(recorded) != _normalize_abs_path(archive_path):
+                return True
+            if not os.path.exists(extract_dir):
+                return False
+        # Older folders may only have extraction metadata. An archive at the
+        # same path can be a different edition, even with a preserved mtime.
+        return not _matches_extract_meta(_read_extract_meta(extract_dir), _build_extract_meta(archive_path))
+    except (OSError, ValueError):
         return True
 
-    if not recorded_source:
-        return True
-
-    return _normalize_abs_path(recorded_source) != _normalize_abs_path(archive_path)
 
 def clear_output_extract_root(output_base_dir: str, archive_path: str) -> None:
     """删除同名解压根目录（用于覆盖模式下的冲突处理）。"""
@@ -148,10 +158,9 @@ def get_temp_extract_dir(archive_path: str) -> str:
     # A report can still own the previous extraction when an archive is
     # replaced with a different size but the same modification time.
     try:
-        info = os.stat(archive_path)
-        version = f"{info.st_mtime_ns}_{info.st_size}"
+        version = _archive_version(os.stat(archive_path))
     except FileNotFoundError:
-        version = "0_0"
+        version = "missing"
     unique_name = f"{identity}_{version}"
 
     return os.path.join(base_temp, unique_name)
@@ -423,13 +432,16 @@ def natural_sort_key(s: str):
             for text in re.split(r'(\d+)', s)]
 
 
-def extract_images_from_archive(archive_path: str, output_dir: Optional[str] = None) -> Tuple[List[str], str]:
+def extract_images_from_archive(
+    archive_path: str, output_dir: Optional[str] = None, *, preserve_existing: bool = False,
+) -> Tuple[List[str], str]:
     """
     从压缩包/文档中提取图片
     
     Args:
         archive_path: 压缩包/文档路径
         output_dir: 输出目录，如果为 None 则使用临时目录
+        preserve_existing: 保护输出目录中的旧版解包文件，避免并发变更时清空旧报告的来源
     
     Returns:
         (提取的图片路径列表, 输出目录)
@@ -442,15 +454,19 @@ def extract_images_from_archive(archive_path: str, output_dir: Optional[str] = N
     # 如果目录已存在且缓存元数据一致，直接返回缓存结果
     if os.path.exists(output_dir):
         existing_images = []
-        for f in os.listdir(output_dir):
+        entries = os.listdir(output_dir)
+        for f in entries:
             ext = os.path.splitext(f)[1].lower()
             if ext in IMAGE_EXTENSIONS:
                 existing_images.append(os.path.join(output_dir, f))
         cached_meta = _read_extract_meta(output_dir)
-        if existing_images and cached_meta == expected_meta:
+        if existing_images and _matches_extract_meta(cached_meta, expected_meta):
             return sorted(existing_images), output_dir
-        # 目录存在但缓存不可用（来源/版本不匹配或残留脏数据），清空后重解压
-        _clear_extract_output_dir(output_dir)
+        if entries:
+            if preserve_existing:
+                # The source or cache may have changed since selecting a directory.
+                raise FileExistsError(f"Archive extraction directory changed: {output_dir}")
+            _clear_extract_output_dir(output_dir)
     else:
         os.makedirs(output_dir, exist_ok=True)
     
@@ -467,7 +483,9 @@ def extract_images_from_archive(archive_path: str, output_dir: Optional[str] = N
     else:
         raise ValueError(f"不支持的文件格式: {ext}")
 
-    _write_extract_meta(output_dir, archive_path)
+    if _build_extract_meta(archive_path) != expected_meta:
+        raise OSError(f"Archive changed during extraction: {archive_path}")
+    _write_extract_meta(output_dir, expected_meta)
     return images, output_dir
 
 
@@ -485,7 +503,7 @@ def cleanup_archive_temp(archive_path: str, *, extracted_dir: Optional[str] = No
     expected = _archive_cache_id(archive_path)
     if (
         os.path.realpath(os.path.dirname(temp_dir)) != os.path.realpath(root)
-        or not re.fullmatch(rf"{expected}_-?[0-9]+_[0-9]+", os.path.basename(temp_dir))
+        or not re.fullmatch(rf"{expected}_(?:[0-9a-f]{{20}}|missing)", os.path.basename(temp_dir))
         or os.path.islink(temp_dir) or os.path.isjunction(temp_dir)
     ):
         raise ValueError("Unexpected archive cache path")

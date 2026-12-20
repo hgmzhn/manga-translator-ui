@@ -3699,7 +3699,7 @@ class FileScannerRunnable(QRunnable):
                             suffix += 1
                             archive_output_base_dir = os.path.join(base, f"{parent}_{suffix}")
                         extract_dir = get_output_extract_dir(archive_output_base_dir, archive_path)
-                        images, _ = extract_images_from_archive(archive_path, extract_dir)
+                        images, _ = extract_images_from_archive(archive_path, extract_dir, preserve_existing=True)
                         if images:
                             write_output_extract_marker(archive_output_base_dir, archive_path)
                     else:
