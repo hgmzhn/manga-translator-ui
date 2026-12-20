@@ -11,13 +11,16 @@ from contextlib import nullcontext
 from typing import Any, Callable, List, Optional, Tuple
 
 import cv2
+import httpx
 import langcodes
 import matplotlib
 import numpy as np
 import py3langid as langid
 import regex as re
+import requests
 import torch
 from PIL import Image, ImageFile
+from urllib3.exceptions import ReadTimeoutError
 
 from .config import Colorizer, Config, Inpainter, Ocr, Renderer, Translator
 from .image_formats import resolve_pil_image_format
@@ -130,7 +133,6 @@ from .upscaling import dispatch as dispatch_upscaling
 from .upscaling import prepare as prepare_upscaling
 from .upscaling import unload as unload_upscaling
 from .utils.ai_image_preprocess import normalize_ai_image
-from .utils.inference import InvalidModelMappingException
 from .utils.path_manager import (
     find_inpainted_path,
     find_json_path,
@@ -185,10 +187,16 @@ class FileTranslationFailure(Exception):
 
 
 async def _prepare_model(prepare, *args, **kwargs):
-    """Only known local setup errors are permanent. Downloads can fail transiently."""
+    """Only download timeouts are eligible for a later page attempt."""
     try:
         await prepare(*args, **kwargs)
-    except (FileNotFoundError, ModuleNotFoundError, InvalidModelMappingException) as exc:
+    except (TimeoutError, requests.Timeout, httpx.TimeoutException, ReadTimeoutError):
+        raise
+    except Exception as exc:
+        # requests.iter_content wraps a socket read timeout during a streamed
+        # download. Other connection errors do not establish a timeout.
+        if isinstance(exc, requests.ConnectionError) and exc.args and isinstance(exc.args[0], ReadTimeoutError):
+            raise
         raise FileTranslationFailure("model preparation", exc, retryable=False) from exc
 
 

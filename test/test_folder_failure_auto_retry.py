@@ -9,11 +9,14 @@ from pathlib import Path
 from string import Formatter
 from types import SimpleNamespace
 
+import httpx
 import pytest
+import requests
 from PIL import Image
 from pydantic import ValidationError
 from PyQt6.QtCore import QObject
 from PyQt6.QtWidgets import QApplication, QVBoxLayout, QWidget
+from urllib3.exceptions import ReadTimeoutError
 
 import desktop_qt_ui.app_logic as app_logic_mod
 from desktop_qt_ui.app_logic import MainAppLogic, TranslationWorker
@@ -1370,7 +1373,11 @@ def test_incremental_retry_rechecks_and_resubmits_a_lost_output(tmp_path, monkey
 
 
 @pytest.mark.parametrize("engine", [Translator.openai, Translator.openai_hq])
-@pytest.mark.parametrize("failure, attempts", [(FileNotFoundError, 1), (ModuleNotFoundError, 1), (TimeoutError, 3)])
+@pytest.mark.parametrize("failure, attempts", [
+    (FileNotFoundError, 1), (ModuleNotFoundError, 1), (ImportError, 1), (ValueError, 1), (RuntimeError, 1),
+    (requests.ConnectionError, 1), (TimeoutError, 3), (requests.ConnectTimeout, 3), (requests.ReadTimeout, 3),
+    (httpx.ReadTimeout, 3),
+])
 def test_preload_only_retries_transient_model_errors(tmp_path, monkeypatch, engine, failure, attempts):
     source = _create_image(tmp_path / "page.png")
     worker = _make_worker([source], {source: None}, str(tmp_path / "out"))
@@ -1387,7 +1394,7 @@ def test_preload_only_retries_transient_model_errors(tmp_path, monkeypatch, engi
     monkeypatch.setattr("manga_translator.manga_translator.prepare_detection", fail_preparation)
     translator.add_file_failed_hook(lambda ctx: failed.append(ctx.image_name))
     config = Config(translator=TranslatorConfig(translator=engine))
-    if failure is TimeoutError:
+    if attempts > 1:
         result, = _run_rounds(worker, translator, retries=2, config=config)
         assert failed == [source] * attempts
         assert not result["success"] and "detector unavailable" in result["error"]
@@ -1400,10 +1407,33 @@ def test_preload_only_retries_transient_model_errors(tmp_path, monkeypatch, engi
     assert not translator._models_loaded and not translator.ignore_errors
 
 
+def test_model_preparation_preserves_streaming_timeouts_and_cancellation():
+    from manga_translator.manga_translator import _prepare_model
+
+    class InterruptedBody:
+        def stream(self, *args, **kwargs):
+            raise ReadTimeoutError(None, "/weights", "stream timed out")
+
+    async def receive():
+        # requests.iter_content wraps urllib3 read timeouts in ConnectionError.
+        response = requests.Response()
+        response.raw = InterruptedBody()
+        next(response.iter_content())
+
+    async def cancel():
+        raise asyncio.CancelledError
+
+    with pytest.raises(requests.ConnectionError, match="stream timed out"):
+        asyncio.run(_prepare_model(receive))
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(_prepare_model(cancel))
+
+
 @pytest.mark.parametrize("replacement, engine", [(False, "openai"), (False, "openai_hq"), (True, "openai")])
 @pytest.mark.parametrize("retries", [0, 2])
-def test_model_mapping_failure_stops_the_worker_before_other_pages_and_folders(
-    tmp_path, monkeypatch, replacement, engine, retries,
+@pytest.mark.parametrize("problem", ["missing url", "corrupt model"])
+def test_model_preload_failure_stops_the_worker_before_other_pages_and_folders(
+    tmp_path, monkeypatch, replacement, engine, retries, problem,
 ):
     from manga_translator.utils.inference import InvalidModelMappingException
     from manga_translator.utils.path_manager import get_translated_images_dir
@@ -1423,13 +1453,15 @@ def test_model_mapping_failure_stops_the_worker_before_other_pages_and_folders(
     worker.logger.error = lambda *_: None
     calls, failed, results, errors = [], [], [], []
 
-    async def invalid_mapping(detector):
+    async def broken_detector(detector):
         calls.append(detector)
-        raise InvalidModelMappingException("detector", "model", "missing url")
+        if problem == "corrupt model":
+            raise RuntimeError(problem)
+        raise InvalidModelMappingException("detector", "model", problem)
 
     monkeypatch.setattr(MangaTranslator, "_set_image_context", lambda *_: None)
     monkeypatch.setattr(MangaTranslator, "_save_current_image_context", lambda *_: None)
-    monkeypatch.setattr("manga_translator.manga_translator.prepare_detection", invalid_mapping)
+    monkeypatch.setattr("manga_translator.manga_translator.prepare_detection", broken_detector)
     monkeypatch.setattr("desktop_qt_ui.utils.memory_cleanup.full_memory_cleanup", lambda **_: None)
     worker.file_failed.connect(failed.append)
     worker.finished.connect(results.extend)
@@ -1437,7 +1469,7 @@ def test_model_mapping_failure_stops_the_worker_before_other_pages_and_folders(
     asyncio.run(worker._do_processing())
     assert len(calls) == 1
     assert not failed and not results
-    assert len(errors) == 1 and "missing url" in errors[0]
+    assert len(errors) == 1 and problem in errors[0]
 
 
 @pytest.mark.parametrize("problem", ["source-moved", "project-missing", "project-pending"])

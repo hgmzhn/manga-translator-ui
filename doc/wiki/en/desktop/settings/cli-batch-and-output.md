@@ -41,7 +41,7 @@ With retries enabled, recoverable page failures are recorded even when Ignore Er
 
 Retries respect the original overwrite setting. In incremental mode, the app keeps a valid output that appears between rounds. If a retry skips a page but the output disappears, is damaged or belongs to another page when checked, the report keeps the previous error. The app retries that page again if the source image still exists and another round is available. If the source image is gone, required source text is missing, or a required project is missing or awaiting recovery, a skip preserves the previous failure and stops retries for that page. If the app processes the page again and fails, the report shows the latest error.
 
-If model preloading finds a missing local file, a missing module or an invalid model mapping, the app stops the task before trying later pages or folders. Fix the model setup before running the task again. Transient errors such as download timeouts remain eligible for retries.
+During model preloading, connection and read timeouts while downloading a model are eligible for file retries. Other preload errors stop the task before it tries later pages or folders. Use the error message to check the network, model files, dependencies and configuration before restarting.
 
 When saving project JSON, the app publishes a new image only after saving its project. If an existing image has no valid project, incremental mode keeps the image and shows a warning. Enable overwrite and rerun to regenerate the image and its project together.
 
