@@ -171,6 +171,86 @@ def test_editor_text_layout_uses_region_color_and_can_disable_border():
     assert result[0].hasAlphaChannel()
 
 
+def _opaque_pixels(image):
+    straight = image.convertToFormat(QImage.Format.Format_RGBA8888)
+    bits = straight.constBits()
+    bits.setsize(straight.sizeInBytes())
+    data = np.frombuffer(bits, dtype=np.uint8)
+    data = data.reshape(straight.height(), straight.width(), 4)
+    return data[data[:, :, 3] == 255][:, :3]
+
+
+def test_editor_text_layout_keeps_manual_gray_color_unaffected_by_auto_rules():
+    region = TextBlock(
+        lines=[[[10, 20], [210, 20], [210, 100], [10, 100]]],
+        texts=["原文"],
+        translation="手动灰色",
+        font_size=40,
+        font_family="Arial-Unicode-Regular.ttf",
+        direction="h",
+        alignment="center",
+        target_lang="CHS",
+        font_color="#808080",
+        bg_color=(128, 128, 128),
+        adjust_bg_color=False,
+        default_stroke_width=0.0,
+        fg_colors_manual=True,
+        bg_colors_manual=True,
+    )
+    params = _render_params()
+    params.update(
+        {
+            "font_color": "#808080",
+            "text_stroke_color": "#808080",
+            "stroke_width": 0.0,
+            "fg_color_is_manual": True,
+            "bg_color_is_manual": True,
+        }
+    )
+
+    result = render_text_image_for_region(
+        region,
+        _horizontal_dst_points(),
+        None,
+        params,
+    )
+
+    assert result is not None
+    opaque = _opaque_pixels(result[0])
+    assert np.any(np.all(opaque == (128, 128, 128), axis=1))
+    assert not np.any(np.all(opaque == (255, 255, 255), axis=1))
+
+
+def test_editor_text_layout_explicit_auto_flag_ignores_synthetic_font_color():
+    region = _region(translation="自动黑色")
+    region.fg_colors = (0, 0, 0)
+    region.bg_colors = (0, 0, 0)
+    region._fg_colors_manual = False
+    region._bg_colors_manual = False
+    params = _render_params()
+    params.update(
+        {
+            "font_color": "#808080",
+            "text_stroke_color": "#808080",
+            "stroke_width": 0.0,
+            "fg_color_is_manual": False,
+            "bg_color_is_manual": False,
+        }
+    )
+
+    result = render_text_image_for_region(
+        region,
+        _horizontal_dst_points(),
+        None,
+        params,
+    )
+
+    assert result is not None
+    opaque = _opaque_pixels(result[0])
+    assert np.any(np.all(opaque == (0, 0, 0), axis=1))
+    assert not np.any(np.all(opaque == (128, 128, 128), axis=1))
+
+
 def main() -> int:
     test_editor_text_layout_returns_native_premultiplied_image()
     test_editor_text_layout_renders_vertical_region()
@@ -179,6 +259,8 @@ def main() -> int:
     test_editor_text_render_wrapper_returns_none_for_region_without_text()
     test_editor_text_layout_skips_empty_text_and_degenerate_target()
     test_editor_text_layout_uses_region_color_and_can_disable_border()
+    test_editor_text_layout_keeps_manual_gray_color_unaffected_by_auto_rules()
+    test_editor_text_layout_explicit_auto_flag_ignores_synthetic_font_color()
     return 0
 
 

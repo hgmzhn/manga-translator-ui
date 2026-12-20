@@ -1680,8 +1680,13 @@ class MangaTranslator:
 
                 # Convert hex font_color from editor to an 'fg_color' tuple for TextBlock
                 if 'font_color' in region_data and isinstance(region_data['font_color'], str):
-                    if 'fg_colors_manual' not in region_data:
-                        region_data['fg_colors_manual'] = True
+                    if (
+                        'fg_colors_manual' not in region_data
+                        and '_fg_colors_manual' not in region_data
+                    ):
+                        # 导出回写可能为了传输携带自动色的 font_color hex；
+                        # 带原始提取色时仍按自动色处理，避免被误判为手动。
+                        region_data['fg_colors_manual'] = region_data.get('fg_colors_raw') is None
                     hex_color = region_data.pop('font_color') # Use pop to remove the old key
                     if hex_color.startswith('#') and len(hex_color) == 7:
                         try:
@@ -5048,16 +5053,29 @@ class MangaTranslator:
                         fallback_letter_spacing = float(letter_spacing_val)
 
                 for textline in ctx.textlines:
+                    fallback_fg = (0, 0, 0)
+                    fallback_bg = (255, 255, 255)
+                    fallback_fg_manual = False
+                    fallback_bg_manual = False
+                    if hasattr(config, 'render'):
+                        if getattr(config.render, 'font_color_fg', None):
+                            fallback_fg = tuple(config.render.font_color_fg)
+                            fallback_fg_manual = True
+                        if getattr(config.render, 'font_color_bg', None):
+                            fallback_bg = tuple(config.render.font_color_bg)
+                            fallback_bg_manual = True
                     region = TextBlock(
                         lines=[textline.pts],
                         texts=["TEXT"],
                         font_size=int(textline.font_size) if hasattr(textline, 'font_size') else 20,
                         angle=0,
                         prob=textline.prob if hasattr(textline, 'prob') else 1.0,
-                        fg_color=(0, 0, 0),
-                        bg_color=(255, 255, 255),
+                        fg_color=fallback_fg,
+                        bg_color=fallback_bg,
                         line_spacing=fallback_line_spacing,
-                        letter_spacing=fallback_letter_spacing
+                        letter_spacing=fallback_letter_spacing,
+                        fg_colors_manual=fallback_fg_manual,
+                        bg_colors_manual=fallback_bg_manual,
                     )
                     ctx.text_regions.append(region)
                 logger.info(f"Created {len(ctx.text_regions)} simple text_regions")

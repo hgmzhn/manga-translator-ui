@@ -253,7 +253,8 @@ class TextBlock(object):
 
         # Handle color from UI (hex string) or backend (RGB tuple)
         font_color_hex = kwargs.get('font_color')
-        if isinstance(font_color_hex, str) and font_color_hex.startswith('#') and len(font_color_hex) == 7:
+        font_color_valid = isinstance(font_color_hex, str) and font_color_hex.startswith('#') and len(font_color_hex) == 7
+        if font_color_valid:
             try:
                 r = int(font_color_hex[1:3], 16)
                 g = int(font_color_hex[3:5], 16)
@@ -263,17 +264,18 @@ class TextBlock(object):
                 self.fg_colors = fg_color # Fallback to the fg_color parameter
         else:
             self.fg_colors = fg_color # Default behavior
+        self.font_color = font_color_hex if font_color_valid else None
 
         self.bg_colors = bg_color
         # 自动提取色的原始值（提纯前）。编辑器/导出在此之上做对比度还原，
         # 保存时与提纯后的 fg_colors/bg_colors 一起写入 JSON，重新渲染时仍能正确判断。
         self._fg_colors_raw = _coerce_color_triplet(kwargs.get('fg_colors_raw'))
         self._bg_colors_raw = _coerce_color_triplet(kwargs.get('bg_colors_raw'))
-        # 手动颜色标记：手动指定的颜色不做自动提纯。
+        # 手动颜色标记：手动指定的颜色不做自动提纯/灰收敛/描边兜底翻转。
         if 'fg_colors_manual' in kwargs or '_fg_colors_manual' in kwargs:
             self._fg_colors_manual = bool(kwargs.get('fg_colors_manual', kwargs.get('_fg_colors_manual')))
         else:
-            self._fg_colors_manual = isinstance(font_color_hex, str) and font_color_hex.startswith('#') and len(font_color_hex) == 7
+            self._fg_colors_manual = font_color_valid
         self._bg_colors_manual = bool(kwargs.get('bg_colors_manual', kwargs.get('_bg_colors_manual', False)))
 
         # self.stroke_width = stroke_width
@@ -547,7 +549,12 @@ class TextBlock(object):
             'stroke_width': self.default_stroke_width,
             'prob': self.prob,
             'font_family': getattr(self, 'font_family', ''),
+            'fg_colors_manual': bool(getattr(self, '_fg_colors_manual', False)),
+            'bg_colors_manual': bool(getattr(self, '_bg_colors_manual', False)),
         }
+        font_color = getattr(self, 'font_color', None)
+        if isinstance(font_color, str) and font_color:
+            result['font_color'] = font_color
         if list(raw_fg_out) != list(fg_out):
             result['fg_colors_raw'] = [int(round(float(c))) for c in raw_fg_out]
         if list(raw_bg_out) != list(bg_out):
@@ -673,24 +680,27 @@ class TextBlock(object):
     def update_font_colors(self, fg_colors: np.ndarray, bg_colors: np.ndarray):
         nlines = len(self)
         if nlines > 0:
-            # 逐行累积前先收敛：被气泡底色稀释的脏灰不该进入平均值。
-            fg_colors = np.asarray(snap_gray(fg_colors), dtype=np.float64)
-            bg_colors = np.asarray(snap_gray(bg_colors), dtype=np.float64)
+            # 逐行累积前先收敛：被气泡底色稀释的脏灰不该进入平均值。手动颜色不动。
+            if not getattr(self, '_fg_colors_manual', False):
+                fg_colors = np.asarray(snap_gray(fg_colors), dtype=np.float64)
+            if not getattr(self, '_bg_colors_manual', False):
+                bg_colors = np.asarray(snap_gray(bg_colors), dtype=np.float64)
             self.fg_colors += fg_colors / nlines
             self.bg_colors += bg_colors / nlines
 
     def get_font_colors(self, bgr=False, purify=True, use_raw=False):
-
+        manual_fg = bool(getattr(self, '_fg_colors_manual', False))
+        manual_bg = bool(getattr(self, '_bg_colors_manual', False))
         if use_raw:
             # 手动指定的颜色没有"自动提取原色"，直接用当前值。
             fg_source = (
                 self._fg_colors_raw
-                if not getattr(self, '_fg_colors_manual', False) and self._fg_colors_raw is not None
+                if not manual_fg and self._fg_colors_raw is not None
                 else self.fg_colors
             )
             bg_source = (
                 self._bg_colors_raw
-                if not getattr(self, '_bg_colors_manual', False) and self._bg_colors_raw is not None
+                if not manual_bg and self._bg_colors_raw is not None
                 else self.bg_colors
             )
         else:
@@ -703,19 +713,21 @@ class TextBlock(object):
             frgb = frgb[::-1]
             brgb = brgb[::-1]
 
-        if self.adjust_bg_color:
+        if self.adjust_bg_color and not manual_bg:
             frgb, brgb = fg_bg_compare(frgb, brgb)
 
         # 兜底：存进 JSON 的旧数据里若还是脏灰，渲染时按极性收敛成纯黑/纯白。
-        frgb = snap_gray(frgb)
-        brgb = snap_gray(brgb)
-        # 字色与描边色撞成同一极值（都白/都黑）时，描边翻对比色。
-        brgb = ensure_stroke_contrast(frgb, brgb)
+        # 手动颜色保持原样；自动描边才允许撞色兜底翻转。
+        if not manual_fg:
+            frgb = snap_gray(frgb)
+        if not manual_bg:
+            brgb = snap_gray(brgb)
+            brgb = ensure_stroke_contrast(frgb, brgb)
 
         if purify:
-            if not getattr(self, '_fg_colors_manual', False):
+            if not manual_fg:
                 frgb = purify_color(frgb)
-            if not getattr(self, '_bg_colors_manual', False):
+            if not manual_bg:
                 brgb = purify_color(brgb)
 
         # 颜色是跨编辑器、JSON 和渲染器传递的普通 RGB 值，不应把

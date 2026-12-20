@@ -463,10 +463,20 @@ class ExportService:
             # 普通自动色在下方会被转成合成 font_color；提前标记是否真的由用户手动指定，
             # 避免后端把手动/自动颜色混淆（手动颜色不做自动提纯）。
             if "fg_colors_manual" not in region_copy:
-                region_copy["fg_colors_manual"] = bool(
-                    isinstance(region_copy.get("font_color"), str)
-                    and region_copy.get("font_color")
-                )
+                if "_fg_colors_manual" in region_copy:
+                    region_copy["fg_colors_manual"] = bool(region_copy.get("_fg_colors_manual"))
+                elif region_copy.get("fg_colors_raw") is not None:
+                    region_copy["fg_colors_manual"] = False
+                else:
+                    region_copy["fg_colors_manual"] = bool(
+                        isinstance(region_copy.get("font_color"), str)
+                        and region_copy.get("font_color")
+                    )
+            if "bg_colors_manual" not in region_copy:
+                if "_bg_colors_manual" in region_copy:
+                    region_copy["bg_colors_manual"] = bool(region_copy.get("_bg_colors_manual"))
+                else:
+                    region_copy["bg_colors_manual"] = False
 
             rich = region_copy.get("translation_rich")
             if rich is not None:

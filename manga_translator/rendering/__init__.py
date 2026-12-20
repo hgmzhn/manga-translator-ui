@@ -2729,7 +2729,7 @@ def render(
                     b = int(hex_c[5:7], 16)
                     fg = (r, g, b)
             # Priority 2: Check for a pre-converted tuple
-            elif hasattr(region, 'fg_colors') and isinstance(region.fg_colors, (tuple, list)) and len(region.fg_colors) == 3:
+            elif hasattr(region, 'fg_colors') and isinstance(region.fg_colors, (tuple, list, np.ndarray)) and len(region.fg_colors) == 3:
                 fg = tuple(region.fg_colors)
         except Exception:
             pass
@@ -2738,7 +2738,7 @@ def render(
             fg, _ = region.get_font_colors(purify=False, use_raw=True)
         except Exception:
             try:
-                if hasattr(region, 'fg_colors') and isinstance(region.fg_colors, (tuple, list)) and len(region.fg_colors) == 3:
+                if hasattr(region, 'fg_colors') and isinstance(region.fg_colors, (tuple, list, np.ndarray)) and len(region.fg_colors) == 3:
                     fg = tuple(region.fg_colors)
             except Exception:
                 pass
@@ -2746,7 +2746,7 @@ def render(
     # Get background color separately
     if manual_bg:
         try:
-            bg = tuple(region.bg_colors) if hasattr(region, 'bg_colors') and isinstance(region.bg_colors, (tuple, list)) and len(region.bg_colors) == 3 else (0, 0, 0)
+            bg = tuple(region.bg_colors) if hasattr(region, 'bg_colors') and isinstance(region.bg_colors, (tuple, list, np.ndarray)) and len(region.bg_colors) == 3 else (0, 0, 0)
         except Exception:
             bg = (0, 0, 0)
     else:
@@ -2768,13 +2768,16 @@ def render(
     elif not isinstance(fg, (tuple, list)):
         fg = (0, 0, 0) # Default to black if format is unexpected
 
-    if getattr(region, 'adjust_bg_color', True) and (manual_fg or manual_bg):
+    # 手动描边色不参与自动底色对比修正；手动字色 + 自动描边仍可修正自动描边。
+    if getattr(region, 'adjust_bg_color', True) and not manual_bg:
         fg, bg = fg_bg_compare(fg, bg)
 
-    # 无彩灰收敛成纯黑/纯白，再保证描边与字色成对比色。
-    fg = snap_gray(fg)
-    bg = snap_gray(bg)
-    bg = ensure_stroke_contrast(fg, bg)
+    # 无彩灰收敛成纯黑/纯白，再保证描边与字色成对比色；手动指定的颜色保持原样。
+    if not manual_fg:
+        fg = snap_gray(fg)
+    if not manual_bg:
+        bg = snap_gray(bg)
+        bg = ensure_stroke_contrast(fg, bg)
 
     text_to_render = region.get_translation_for_rendering()
     has_br_in_text = isinstance(text_to_render, str) and bool(re.search(r'(\[BR\]|<br>|【BR】)', text_to_render, flags=re.IGNORECASE))

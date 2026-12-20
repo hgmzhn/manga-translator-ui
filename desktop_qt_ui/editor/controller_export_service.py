@@ -478,6 +478,21 @@ class EditorControllerExportService:
         enhanced_regions = []
         for index, region in enumerate(regions):
             enhanced_region = region.copy()
+            # 源区域若没有显式标记，先按旧规则推导；合成 font_color 后必须显式写回，
+            # 否则后端会把自动色误判为手动色。
+            source_fg_manual = enhanced_region.get("fg_colors_manual")
+            if source_fg_manual is None:
+                source_fg_manual = enhanced_region.get("_fg_colors_manual")
+            if source_fg_manual is None:
+                source_fg_manual = bool(
+                    isinstance(enhanced_region.get("font_color"), str)
+                    and enhanced_region.get("font_color")
+                )
+            source_bg_manual = enhanced_region.get("bg_colors_manual")
+            if source_bg_manual is None:
+                source_bg_manual = enhanced_region.get("_bg_colors_manual")
+            if source_bg_manual is None:
+                source_bg_manual = False
 
             quad_world = self._perspective_quad_world(enhanced_region)
             if quad_world is not None:
@@ -488,9 +503,13 @@ class EditorControllerExportService:
                 ]
             else:
                 self.apply_white_frame_center(enhanced_region)
+            enhanced_region["fg_colors_manual"] = bool(source_fg_manual)
+            enhanced_region["bg_colors_manual"] = bool(source_bg_manual)
             enhanced_region.update(
                 render_service.export_parameters_for_backend(index, enhanced_region)
             )
+            enhanced_region["fg_colors_manual"] = bool(source_fg_manual)
+            enhanced_region["bg_colors_manual"] = bool(source_bg_manual)
             enhanced_regions.append(enhanced_region)
         return enhanced_regions
 

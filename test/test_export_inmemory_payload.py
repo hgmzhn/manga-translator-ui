@@ -505,3 +505,41 @@ def main():
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+
+def test_normalize_regions_preserves_manual_color_provenance():
+    """导出规范化后合成的 font_color 不应把手动/自动颜色来源混淆。"""
+    from services.export_service import ExportService
+
+    service = ExportService()
+
+    auto = dict(_make_regions()[0])
+    auto.pop("font_color")
+    auto.update(
+        {
+            "fg_colors": [131, 154, 165],
+            "fg_colors_raw": [131, 154, 165],
+            "bg_colors": [0, 0, 0],
+            "bg_colors_raw": [154, 154, 154],
+        }
+    )
+    auto_saved = service._normalize_regions_for_backend([auto])[0]
+    assert auto_saved["font_color"] == "#839aa5"
+    assert auto_saved["fg_colors_manual"] is False
+    assert auto_saved["bg_colors_manual"] is False
+
+    manual = dict(auto)
+    manual["fg_colors_manual"] = True
+    manual["bg_colors_manual"] = True
+    manual_saved = service._normalize_regions_for_backend([manual])[0]
+    assert manual_saved["fg_colors_manual"] is True
+    assert manual_saved["bg_colors_manual"] is True
+
+    legacy = dict(_make_regions()[0])
+    legacy_saved = service._normalize_regions_for_backend([legacy])[0]
+    assert legacy_saved["fg_colors_manual"] is True
+
+    explicit_auto = dict(legacy)
+    explicit_auto["fg_colors_manual"] = False
+    explicit_auto_saved = service._normalize_regions_for_backend([explicit_auto])[0]
+    assert explicit_auto_saved["fg_colors_manual"] is False

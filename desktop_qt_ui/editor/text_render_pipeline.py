@@ -22,8 +22,8 @@ def build_text_block_from_region(region_data: dict, font_size_override=None, log
             args["texts"] = []
 
         if "font_color" in args and isinstance(args["font_color"], str):
-            if "fg_colors_manual" not in args:
-                args["fg_colors_manual"] = True
+            if "fg_colors_manual" not in args and "_fg_colors_manual" not in args:
+                args["fg_colors_manual"] = args.get("fg_colors_raw") is None
             hex_color = args.pop("font_color")
             try:
                 r = int(hex_color[1:3], 16)

@@ -201,6 +201,13 @@ def _build_text_block_from_txtlns(txtlns: List[Quadrilateral], fg_color: Tuple[i
         if letter_spacing_val is not None:
             letter_spacing = float(letter_spacing_val)
 
+    fg_colors_manual = False
+    bg_colors_manual = False
+    if config and hasattr(config, 'render'):
+        render_cfg = config.render
+        fg_colors_manual = bool(getattr(render_cfg, 'font_color_fg', None))
+        bg_colors_manual = bool(getattr(render_cfg, 'font_color_bg', None))
+
     return TextBlock(
         lines,
         texts,
@@ -211,7 +218,9 @@ def _build_text_block_from_txtlns(txtlns: List[Quadrilateral], fg_color: Tuple[i
         bg_color=bg_color,
         line_spacing=line_spacing,
         letter_spacing=letter_spacing,
-        default_stroke_width=stroke_width
+        default_stroke_width=stroke_width,
+        fg_colors_manual=fg_colors_manual,
+        bg_colors_manual=bg_colors_manual,
     )
 
 def _filter_model_assisted_small_font_payload(txtlns: List[Quadrilateral]) -> List[Quadrilateral]:

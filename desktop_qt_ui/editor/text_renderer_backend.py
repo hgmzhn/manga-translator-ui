@@ -157,9 +157,12 @@ def render_text_image_for_region(
     stroke_width = render_params["stroke_width"]
 
     # 与后端合成保持一致：无彩灰收敛成纯黑/纯白，描边与字色撞色时翻对比色。
-    fg_color = snap_gray(fg_color)
+    # 手动指定的颜色跳过这些自动修正，保持用户选择的 RGB 原样。
+    if not fg_manual:
+        fg_color = snap_gray(fg_color)
     if bg_color is not None:
-        bg_color = ensure_stroke_contrast(fg_color, snap_gray(bg_color))
+        if not bg_manual:
+            bg_color = ensure_stroke_contrast(fg_color, snap_gray(bg_color))
         if render_params.get("contrast_boost", False):
             fg_color, bg_color = boost_font_contrast(fg_color, bg_color)
         if not bg_manual:

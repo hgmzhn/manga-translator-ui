@@ -1493,9 +1493,10 @@ def purify_color(color, min_saturation=None, target_saturation=None):
 
     - 无彩色（三通道最大差 <= GRAY_MAX_CHROMA）交由 snap_gray 收敛成纯黑/纯白，这里不动；
     - 饱和度已达 min_saturation 的鲜亮颜色原样返回；
-    - 其余颜色在 HSV 空间保留色相，将饱和度提到 target_saturation，并二分搜索明度
-      使 WCAG 相对亮度尽量与原色一致（不会把深色直接压成黑色）。
-    支持 (r, g, b)、numpy 数组和 '#RRGGBB' 字符串；无法解析时原样返回。
+    - 其余颜色在 HSV 空间保留色相，优先将饱和度提到 target_saturation，并二分搜索明度
+      使 WCAG 相对亮度与原色一致；高亮度浅色在 V<=1 内无法达到目标饱和度时，二分查找
+      仍能保持原亮度的最大可达饱和度，避免为了提纯把颜色明显压暗。
+      支持 (r, g, b)、numpy 数组和 '#RRGGBB' 字符串；无法解析时原样返回。
     """
     min_saturation = PURITY_MIN_SATURATION if min_saturation is None else float(min_saturation)
     target_saturation = PURITY_TARGET_SATURATION if target_saturation is None else float(target_saturation)
@@ -1526,19 +1527,39 @@ def purify_color(color, min_saturation=None, target_saturation=None):
         return color
     original_luma = _relative_luminance(values)
 
-    def _candidate(v):
-        rr, gg, bb = colorsys.hsv_to_rgb(hue, target, v)
+    def _candidate(sat, v):
+        rr, gg, bb = colorsys.hsv_to_rgb(hue, sat, v)
         return tuple(int(round(max(0.0, min(1.0, c)) * 255.0)) for c in (rr, gg, bb))
 
-    lo, hi = 0.0, 1.0
-    for _ in range(20):
-        mid = (lo + hi) / 2.0
-        candidate = _candidate(mid)
-        if _relative_luminance(candidate) < original_luma:
-            lo = mid
-        else:
-            hi = mid
-    purified = _candidate((lo + hi) / 2.0)
+    def _max_luma(sat):
+        return _relative_luminance(_candidate(sat, 1.0))
+
+    def _solve_value(sat):
+        lo, hi = 0.0, 1.0
+        for _ in range(20):
+            mid = (lo + hi) / 2.0
+            candidate = _candidate(sat, mid)
+            if _relative_luminance(candidate) < original_luma:
+                lo = mid
+            else:
+                hi = mid
+        return (lo + hi) / 2.0
+
+    if _max_luma(target) >= original_luma:
+        achievable_saturation = target
+    else:
+        # 目标饱和度在保持亮度时不可达：找仍能还原原亮度的最大饱和度。
+        lo, hi = saturation, target
+        for _ in range(20):
+            mid = (lo + hi) / 2.0
+            if _max_luma(mid) >= original_luma:
+                lo = mid
+            else:
+                hi = mid
+        achievable_saturation = lo
+        if achievable_saturation <= saturation + 1e-4:
+            return color
+    purified = _candidate(achievable_saturation, _solve_value(achievable_saturation))
     if purified == tuple(values):
         return color
     return purified

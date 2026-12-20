@@ -780,17 +780,27 @@ class EditorController(QObject):
             if current_value is _UNSET
             else current_value
         )
-        if existing_value == value:
+        same_field = existing_value == value
+        changed_extra = {}
+        if extra_fields:
+            for extra_key, extra_value in extra_fields.items():
+                if old_region_data.get(extra_key) != extra_value:
+                    changed_extra[extra_key] = extra_value
+        if same_field and not changed_extra:
             return False
 
         new_region_data = old_region_data.copy()
-        new_region_data[field_name] = value
-        if extra_fields:
-            for extra_key, extra_value in extra_fields.items():
-                new_region_data[extra_key] = copy.deepcopy(extra_value)
+        if not same_field:
+            new_region_data[field_name] = value
+            if field_name == "font_color":
+                new_region_data.pop("fg_colors_raw", None)
+            elif field_name == "bg_colors":
+                new_region_data.pop("bg_colors_raw", None)
+        for extra_key, extra_value in changed_extra.items():
+            new_region_data[extra_key] = copy.deepcopy(extra_value)
 
         # 字体/译文等属性改变 → 同步白框尺寸（锚定正文中心），让 UI 立即跟上新字号。
-        if field_name in _FONT_AFFECTING_FIELDS:
+        if not same_field and field_name in _FONT_AFFECTING_FIELDS:
             _sync_white_frame_size_for_font_change(
                 new_region_data,
                 old_region_data,
@@ -1438,14 +1448,29 @@ class EditorController(QObject):
                     )
                 except (TypeError, ValueError):
                     unchanged = current_value == stored_value
+                manual_field = None
+                if field_name == "font_color":
+                    manual_field = "fg_colors_manual"
+                elif field_name == "stroke_color":
+                    manual_field = "bg_colors_manual"
                 if unchanged:
+                    if manual_field and not new_region_data.get(manual_field):
+                        new_region_data[manual_field] = True
+                        if manual_field == "bg_colors_manual":
+                            new_region_data.pop("bg_colors_raw", None)
+                        else:
+                            new_region_data.pop("fg_colors_raw", None)
+                        region_changed = True
+                        changed_fields.add(manual_field)
                     continue
 
                 new_region_data[stored_field] = copy.deepcopy(stored_value)
                 if field_name == "font_color":
                     new_region_data["fg_colors_manual"] = True
+                    new_region_data.pop("fg_colors_raw", None)
                 elif field_name == "stroke_color":
                     new_region_data["bg_colors_manual"] = True
+                    new_region_data.pop("bg_colors_raw", None)
                 region_changed = True
                 changed_fields.add(stored_field)
                 if stored_field in _FONT_AFFECTING_FIELDS:
@@ -1722,16 +1747,31 @@ class EditorController(QObject):
         for key in style_keys:
             if key in clipboard_data:
                 new_region_data[key] = clipboard_data[key]
-                if key == "font_color" and clipboard_data[key]:
-                    new_region_data["fg_colors_manual"] = True
+                if key == "font_color":
+                    source_manual = clipboard_data.get("fg_colors_manual")
+                    if source_manual is None:
+                        source_manual = bool(clipboard_data.get("font_color"))
+                    new_region_data["fg_colors_manual"] = bool(source_manual)
+                    if source_manual:
+                        new_region_data.pop("fg_colors_raw", None)
+                    elif clipboard_data.get("fg_colors_raw") is not None:
+                        new_region_data["fg_colors_raw"] = copy.deepcopy(clipboard_data["fg_colors_raw"])
+                    else:
+                        new_region_data.pop("fg_colors_raw", None)
 
         stroke_color = clipboard_data.get("bg_colors")
         if stroke_color is None:
             stroke_color = clipboard_data.get("bg_color")
         if stroke_color is not None:
             new_region_data["bg_colors"] = list(stroke_color)
-            if clipboard_data.get("bg_colors_manual"):
-                new_region_data["bg_colors_manual"] = True
+            source_bg_manual = clipboard_data.get("bg_colors_manual")
+            if source_bg_manual is None:
+                source_bg_manual = bool(clipboard_data.get("_bg_colors_manual"))
+            new_region_data["bg_colors_manual"] = bool(source_bg_manual)
+            if clipboard_data.get("bg_colors_raw") is not None and not source_bg_manual:
+                new_region_data["bg_colors_raw"] = copy.deepcopy(clipboard_data["bg_colors_raw"])
+            else:
+                new_region_data.pop("bg_colors_raw", None)
             new_region_data.pop("bg_color", None)
 
         command = UpdateRegionCommand(

@@ -360,6 +360,21 @@ class RenderParameterService:
             default_params = self.get_default_parameters()
             font_to_use = default_params.font_family
         
+        fg_manual = None
+        for key in ('fg_colors_manual', '_fg_colors_manual'):
+            if key in region_data and region_data.get(key) is not None:
+                fg_manual = bool(region_data.get(key))
+                break
+        if fg_manual is None:
+            fg_manual = region_data.get('font_color') is not None
+        bg_manual = None
+        for key in ('bg_colors_manual', '_bg_colors_manual'):
+            if key in region_data and region_data.get(key) is not None:
+                bg_manual = bool(region_data.get(key))
+                break
+        if bg_manual is None:
+            bg_manual = False
+
         backend_params = {
             # 字体参数
             'font_size': params.font_size,
@@ -396,15 +411,8 @@ class RenderParameterService:
             'center_text_in_bubble': params.center_text_in_bubble,
             'semantic_linebreak': params.semantic_linebreak,
             'contrast_boost': params.contrast_boost,
-            'fg_color_is_manual': bool(
-                region_data.get('font_color') is not None
-                or region_data.get('fg_colors_manual')
-                or region_data.get('_fg_colors_manual')
-            ),
-            'bg_color_is_manual': bool(
-                region_data.get('bg_colors_manual')
-                or region_data.get('_bg_colors_manual')
-            ),
+            'fg_color_is_manual': fg_manual,
+            'bg_color_is_manual': bg_manual,
             'remove_linebreak_punctuation': params.remove_linebreak_punctuation,
             # 添加元数据
             '_render_params_version': '1.0',

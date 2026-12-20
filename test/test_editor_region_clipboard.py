@@ -376,6 +376,101 @@ def test_paste_region_style_uses_stroke_snapshot_from_copy_time():
     assert pasted["disable_font_border"] is False
 
 
+def test_same_color_style_patch_marks_manual_color():
+    """选择与自动色相同的颜色也要记录为手动并清掉自动提取原色。"""
+    source = _region((100.0, 100.0), 80.0)
+    source.update(
+        {
+            "fg_colors": [17, 34, 51],
+            "fg_colors_raw": [131, 154, 165],
+            "fg_colors_manual": False,
+            "bg_colors": [18, 52, 86],
+            "bg_colors_raw": [131, 154, 165],
+            "bg_colors_manual": False,
+        }
+    )
+    model = _model_with_regions([source])
+    controller = _controller(model)
+    controller.config_service = SimpleNamespace(
+        get_config=lambda: SimpleNamespace(
+            render=SimpleNamespace(line_spacing=1.0, letter_spacing=1.0)
+        )
+    )
+
+    controller.update_region_style_patch(
+        [0], {"font_color": "#112233", "stroke_color": "#123456"}
+    )
+
+    updated = model.get_regions()[0]
+    assert updated["fg_colors_manual"] is True
+    assert updated["bg_colors_manual"] is True
+    assert "fg_colors_raw" not in updated
+    assert "bg_colors_raw" not in updated
+
+
+def test_paste_region_style_replaces_stroke_color_provenance():
+    """粘贴手动描边时清掉目标区域的自动提取原色，避免后续自动处理。"""
+    source = _region((100.0, 100.0), 80.0)
+    source.update(
+        {
+            "bg_colors": [18, 52, 86],
+            "bg_colors_manual": True,
+            "bg_colors_raw": [131, 154, 165],
+            "stroke_width": 0.12,
+        }
+    )
+    target = _region((300.0, 200.0), 280.0)
+    target.update(
+        {
+            "bg_colors": [200, 200, 200],
+            "bg_colors_manual": False,
+            "bg_colors_raw": [200, 200, 200],
+            "stroke_width": 0.05,
+        }
+    )
+    model = _model_with_regions([source, target])
+    controller = _controller(model)
+    render_service = RenderParameterService()
+    render_service.set_region_parameters(
+        0, RenderParameters(bg_color=(18, 52, 86), stroke_width=0.12)
+    )
+
+    with patch(
+        "editor.editor_controller.get_render_parameter_service",
+        return_value=render_service,
+    ):
+        controller.copy_region(0)
+    controller.paste_region_style(1)
+
+    pasted = model.get_regions()[1]
+    assert pasted["bg_colors"] == [18, 52, 86]
+    assert pasted["bg_colors_manual"] is True
+    assert "bg_colors_raw" not in pasted
+
+
+def test_export_parameters_respect_explicit_auto_flag_over_font_color():
+    """显式自动标记优先于合成的 font_color，导出的参数不能被误标为手动。"""
+    region = _region((100.0, 100.0), 80.0)
+    region.update(
+        {
+            "font_color": "#112233",
+            "bg_colors": [18, 52, 86],
+            "fg_colors_manual": False,
+            "bg_colors_manual": False,
+        }
+    )
+    render_service = RenderParameterService()
+    render_service.set_region_parameters(
+        0,
+        RenderParameters(
+            font_family="Arial", fg_color=(17, 34, 51), bg_color=(18, 52, 86)
+        ),
+    )
+    exported = render_service.export_parameters_for_backend(0, region)
+    assert exported["fg_color_is_manual"] is False
+    assert exported["bg_color_is_manual"] is False
+
+
 def main() -> int:
     """直接运行脚本时执行全部区域剪贴板回归检查。"""
     test_copy_and_paste_multiple_regions_keeps_relative_offsets()
@@ -387,6 +482,9 @@ def main() -> int:
     test_copy_regions_clears_stale_bg_color_alias()
     test_paste_region_style_preserves_target_rich_text_overrides()
     test_paste_region_style_uses_stroke_snapshot_from_copy_time()
+    test_same_color_style_patch_marks_manual_color()
+    test_paste_region_style_replaces_stroke_color_provenance()
+    test_export_parameters_respect_explicit_auto_flag_over_font_color()
     return 0
 
 
