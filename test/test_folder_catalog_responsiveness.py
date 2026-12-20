@@ -697,6 +697,14 @@ def test_snapshot_index_skips_missing_output_dir_stats_but_preserves_search_only
     assert index.find(present_targets[0], source=foreign_source) == present_targets[0]
     assert index.find(present_targets[1], source=pages[1]) == present_targets[1]
 
+    # Conversely, if a cached foreign map entry is later updated to our page, find()
+    # must not reject it early from stale cache before checking the fresh map version.
+    (present_out / "translation_map.json").write_text(
+        __import__("json").dumps({present_targets[0]: pages[0]}),
+        encoding="utf-8",
+    )
+    assert index.find(present_targets[0], source=pages[0]) == present_targets[0]
+
 
 def test_prefetch_serializes_oversized_images_and_respects_memory_budget(tmp_path, monkeypatch):
     import threading

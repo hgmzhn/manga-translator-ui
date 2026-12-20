@@ -989,7 +989,9 @@ class OutputFileIndex:
     ) -> str | None:
         def valid_exact():
             # A different page may claim this name after planning, even with a fixed format.
-            if source is not None and not self.belongs_to(expected, source):
+            if source is not None and not self.belongs_to(
+                expected, source, verify_fresh=self._snapshot_cache,
+            ):
                 return False
             if not valid_output(expected, min_mtime_ns, layout=layout):
                 return False
@@ -1034,7 +1036,7 @@ class OutputFileIndex:
                 return expected
         if (
             len(fallback) == 1
-            and self.belongs_to(fallback[0], source, require_map=True)
+            and self.belongs_to(fallback[0], source, require_map=True, verify_fresh=self._snapshot_cache)
             and valid_output(fallback[0], min_mtime_ns, layout=layout)
             and (
                 not self._snapshot_cache
