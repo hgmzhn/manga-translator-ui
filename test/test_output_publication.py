@@ -936,7 +936,8 @@ def test_publishing_through_a_directory_link_keeps_both_mapping_keys(tmp_path, f
         pytest.fail("foreign owner accepted")
 
 
-def test_image_and_project_save_needs_no_directory_listing(tmp_path):
+def test_image_and_project_save_needs_no_directory_listing(tmp_path, monkeypatch):
+    import errno
     import os
 
     from manga_translator.output_paths import pending_project_path
@@ -950,9 +951,23 @@ def test_image_and_project_save_needs_no_directory_listing(tmp_path):
     ctx = Context(image_name=str(source), input=image, result=image.copy(), text_regions=[])
     translator = _translator(save_text=True)
     if os.name == "posix":
+        directory = os.path.realpath(project.parent)
+        real_open = os.open
+        denied = []
+
+        def deny_directory_read(path, flags, *args, **kwargs):
+            if path == directory and flags == (os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)):
+                denied.append(path)
+                raise PermissionError(errno.EACCES, "directory read denied", path)
+            return real_open(path, flags, *args, **kwargs)
+
+        # chmod alone is ineffective for privileged CI runners.
+        monkeypatch.setattr(os, "open", deny_directory_read)
         project.parent.chmod(0o300)
     try:
         assert translator._save_and_cleanup_context(ctx, _save_info(output), _config())
+        if os.name == "posix":
+            assert denied == [directory]
         metadata = json.loads(project.read_bytes())[str(source)]
         with Image.open(output / source.name) as saved:
             assert saved.size == (metadata["original_width"], metadata["original_height"]) == (7, 9)
