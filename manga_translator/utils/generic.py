@@ -1,3 +1,4 @@
+import colorsys
 import functools
 import os
 from typing import Callable, List, Optional, Tuple
@@ -1393,6 +1394,270 @@ def fg_bg_compare(fg, bg):
     if bg_is_gray or color_difference(fg, bg) < 30:
         bg = (255, 255, 255) if fg_avg <= 127 else (0, 0, 0)
     return fg, bg
+
+# 被气泡底色稀释的无彩色（漫画里的"脏灰"）一律收敛成纯黑/纯白：
+# 三通道最大差 <= GRAY_MAX_CHROMA 视为看不出色相，按亮度决定极性。
+GRAY_MAX_CHROMA = 14
+GRAY_LUMA_SPLIT = 128
+# 'extreme'：按亮度收敛到纯黑/纯白；'white'：一律纯白；'off'：关闭。
+GRAY_SNAP_MODE = 'extreme'
+
+
+def snap_gray(color, mode=None, max_chroma=None, luma_split=None):
+    """把无彩色（灰）收敛成纯黑/纯白，彩色原样返回。
+
+    漫画里没有"灰字"，灰字都是字色被气泡底色稀释出来的。收敛方向按亮度
+    决定：偏亮 -> 白（原本大概是白字），偏暗 -> 黑（原本大概是黑字）。
+    支持 (r, g, b)、numpy 数组和 '#RRGGBB'；无法解析或仍有色相时原样返回。
+    """
+    mode = GRAY_SNAP_MODE if mode is None else mode
+    if color is None or mode == 'off':
+        return color
+    max_chroma = GRAY_MAX_CHROMA if max_chroma is None else max_chroma
+    luma_split = GRAY_LUMA_SPLIT if luma_split is None else luma_split
+    if isinstance(color, str):
+        # 兼容编辑器传进来的 "#RRGGBB"：收敛后仍以同样格式返回。
+        parsed = parse_color(color, None)
+        if parsed is None:
+            return color
+        snapped = snap_gray(parsed, mode, max_chroma, luma_split)
+        return color if snapped == parsed else rgb2hex(*snapped)
+    try:
+        values = [int(round(float(c))) for c in list(color)[:3]]
+    except (TypeError, ValueError):
+        return color
+    if len(values) != 3:
+        return color
+    values = [max(0, min(255, v)) for v in values]
+    if max(values) - min(values) > max_chroma:
+        # 还有色相，不是被污染的灰。
+        return color
+    if mode == 'white':
+        return (255, 255, 255)
+    luma = 0.299 * values[0] + 0.587 * values[1] + 0.114 * values[2]
+    return (255, 255, 255) if luma >= luma_split else (0, 0, 0)
+
+
+# 字色/描边色收敛后可能撞成同一个极值（灰字 + 灰描边都变白），
+# 白字白边在气泡上等于没有描边。这里只处理"两者都已是纯黑或纯白且相同"，
+# 把描边翻到另一端，不动字色。
+_STROKE_EXTREMES = ((0, 0, 0), (255, 255, 255))
+
+
+def ensure_stroke_contrast(fg, bg, mode: str = None):
+    """描边色与字色撞成同一极值时把描边翻成对比色，其它情况原样返回。
+
+    白字 -> 黑描边；黑字 -> 白描边。彩色描边、深浅不一的组合一律不动。
+    """
+    mode = GRAY_SNAP_MODE if mode is None else mode
+    if mode == 'off' or fg is None or bg is None:
+        return bg
+    try:
+        # 先各自收敛再比较：调用方即使没先 snap（例如直接传 hex），也能拿到对比色。
+        f = tuple(int(round(float(c))) for c in list(snap_gray(parse_color(fg, None) if isinstance(fg, str) else fg, mode))[:3])
+        b = tuple(int(round(float(c))) for c in list(snap_gray(parse_color(bg, None) if isinstance(bg, str) else bg, mode))[:3])
+    except (TypeError, ValueError):
+        return bg
+    if len(f) != 3 or len(b) != 3 or f != b or f not in _STROKE_EXTREMES:
+        return bg
+    new_bg = (0, 0, 0) if f == (255, 255, 255) else (255, 255, 255)
+    return rgb2hex(*new_bg) if isinstance(bg, str) else new_bg
+
+
+# 字体色与描边色的最小 WCAG 对比度（4.5 ≈ AA 正文）。开启 render.contrast_boost 时生效。
+CONTRAST_MIN_RATIO = 4.5
+# 低饱和 + 高亮度的颜色视为"被混合的浅色底"，大概率原本是白字。
+_PALE_MAX_SATURATION = 0.36
+_PALE_MIN_LUMINANCE = 0.45
+# 另一方饱和度过低，就不做"白底彩色描边"还原，只按原角色拉开明度。
+_CHROMATIC_MIN_SATURATION = 0.40
+
+
+def _relative_luminance(rgb):
+    def _linearize(channel):
+        c = float(channel) / 255.0
+        return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+    r, g, b = (_linearize(c) for c in rgb)
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+
+# 被灰色/底色混掉饱和度但仍保留色相的"脏色"：在保持色相与感知亮度不变的前提下
+# 把饱和度提上来，接近原本的纯净色。低饱和阈值以下的颜色才处理，已经鲜亮的颜色不动。
+PURITY_MIN_SATURATION = 0.50
+PURITY_TARGET_SATURATION = 0.60
+
+
+def purify_color(color, min_saturation=None, target_saturation=None):
+    """把被冲淡的彩色恢复成饱和度更高的纯净色，保持色相与相对亮度。
+
+    - 无彩色（三通道最大差 <= GRAY_MAX_CHROMA）交由 snap_gray 收敛成纯黑/纯白，这里不动；
+    - 饱和度已达 min_saturation 的鲜亮颜色原样返回；
+    - 其余颜色在 HSV 空间保留色相，将饱和度提到 target_saturation，并二分搜索明度
+      使 WCAG 相对亮度尽量与原色一致（不会把深色直接压成黑色）。
+    支持 (r, g, b)、numpy 数组和 '#RRGGBB' 字符串；无法解析时原样返回。
+    """
+    min_saturation = PURITY_MIN_SATURATION if min_saturation is None else float(min_saturation)
+    target_saturation = PURITY_TARGET_SATURATION if target_saturation is None else float(target_saturation)
+    if color is None:
+        return color
+    if isinstance(color, str):
+        parsed = parse_color(color, None)
+        if parsed is None:
+            return color
+        purified = purify_color(parsed, min_saturation, target_saturation)
+        return color if purified == parsed else rgb2hex(*purified)
+    try:
+        values = [int(round(float(c))) for c in list(color)[:3]]
+    except (TypeError, ValueError):
+        return color
+    if len(values) != 3:
+        return color
+    values = [max(0, min(255, v)) for v in values]
+    high, low = max(values), min(values)
+    if high - low <= GRAY_MAX_CHROMA or high <= 0:
+        return color
+    r, g, b = (v / 255.0 for v in values)
+    hue, saturation, value = colorsys.rgb_to_hsv(r, g, b)
+    if saturation >= min_saturation:
+        return color
+    target = max(float(target_saturation), saturation)
+    if target <= saturation or target > 1.0:
+        return color
+    original_luma = _relative_luminance(values)
+
+    def _candidate(v):
+        rr, gg, bb = colorsys.hsv_to_rgb(hue, target, v)
+        return tuple(int(round(max(0.0, min(1.0, c)) * 255.0)) for c in (rr, gg, bb))
+
+    lo, hi = 0.0, 1.0
+    for _ in range(20):
+        mid = (lo + hi) / 2.0
+        candidate = _candidate(mid)
+        if _relative_luminance(candidate) < original_luma:
+            lo = mid
+        else:
+            hi = mid
+    purified = _candidate((lo + hi) / 2.0)
+    if purified == tuple(values):
+        return color
+    return purified
+
+
+def _contrast_ratio(rgb1, rgb2):
+    l1 = _relative_luminance(rgb1)
+    l2 = _relative_luminance(rgb2)
+    if l1 < l2:
+        l1, l2 = l2, l1
+    return (l1 + 0.05) / (l2 + 0.05)
+
+
+def _rgb_saturation(rgb):
+    high = max(rgb)
+    if high <= 0:
+        return 0.0
+    return (high - min(rgb)) / float(high)
+
+
+def _is_pale_color(rgb):
+    return (
+        _rgb_saturation(rgb) <= _PALE_MAX_SATURATION
+        and _relative_luminance(rgb) >= _PALE_MIN_LUMINANCE
+    )
+
+
+def _rgb_to_lab(rgb):
+    arr = np.asarray(rgb, dtype=np.float32).reshape(1, 1, 3) / 255.0
+    return cv2.cvtColor(arr, cv2.COLOR_RGB2LAB)[0, 0]
+
+
+def _lab_to_rgb(lab):
+    arr = np.asarray(lab, dtype=np.float32).reshape(1, 1, 3)
+    rgb = cv2.cvtColor(arr, cv2.COLOR_LAB2RGB)[0, 0] * 255.0
+    return tuple(int(round(max(0.0, min(255.0, float(v))))) for v in rgb)
+
+
+def _darken_color_for_contrast(rgb, other, target_ratio):
+    """保留 Lab 色相/彩度，只压暗明度，找到仍满足目标对比度的最亮值。"""
+    lab = _rgb_to_lab(rgb)
+    lightness, a, b = float(lab[0]), float(lab[1]), float(lab[2])
+    best = _lab_to_rgb((0.0, a, b))
+    low, high = 0.0, lightness
+    for _ in range(18):
+        mid = (low + high) / 2.0
+        candidate = _lab_to_rgb((mid, a, b))
+        if _contrast_ratio(candidate, other) >= target_ratio:
+            best = candidate
+            low = mid
+        else:
+            high = mid
+    return best
+
+
+def _push_pair_apart(light, dark, target_ratio):
+    """亮色提亮、暗色压暗，保留各自色相，直到达到目标对比度。"""
+    light_lab = _rgb_to_lab(light)
+    dark_lab = _rgb_to_lab(dark)
+    ll, la, lb = (float(v) for v in light_lab)
+    dl, da, db = (float(v) for v in dark_lab)
+    for step in range(1, 101):
+        amount = step / 100.0
+        new_light = _lab_to_rgb((ll + (100.0 - ll) * amount, la, lb))
+        new_dark = _lab_to_rgb((dl * (1.0 - amount), da, db))
+        if _contrast_ratio(new_light, new_dark) >= target_ratio:
+            return new_light, new_dark
+    return (255, 255, 255), (0, 0, 0)
+
+
+def _coerce_rgb_tuple(color):
+    if color is None:
+        return None
+    if isinstance(color, str):
+        return parse_color(color, None)
+    try:
+        values = [int(round(float(c))) for c in list(color)[:3]]
+    except (TypeError, ValueError):
+        return None
+    if len(values) != 3:
+        return None
+    return tuple(max(0, min(255, v)) for v in values)
+
+
+def boost_font_contrast(fg, bg, target_ratio: float = None):
+    """增强字体色与描边色的对比度（render.contrast_boost 开启时调用）。
+
+    1) 对比度已达标则原样返回；
+    2) 低对比度且一方是浅色（低饱和、高亮度）、另一方有明确色相时，按漫画常见的
+       "白底彩色描边"还原：浅色收敛为纯白字体，彩色描边在 Lab 空间保留色相压暗，
+       直到与白色达到目标对比度（只动明度，不改变色相）；
+    3) 其它低对比度组合保持原有字色/描边角色，把亮的一方提亮、暗的一方压暗
+       （Lab 明度调整，保留色相），直到达到目标对比度。
+
+    返回 (fg, bg) 元组；无法解析或 target_ratio<=1 时原样返回。
+    """
+    target = CONTRAST_MIN_RATIO if target_ratio is None else float(target_ratio)
+    fg_rgb = _coerce_rgb_tuple(fg)
+    bg_rgb = _coerce_rgb_tuple(bg)
+    if fg_rgb is None or bg_rgb is None or target <= 1.0:
+        return fg, bg
+    if _contrast_ratio(fg_rgb, bg_rgb) >= target:
+        return fg_rgb, bg_rgb
+
+    fg_pale = _is_pale_color(fg_rgb)
+    bg_pale = _is_pale_color(bg_rgb)
+    white = (255, 255, 255)
+    if fg_pale != bg_pale:
+        colored = bg_rgb if fg_pale else fg_rgb
+        if _rgb_saturation(colored) >= _CHROMATIC_MIN_SATURATION:
+            stroke = _darken_color_for_contrast(colored, white, target)
+            return white, stroke
+
+    if _relative_luminance(fg_rgb) >= _relative_luminance(bg_rgb):
+        fg_out, bg_out = _push_pair_apart(fg_rgb, bg_rgb, target)
+    else:
+        bg_out, fg_out = _push_pair_apart(bg_rgb, fg_rgb, target)
+    return fg_out, bg_out
+
 
 def rgb2hex(r,g,b):
     return "#{:02x}{:02x}{:02x}".format(r,g,b)

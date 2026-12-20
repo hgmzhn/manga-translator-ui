@@ -3,7 +3,14 @@ import logging
 import numpy as np
 from manga_translator.rendering import text_render
 from manga_translator.rendering.text_render import set_font
-from manga_translator.utils import TextBlock, parse_color
+from manga_translator.utils import (
+    TextBlock,
+    boost_font_contrast,
+    ensure_stroke_contrast,
+    parse_color,
+    purify_color,
+    snap_gray,
+)
 from PyQt6.QtCore import QPointF
 from PyQt6.QtGui import QImage, QPixmap, QPolygonF
 
@@ -132,14 +139,33 @@ def render_text_image_for_region(
     render_h = round(np.linalg.norm(middle_pts[2] - middle_pts[0]))
     font_size = text_block.font_size
 
-    text_block_fg, bg_color_default = text_block.get_font_colors()
-    fg_color = parse_color(render_params.get("font_color"), None)
-    if fg_color is None:
-        fg_color = text_block_fg
-    bg_color = render_params.get("text_stroke_color", bg_color_default)
+    raw_fg_auto, raw_bg_auto = text_block.get_font_colors(purify=False, use_raw=True)
+    fg_param = parse_color(render_params.get("font_color"), None)
+    fg_manual = bool(render_params.get("fg_color_is_manual", False)) and fg_param is not None
+    if fg_manual:
+        fg_color = fg_param
+    else:
+        # 自动提取色用提纯前的原色做对比度判断，最后再提纯。
+        fg_color = raw_fg_auto
+    bg_param = render_params.get("text_stroke_color", raw_bg_auto)
+    if isinstance(bg_param, str):
+        bg_param = parse_color(bg_param, raw_bg_auto)
+    bg_manual = bool(render_params.get("bg_color_is_manual", False)) and bg_param is not None
+    bg_color = bg_param if bg_manual else raw_bg_auto
     if disable_font_border:
         bg_color = None
     stroke_width = render_params["stroke_width"]
+
+    # 与后端合成保持一致：无彩灰收敛成纯黑/纯白，描边与字色撞色时翻对比色。
+    fg_color = snap_gray(fg_color)
+    if bg_color is not None:
+        bg_color = ensure_stroke_contrast(fg_color, snap_gray(bg_color))
+        if render_params.get("contrast_boost", False):
+            fg_color, bg_color = boost_font_contrast(fg_color, bg_color)
+        if not bg_manual:
+            bg_color = purify_color(bg_color)
+    if not fg_manual:
+        fg_color = purify_color(fg_color)
 
     if render_w <= 0 or render_h <= 0:
         logger.debug(

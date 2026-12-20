@@ -460,6 +460,13 @@ class ExportService:
         save_data = []
         for idx, region in enumerate(regions_data):
             region_copy = region.copy()
+            # 普通自动色在下方会被转成合成 font_color；提前标记是否真的由用户手动指定，
+            # 避免后端把手动/自动颜色混淆（手动颜色不做自动提纯）。
+            if "fg_colors_manual" not in region_copy:
+                region_copy["fg_colors_manual"] = bool(
+                    isinstance(region_copy.get("font_color"), str)
+                    and region_copy.get("font_color")
+                )
 
             rich = region_copy.get("translation_rich")
             if rich is not None:

@@ -10,11 +10,30 @@ import numpy as np
 import py3langid as langid
 from shapely.geometry import MultiPoint, Polygon
 
-from .generic import clean_text_for_langid, color_difference, fg_bg_compare
+from .generic import (
+    clean_text_for_langid,
+    color_difference,
+    ensure_stroke_contrast,
+    fg_bg_compare,
+    purify_color,
+    snap_gray,
+)
 from .log import get_logger
 from .panel import get_panels_from_array
 
 logger = get_logger('textblock')
+
+
+def _coerce_color_triplet(value):
+    if value is None:
+        return None
+    try:
+        values = [float(c) for c in list(value)[:3]]
+    except (TypeError, ValueError):
+        return None
+    if len(values) != 3:
+        return None
+    return np.array(values, dtype=np.float64)
 
 # from ..detection.ctd_utils.utils.imgproc_utils import union_area, xywh2xyxypoly
 
@@ -246,6 +265,16 @@ class TextBlock(object):
             self.fg_colors = fg_color # Default behavior
 
         self.bg_colors = bg_color
+        # 自动提取色的原始值（提纯前）。编辑器/导出在此之上做对比度还原，
+        # 保存时与提纯后的 fg_colors/bg_colors 一起写入 JSON，重新渲染时仍能正确判断。
+        self._fg_colors_raw = _coerce_color_triplet(kwargs.get('fg_colors_raw'))
+        self._bg_colors_raw = _coerce_color_triplet(kwargs.get('bg_colors_raw'))
+        # 手动颜色标记：手动指定的颜色不做自动提纯。
+        if 'fg_colors_manual' in kwargs or '_fg_colors_manual' in kwargs:
+            self._fg_colors_manual = bool(kwargs.get('fg_colors_manual', kwargs.get('_fg_colors_manual')))
+        else:
+            self._fg_colors_manual = isinstance(font_color_hex, str) and font_color_hex.startswith('#') and len(font_color_hex) == 7
+        self._bg_colors_manual = bool(kwargs.get('bg_colors_manual', kwargs.get('_bg_colors_manual', False)))
 
         # self.stroke_width = stroke_width
         self.font_family: str = font_family
@@ -468,6 +497,7 @@ class TextBlock(object):
 
         # 保存时走一遍对比度检查，确保 fg/bg 颜色有足够差异
         fg_out, bg_out = self.get_font_colors()
+        raw_fg_out, raw_bg_out = self.get_font_colors(purify=False, use_raw=True)
 
         # 如果渲染管线已计算出 dst_points，将其转为 render_box_rect_local 保存。
         # 这是样式计算后的渲染框，不等同于用户手动白框。
@@ -518,6 +548,10 @@ class TextBlock(object):
             'prob': self.prob,
             'font_family': getattr(self, 'font_family', ''),
         }
+        if list(raw_fg_out) != list(fg_out):
+            result['fg_colors_raw'] = [int(round(float(c))) for c in raw_fg_out]
+        if list(raw_bg_out) != list(bg_out):
+            result['bg_colors_raw'] = [int(round(float(c))) for c in raw_bg_out]
         if self.translation_rich is not None:
             from ..rendering.rich_text import is_redundant_plain_document
 
@@ -639,13 +673,31 @@ class TextBlock(object):
     def update_font_colors(self, fg_colors: np.ndarray, bg_colors: np.ndarray):
         nlines = len(self)
         if nlines > 0:
+            # 逐行累积前先收敛：被气泡底色稀释的脏灰不该进入平均值。
+            fg_colors = np.asarray(snap_gray(fg_colors), dtype=np.float64)
+            bg_colors = np.asarray(snap_gray(bg_colors), dtype=np.float64)
             self.fg_colors += fg_colors / nlines
             self.bg_colors += bg_colors / nlines
 
-    def get_font_colors(self, bgr=False):
+    def get_font_colors(self, bgr=False, purify=True, use_raw=False):
 
-        frgb = np.array(self.fg_colors)
-        brgb = np.array(self.bg_colors)
+        if use_raw:
+            # 手动指定的颜色没有"自动提取原色"，直接用当前值。
+            fg_source = (
+                self._fg_colors_raw
+                if not getattr(self, '_fg_colors_manual', False) and self._fg_colors_raw is not None
+                else self.fg_colors
+            )
+            bg_source = (
+                self._bg_colors_raw
+                if not getattr(self, '_bg_colors_manual', False) and self._bg_colors_raw is not None
+                else self.bg_colors
+            )
+        else:
+            fg_source = self.fg_colors
+            bg_source = self.bg_colors
+        frgb = np.array(fg_source)
+        brgb = np.array(bg_source)
 
         if bgr:
             frgb = frgb[::-1]
@@ -653,6 +705,18 @@ class TextBlock(object):
 
         if self.adjust_bg_color:
             frgb, brgb = fg_bg_compare(frgb, brgb)
+
+        # 兜底：存进 JSON 的旧数据里若还是脏灰，渲染时按极性收敛成纯黑/纯白。
+        frgb = snap_gray(frgb)
+        brgb = snap_gray(brgb)
+        # 字色与描边色撞成同一极值（都白/都黑）时，描边翻对比色。
+        brgb = ensure_stroke_contrast(frgb, brgb)
+
+        if purify:
+            if not getattr(self, '_fg_colors_manual', False):
+                frgb = purify_color(frgb)
+            if not getattr(self, '_bg_colors_manual', False):
+                brgb = purify_color(brgb)
 
         # 颜色是跨编辑器、JSON 和渲染器传递的普通 RGB 值，不应把
         # TextBlock 内部用于计算的 numpy 类型泄漏给调用方。

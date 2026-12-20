@@ -18,9 +18,13 @@ from ..config import Config, Renderer
 from ..utils import (
     TextBlock,
     build_region_reference_mask as _build_region_reference_mask,
+    boost_font_contrast,
+    ensure_stroke_contrast,
     fg_bg_compare,
     get_logger,
+    purify_color,
     rotate_polygons,
+    snap_gray,
 )
 from . import text_render
 from .auto_linebreak import (
@@ -2709,28 +2713,47 @@ def render(
         text_render.set_font(text_render.DEFAULT_FONT_FAMILY)
 
     # --- START BRUTEFORCE COLOR FIX ---
+    # 手动指定的颜色保护：自动提取色先用提纯前的原色做对比度判断（boost 依赖
+    # pale 输出），最后再提纯，避免白底彩色描边的判断被提前饱和破坏。
+    manual_fg = bool(getattr(region, '_fg_colors_manual', False))
+    manual_bg = bool(getattr(region, '_bg_colors_manual', False))
     fg = (0, 0, 0) # Default to black
-    try:
-        # Priority 1: Check for the original hex string from the UI
-        if hasattr(region, 'font_color') and isinstance(region.font_color, str) and region.font_color.startswith('#'):
-            hex_c = region.font_color
-            if len(hex_c) == 7:
-                r = int(hex_c[1:3], 16)
-                g = int(hex_c[3:5], 16)
-                b = int(hex_c[5:7], 16)
-                fg = (r, g, b)
-        # Priority 2: Check for a pre-converted tuple
-        elif hasattr(region, 'fg_colors') and isinstance(region.fg_colors, (tuple, list)) and len(region.fg_colors) == 3:
-            fg = tuple(region.fg_colors)
-        # Last resort: Use the method2
-        else:
-            fg, _ = region.get_font_colors()
-    except Exception:
-        # If anything fails, fg remains black
-        pass
+    if manual_fg:
+        try:
+            # Priority 1: Check for the original hex string from the UI
+            if hasattr(region, 'font_color') and isinstance(region.font_color, str) and region.font_color.startswith('#'):
+                hex_c = region.font_color
+                if len(hex_c) == 7:
+                    r = int(hex_c[1:3], 16)
+                    g = int(hex_c[3:5], 16)
+                    b = int(hex_c[5:7], 16)
+                    fg = (r, g, b)
+            # Priority 2: Check for a pre-converted tuple
+            elif hasattr(region, 'fg_colors') and isinstance(region.fg_colors, (tuple, list)) and len(region.fg_colors) == 3:
+                fg = tuple(region.fg_colors)
+        except Exception:
+            pass
+    else:
+        try:
+            fg, _ = region.get_font_colors(purify=False, use_raw=True)
+        except Exception:
+            try:
+                if hasattr(region, 'fg_colors') and isinstance(region.fg_colors, (tuple, list)) and len(region.fg_colors) == 3:
+                    fg = tuple(region.fg_colors)
+            except Exception:
+                pass
 
     # Get background color separately
-    _, bg = region.get_font_colors()
+    if manual_bg:
+        try:
+            bg = tuple(region.bg_colors) if hasattr(region, 'bg_colors') and isinstance(region.bg_colors, (tuple, list)) and len(region.bg_colors) == 3 else (0, 0, 0)
+        except Exception:
+            bg = (0, 0, 0)
+    else:
+        try:
+            _, bg = region.get_font_colors(purify=False, use_raw=True)
+        except Exception:
+            bg = (0, 0, 0)
     # --- END BRUTEFORCE COLOR FIX ---
 
     # Convert hex color string to RGB tuple, if necessary
@@ -2745,8 +2768,13 @@ def render(
     elif not isinstance(fg, (tuple, list)):
         fg = (0, 0, 0) # Default to black if format is unexpected
 
-    if getattr(region, 'adjust_bg_color', True):
+    if getattr(region, 'adjust_bg_color', True) and (manual_fg or manual_bg):
         fg, bg = fg_bg_compare(fg, bg)
+
+    # 无彩灰收敛成纯黑/纯白，再保证描边与字色成对比色。
+    fg = snap_gray(fg)
+    bg = snap_gray(bg)
+    bg = ensure_stroke_contrast(fg, bg)
 
     text_to_render = region.get_translation_for_rendering()
     has_br_in_text = isinstance(text_to_render, str) and bool(re.search(r'(\[BR\]|<br>|【BR】)', text_to_render, flags=re.IGNORECASE))
@@ -2755,6 +2783,16 @@ def render(
 
     if disable_font_border :
         bg = None
+
+    # 可选的对比度增强：字色与描边色太接近时自动拉开，浅色填充还原成白色。
+    if bg is not None and config is not None and getattr(getattr(config, 'render', None), 'contrast_boost', False):
+        fg, bg = boost_font_contrast(fg, bg)
+
+    # 自动提取色被描边/背景冲淡后，保持色相与亮度提纯为更接近纯净色；手动颜色不动。
+    if not manual_fg:
+        fg = purify_color(fg)
+    if bg is not None and not manual_bg:
+        bg = purify_color(bg)
 
     middle_pts = (dst_points[:, [1, 2, 3, 0]] + dst_points) / 2
     norm_h = np.linalg.norm(middle_pts[:, 1] - middle_pts[:, 3], axis=1)

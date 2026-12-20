@@ -116,6 +116,7 @@
     "remove_linebreak_punctuation": false,
     "check_br_and_retry": false,
     "strict_smart_scaling": false,
+    "contrast_boost": false,
     "stroke_width": 0.07,
     "enable_template_alignment": false,
     "paste_mask_dilation_pixels": 10,

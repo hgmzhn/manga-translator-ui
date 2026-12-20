@@ -764,6 +764,7 @@ class EditorController(QObject):
         merge_key: str | None = None,
         merge_live_geometry: bool = True,
         current_value=_UNSET,
+        extra_fields: dict | None = None,
     ) -> bool:
         old_region_data = self.model.get_region_by_index(region_index)
         if not old_region_data:
@@ -784,6 +785,9 @@ class EditorController(QObject):
 
         new_region_data = old_region_data.copy()
         new_region_data[field_name] = value
+        if extra_fields:
+            for extra_key, extra_value in extra_fields.items():
+                new_region_data[extra_key] = copy.deepcopy(extra_value)
 
         # 字体/译文等属性改变 → 同步白框尺寸（锚定正文中心），让 UI 立即跟上新字号。
         if field_name in _FONT_AFFECTING_FIELDS:
@@ -1021,6 +1025,7 @@ class EditorController(QObject):
             "font_color",
             color,
             description=f"Update Font Color Region {region_index}",
+            extra_fields={"fg_colors_manual": True},
         )
 
     @pyqtSlot(int, str)
@@ -1034,6 +1039,7 @@ class EditorController(QObject):
             "bg_colors",
             new_bg_colors,
             description=f"Update Stroke Color Region {region_index}",
+            extra_fields={"bg_colors_manual": True},
         )
 
     @pyqtSlot(int, float)
@@ -1436,6 +1442,10 @@ class EditorController(QObject):
                     continue
 
                 new_region_data[stored_field] = copy.deepcopy(stored_value)
+                if field_name == "font_color":
+                    new_region_data["fg_colors_manual"] = True
+                elif field_name == "stroke_color":
+                    new_region_data["bg_colors_manual"] = True
                 region_changed = True
                 changed_fields.add(stored_field)
                 if stored_field in _FONT_AFFECTING_FIELDS:
@@ -1712,12 +1722,16 @@ class EditorController(QObject):
         for key in style_keys:
             if key in clipboard_data:
                 new_region_data[key] = clipboard_data[key]
+                if key == "font_color" and clipboard_data[key]:
+                    new_region_data["fg_colors_manual"] = True
 
         stroke_color = clipboard_data.get("bg_colors")
         if stroke_color is None:
             stroke_color = clipboard_data.get("bg_color")
         if stroke_color is not None:
             new_region_data["bg_colors"] = list(stroke_color)
+            if clipboard_data.get("bg_colors_manual"):
+                new_region_data["bg_colors_manual"] = True
             new_region_data.pop("bg_color", None)
 
         command = UpdateRegionCommand(

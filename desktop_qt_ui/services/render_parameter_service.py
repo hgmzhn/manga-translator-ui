@@ -65,6 +65,7 @@ class RenderParameters:
     semantic_linebreak: bool = False  # 中文语义断句
     remove_linebreak_punctuation: bool = False  # 去除换行符周围的逗号句号
     strict_smart_scaling: bool = False  # AI断句自动扩大文字下不扩大文本框
+    contrast_boost: bool = False  # 增强字体色与描边色对比度
 
     # 效果参数
     stroke_width: float = 0.07  # 描边宽度（相对字体大小的比例）
@@ -394,6 +395,16 @@ class RenderParameterService:
             'font_scale_ratio': params.font_scale_ratio,
             'center_text_in_bubble': params.center_text_in_bubble,
             'semantic_linebreak': params.semantic_linebreak,
+            'contrast_boost': params.contrast_boost,
+            'fg_color_is_manual': bool(
+                region_data.get('font_color') is not None
+                or region_data.get('fg_colors_manual')
+                or region_data.get('_fg_colors_manual')
+            ),
+            'bg_color_is_manual': bool(
+                region_data.get('bg_colors_manual')
+                or region_data.get('_bg_colors_manual')
+            ),
             'remove_linebreak_punctuation': params.remove_linebreak_punctuation,
             # 添加元数据
             '_render_params_version': '1.0',

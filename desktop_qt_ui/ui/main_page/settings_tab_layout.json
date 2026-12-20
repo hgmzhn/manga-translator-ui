@@ -148,6 +148,7 @@
         "render.no_hyphenation",
         "render.bubble_layout_english",
         "render.font_color",
+        "render.contrast_boost",
         "render.line_spacing",
         "render.letter_spacing",
         "render.font_size",

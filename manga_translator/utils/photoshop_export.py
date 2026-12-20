@@ -13,6 +13,7 @@ import tempfile
 from typing import Optional
 
 from . import Context
+from .generic import purify_color, snap_gray
 from ..rendering.rich_text import plain_text_of
 
 logger = logging.getLogger(__name__)
@@ -519,7 +520,10 @@ def generate_text_layer_jsx(index: int, text_region, default_font: str, line_spa
         justification = "Justification.CENTER"
     
     # 颜色
-    color_r, color_g, color_b = text_region.fg_colors[:3] if len(text_region.fg_colors) >= 3 else (0, 0, 0)
+    # 从 JSON 读到的旧字色也要过灰收敛，PSD 里不能留脏灰；
+    # 被描边/底色冲淡的颜色按色相提纯。
+    _psd_fg = tuple(purify_color(snap_gray(text_region.fg_colors)))
+    color_r, color_g, color_b = _psd_fg[:3] if len(_psd_fg) >= 3 else (0, 0, 0)
     
     # 字间距（tracking）- 不设置，使用 Photoshop 默认值
     tracking_code = ""

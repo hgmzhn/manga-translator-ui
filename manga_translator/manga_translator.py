@@ -1680,6 +1680,8 @@ class MangaTranslator:
 
                 # Convert hex font_color from editor to an 'fg_color' tuple for TextBlock
                 if 'font_color' in region_data and isinstance(region_data['font_color'], str):
+                    if 'fg_colors_manual' not in region_data:
+                        region_data['fg_colors_manual'] = True
                     hex_color = region_data.pop('font_color') # Use pop to remove the old key
                     if hex_color.startswith('#') and len(hex_color) == 7:
                         try:

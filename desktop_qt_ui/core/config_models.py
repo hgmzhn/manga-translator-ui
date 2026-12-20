@@ -115,6 +115,7 @@ class RenderSettings(BaseModel):
     remove_linebreak_punctuation: bool = False
     check_br_and_retry: bool = False
     strict_smart_scaling: bool = False
+    contrast_boost: bool = False
     stroke_width: float = 0.07
     enable_template_alignment: bool = (
         False  # 启用模板匹配对齐（替换翻译模式）- 直接提取翻译图文字

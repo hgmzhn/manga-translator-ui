@@ -190,6 +190,8 @@ class RenderConfig(BaseModel):
     """Check if translation contains [BR] markers when AI line breaking is enabled (regions≥2). Retry if missing."""
     strict_smart_scaling: bool = False
     """In smart_scaling mode, prevent text box expansion by skipping combinations without line breaks"""
+    contrast_boost: bool = False
+    """Increase contrast between detected text color and stroke color when they are too close."""
     direction: Direction = Direction.auto
     """Force text to be rendered horizontally/vertically/none"""
     uppercase: bool = False
