@@ -59,18 +59,27 @@ def _unchanged(path: str, identity: tuple[int, ...]) -> bool:
         return False
 
 
-_CHECKPOINT_PREFIX = b"mt-pending-v1 "
+_CHECKPOINT_PREFIX = b"mt-pending-v2 "
+_PAGE_ONLY_PREFIX = b"mt-pending-v1 "
 
 
-def _checkpoint_header(source: str) -> bytes:
+def _checkpoint_header(source: str, target: str) -> bytes:
     # Keep the old project bytes intact below a single, path-safe metadata line.
-    return _CHECKPOINT_PREFIX + json.dumps(path_key(source)).encode("ascii") + b"\n"
+    pair = [path_key(source), path_key(target)]
+    return _CHECKPOINT_PREFIX + json.dumps(pair).encode("ascii") + b"\n"
 
 
-def _sync_parent_directory(path: str) -> None:
+def _sync_parent_directory(path: str, *, allow_search_only: bool = False) -> None:
     """A file fsync alone does not persist a newly created name on POSIX."""
     if os.name == "posix":
-        fd = os.open(os.path.dirname(path), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            fd = os.open(os.path.dirname(path), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        except PermissionError as exc:
+            # Creating a checkpoint only needs write + search. A recovery copy,
+            # however, must be durable before replacing the last original.
+            if allow_search_only and exc.errno == errno.EACCES:
+                return
+            raise
         try:
             os.fsync(fd)
         finally:
@@ -95,7 +104,8 @@ class ProjectRecoveryError(OSError):
 class ProjectCommit:
     """Hold an on-disk recovery copy until the paired image has been published."""
 
-    def __init__(self):
+    def __init__(self, target: str):
+        self.target = target
         self.pending = None
         self.installed = None
         self.previous = None
@@ -121,11 +131,15 @@ class ProjectCommit:
         """Publishing one page must not confirm another page's unfinished save."""
         with open(pending, "rb") as stream:
             checkpoint = stream.read()
-        attributed = checkpoint.startswith(_CHECKPOINT_PREFIX)
+        attributed = checkpoint.startswith(b"mt-pending-")
         if attributed:
-            header = _checkpoint_header(source)
+            if checkpoint.startswith(_PAGE_ONLY_PREFIX):
+                # Older markers recorded only the page, without an output path.
+                header = _PAGE_ONLY_PREFIX + json.dumps(path_key(source)).encode("ascii") + b"\n"
+            else:
+                header = _checkpoint_header(source, self.target)
             if not checkpoint.startswith(header):
-                raise OSError(f"Another page still needs recovery: {pending}")
+                raise OSError(f"Another page or output still needs recovery: {pending}")
             checkpoint = checkpoint[len(header):]
         self.checkpoint = checkpoint
         versions = [data]
@@ -178,9 +192,9 @@ class ProjectCommit:
         if self.interrupted:
             self._check_recovery(pending, data, source, sidecar)
         else:
-            checkpoint = _checkpoint_header(source) + (self.previous or b"")
+            checkpoint = _checkpoint_header(source, self.target) + (self.previous or b"")
             self.pending = pending, atomic_write_bytes(pending, checkpoint)
-            _sync_parent_directory(pending)
+            _sync_parent_directory(pending, allow_search_only=True)
         self.installed = path, atomic_write_bytes(path, data)
 
     def __exit__(self, exc_type, exc, tb):

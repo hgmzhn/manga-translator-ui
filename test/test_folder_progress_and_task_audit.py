@@ -1047,6 +1047,63 @@ def test_intentional_empty_template_export_survives_audit_rescan_and_incremental
     assert not OutputDirectoryIndex().find_existing_output(source, workflow_mode=mode)
 
 
+def test_replacing_an_archive_preserves_the_old_reports_extracted_page(tmp_path, monkeypatch):
+    from zipfile import ZipFile
+
+    from desktop_qt_ui.app_logic import FileScannerRunnable
+    from desktop_qt_ui.utils import archive_extractor
+    from manga_translator.output_paths import OutputLayout
+
+    output = tmp_path / "out"
+    output.mkdir()
+    archive = tmp_path / "book.cbz"
+    source = tmp_path / "page.png"
+
+    def scan():
+        scanner = FileScannerRunnable(
+            [str(archive)], set(), set(),
+            SimpleNamespace(is_archive_file=lambda _: True, _natural_sort_key=str),
+            str(output), None, None, None,
+        )
+        scanner.run()
+        page, = scanner.file_to_folder_map
+        return page
+
+    def replace(color, comment):
+        Image.new("RGB", (12, 15), color).save(source)
+        with ZipFile(archive, "w") as book:
+            book.write(source, source.name)
+            book.comment = comment
+        os.utime(archive, (1600000000, 1600000000))
+
+    monkeypatch.setattr(
+        archive_extractor, "_clear_extract_output_dir", lambda *_: pytest.fail("must keep extracted originals"),
+    )
+    replace("red", b"")
+    first = scan()
+    assert scan() == first
+    meta_path = Path(first).parent / ".extract_meta.json"
+    legacy = json.loads(meta_path.read_bytes())
+    del legacy["archive_version"]
+    meta_path.write_text(json.dumps(legacy), encoding="utf-8")
+    assert scan() == first
+    sources = {first: str(archive)}
+    layout = OutputLayout.from_sources(sources)
+    layout.capture_source(first)
+    report = build_task_audit_report(
+        [first], sources, [{"original_path": first, "success": False, "error": "retry"}],
+        output_index=OutputDirectoryIndex(layout),
+    )
+    previous = Path(first).read_bytes()
+    replace("blue", b"second archive")
+    second = scan()
+    assert second != first and scan() == second
+    assert Path(second).read_bytes() != previous
+    exported = export_failed_files(report, str(tmp_path / "export"))
+    assert exported.copied_count == 1
+    assert Path(exported.copied_files[0][1]).read_bytes() == previous
+
+
 def test_archive_failure_export_rejects_replaced_extracted_page(tmp_path):
     from services.task_audit_service import OutputDirectoryIndex
 
@@ -1082,7 +1139,14 @@ def test_archive_cache_distinguishes_same_name_and_timestamp(tmp_path, monkeypat
     # whose pages are still held by a previous report.
     path.write_bytes(b"another archive")
     os.utime(path, (1600000000, 1600000000))
-    assert archive_extractor.get_temp_extract_dir(str(path)) != caches[-1]
+    second = archive_extractor.get_temp_extract_dir(str(path))
+    assert second != caches[-1]
+    replacement = path.with_suffix(".new")
+    replacement.write_bytes(b"another edition")
+    assert replacement.stat().st_size == path.stat().st_size
+    os.utime(replacement, (1600000000, 1600000000))
+    replacement.replace(path)
+    assert archive_extractor.get_temp_extract_dir(str(path)) != second
 
 
 @pytest.mark.parametrize("mode", ["export_original", "export_translation", "translate_json_only"])

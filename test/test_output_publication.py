@@ -272,7 +272,7 @@ def test_an_interrupted_project_cannot_validate_a_previous_image(tmp_path, monke
     previous = project.read_bytes()
     # Leave the durable checkpoint exactly as it is between the two renames.
     with publication_lock(str(project)):
-        ProjectCommit().write(
+        ProjectCommit(str(output / source.name)).write(
             str(project), json.dumps({str(source): {"regions": []}}).encode(), source=str(source), sidecar=True,
         )
     checkpoint = Path(pending_project_path(str(project)))
@@ -600,19 +600,26 @@ def test_a_damaged_map_is_preserved_before_recording_new_outputs(tmp_path):
     assert [p.read_bytes() for p in tmp_path.glob(".translation_map-*.bak")] == [malformed]
 
 
-def test_legacy_page_can_be_manually_assigned_to_a_distinct_path(tmp_path):
+@pytest.mark.parametrize("page_key", ["image", "chapter.v1"])
+def test_legacy_page_can_be_manually_assigned_to_a_distinct_path(tmp_path, page_key):
+    from manga_translator.output_paths import read_project_regions
     from manga_translator.utils.path_manager import find_json_path
 
     page = tmp_path / "page.jpg"
     _saved_image(page)
     legacy = Path(get_json_path(str(page)))
-    history = json.dumps({"image": [{"text": "a", "translation": "restored"}]})
+    history = json.dumps({page_key: [{"text": "a", "translation": "restored"}]})
     legacy.write_text(history, encoding="utf-8")
     _saved_image(tmp_path / "page.png")
     assert not find_json_path(str(page))
     distinct = Path(get_json_path(str(page)))
     assert distinct != legacy
     distinct.write_text(history, encoding="utf-8")
+    if page_key == "chapter.v1":
+        assert read_project_regions(str(distinct), str(page), sidecar=True) is None
+        # Renaming the file alone cannot change an unrelated JSON page key.
+        distinct.write_text(json.dumps({page.name: json.loads(history)[page_key]}), encoding="utf-8")
+        assert legacy.read_text(encoding="utf-8") == history
     out = tmp_path / "out"
     out.mkdir()
     _saved_image(out / page.name)
@@ -929,6 +936,32 @@ def test_publishing_through_a_directory_link_keeps_both_mapping_keys(tmp_path, f
         pytest.fail("foreign owner accepted")
 
 
+def test_image_and_project_save_needs_no_directory_listing(tmp_path):
+    import os
+
+    from manga_translator.output_paths import pending_project_path
+
+    source = tmp_path / "page.png"
+    _saved_image(source)
+    project = Path(get_json_path(str(source)))
+    output = tmp_path / "out"
+    output.mkdir()
+    image = Image.new("RGB", (7, 9), "red")
+    ctx = Context(image_name=str(source), input=image, result=image.copy(), text_regions=[])
+    translator = _translator(save_text=True)
+    if os.name == "posix":
+        project.parent.chmod(0o300)
+    try:
+        assert translator._save_and_cleanup_context(ctx, _save_info(output), _config())
+        metadata = json.loads(project.read_bytes())[str(source)]
+        with Image.open(output / source.name) as saved:
+            assert saved.size == (metadata["original_width"], metadata["original_height"]) == (7, 9)
+        assert not os.path.lexists(pending_project_path(str(project)))
+    finally:
+        if os.name == "posix":
+            project.parent.chmod(0o700)
+
+
 def test_text_export_needs_no_directory_listing_and_retains_an_existing_lock_file(tmp_path):
     import os
 
@@ -1050,15 +1083,66 @@ def test_repeated_save_of_identical_project_still_requires_the_interrupted_page(
     contents = json.dumps({first: {"regions": []}, second: {"regions": []}}).encode()
     project.write_bytes(contents)
     marker = Path(pending_project_path(str(project)))
-    ProjectCommit().write(str(project), contents, source=first, sidecar=sidecar)
+    ProjectCommit(str(tmp_path / "out.png")).write(str(project), contents, source=first, sidecar=sidecar)
     before = marker.read_bytes()
-    with pytest.raises(OSError, match="Another page"), ProjectCommit() as other:
+    with pytest.raises(OSError, match="Another page"), ProjectCommit(str(tmp_path / "out.png")) as other:
         other.write(str(project), contents, source=second, sidecar=sidecar)
     assert marker.read_bytes() == before and project.read_bytes() == contents
-    with ProjectCommit() as original:
+    with ProjectCommit(str(tmp_path / "out.png")) as original:
         original.write(str(project), contents, source=first, sidecar=sidecar)
     assert not marker.exists() and project.read_bytes() == contents
     assert [p.read_bytes() for p in tmp_path.glob(".mt-recovered-*.bak")] == [contents]
+
+
+@pytest.mark.parametrize("different_format", [True, False])
+def test_checkpoint_cannot_be_retired_by_publishing_elsewhere(tmp_path, different_format):
+    from manga_translator.output_paths import pending_project_path
+    from manga_translator.output_publication import ProjectCommit
+
+    source = str(tmp_path / "page.png")
+    _saved_image(Path(source))
+    output = tmp_path / "out"
+    output.mkdir()
+    target = output / "page.png"
+    previous = _saved_image(target)
+    project = tmp_path / "book.json"
+    data = json.dumps({source: {"regions": []}}).encode()
+    ProjectCommit(str(target)).write(str(project), data, source=source)
+    marker = Path(pending_project_path(str(project)))
+    checkpoint = marker.read_bytes()
+    backend = _translator(save_text=True, save_text_file=str(project))
+
+    def save(folder, fmt):
+        image = Image.new("RGB", (7, 9), "red")
+        ctx = Context(image_name=source, input=image, result=image.copy(), text_regions=[])
+        options = dict(_save_info(folder), overwrite=True, format=fmt)
+        return backend._save_and_cleanup_context(ctx, options, _config())
+
+    other = output / "page.jpg" if different_format else tmp_path / "other" / "page.png"
+    assert not save(other.parent, other.suffix[1:])
+    assert marker.read_bytes() == checkpoint and project.read_bytes() == data
+    assert target.read_bytes() == previous and not other.exists()
+    assert save(output, "png")
+    assert not marker.exists() and target.read_bytes() != previous
+
+
+def test_page_only_checkpoint_still_checks_the_source_and_preserves_the_old_project(tmp_path):
+    from manga_translator.output_paths import path_key, pending_project_path
+    from manga_translator.output_publication import ProjectCommit
+
+    first, second = str(tmp_path / "one.png"), str(tmp_path / "two.png")
+    target = str(tmp_path / "out.png")
+    project = tmp_path / "book.json"
+    data = json.dumps({first: {"regions": []}, second: {"regions": []}}).encode()
+    project.write_bytes(data)
+    marker = Path(pending_project_path(str(project)))
+    marker.write_bytes(b"mt-pending-v1 " + json.dumps(path_key(first)).encode("ascii") + b"\n" + data)
+    with pytest.raises(OSError, match="Another page"), ProjectCommit(target) as other:
+        other.write(str(project), data, source=second)
+    with ProjectCommit(target) as original:
+        original.write(str(project), data, source=first)
+    assert not marker.exists() and project.read_bytes() == data
+    assert [p.read_bytes() for p in tmp_path.glob(".mt-recovered-*.bak")] == [data]
 
 
 def test_unattributed_legacy_checkpoint_does_not_clear_an_unchanged_shared_project(tmp_path):
@@ -1071,7 +1155,7 @@ def test_unattributed_legacy_checkpoint_does_not_clear_an_unchanged_shared_proje
     project.write_bytes(data)
     marker = Path(pending_project_path(str(project)))
     marker.write_bytes(data)
-    with pytest.raises(OSError, match="interrupted page"), ProjectCommit() as attempt:
+    with pytest.raises(OSError, match="interrupted page"), ProjectCommit(str(tmp_path / "out.png")) as attempt:
         attempt.write(str(project), data, source=second)
     assert marker.read_bytes() == data and project.read_bytes() == data
 
@@ -1094,7 +1178,7 @@ def test_backup_directory_sync_failure_stops_recovery_before_project_replacement
         raise OSError("directory sync failed")
 
     monkeypatch.setattr(output_publication, "_sync_parent_directory", deny_sync)
-    with pytest.raises(OSError, match="directory sync failed"), output_publication.ProjectCommit() as writer:
+    with pytest.raises(OSError, match="directory sync failed"), output_publication.ProjectCommit(str(tmp_path / "out.png")) as writer:
         writer.write(str(project), json.dumps({source: {"regions": []}}).encode(), source=source)
     assert marker.read_bytes() == before and project.read_bytes() == edited
 
@@ -1115,7 +1199,7 @@ def test_recovery_preserves_edits_from_a_version_that_ignored_the_checkpoint(tmp
     project.write_bytes(page("manual correction"))
 
     def recover():
-        with ProjectCommit() as writer:
+        with ProjectCommit(str(tmp_path / "out.png")) as writer:
             writer.write(str(project), page("regenerated"), source=source)
 
     if not backup_allowed:
@@ -1156,7 +1240,7 @@ def test_only_the_interrupted_page_may_retire_a_shared_project_checkpoint(tmp_pa
         project.write_bytes(previous)
     data[first] = {"regions": [{"text": "unfinished"}]}
     unfinished = json.dumps(data).encode()
-    ProjectCommit().write(str(project), unfinished, source=first)
+    ProjectCommit(str(tmp_path / "out" / "a.png")).write(str(project), unfinished, source=first)
     marker = Path(pending_project_path(str(project)))
     backend = _translator(save_text=True, save_text_file=str(project))
     output = tmp_path / "out"

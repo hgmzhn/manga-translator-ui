@@ -699,7 +699,7 @@ class MangaTranslator:
                     # Acquire the clean base lock with the image and project. Nested
                     # directory locks can deadlock on POSIX when paths coincide.
                     lock_paths.append(inpaint_cache_marker(image_path, create_dir=True))
-                with publication_lock(target, *lock_paths), ProjectCommit() as project:
+                with publication_lock(target, *lock_paths), ProjectCommit(target) as project:
                     if target != publication_target(output_path, image_path):
                         raise OSError("Output target changed during encoding")
                     if not overwrite and valid_output(output_path):

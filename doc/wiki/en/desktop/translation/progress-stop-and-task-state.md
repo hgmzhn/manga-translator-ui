@@ -63,7 +63,7 @@ Stopping is cooperative cancellation. It cannot guarantee interruption of an alr
 
 ### Completion or failure
 
-At completion, the app checks each submitted file against backend results and disk artifacts. Old or truncated files cannot establish success in overwrite mode. A zero-byte text export for a blank page needs a matching `.mt-empty` marker. The report groups failures and missing outputs by source folder. Select a row to inspect its paths and error. The copy action exports the affected originals in the background, preserves folder structure and adds suffixes such as `_2` or `_3` on name collisions. If an extracted page has been replaced or removed, the earlier report skips it and reports the copy failure. Wait for copying to finish before closing the report.
+At completion, the app checks each submitted file against backend results and disk artifacts. Old or truncated files cannot establish success in overwrite mode. A zero-byte text export for a blank page needs a matching `.mt-empty` marker. The report groups failures and missing outputs by source folder. Select a row to inspect its paths and error. The copy action exports the affected originals in the background, preserves folder structure and adds suffixes such as `_2` or `_3` on name collisions. When the app detects an updated archive at the same path, it extracts the new version to a separate location under the output folder. This preserves the originals used by the earlier report and their translations. If an extracted page has been replaced or removed, the earlier report skips it and reports the copy failure. Wait for copying to finish before closing the report.
 
 ![Folder report in the Chinese UI](/images/desktop/task-report.png)
 
