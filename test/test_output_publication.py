@@ -37,6 +37,30 @@ def test_missing_import_project_never_publishes_the_fallback(tmp_path, destinati
         assert not output.exists()
 
 
+def test_overwrite_respects_a_read_only_image(tmp_path, monkeypatch):
+    import os
+
+    from manga_translator.output_publication import install_image
+
+    output = tmp_path / "page.png"
+    staged = tmp_path / "staged.png"
+    Image.new("RGB", (5, 5), "red").save(output)
+    Image.new("RGB", (5, 5), "blue").save(staged)
+    original = output.read_bytes()
+    output.chmod(0o444)
+    try:
+        if os.name == "posix" and os.access(output, os.W_OK):
+            # Privileged runners can write a read-only file, unlike a desktop user.
+            access = os.access
+            monkeypatch.setattr(os, "access", lambda p, mode: False if p == str(output) else access(p, mode))
+        with pytest.raises(PermissionError):
+            install_image(str(staged), str(output), overwrite=True)
+        assert output.read_bytes() == original
+        assert staged.exists()
+    finally:
+        output.chmod(0o644)
+
+
 def test_replacement_keeps_the_inpaint_until_rendered_page_is_saved(tmp_path, monkeypatch):
     import numpy as np
 

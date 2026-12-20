@@ -86,6 +86,8 @@ An image node retains its source image path and any discovered JSON path. The sc
 
 The list phase only identifies and displays archives. When a task starts, the archive extractor unpacks the archive, collects images inside it, and records a mapping from archive to its temporary extraction directory. When extraction is directed to the output directory, it also checks same-name extraction-directory conflicts and uses a separate location for a conflicting source, preserving existing files. An archive with no images, an extraction failure, or a stopped task is reported through progress/error messages.
 
+For EPUB files the app extracts original images in reading order. If a chapter has no separate image, it renders every page of that chapter. The first run after upgrading may extract the book to a new location because older copies could have missing or repeated pages. Check the page order before reusing corrections from the old copy.
+
 The actual relative layout for different archive contents, duplicate names, and output directories must be confirmed in practice; the page does not promise that sidecar TXT/JSON files automatically pair with paths inside an archive.
 
 ### Removal and snapshot updates
