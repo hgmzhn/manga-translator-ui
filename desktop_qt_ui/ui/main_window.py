@@ -3,7 +3,8 @@ import os
 import re
 from concurrent.futures import ThreadPoolExecutor
 
-from app_logic import MainAppLogic, TranslationWorker
+from manga_translator.output_paths import path_key
+from manga_translator.utils.system_proxy import set_system_proxy_enabled
 from PyQt6.QtCore import (
     QLibraryInfo,
     QLocale,
@@ -18,6 +19,8 @@ from PyQt6.QtGui import QAction, QDesktopServices
 from PyQt6.QtWidgets import QApplication
 from qfluentwidgets import FluentIcon as FIF
 from qfluentwidgets import FluentWindow, NavigationItemPosition
+
+from app_logic import MainAppLogic, TranslationWorker
 from services import (
     ServiceManager,
     get_config_service,
@@ -29,13 +32,10 @@ from services.file_list_data_service import FileCatalogSnapshot, FileListDataSer
 from services.task_audit_service import TaskAuditReport, TaskOutputPoller
 from services.workflow_pipeline_service import resolve_workflow_mode_key
 from theme_registry import THEME_OPTIONS
-from utils.app_version import format_app_title, get_app_version
-
-from manga_translator.output_paths import path_key
-from manga_translator.utils.system_proxy import set_system_proxy_enabled
 from ui.main_page.view import MainView
 from ui.secondary_pages.task_report_dialog import TaskReportDialog
 from ui.secondary_pages.themed_message_box import show_error_dialog
+from utils.app_version import format_app_title, get_app_version
 
 
 class MainWindow(FluentWindow):
@@ -301,7 +301,6 @@ class MainWindow(FluentWindow):
         from editor.editor_controller import EditorController
         from editor.editor_logic import EditorLogic
         from editor.editor_model import EditorModel
-
         from ui.editor.view import EditorView
 
         self.editor_model = EditorModel()
@@ -334,11 +333,12 @@ class MainWindow(FluentWindow):
         self.editor_view.property_panel.repopulate_options()
 
         if hasattr(self.main_view, "batch_edit_panel"):
-            # 编辑器把 region 常驻内存且不监听文件变化，批量写回后必须让它重新
-            # 加载，否则切图时的自动保存会用旧数据覆盖掉刚写进去的修改。
+            # 编辑器把 region 常驻内存且不监听文件变化，批量写回后必须直接从磁盘
+            # 重载，绝不能先自动保存旧内存快照覆盖批量修改。
             self.main_view.batch_edit_panel.set_editor_context(
                 self.editor_model.get_source_image_path,
-                self.editor_controller.document_service.load_image_and_regions,
+                self.editor_controller.document_service.reload_image_from_disk,
+                has_unsaved_getter=self.editor_controller.document_service.has_unsaved_editor_changes,
             )
 
     def _create_ui_actions(self):

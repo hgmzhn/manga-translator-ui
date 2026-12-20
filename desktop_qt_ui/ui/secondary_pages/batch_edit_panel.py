@@ -227,6 +227,8 @@ class BatchEditPanel(CardWidget):
         self._matches: list = []
         self._editor_image_getter: Optional[Callable[[], Optional[str]]] = None
         self._editor_reload: Optional[Callable[[str], None]] = None
+        self._editor_has_unsaved: Optional[Callable[[], bool]] = None
+        self._confirmed_discard_by_run: dict[tuple[str, int], str] = {}
         self._progress = None
 
         self._service = BatchEditService(self)
@@ -488,10 +490,12 @@ class BatchEditPanel(CardWidget):
         self,
         current_image_getter: Optional[Callable[[], Optional[str]]] = None,
         reload_callback: Optional[Callable[[str], None]] = None,
+        has_unsaved_getter: Optional[Callable[[], bool]] = None,
     ) -> None:
-        """编辑器当前图与重载入口 —— 用来处理内存覆盖盘上修改的风险。"""
+        """编辑器当前图与无自动保存重载入口 —— 用来处理内存覆盖盘上修改的风险。"""
         self._editor_image_getter = current_image_getter
         self._editor_reload = reload_callback
+        self._editor_has_unsaved = has_unsaved_getter
 
     def _json_paths(self) -> list[str]:
         seen: dict[str, str] = {}
@@ -820,16 +824,85 @@ class BatchEditPanel(CardWidget):
         target_keys = {os.path.normcase(os.path.realpath(path)) for path in target_paths if path}
         return current if os.path.normcase(os.path.realpath(current_json)) in target_keys else None
 
-    def _reload_conflicting_editor_if_touched(self, touched_paths) -> None:
+    def _translate_fallback(self, key: str, **kwargs) -> str:
+        t_func = getattr(self, "_t", None)
+        text = t_func(key, **kwargs) if callable(t_func) else key
+        if kwargs and text == key:
+            try:
+                return text.format(**kwargs)
+            except Exception:
+                return text
+        return text
+
+    def _editor_has_unsaved_changes(self) -> bool:
+        getter = getattr(self, "_editor_has_unsaved", None)
+        if getter is None:
+            return False
+        try:
+            return bool(getter())
+        except Exception:
+            return False
+
+    def _confirm_discard_unsaved_reload(self, conflict: str) -> bool:
+        return (
+            themed_question(
+                self,
+                self._translate_fallback("Reload from disk"),
+                self._translate_fallback(
+                    "'{name}' was updated on disk by the batch operation, but the editor has "
+                    "unsaved changes. Discard the unsaved editor changes and reload from disk?",
+                    name=os.path.basename(conflict),
+                ),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            == QMessageBox.StandardButton.Yes
+        )
+
+    def _reload_conflicting_editor_if_touched(
+        self,
+        touched_paths,
+        *,
+        channel: Optional[str] = None,
+        generation: Optional[int] = None,
+    ) -> None:
+        confirmed_map = getattr(self, "_confirmed_discard_by_run", None)
+        confirmed_key = (
+            confirmed_map.pop((channel, generation), None)
+            if confirmed_map is not None and channel is not None and generation is not None
+            else None
+        )
         if not touched_paths or self._editor_reload is None:
             return
         conflict = self._conflicting_editor_image(touched_paths)
         if not conflict:
             return
+        if self._editor_has_unsaved_changes():
+            conflict_json = (
+                self._json_by_file.get(os.path.abspath(conflict))
+                or self._json_by_file.get(conflict)
+                or find_json_path(conflict)
+            )
+            conflict_key = (
+                os.path.normcase(os.path.realpath(conflict_json)) if conflict_json else None
+            )
+            if not (confirmed_key and conflict_key == confirmed_key):
+                if not self._confirm_discard_unsaved_reload(conflict):
+                    return
         try:
             self._editor_reload(conflict)
         except Exception:
             pass
+
+    def _record_confirmed_discard(
+        self, channel: str, generation: int, project_key: Optional[str]
+    ) -> None:
+        if not project_key:
+            return
+        if len(self._confirmed_discard_by_run) >= 8:
+            for oldest in list(self._confirmed_discard_by_run)[:4]:
+                self._confirmed_discard_by_run.pop(oldest, None)
+        self._confirmed_discard_by_run[(channel, generation)] = project_key
 
     def _on_apply(self) -> None:
         selected = self._selected_matches()
@@ -846,12 +919,28 @@ class BatchEditPanel(CardWidget):
             files=files,
         )
         conflict = self._conflicting_editor_image({item.json_path for item in selected})
+        confirm_discard_key: Optional[str] = None
         if conflict:
-            message += "\n\n" + self._t(
-                "The editor currently has '{name}' open. Its in-memory copy will overwrite these "
-                "changes when you switch images. The editor will be reloaded after applying.",
-                name=os.path.basename(conflict),
-            )
+            if self._editor_has_unsaved_changes():
+                message += "\n\n" + self._translate_fallback(
+                    "The editor currently has unsaved changes for '{name}'. Continuing will "
+                    "discard those unsaved editor changes and reload the updated project from "
+                    "disk. Choose No if you want to save in the editor first.",
+                    name=os.path.basename(conflict),
+                )
+                conflict_json = (
+                    self._json_by_file.get(os.path.abspath(conflict))
+                    or self._json_by_file.get(conflict)
+                    or find_json_path(conflict)
+                )
+                if conflict_json:
+                    confirm_discard_key = os.path.normcase(os.path.realpath(conflict_json))
+            else:
+                message += "\n\n" + self._t(
+                    "The editor currently has '{name}' open. Its in-memory copy will overwrite these "
+                    "changes when you switch images. The editor will be reloaded after applying.",
+                    name=os.path.basename(conflict),
+                )
         if not self.backup_box.isChecked():
             message += "\n\n" + self._t("Backups are disabled. This cannot be undone.")
 
@@ -870,13 +959,14 @@ class BatchEditPanel(CardWidget):
         self._open_progress(
             self._t("Apply to selected"), self._t("Writing..."), files, CHANNEL_APPLY
         )
-        self._service.request_apply(
+        generation = self._service.request_apply(
             [item.key for item in selected],
             self._collect_scheme(),
             backup=self.backup_box.isChecked(),
         )
+        self._record_confirmed_discard(CHANNEL_APPLY, generation, confirm_discard_key)
 
-    def _on_apply_ready(self, _generation: int, report) -> None:
+    def _on_apply_ready(self, generation: int, report) -> None:
         self._close_progress()
         self._set_status(
             self._t(
@@ -885,7 +975,9 @@ class BatchEditPanel(CardWidget):
                 files=len(report.written_files),
             )
         )
-        self._reload_conflicting_editor_if_touched(report.written_files)
+        self._reload_conflicting_editor_if_touched(
+            report.written_files, channel=CHANNEL_APPLY, generation=generation
+        )
         if report.errors:
             show_error_dialog(
                 self,
@@ -919,12 +1011,28 @@ class BatchEditPanel(CardWidget):
         conflict = self._conflicting_editor_image(
             os.path.abspath(path) for path in paths
         )
+        confirm_discard_key: Optional[str] = None
         if conflict:
-            message += "\n\n" + self._t(
-                "The editor currently has '{name}' open. Its in-memory copy will overwrite these "
-                "changes when you switch images. The editor will be reloaded after applying.",
-                name=os.path.basename(conflict),
-            )
+            if self._editor_has_unsaved_changes():
+                message += "\n\n" + self._translate_fallback(
+                    "The editor currently has unsaved changes for '{name}'. Continuing will "
+                    "discard those unsaved editor changes and reload the restored project from "
+                    "disk. Choose No if you want to keep your editor changes.",
+                    name=os.path.basename(conflict),
+                )
+                conflict_json = (
+                    self._json_by_file.get(os.path.abspath(conflict))
+                    or self._json_by_file.get(conflict)
+                    or find_json_path(conflict)
+                )
+                if conflict_json:
+                    confirm_discard_key = os.path.normcase(os.path.realpath(conflict_json))
+            else:
+                message += "\n\n" + self._t(
+                    "The editor currently has '{name}' open. Its in-memory copy will overwrite these "
+                    "changes when you switch images. The editor will be reloaded after applying.",
+                    name=os.path.basename(conflict),
+                )
         if (
             themed_question(
                 self,
@@ -943,14 +1051,17 @@ class BatchEditPanel(CardWidget):
             len(paths),
             CHANNEL_RESTORE,
         )
-        self._service.request_restore(paths)
+        generation = self._service.request_restore(paths)
+        self._record_confirmed_discard(CHANNEL_RESTORE, generation, confirm_discard_key)
 
-    def _on_restore_ready(self, _generation: int, report) -> None:
+    def _on_restore_ready(self, generation: int, report) -> None:
         self._close_progress()
         self._set_status(
             self._t("Restored {files} files", files=len(report.restored_files))
         )
-        self._reload_conflicting_editor_if_touched(report.restored_files)
+        self._reload_conflicting_editor_if_touched(
+            report.restored_files, channel=CHANNEL_RESTORE, generation=generation
+        )
         if report.errors:
             show_error_dialog(
                 self,
@@ -975,9 +1086,12 @@ class BatchEditPanel(CardWidget):
         self._progress = None
         self._set_status(self._t("Cancelled"))
 
-    def _on_operation_cancelled(self, channel: str, _generation: int, report) -> None:
+    def _on_operation_cancelled(self, channel: str, generation: int, report) -> None:
         """worker 彻底结束后，若取消前已有工程落盘，仅重载实际被修改的编辑器工程。"""
         if report is None:
+            confirmed_map = getattr(self, "_confirmed_discard_by_run", None)
+            if confirmed_map is not None:
+                confirmed_map.pop((channel, generation), None)
             return
         if channel == CHANNEL_APPLY:
             touched = getattr(report, "written_files", ())
@@ -985,10 +1099,10 @@ class BatchEditPanel(CardWidget):
             touched = getattr(report, "restored_files", ())
         else:
             return
-        if not touched:
-            return
-        self._reload_conflicting_editor_if_touched(touched)
-        if self._matches:
+        self._reload_conflicting_editor_if_touched(
+            touched, channel=channel, generation=generation
+        )
+        if touched and self._matches:
             touched_keys = {os.path.normcase(os.path.realpath(path)) for path in touched if path}
             if any(
                 os.path.normcase(os.path.realpath(item.json_path)) in touched_keys
@@ -1012,7 +1126,8 @@ class BatchEditPanel(CardWidget):
     def _set_status(self, text: str) -> None:
         self.status_label.setText(text)
 
-    def _on_error(self, channel: str, _generation: int, message: str) -> None:
+    def _on_error(self, channel: str, generation: int, message: str) -> None:
+        self._confirmed_discard_by_run.pop((channel, generation), None)
         self._close_progress()
         self._set_status(f"{self._t('Error')}: {message}")
         themed_warning(

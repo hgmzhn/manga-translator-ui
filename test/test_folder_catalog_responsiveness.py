@@ -1541,8 +1541,9 @@ def test_batch_edit_panel_cancel_reloads_editor_only_when_file_was_written(tmp_p
         _clear_matches=lambda: cleared.__setitem__(0, cleared[0] + 1),
     )
     panel._conflicting_editor_image = lambda targets: BatchEditPanel._conflicting_editor_image(panel, targets)
+    panel._editor_has_unsaved_changes = lambda: BatchEditPanel._editor_has_unsaved_changes(panel)
     panel._reload_conflicting_editor_if_touched = (
-        lambda touched: BatchEditPanel._reload_conflicting_editor_if_touched(panel, touched)
+        lambda touched, **kw: BatchEditPanel._reload_conflicting_editor_if_touched(panel, touched, **kw)
     )
 
     def on_cancelled(channel, generation, report):
@@ -1641,6 +1642,115 @@ def test_batch_edit_panel_cancel_reloads_editor_only_when_file_was_written(tmp_p
     finally:
         engine.write_json_document = real_write
         service.shutdown()
+
+
+def test_editor_reload_from_disk_never_autosaves_and_panel_prompts_unsaved_changes(tmp_path, monkeypatch):
+    from editor.controller_document_service import EditorControllerDocumentService
+    from PyQt6.QtWidgets import QMessageBox
+    from services.batch_edit_service import CHANNEL_APPLY
+    from ui.secondary_pages import batch_edit_panel as panel_mod
+    from ui.secondary_pages.batch_edit_panel import BatchEditPanel
+
+    # 1. EditorControllerDocumentService.reload_image_from_disk must never call
+    #    save_editor_state/export_image, must invalidate prefetched snapshots, and must call
+    #    do_load_image directly.
+    img = _save_dummy_image(tmp_path / "p1.png")
+    json_p = str(tmp_path / "p1_translations.json")
+    Path(json_p).write_text("{}", encoding="utf-8")
+
+    invalidated: list[str] = []
+    loaded: list[str] = []
+    saved: list[str] = []
+    doc_service = SimpleNamespace(
+        _is_shutdown=False,
+        _pending_prefetch_paths=[img],
+        model=SimpleNamespace(get_source_image_path=lambda: img),
+        controller=SimpleNamespace(
+            save_editor_state=lambda: saved.append("save") or True,
+            export_image=lambda **_: saved.append("export"),
+            commit_pending_edits=lambda: saved.append("commit"),
+            export_service=SimpleNamespace(has_unsaved_changes=lambda: True),
+        ),
+        invalidate_prefetched_document=invalidated.append,
+        do_load_image=loaded.append,
+    )
+    EditorControllerDocumentService.reload_image_from_disk(doc_service, img)
+    assert saved == []
+    assert img in invalidated
+    assert loaded == [img]
+    assert doc_service._pending_prefetch_paths == []
+    assert EditorControllerDocumentService.has_unsaved_editor_changes(doc_service) is True
+    assert saved == ["commit"]
+
+    # 2. BatchEditPanel._reload_conflicting_editor_if_touched prompts before discarding
+    #    unconfirmed unsaved editor changes, respects No, reloads on Yes, and skips prompt
+    #    when pre-confirmed for that (channel, generation).
+    reloads: list[str] = []
+    prompts: list[str] = []
+    unsaved = [True]
+    answer = [QMessageBox.StandardButton.No]
+
+    def fake_question(_parent, _title, text, *_args, **_kwargs):
+        prompts.append(text)
+        return answer[0]
+
+    panel = SimpleNamespace(
+        _json_by_file={img: json_p},
+        _editor_image_getter=lambda: img,
+        _editor_reload=reloads.append,
+        _editor_has_unsaved=lambda: unsaved[0],
+        _confirmed_discard_by_run={},
+        _t=lambda key, **_kw: key,
+    )
+    panel._conflicting_editor_image = lambda targets: BatchEditPanel._conflicting_editor_image(panel, targets)
+    panel._editor_has_unsaved_changes = lambda: BatchEditPanel._editor_has_unsaved_changes(panel)
+    panel._translate_fallback = lambda key, **kw: BatchEditPanel._translate_fallback(panel, key, **kw)
+    panel._confirm_discard_unsaved_reload = lambda c: BatchEditPanel._confirm_discard_unsaved_reload(panel, c)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(panel_mod, "themed_question", fake_question)
+        # Unconfirmed dirty editor + user declines -> must NOT reload.
+        BatchEditPanel._reload_conflicting_editor_if_touched(
+            panel, [json_p], channel=CHANNEL_APPLY, generation=1
+        )
+        assert len(prompts) == 1 and "p1.png" in prompts[0]
+        assert reloads == []
+
+        # Unconfirmed dirty editor + user accepts -> reloads.
+        answer[0] = QMessageBox.StandardButton.Yes
+        BatchEditPanel._reload_conflicting_editor_if_touched(
+            panel, [json_p], channel=CHANNEL_APPLY, generation=2
+        )
+        assert len(prompts) == 2
+        assert reloads == [img]
+
+        # Pre-confirmed dirty editor for (CHANNEL_APPLY, 3) -> reloads without second prompt.
+        reloads.clear()
+        panel._confirmed_discard_by_run[(CHANNEL_APPLY, 3)] = os.path.normcase(os.path.realpath(json_p))
+        BatchEditPanel._reload_conflicting_editor_if_touched(
+            panel, [json_p], channel=CHANNEL_APPLY, generation=3
+        )
+        assert len(prompts) == 2
+        assert reloads == [img]
+        assert (CHANNEL_APPLY, 3) not in panel._confirmed_discard_by_run
+
+        # Dirty editor but untouched project -> neither prompts nor reloads.
+        reloads.clear()
+        other_json = str(tmp_path / "other_translations.json")
+        Path(other_json).write_text("{}", encoding="utf-8")
+        BatchEditPanel._reload_conflicting_editor_if_touched(
+            panel, [other_json], channel=CHANNEL_APPLY, generation=4
+        )
+        assert len(prompts) == 2
+        assert reloads == []
+
+        # Clean editor -> reloads directly without prompt.
+        unsaved[0] = False
+        BatchEditPanel._reload_conflicting_editor_if_touched(
+            panel, [json_p], channel=CHANNEL_APPLY, generation=5
+        )
+        assert len(prompts) == 2
+        assert reloads == [img]
 
 
 if __name__ == "__main__":

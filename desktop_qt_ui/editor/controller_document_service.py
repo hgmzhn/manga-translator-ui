@@ -338,6 +338,24 @@ class EditorControllerDocumentService:
                     return
         self.do_load_image(image_path)
 
+    def has_unsaved_editor_changes(self) -> bool:
+        """提交挂起的视图草稿后检查当前编辑器工程是否有未保存修改。"""
+        if self._is_shutdown:
+            return False
+        self.controller.commit_pending_edits()
+        return bool(self.controller.export_service.has_unsaved_changes())
+
+    def reload_image_from_disk(self, image_path: str) -> None:
+        """不先回写旧内存快照，驱逐过时预取后直接从磁盘重载最新工程。"""
+        if self._is_shutdown:
+            return
+        self._pending_prefetch_paths = []
+        current = self.model.get_source_image_path()
+        if current:
+            self.invalidate_prefetched_document(current)
+        self.invalidate_prefetched_document(image_path)
+        self.do_load_image(image_path)
+
     def _auto_export_on_switch_enabled(self) -> bool:
         try:
             config = self.controller.config_service.get_config()

@@ -635,6 +635,8 @@ def valid_output(
                     return True
                 if verified_only or not _readable_image(path, version):
                     return False
+                if file_version(os.stat(path)) != version:
+                    return False
                 if layout:
                     layout.verified_images[path_key(path)] = version
                 return True
