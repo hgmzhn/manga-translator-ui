@@ -1370,5 +1370,30 @@ def test_final_validation_rechecks_negative_json_cache_after_preliminary_snapsho
     assert invalidations == 0
 
 
+def test_batch_edit_panel_conflicting_editor_image_matches_symlink_aliases(tmp_path):
+    from ui.secondary_pages.batch_edit_panel import BatchEditPanel
+
+    real_dir = tmp_path / "real"
+    link_dir = tmp_path / "link_dir"
+    real_dir.mkdir()
+    real_img = _save_dummy_image(real_dir / "p1.png")
+    real_json = str(real_dir / "p1_translations.json")
+    Path(real_json).write_text("{}", encoding="utf-8")
+    try:
+        link_dir.symlink_to(real_dir, target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"Directory symlinks unavailable: {exc}")
+
+    linked_img = str(link_dir / "p1.png")
+    linked_json = str(link_dir / "p1_translations.json")
+    panel = SimpleNamespace(
+        _json_by_file={real_img: real_json, linked_img: linked_json},
+        _editor_image_getter=lambda: linked_img,
+    )
+    deduped = BatchEditPanel._json_paths(panel)
+    assert len(deduped) == 1
+    assert BatchEditPanel._conflicting_editor_image(panel, deduped) == linked_img
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q"]))

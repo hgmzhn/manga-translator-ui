@@ -1105,22 +1105,33 @@ def apply_matches(
     执行时重新读盘再跑一遍方案（而不是套用预览缓存的结果），预览与执行之间
     文件被别的进程改过时不会写出基于陈旧数据的结果。
     """
-    grouped: dict[str, tuple[str, str, dict[str, set[int]]]] = {}
+    grouped: dict[str, tuple[str, list[str], str, dict[str, set[int]]]] = {}
     for json_path, image_key, region_index in selected:
-        target = _resolve_project_path(json_path)
-        identity = _project_identity_key(target)
+        identity = _project_identity_key(json_path)
         entry = grouped.get(identity)
         if entry is None:
-            entry = (json_path, target, {})
+            entry = (json_path, [json_path], identity, {})
             grouped[identity] = entry
-        entry[2].setdefault(image_key, set()).add(int(region_index))
+        elif json_path not in entry[1]:
+            entry[1].append(json_path)
+        entry[3].setdefault(image_key, set()).add(int(region_index))
 
     report = ApplyReport()
-    ordered = sorted(grouped.values(), key=lambda item: item[1])
+    written_identities: set[str] = set()
+    ordered = sorted(grouped.values(), key=lambda item: item[2])
     total = len(ordered)
-    for position, (json_path, target, pages) in enumerate(ordered, start=1):
+    for position, (json_path, original_paths, initial_identity, pages) in enumerate(ordered, start=1):
         _check_cancelled(cancel_event)
+        # Re-verify that every original alias still resolves to the grouped identity before
+        # touching disk so mid-batch symlink or directory-link retargeting cannot write twice
+        # or mutate an unrelated project.
+        if any(_project_identity_key(path) != initial_identity for path in original_paths):
+            report.errors.append((json_path, "Project link target changed during batch edit"))
+            continue
+        if initial_identity in written_identities:
+            continue
         try:
+            target = _resolve_project_path(json_path)
             version = file_version(os.stat(target))
             data, indent = read_json_document(target)
         except (OSError, ValueError) as exc:
@@ -1149,6 +1160,9 @@ def apply_matches(
 
         if not changed:
             continue
+        if any(_project_identity_key(path) != initial_identity for path in original_paths):
+            report.errors.append((json_path, "Project link target changed during batch edit"))
+            continue
         try:
             backup_path = write_json_document(
                 target, data, indent=indent, backup=backup, expected_version=version,
@@ -1156,6 +1170,7 @@ def apply_matches(
         except OSError as exc:
             report.errors.append((json_path, str(exc)))
             continue
+        written_identities.add(initial_identity)
         report.written_files.append(json_path)
         report.changed_regions += changed
         if backup_path:
@@ -1194,25 +1209,39 @@ def restore_files(
     既比逐字节拷贝快，本身也已经是原子的 —— 没有折中。
     """
     report = RestoreReport()
-    deduped: dict[str, tuple[str, str]] = {}
+    deduped: dict[str, tuple[str, list[str], str]] = {}
     for path in sorted({os.path.abspath(p) for p in json_paths}):
-        target = _resolve_project_path(path)
-        deduped.setdefault(_project_identity_key(target), (path, target))
+        identity = _project_identity_key(path)
+        entry = deduped.get(identity)
+        if entry is None:
+            deduped[identity] = (path, [path], identity)
+        elif path not in entry[1]:
+            entry[1].append(path)
+    restored_identities: set[str] = set()
     ordered = list(deduped.values())
     total = len(ordered)
-    for position, (json_path, target) in enumerate(ordered, start=1):
+    for position, (json_path, original_paths, initial_identity) in enumerate(ordered, start=1):
         _check_cancelled(cancel_event)
+        if any(_project_identity_key(path) != initial_identity for path in original_paths):
+            report.errors.append((json_path, "Project link target changed during restore"))
+            continue
+        if initial_identity in restored_identities:
+            continue
+        target = _resolve_project_path(json_path)
         backup = target + ".bak"
         if not os.path.isfile(backup):
             report.missing_files.append(json_path)
             continue
         try:
             with publication_lock(target):
+                if any(_project_identity_key(path) != initial_identity for path in original_paths):
+                    raise OSError("Project link target changed during restore")
                 require_complete_project(target)
                 os.replace(backup, target)
         except OSError as exc:
             report.errors.append((json_path, str(exc)))
             continue
+        restored_identities.add(initial_identity)
         report.restored_files.append(json_path)
         if progress is not None:
             progress(position, total)
