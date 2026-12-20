@@ -733,7 +733,7 @@ def test_inference():
         for chid in pred_chars_index:
             ch = dictionary[chid]
             if ch == '<SP>':
-                ch == ' '
+                ch = ' '
             seq.append(ch)
         print(''.join(seq))
 
