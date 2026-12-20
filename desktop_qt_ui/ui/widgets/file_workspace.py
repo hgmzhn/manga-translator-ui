@@ -207,7 +207,27 @@ class _WorkspaceDelegate(QStyledItemDelegate):
                 folder_name = title
 
             right_reserved = 12
-            if total > 0:
+            if total > 0 and getattr(node, "outputs_checking", False) and done == 0 and failed == 0:
+                progress_text = f"{total} {self._t('web_files')} · {self._t('Scanning...')}"
+                prog_font = QFont(option.font)
+                if prog_font.pointSize() > 0:
+                    prog_font.setPointSize(max(9, prog_font.pointSize() - 1))
+                elif prog_font.pixelSize() > 0:
+                    prog_font.setPixelSize(max(11, prog_font.pixelSize() - 1))
+                prog_metrics = QFontMetrics(prog_font)
+                prog_width = prog_metrics.horizontalAdvance(progress_text) + 4
+                prog_rect = QRect(rect.right() - 12 - prog_width, rect.top(), prog_width, rect.height())
+                painter.save()
+                painter.setFont(prog_font)
+                painter.setPen(QColor(140, 140, 140))
+                painter.drawText(
+                    prog_rect,
+                    int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter),
+                    progress_text,
+                )
+                painter.restore()
+                right_reserved = (rect.right() - prog_rect.left()) + 12
+            elif total > 0:
                 bar_width = 88
                 bar_height = 6
                 bar_x = rect.right() - 12 - bar_width

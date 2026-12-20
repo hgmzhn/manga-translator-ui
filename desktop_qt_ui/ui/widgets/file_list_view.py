@@ -219,6 +219,7 @@ class _CatalogItem:
         "failure_message",
         "task_status",
         "is_scanning",
+        "outputs_checking",
         "completed_ns",
         "source_path",
         "json_path",
@@ -235,7 +236,13 @@ class _CatalogItem:
     )
 
     def __init__(
-        self, node: FileCatalogNode, parent: Optional["_CatalogItem"] = None, row: int = 0, *, scanning: bool = False,
+        self,
+        node: FileCatalogNode,
+        parent: Optional["_CatalogItem"] = None,
+        row: int = 0,
+        *,
+        scanning: bool = False,
+        outputs_checking: bool = False,
     ):
         self.path = node.path
         self.kind = node.kind
@@ -252,12 +259,14 @@ class _CatalogItem:
         self.failed = bool(getattr(node, "failed", False))
         self.failure_message = getattr(node, "failure_message", None)
         self.is_scanning = scanning
+        self.outputs_checking = outputs_checking
         self.task_status = "failed" if self.failed else ""
         self.completed_ns = node.output_checked_ns
         self.parent = parent
         self.row = row
         self.children = [
-            _CatalogItem(child, self, index, scanning=scanning) for index, child in enumerate(node.children)
+            _CatalogItem(child, self, index, scanning=scanning, outputs_checking=outputs_checking)
+            for index, child in enumerate(node.children)
         ]
         if self.kind == KIND_FOLDER:
             self.translated_count = sum(child.translated_count for child in self.children)
@@ -307,6 +316,7 @@ class FileCatalogModel(QAbstractItemModel):
         self._source_items: dict[str, list[_CatalogItem]] = {}
         self._image_items: list[_CatalogItem] = []
         self._thumbnails: OrderedDict[str, QPixmap] = OrderedDict()
+        self._thumbnail_keys: dict[str, tuple] = {}
         self.snapshot = FileCatalogSnapshot.empty()
         self._task_active = False
         self._task_layout = None
@@ -413,6 +423,7 @@ class FileCatalogModel(QAbstractItemModel):
             self.endResetModel()
 
     def set_snapshot(self, snapshot: FileCatalogSnapshot) -> None:
+        final = getattr(snapshot, "output_verified", True)
         # A scan requested before a completion may finish after its signal. Keep
         # changes for the active task or the one scan still in flight when stopped.
         completed = {}
@@ -427,18 +438,28 @@ class FileCatalogModel(QAbstractItemModel):
                 completion_time=lambda item: item.completed_ns,
             )
             if completed:
-                stale = [path for path, item in completed.items() if not item.still_current()]
-                for path in stale:
-                    del completed[path]
+                stale = []
+                for path, item in list(completed.items()):
+                    if not item.still_current():
+                        stale.append(path)
+                        del completed[path]
+                        if not final:
+                            # Retain invalidated completions until the final verified snapshot
+                            # arrives so an obsolete scan entry cannot revive a vanished save.
+                            self._early_completions.setdefault(canonical_path_key(path), item)
                 snapshot = snapshot.with_task_completions(completed, invalidated=stale)
-        self._early_completions.clear()
-        self._finishing_scan = None
-        if not self._task_active:
-            self._task_layout = None
+        if final:
+            self._early_completions.clear()
+            self._finishing_scan = None
+            if not self._task_active:
+                self._task_layout = None
         self.beginResetModel()
         self.snapshot = snapshot
-        self._roots = [_CatalogItem(node, row=index) for index, node in enumerate(snapshot.roots)]
-        self._thumbnails.clear()
+        outputs_checking = not final
+        self._roots = [
+            _CatalogItem(node, row=index, outputs_checking=outputs_checking)
+            for index, node in enumerate(snapshot.roots)
+        ]
         self._reindex()
         for path, previous in completed.items():
             item = self.item_for_path(path)
@@ -452,6 +473,15 @@ class FileCatalogModel(QAbstractItemModel):
                 item.task_status = "pending"
         if self._pending_overwrites:
             self._recompute_all_folder_counts()
+        retained_thumbnails: OrderedDict[str, QPixmap] = OrderedDict()
+        retained_keys: dict[str, tuple] = {}
+        for key, pixmap in self._thumbnails.items():
+            item = self._path_items.get(key)
+            if item is not None and self._thumbnail_keys.get(key) == item.thumbnail_key:
+                retained_thumbnails[key] = pixmap
+                retained_keys[key] = item.thumbnail_key
+        self._thumbnails = retained_thumbnails
+        self._thumbnail_keys = retained_keys
         self.endResetModel()
 
     def _recompute_all_folder_counts(self) -> None:
@@ -556,7 +586,9 @@ class FileCatalogModel(QAbstractItemModel):
             item.failed = False
             item.failure_message = None
             item.failed_count = 0
-            self._thumbnails.pop(canonical_path_key(item.path), None)
+            item_key = canonical_path_key(item.path)
+            self._thumbnails.pop(item_key, None)
+            self._thumbnail_keys.pop(item_key, None)
             item.task_status = "translated"
             item.completed_ns = checked.completed_ns if checked else time.perf_counter_ns()
             item.translated_count = 1
@@ -718,11 +750,13 @@ class FileCatalogModel(QAbstractItemModel):
                 item.output_path = target
                 item.output_mtime_ns = checked.output_mtime_ns
                 item.output_check = checked
-                self._thumbnails.pop(canonical_path_key(item.path), None)
+                item_key = canonical_path_key(item.path)
+                self._thumbnails.pop(item_key, None)
+                self._thumbnail_keys.pop(item_key, None)
                 item.task_status = "translated"
                 item.completed_ns = checked.completed_ns
                 item.translated_count = 1
-                self._pending_overwrites.discard(canonical_path_key(item.path))
+                self._pending_overwrites.discard(item_key)
                 accepted[item.path] = checked
                 changed.append(item)
         if accepted:
@@ -794,13 +828,16 @@ class FileCatalogModel(QAbstractItemModel):
             return False
         key = canonical_path_key(path)
         if self._thumbnails.get(key) is pixmap:
+            self._thumbnail_keys[key] = item.thumbnail_key
             self._thumbnails.move_to_end(key)
             return True
         # Do not retain every pixmap ever viewed after the shared cache evicts it.
         self._thumbnails[key] = pixmap
+        self._thumbnail_keys[key] = item.thumbnail_key
         self._thumbnails.move_to_end(key)
         if len(self._thumbnails) > _THUMBNAIL_LIMIT:
-            self._thumbnails.popitem(last=False)
+            evicted_key, _ = self._thumbnails.popitem(last=False)
+            self._thumbnail_keys.pop(evicted_key, None)
         index = self.createIndex(item.row, 0, item)
         self.dataChanged.emit(index, index, [THUMBNAIL_ROLE])
         return True
@@ -839,7 +876,9 @@ class FileCatalogModel(QAbstractItemModel):
             ancestor.failed_count = sum(child.failed_count for child in ancestor.children)
             ancestor = ancestor.parent
         for removed_path in removed:
-            self._thumbnails.pop(canonical_path_key(removed_path), None)
+            removed_key = canonical_path_key(removed_path)
+            self._thumbnails.pop(removed_key, None)
+            self._thumbnail_keys.pop(removed_key, None)
         self._reindex()
         self.endRemoveRows()
         while parent is not None:
@@ -1065,6 +1104,10 @@ class FileListView(TreeView):
             self._on_catalog_loading,
             type=Qt.ConnectionType.QueuedConnection,
         )
+        self._data_service.preliminary_ready.connect(
+            self._on_catalog_preliminary,
+            type=Qt.ConnectionType.QueuedConnection,
+        )
         self._data_service.snapshot_ready.connect(
             self._on_catalog_ready,
             type=Qt.ConnectionType.QueuedConnection,
@@ -1217,6 +1260,18 @@ class FileListView(TreeView):
             return
         self._expected_catalog_generation = generation
         self.set_loading()
+
+    @pyqtSlot(str, int, object)
+    def _on_catalog_preliminary(self, channel: str, generation: int, snapshot: object) -> None:
+        if (
+            channel == self._channel
+            and generation == self._expected_catalog_generation
+            and not (
+                self.catalog_model.snapshot.generation == generation
+                and getattr(self.catalog_model.snapshot, "output_verified", True)
+            )
+        ):
+            self.set_snapshot(snapshot)
 
     @pyqtSlot(str, int, object)
     def _on_catalog_ready(self, channel: str, generation: int, snapshot: object) -> None:

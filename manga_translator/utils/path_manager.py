@@ -49,14 +49,10 @@ WORK_DIR_RESERVED_NAMES = {
 
 def normalize_image_path(image_path: str) -> str:
     """规范化图片路径。"""
-    return os.path.normpath(os.path.abspath(image_path))
+    return os.path.abspath(image_path)
 
 
-def is_work_image_path(image_path: str) -> bool:
-    """
-    判断路径是否是编辑器专用的上色/超分底图。
-    """
-    norm_path = normalize_image_path(image_path)
+def _is_normalized_work_image_path(norm_path: str) -> bool:
     parent_dir = os.path.dirname(norm_path)
     grandparent_dir = os.path.dirname(parent_dir)
 
@@ -74,12 +70,19 @@ def is_work_image_path(image_path: str) -> bool:
     return False
 
 
+def is_work_image_path(image_path: str) -> bool:
+    """
+    判断路径是否是编辑器专用的上色/超分底图。
+    """
+    return _is_normalized_work_image_path(normalize_image_path(image_path))
+
+
 def resolve_original_image_path(image_path: str) -> str:
     """
     将工作目录中的统一底图路径还原为原图路径，其它路径保持原样。
     """
     norm_path = normalize_image_path(image_path)
-    if not is_work_image_path(norm_path):
+    if not _is_normalized_work_image_path(norm_path):
         return norm_path
 
     parent_dir = os.path.dirname(norm_path)
@@ -159,7 +162,7 @@ def get_legacy_inpainted_path(image_path: str, create_dir: bool = True) -> str:
     return os.path.join(inpainted_dir, f"{base_name}_inpainted{ext}")
 
 
-@lru_cache(maxsize=32)
+@lru_cache(maxsize=512)
 def _directory_scanner(directory: str):
     """Keep one version per directory so a coarse timestamp only invalidates its own cache."""
     @lru_cache(maxsize=1)
@@ -217,7 +220,7 @@ def _shared_stem(source: str) -> bool:
     return False
 
 
-@lru_cache(maxsize=256)
+@lru_cache(maxsize=16384)
 def _project_keys(project: str, version: tuple[int, ...]) -> tuple[str, ...]:
     # Do not retain potentially large masks, regions or overlay data in the catalog.
     with open(project, encoding="utf-8-sig") as stream:

@@ -544,5 +544,326 @@ def test_collapsed_folder_counts_updates_without_loading_hidden_thumbnails(tmp_p
     assert set(submitted) == set(files)
 
 
+def test_parallel_image_prefetch_and_expanded_lru_cache_avoid_redecoding(tmp_path, monkeypatch):
+    import threading
+
+    from manga_translator import output_paths
+
+    assert output_paths._readable_image.cache_info().maxsize == 65536
+    folder, out = tmp_path / "book", tmp_path / "out"
+    for i in range(6):
+        _save_dummy_image(folder / f"{i:02d}.png")
+    outputs = [_save_dummy_image(out / "book" / f"{i:02d}.png", "green") for i in range(5)]
+    corrupt = out / "book" / "05.png"
+    corrupt.write_bytes(b"not a valid png")
+
+    output_paths._readable_image.cache_clear()
+    real_check = output_paths.check_image
+    active = 0
+    peak = 0
+    calls: dict[str, int] = {}
+    lock = threading.Lock()
+    barrier = threading.Barrier(2, timeout=2.0)
+
+    def tracked_check(path: str) -> bool:
+        nonlocal active, peak
+        with lock:
+            active += 1
+            peak = max(peak, active)
+            calls[path] = calls.get(path, 0) + 1
+        try:
+            try:
+                barrier.wait()
+            except threading.BrokenBarrierError:
+                pass
+            return real_check(path)
+        finally:
+            with lock:
+                active -= 1
+
+    with monkeypatch.context() as patch:
+        patch.setattr(output_paths, "check_image", tracked_check)
+        first = build_file_catalog_snapshot([str(folder)], output_folder=str(out))
+        second = build_file_catalog_snapshot([str(folder)], output_folder=str(out))
+
+    assert first.roots[0].translated_count == 5
+    assert second.roots[0].translated_count == 5
+    assert peak >= 2
+    assert set(calls) == {*outputs, str(corrupt)}
+    assert all(count == 1 for count in calls.values())
+
+
+def test_prefetch_does_not_cache_transient_io_errors_and_respects_cancel(tmp_path, monkeypatch):
+    import threading
+
+    from manga_translator import output_paths
+
+    paths = [_save_dummy_image(tmp_path / f"{i}.png") for i in range(4)]
+    output_paths._readable_image.cache_clear()
+
+    # Pre-cancelled event must not decode anything.
+    cancelled = threading.Event()
+    cancelled.set()
+    with monkeypatch.context() as patch:
+        patch.setattr(output_paths, "check_image", lambda _: pytest.fail("should not decode when cancelled"))
+        output_paths.prefetch_readable_images(paths, cancel_event=cancelled)
+
+    # Transient PermissionError during prefetch must not be cached as False.
+    attempts = 0
+    real_check = output_paths.check_image
+
+    def deny_first(path: str) -> bool:
+        nonlocal attempts
+        if path == paths[0] and attempts == 0:
+            attempts += 1
+            raise PermissionError("file temporarily locked")
+        return real_check(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(output_paths, "check_image", deny_first)
+        output_paths.prefetch_readable_images(paths[:2])
+        assert output_paths.valid_output(paths[0])
+        assert output_paths.valid_output(paths[1])
+
+
+def test_snapshot_index_skips_missing_output_dir_stats_but_preserves_search_only_dirs(tmp_path, monkeypatch):
+    from manga_translator.output_paths import OutputFileIndex
+
+    folder = tmp_path / "vol"
+    pages = [_save_dummy_image(folder / f"{i:02d}.png") for i in range(10)]
+    missing_out = tmp_path / "missing_out"
+
+    # Missing output directory must not stat per-file expected outputs or translation_map.json.
+    stat_calls: list[str] = []
+    real_stat = os.stat
+
+    def record_stat(path, *args, **kwargs):
+        if str(missing_out) in str(path):
+            stat_calls.append(str(path))
+        return real_stat(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "stat", record_stat)
+        snap = build_file_catalog_snapshot([str(folder)], output_folder=str(missing_out))
+    assert snap.roots[0].file_count == 10 and snap.roots[0].translated_count == 0
+    # Only the single cached directory samefile check may touch the missing output directory;
+    # zero per-file expected output or translation_map.json stats should occur.
+    assert len(stat_calls) <= 1
+    assert not any(p.endswith((".png", "translation_map.json")) for p in stat_calls)
+
+    # Search-only (PermissionError on scandir) directory must still fall back to exact lookup.
+    out = tmp_path / "secret_out"
+    target = _save_dummy_image(out / "vol" / "00.png", "blue")
+    real_scandir = os.scandir
+
+    def deny_output_scandir(path):
+        if Path(path) == out / "vol":
+            raise PermissionError("directory is search-only")
+        return real_scandir(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "scandir", deny_output_scandir)
+        snap_secret = build_file_catalog_snapshot([str(folder)], output_folder=str(out))
+    assert snap_secret.roots[0].translated_count == 1
+    assert snap_secret.roots[0].children[0].output_path == target
+
+    # Negative-cached translation_map.json in snapshot_cache=True skips repeated stats.
+    present_out = tmp_path / "present_out"
+    present_targets = [_save_dummy_image(present_out / f"{i}.png") for i in range(5)]
+    map_stats: list[str] = []
+
+    def record_map_stat(path, *args, **kwargs):
+        if str(path).endswith("translation_map.json"):
+            map_stats.append(str(path))
+        return real_stat(path, *args, **kwargs)
+
+    index = OutputFileIndex(snapshot_cache=True)
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "stat", record_map_stat)
+        for src, dst in zip(pages, present_targets):
+            assert index.find(dst, source=src) == dst
+    assert not map_stats
+
+
+def test_folder_json_precheck_skips_clean_folders_and_handles_by_filename_and_permission_denied(tmp_path, monkeypatch):
+    import json
+
+    from services import file_list_data_service
+
+    clean = tmp_path / "clean"
+    for i in range(6):
+        _save_dummy_image(clean / f"{i}.png")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            file_list_data_service,
+            "json_path_candidates",
+            lambda _: pytest.fail("clean folder should skip json_path_candidates"),
+        )
+        snap_clean = build_file_catalog_snapshot([str(clean)])
+    assert snap_clean.roots[0].file_count == 6 and not snap_clean.json_by_file
+
+    # Folder with by_filename sidecar JSON must still be discovered.
+    nested = tmp_path / "nested"
+    p_jpg = _save_dummy_image(nested / "page.jpg")
+    p_png = _save_dummy_image(nested / "page.png")
+    by_fn_dir = nested / "manga_translator_work" / "json" / "by_filename"
+    by_fn_dir.mkdir(parents=True)
+    sidecar = by_fn_dir / "page.jpg_translations.json"
+    sidecar.write_text(json.dumps({p_jpg: {"regions": []}}), encoding="utf-8")
+    snap_nested = build_file_catalog_snapshot([str(nested)])
+    assert snap_nested.json_by_file.get(p_jpg) == str(sidecar)
+    assert p_png not in snap_nested.json_by_file
+
+    # Unlistable manga_translator_work/json (PermissionError) must fall back safely.
+    real_scandir = os.scandir
+
+    def deny_json_dir(path):
+        if Path(path) == nested / "manga_translator_work" / "json":
+            raise PermissionError("json dir unreadable")
+        return real_scandir(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "scandir", deny_json_dir)
+        snap_denied = build_file_catalog_snapshot([str(nested)])
+    assert snap_denied.json_by_file.get(p_jpg) == str(sidecar)
+
+
+def test_two_phase_preliminary_snapshot_and_thumbnail_retention(tmp_path, request, monkeypatch):
+    from PyQt6.QtCore import QRect
+    from PyQt6.QtGui import QImage, QPainter, QPixmap
+    from PyQt6.QtWidgets import QStyleOptionViewItem
+    from ui.main_window import MainWindow
+    from ui.widgets.file_list_view import THUMBNAIL_ROLE
+
+    from manga_translator import output_paths
+
+    folder, out = tmp_path / "vol", tmp_path / "out"
+    p_translated = _save_dummy_image(folder / "01.png", "white")
+    p_untranslated = _save_dummy_image(folder / "02.png", "white")
+    out_translated = _save_dummy_image(out / "vol" / "01.png", "green")
+    output_paths._readable_image.cache_clear()
+
+    workspace = managed_widget(request, FileWorkspace())
+    window = SimpleNamespace(
+        main_view=SimpleNamespace(file_list=workspace),
+        _main_catalog_generation=7,
+        _main_catalog_loading=True,
+        _file_catalog_snapshot=workspace.catalog_model.snapshot,
+        _archive_results={},
+        _pending_task_failure_markers={},
+        _pending_editor_open=None,
+        editor_view=None,
+        logger=SimpleNamespace(warning=lambda *_: None),
+    )
+
+    events: list[str] = []
+    prelim_snapshots = []
+    real_check = output_paths.check_image
+
+    def record_decode(path: str) -> bool:
+        events.append("decode")
+        return real_check(path)
+
+    def on_prelim(snap):
+        events.append("prelim")
+        prelim_snapshots.append(snap)
+        # Stale generation must be ignored.
+        MainWindow._on_main_preliminary_ready(window, "main", 6, snap)
+        assert not workspace.catalog_model.image_paths()
+        MainWindow._on_main_preliminary_ready(window, "main", 7, snap)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(output_paths, "check_image", record_decode)
+        final_snap = build_file_catalog_snapshot(
+            [str(folder)], generation=7, output_folder=str(out), on_preliminary=on_prelim,
+        )
+
+    # Preliminary snapshot arrived BEFORE any output pixel decoding.
+    assert events[0] == "prelim" and "decode" in events
+    assert len(prelim_snapshots) == 1
+    prelim = prelim_snapshots[0]
+    assert prelim.output_verified is False
+    assert prelim.roots[0].file_count == 2
+    assert prelim.roots[0].translated_count == 0
+    assert workspace.catalog_model.item_for_path(p_translated).is_translated is False
+    assert workspace.catalog_model.item_for_path(str(folder)).outputs_checking is True
+    assert window._main_catalog_loading is True
+
+    # Paint preliminary folder row cleanly while outputs_checking is active.
+    canvas = QImage(600, 44, QImage.Format.Format_ARGB32)
+    painter = QPainter(canvas)
+    try:
+        opt = QStyleOptionViewItem()
+        opt.rect = QRect(0, 0, 600, 44)
+        opt.font = workspace.view.font()
+        workspace.view._delegate.paint(painter, opt, workspace.view.workspace_model.index(0, 0))
+    finally:
+        painter.end()
+
+    # Populate Phase 1 thumbnails for both files.
+    pix_keep = QPixmap(16, 16)
+    pix_replace = QPixmap(18, 18)
+    assert workspace.catalog_model.set_thumbnail(p_untranslated, pix_keep)
+    assert workspace.catalog_model.set_thumbnail(p_translated, pix_replace)
+
+    # Apply Phase 2 verified snapshot: untranslated thumbnail is retained, translated one is dropped.
+    MainWindow._on_main_catalog_ready(window, "main", 7, final_snap)
+    assert window._main_catalog_loading is False
+    assert final_snap.output_verified is True
+    assert workspace.catalog_model.item_for_path(p_translated).is_translated is True
+    assert workspace.catalog_model.item_for_path(p_translated).output_path == out_translated
+    assert workspace.catalog_model.item_for_path(str(folder)).outputs_checking is False
+    retained = workspace.catalog_model.index_for_path(p_untranslated).data(THUMBNAIL_ROLE)
+    assert retained is not None and retained.cacheKey() == pix_keep.cacheKey()
+    assert workspace.catalog_model.index_for_path(p_translated).data(THUMBNAIL_ROLE) is None
+
+    # A late preliminary snapshot for the same generation must not overwrite the verified snapshot.
+    MainWindow._on_main_preliminary_ready(window, "main", 7, prelim)
+    assert workspace.catalog_model.item_for_path(p_translated).is_translated is True
+
+
+def test_preliminary_snapshot_preserves_early_and_invalidated_completions_until_final_snapshot(tmp_path):
+    from manga_translator.output_paths import OutputLayout, valid_output
+
+    folder, out = tmp_path / "chapter", tmp_path / "out"
+    p_kept = _save_dummy_image(folder / "01.png")
+    p_vanished = _save_dummy_image(folder / "02.png")
+    old_out = Path(_save_dummy_image(out / "chapter" / "02.png", "white"))
+
+    layout = OutputLayout.from_sources({p_kept: str(folder), p_vanished: str(folder)})
+    layout.capture_source(p_kept)
+    layout.capture_source(p_vanished)
+
+    prelim_box = []
+    final_snap = build_file_catalog_snapshot(
+        [str(folder)], generation=9, output_folder=str(out), on_preliminary=prelim_box.append,
+    )
+    assert len(prelim_box) == 1
+    assert final_snap.roots[0].translated_count == 1  # Scan saw old_out for p_vanished.
+
+    model = FileCatalogModel()
+    model.prepare_for_task_run([p_kept, p_vanished], overwrite=True, output_layout=layout)
+    saved_kept = _save_dummy_image(out / "chapter" / "01.png", "green")
+    assert valid_output(saved_kept, layout=layout)
+    assert model.mark_file_translated(p_kept, output_path=saved_kept)
+
+    _save_dummy_image(old_out, "blue")
+    assert valid_output(str(old_out), layout=layout)
+    assert model.mark_file_translated(p_vanished, output_path=str(old_out))
+    old_out.rename(out / "chapter" / "removed.png")
+
+    model.finish_task_run(scan_generation=9)
+    # Apply Phase 1 preliminary snapshot first, then Phase 2 final snapshot.
+    model.set_snapshot(prelim_box[0])
+    assert model.item_for_path(p_kept).is_translated is True
+    assert model.item_for_path(p_vanished).is_translated is False
+
+    model.set_snapshot(final_snap)
+    assert model.item_for_path(p_kept).is_translated is True
+    assert model.item_for_path(p_vanished).is_translated is False
+    assert model.snapshot.roots[0].translated_count == 1
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q"]))

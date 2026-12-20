@@ -513,6 +513,10 @@ class MainWindow(FluentWindow):
             self._on_main_folders_ready,
             type=Qt.ConnectionType.QueuedConnection,
         )
+        self.file_list_data_service.preliminary_ready.connect(
+            self._on_main_preliminary_ready,
+            type=Qt.ConnectionType.QueuedConnection,
+        )
         self.file_list_data_service.snapshot_ready.connect(
             self._on_main_catalog_ready,
             type=Qt.ConnectionType.QueuedConnection,
@@ -626,6 +630,22 @@ class MainWindow(FluentWindow):
     def _on_main_folders_ready(self, channel: str, generation: int, folders: object):
         if channel == "main" and generation == self._main_catalog_generation and self._main_catalog_loading:
             self.main_view.file_list.catalog_model.show_scanning_folders(folders)
+
+    @pyqtSlot(str, int, object)
+    def _on_main_preliminary_ready(self, channel: str, generation: int, snapshot: object):
+        if channel != "main" or generation != self._main_catalog_generation or not self._main_catalog_loading:
+            return
+        previous = self._file_catalog_snapshot
+        versions = getattr(self, "_task_source_versions", None)
+        if self._archive_results:
+            archive_results = snapshot.unchanged_results(previous, self._archive_results, versions)
+            if archive_results:
+                snapshot = snapshot.with_archive_results(archive_results)
+        if self._pending_task_failure_markers:
+            failures = snapshot.unchanged_results(previous, self._pending_task_failure_markers, versions)
+            if failures:
+                snapshot = snapshot.with_failures(failures)
+        self.main_view.file_list.set_snapshot(snapshot)
 
     @pyqtSlot(str, int, object)
     def _on_main_catalog_ready(self, channel: str, generation: int, snapshot: object):
