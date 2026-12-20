@@ -179,7 +179,10 @@ class ConcurrentPipeline:
             self._check_cancelled_or_raise("Detection+OCR")
 
     def _release_context(self, ctx):
-        self.translator._cleanup_context_memory(ctx, keep_result=True)
+        # A failed inpaint save can bypass the image writer. Only callers that
+        # requested in-memory output need pixels in the accumulated results.
+        keep_result = not getattr(self.translator, "_current_save_info", None)
+        self.translator._cleanup_context_memory(ctx, keep_result=keep_result)
         with self._capacity:
             name = ctx.image_name
             self.base_contexts.pop(name, None)

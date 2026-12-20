@@ -16,6 +16,7 @@ from .output_paths import (
     check_image,
     file_identity,
     file_version,
+    path_key,
     pending_project_path,
     project_page_key,
     same_path,
@@ -43,11 +44,48 @@ def publication_target(output: str, source: str | None) -> str:
     return target
 
 
+def sidecar_target(path: str, source: str | None) -> str:
+    """Implicit project and inpaint paths have no output map to prove a link's owner."""
+    target = publication_target(path, source)
+    if os.path.islink(path):
+        raise OSError(f"Refusing to replace a project or inpaint file through a link: {path}")
+    return target
+
+
 def _unchanged(path: str, identity: tuple[int, ...]) -> bool:
     try:
         return file_identity(os.stat(path, follow_symlinks=False)) == identity
     except FileNotFoundError:
         return False
+
+
+_CHECKPOINT_PREFIX = b"mt-pending-v1 "
+
+
+def _checkpoint_header(source: str) -> bytes:
+    # Keep the old project bytes intact below a single, path-safe metadata line.
+    return _CHECKPOINT_PREFIX + json.dumps(path_key(source)).encode("ascii") + b"\n"
+
+
+def _sync_parent_directory(path: str) -> None:
+    """A file fsync alone does not persist a newly created name on POSIX."""
+    if os.name == "posix":
+        fd = os.open(os.path.dirname(path), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def _recovery_copy(pending: str, data: bytes, prefix: str) -> None:
+    with tempfile.NamedTemporaryFile(
+        dir=os.path.dirname(pending), prefix=prefix, suffix=".bak", delete=False,
+    ) as backup:
+        backup.write(data)
+        backup.flush()
+        os.fsync(backup.fileno())
+    _sync_parent_directory(backup.name)
+    logger.warning("Preserved a project recovery copy at %s", backup.name)
 
 
 class ProjectRecoveryError(OSError):
@@ -62,6 +100,7 @@ class ProjectCommit:
         self.installed = None
         self.previous = None
         self.interrupted = False
+        self.checkpoint = None
 
     def __enter__(self):
         return self
@@ -82,6 +121,13 @@ class ProjectCommit:
         """Publishing one page must not confirm another page's unfinished save."""
         with open(pending, "rb") as stream:
             checkpoint = stream.read()
+        attributed = checkpoint.startswith(_CHECKPOINT_PREFIX)
+        if attributed:
+            header = _checkpoint_header(source)
+            if not checkpoint.startswith(header):
+                raise OSError(f"Another page still needs recovery: {pending}")
+            checkpoint = checkpoint[len(header):]
+        self.checkpoint = checkpoint
         versions = [data]
         if self.previous != checkpoint:
             versions.append(self.previous)
@@ -101,6 +147,11 @@ class ProjectCommit:
                 ):
                     raise OSError(f"Cannot confirm the interrupted page: {pending}") from exc
         else:
+            if not attributed and (others or not sidecar):
+                # Legacy checkpoints had no page identity. Byte formatting alone
+                # cannot identify a page if the project contents did not change.
+                if json.loads(checkpoint or b"{}") == json.loads(self.previous or b"{}"):
+                    raise OSError(f"Cannot confirm the interrupted page: {pending}")
             for version in versions:
                 if self._other_pages(version, source, sidecar) != others:
                     raise OSError(f"Another page still needs recovery: {pending}")
@@ -108,13 +159,7 @@ class ProjectCommit:
         # An older editor can ignore the checkpoint and modify the interrupted
         # project. Keep those bytes too, before attempting to regenerate the page.
         if self.previous and self.previous not in (checkpoint, data):
-            with tempfile.NamedTemporaryFile(
-                dir=os.path.dirname(pending), prefix=".mt-unconfirmed-", suffix=".bak", delete=False,
-            ) as backup:
-                backup.write(self.previous)
-                backup.flush()
-                os.fsync(backup.fileno())
-            logger.warning("Preserved the unconfirmed project at %s", backup.name)
+            _recovery_copy(pending, self.previous, ".mt-unconfirmed-")
 
     def write(self, path: str, data: bytes, *, source: str, sidecar: bool = False) -> None:
         path = os.path.realpath(path)
@@ -133,8 +178,9 @@ class ProjectCommit:
         if self.interrupted:
             self._check_recovery(pending, data, source, sidecar)
         else:
-            # A zero-length marker means that there was no previous project.
-            self.pending = pending, atomic_write_bytes(pending, self.previous or b"")
+            checkpoint = _checkpoint_header(source) + (self.previous or b"")
+            self.pending = pending, atomic_write_bytes(pending, checkpoint)
+            _sync_parent_directory(pending)
         self.installed = path, atomic_write_bytes(path, data)
 
     def __exit__(self, exc_type, exc, tb):
@@ -158,25 +204,11 @@ class ProjectCommit:
                     raise OSError("Recovery marker changed during save")
                 return
             if self.interrupted:
-                # Retain the original checkpoint across every failed retry. Only
-                # retire it after a matching image and project have been saved.
-                with tempfile.NamedTemporaryFile(
-                    dir=os.path.dirname(path), prefix=".mt-recovered-", suffix=".bak", delete=False,
-                ) as backup:
-                    recovered = backup.name
-                    placeholder = file_identity(os.fstat(backup.fileno()))
-                try:
-                    os.replace(path, recovered)
-                except OSError:
-                    try:
-                        if _unchanged(recovered, placeholder):
-                            os.unlink(recovered)
-                    except OSError as error:
-                        logger.warning("Could not remove empty backup %s: %s", recovered, error)
-                    raise
-                logger.warning("Preserved an interrupted project backup at %s", recovered)
-            else:
-                os.unlink(path)
+                # Only retire the marker after the original bytes are recoverable.
+                _recovery_copy(path, self.checkpoint, ".mt-recovered-")
+                if not _unchanged(path, identity):
+                    raise OSError("Recovery marker changed during backup")
+            os.unlink(path)
         except OSError as error:
             if exc_type is None:
                 raise ProjectRecoveryError(

@@ -250,13 +250,162 @@ def test_output_changed_while_queued_does_not_clear_pending_overwrite(tmp_path, 
     assert model.item_for_path(source).task_status == "pending"
 
 
+@pytest.mark.parametrize("mode", ["export_original", "export_translation", "translate_json_only"])
+def test_export_replaced_during_validation_is_not_counted(tmp_path, mode, monkeypatch):
+    import json
+
+    from services.task_audit_service import (
+        OutputDirectoryIndex,
+        TaskOutputPoller,
+        resolve_expected_output_path,
+    )
+
+    source = _save_dummy_image(tmp_path / "a.png")
+    dest = Path(resolve_expected_output_path(source, workflow_mode=mode))
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps({source: {"regions": []}}) if mode == "translate_json_only" else "text"
+    dest.write_text(text, encoding="utf-8")
+    validate = OutputDirectoryIndex.valid_reported_output
+
+    def truncate_after_validation(*args, **kwargs):
+        assert validate(*args, **kwargs)
+        dest.write_bytes(b"")
+        return True
+
+    monkeypatch.setattr(OutputDirectoryIndex, "valid_reported_output", truncate_after_validation)
+    poller = TaskOutputPoller({"files": [source], "workflow_mode": mode, "overwrite": False})
+    assert not poller.scan_next()
+
+
+@pytest.mark.parametrize("loaded", [True, False])
+@pytest.mark.parametrize("stop", [True, False])
+@pytest.mark.parametrize("replace", [True, False])
+def test_snapshot_never_replays_a_vanished_or_replaced_save(tmp_path, loaded, stop, replace):
+    from manga_translator.output_paths import OutputLayout, valid_output
+
+    folder = tmp_path / "chapter"
+    source = _save_dummy_image(folder / "page.png")
+    layout = OutputLayout.from_sources({source: str(folder)})
+    layout.capture_source(source)
+    model = FileCatalogModel()
+    if loaded:
+        model.set_snapshot(build_file_catalog_snapshot([str(folder)]))
+    scan = build_file_catalog_snapshot([str(folder)], generation=4, output_folder=str(tmp_path / "out"))
+    model.prepare_for_task_run([source], output_layout=layout, overwrite=True)
+    target = Path(_save_dummy_image(tmp_path / "out" / folder.name / "page.png"))
+    assert valid_output(str(target), layout=layout)
+    assert model.mark_file_translated(source, output_path=str(target))
+    stamp = target.stat().st_mtime_ns
+    target.rename(target.with_name("old.png"))
+    if replace:
+        _save_dummy_image(target)
+        os.utime(target, ns=(stamp, stamp))
+    if stop:
+        model.finish_task_run(scan_generation=4)
+    model.set_snapshot(scan)
+    assert not model.item_for_path(source).is_translated
+    assert model.snapshot.roots[0].translated_count == 0
+
+
+def test_stale_completion_cannot_restore_an_old_snapshot_of_the_same_target(tmp_path):
+    folder, out = tmp_path / "chapter", tmp_path / "out"
+    source = _save_dummy_image(folder / "page.png")
+    target = Path(_save_dummy_image(out / folder.name / "page.png"))
+    model = FileCatalogModel()
+    model.set_snapshot(build_file_catalog_snapshot([str(folder)]))
+    model.prepare_for_task_run([source], overwrite=True)
+    scan = build_file_catalog_snapshot([str(folder)], generation=3, output_folder=str(out))
+    assert scan.roots[0].translated_count == 1
+    _save_dummy_image(target, "blue")
+    assert model.mark_file_translated(source, output_path=str(target))
+    target.rename(out / "elsewhere.png")
+    model.finish_task_run(scan_generation=3)
+    model.set_snapshot(scan)
+    assert not model.item_for_path(source).is_translated
+    assert model.snapshot.roots[0].translated_count == 0
+    assert model.snapshot.roots[0].children[0].output_path is None
+
+
+@pytest.mark.parametrize("mode", ["export_original", "translate_json_only"])
+def test_invalidated_export_marker_cannot_promote_queued_results(tmp_path, mode):
+    import json
+
+    from services.task_audit_service import (
+        TaskOutputPoller,
+        resolve_expected_output_path,
+    )
+
+    from manga_translator.output_paths import pending_project_path, write_text_export
+
+    source = _save_dummy_image(tmp_path / "a.png")
+    dest = Path(resolve_expected_output_path(source, workflow_mode=mode))
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if mode == "export_original":
+        write_text_export(str(dest), "")
+    else:
+        dest.write_text(json.dumps({source: {"regions": []}}), encoding="utf-8")
+    model = FileCatalogModel()
+    model.set_snapshot(build_file_catalog_snapshot([source], workflow_mode=mode))
+    model.prepare_for_task_run([source], overwrite=True, workflow_mode=mode)
+    poller = TaskOutputPoller({"files": [source], "workflow_mode": mode, "overwrite": False})
+    hits = poller.scan_next()
+    assert list(hits) == [source]
+    if mode == "export_original":
+        marker = dest.with_name("." + dest.name + ".mt-empty")
+        marker.rename(marker.with_suffix(".moved"))
+    else:
+        Path(pending_project_path(str(dest))).write_bytes(b"")
+    assert not model.sync_output_paths(hits)
+    assert not model.item_for_path(source).is_translated
+
+
+@pytest.mark.parametrize("polled", [True, False])
+def test_thumbnail_uses_original_if_verified_file_is_replaced_before_reading(tmp_path, monkeypatch, polled):
+    from concurrent.futures import Future
+
+    from services.task_audit_service import TaskOutputPoller
+    from ui.widgets import file_list_view
+
+    source = _save_dummy_image(tmp_path / "a.png", "white")
+    out = tmp_path / "out"
+    dest = Path(_save_dummy_image(out / "a.png", "red"))
+    model = FileCatalogModel()
+    model.set_snapshot(build_file_catalog_snapshot([source], output_folder=None if polled else str(out)))
+    poller = TaskOutputPoller({"files": [source], "output_folder": str(out), "overwrite": False})
+    if polled:
+        assert model.sync_output_paths(poller.scan_next()) == (source,)
+    item = model.item_for_path(source)
+    previous = item.thumbnail_key
+    jobs = []
+
+    def queue(worker, *args):
+        jobs.append((worker, args))
+        return Future()
+
+    monkeypatch.setattr(file_list_view, "_thumbnail_executor", SimpleNamespace(submit=queue))
+    view = SimpleNamespace(
+        _thumbnail_size=40, _thumbnail_cache={}, _thumbnail_pending=set(), _view_generation=1,
+        _thumbnail_bridge=model, catalog_model=model,
+    )
+    file_list_view.FileListView._request_thumbnail(view, model.index(0, 0))
+    worker, args = jobs.pop()
+    stamp = dest.stat().st_mtime_ns
+    dest.rename(out / "first.png")
+    _save_dummy_image(dest, "blue")
+    os.utime(dest, ns=(stamp, stamp))
+    _, preview = worker(*args)
+    assert preview.pixelColor(0, 0).name() == "#ffffff"
+    assert model.sync_output_paths(poller.scan_next()) == (source,)
+    assert item.thumbnail_key != previous
+
+
 def test_replaced_image_between_validation_and_stat_is_not_counted(tmp_path, monkeypatch):
     from services.task_audit_service import OutputDirectoryIndex, TaskOutputPoller
 
     source = _save_dummy_image(tmp_path / "page.png")
     out = tmp_path / "out"
     target = Path(_save_dummy_image(out / "page.png"))
-    find = OutputDirectoryIndex.find_existing_output
+    find = OutputDirectoryIndex.find
 
     def replace_after_check(index, path, **kwargs):
         found = find(index, path, **kwargs)
@@ -264,7 +413,7 @@ def test_replaced_image_between_validation_and_stat_is_not_counted(tmp_path, mon
         target.write_bytes(b"broken")
         return found
 
-    monkeypatch.setattr(OutputDirectoryIndex, "find_existing_output", replace_after_check)
+    monkeypatch.setattr(OutputDirectoryIndex, "find", replace_after_check)
     poller = TaskOutputPoller({"files": [source], "output_folder": str(out), "overwrite": False})
     assert not poller.scan_next()
     _save_dummy_image(target)

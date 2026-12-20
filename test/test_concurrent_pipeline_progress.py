@@ -106,6 +106,58 @@ def test_slow_output_bounds_no_text_pages_without_starving_partial_batches(tmp_p
     assert all(ctx.input is None and ctx.img_rgb is None for ctx in results)
 
 
+def test_failed_disk_save_releases_pixels_but_preserves_the_error(tmp_path):
+    from PIL import Image
+
+    from manga_translator.manga_translator import MangaTranslator
+    from manga_translator.utils import Context
+
+    translator = MangaTranslator.__new__(MangaTranslator)
+    blocked = tmp_path / "output"
+    blocked.write_bytes(b"occupied")
+    ctx = Context(image_name=str(tmp_path / "a.png"), result=Image.new("RGB", (8, 8)))
+    assert not translator._save_and_cleanup_context(ctx, {"output_folder": str(blocked)})
+    assert ctx.translation_error and ctx.success is False
+    assert ctx.result is None and blocked.read_bytes() == b"occupied"
+
+
+@pytest.mark.parametrize("disk_output", [False, True])
+def test_concurrent_render_keeps_pixels_only_for_in_memory_output(tmp_path, disk_output):
+    import numpy as np
+    from PIL import Image
+
+    from manga_translator.manga_translator import MangaTranslator
+    from manga_translator.utils import Context
+
+    translator = MangaTranslator.__new__(MangaTranslator)
+    translator.verbose = translator.ignore_errors = False
+    translator.save_text = True
+    translator.set_cancel_check_callback(None)
+    translator._cleanup_gpu_memory = lambda: None
+    translator._current_save_info = {"output_folder": str(tmp_path / "out")} if disk_output else None
+    translator._save_inpainted_image = lambda *_args: None
+    path = str(tmp_path / "page.png")
+    image = Image.new("RGB", (8, 8), "red")
+    rgb = np.asarray(image)
+    ctx = Context(
+        image_name=path, input=image, img_rgb=rgb, text_regions=[],
+        img_inpainted=rgb, mask=np.ones((8, 8), dtype=np.uint8),
+    )
+    pipeline = ConcurrentPipeline(translator, batch_size=1)
+    pipeline.total_images = 1
+    pipeline.base_contexts[path] = ctx
+    pipeline.render_queue.put((ctx, None))
+    asyncio.run(pipeline._render_async())
+    assert len(pipeline._results) == 1 and pipeline._results[0] is ctx
+    assert not pipeline.base_contexts and ctx.input is None and ctx.img_rgb is None
+    if disk_output:
+        assert "inpainted" in ctx.translation_error.lower()
+        assert ctx.result is None and pipeline.failed_images == {path}
+    else:
+        assert ctx.success and ctx.result.getpixel((0, 0)) == (255, 0, 0)
+        ctx.result.close()
+
+
 def test_cancel_wakes_detection_while_waiting_for_a_slow_save():
     translator = _ProgressTranslator()
     pipeline = ConcurrentPipeline(translator, batch_size=2)
