@@ -124,6 +124,11 @@ class OutputLayout:
         except OSError:
             self._before.pop(key, None)
 
+    def capture_replanned_output(self, path: str) -> None:
+        """A name claimed by another task can move our write beyond the initial plan."""
+        if self._before and path_key(path) not in self._before:
+            self.capture_output(path)
+
     def changed_output(self, path: str, info: os.stat_result) -> bool | None:
         """Once a round has a baseline, an uncaptured alternate cannot prove a new write."""
         key = path_key(path)
@@ -357,7 +362,8 @@ def check_image(path: str) -> bool:
         except (SyntaxError, EOFError):
             return False
         except OSError as exc:
-            if exc.errno is None and "truncated" in str(exc).lower():
+            reason = str(exc).lower()
+            if exc.errno is None and ("truncated" in reason or "broken data stream" in reason):
                 return False
             raise
         except Image.DecompressionBombError as exc:
@@ -594,26 +600,32 @@ class OutputFileIndex:
         return files
 
     def find(
-        self, expected: str, *, alternate_for: str | None = None, min_mtime_ns: int = 0,
+        self, expected: str, *, source: str | None = None, allow_alternate: bool = False, min_mtime_ns: int = 0,
         layout: OutputLayout | None = None,
     ) -> str | None:
+        def valid_exact():
+            # A different page may claim this name after planning, even with a fixed format.
+            return valid_output(expected, min_mtime_ns, layout=layout) and (
+                source is None or self.belongs_to(expected, source)
+            )
+
         directory, name = os.path.split(os.path.abspath(expected))
         stem, extension = os.path.splitext(name)
         fallback = []
         for path in self._scan(directory).get(filename_bucket(stem), ()):
             if os.path.basename(path) == name:
-                return path if valid_output(expected, min_mtime_ns, layout=layout) else None
+                return path if valid_exact() else None
             candidate_stem, ext = os.path.splitext(os.path.basename(path))
             try:
                 if ext.lower() == extension.lower() and os.path.samefile(path, expected):
                     # Apply the overwrite cutoff to the requested spelling, then
                     # share that verified version with the filename returned by scandir.
-                    if not valid_output(expected, min_mtime_ns, layout=layout):
+                    if not valid_exact():
                         return None
                     if layout and (version := layout.verified_images.get(path_key(expected))):
                         layout.verified_images[path_key(path)] = version
                     return path
-                if not alternate_for or ext.lower() not in SUPPORTED_IMAGE_EXTENSIONS:
+                if not allow_alternate or not source or ext.lower() not in SUPPORTED_IMAGE_EXTENSIONS:
                     continue
                 if candidate_stem != stem and not os.path.samefile(path, os.path.join(directory, stem + ext)):
                     continue
@@ -622,8 +634,8 @@ class OutputFileIndex:
             fallback.append(path)
         # A different page may have populated the directory cache before this
         # output appeared. An exact path also works in a search-only directory.
-        if valid_output(expected, min_mtime_ns, layout=layout):
+        if valid_exact():
             return expected
-        if len(fallback) == 1 and self.belongs_to(fallback[0], alternate_for, require_map=True):
+        if len(fallback) == 1 and self.belongs_to(fallback[0], source, require_map=True):
             return fallback[0] if valid_output(fallback[0], min_mtime_ns, layout=layout) else None
         return None

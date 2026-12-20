@@ -629,8 +629,10 @@ class FileWorkspace(QWidget):
             self.view.viewport().update()
         return updated
 
-    def prepare_for_task_run(self, source_paths=None, *, overwrite=False, output_layout=None):
-        self.tree.prepare_for_task_run(source_paths, overwrite=overwrite, output_layout=output_layout)
+    def prepare_for_task_run(self, source_paths=None, *, overwrite=False, output_layout=None, workflow_mode="normal"):
+        self.tree.prepare_for_task_run(
+            source_paths, overwrite=overwrite, output_layout=output_layout, workflow_mode=workflow_mode,
+        )
         self.view.viewport().update()
 
     def clear_failure_states(self):

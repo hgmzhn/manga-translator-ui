@@ -23,6 +23,31 @@ from manga_translator.utils.path_manager import (
 )
 
 
+@pytest.mark.parametrize("forced", [False, True])
+@pytest.mark.parametrize("own", [False, True])
+def test_exact_match_rechecks_owner_when_output_appears_after_planning(tmp_path, forced, own):
+    source = tmp_path / "page.png"
+    _saved_image(source)
+    out = tmp_path / "out"
+    out.mkdir()
+    translator = _translator()
+    options = _save_info(out)
+    options["format"] = "png" if forced else None
+    plan_path = translator._calculate_output_path
+
+    def publish_after_planning(*args, **kwargs):
+        target = plan_path(*args, **kwargs)
+        _saved_image(Path(target))
+        owner = source if own else tmp_path / "other.png"
+        (out / "translation_map.json").write_text(json.dumps({target: str(owner)}), encoding="utf-8")
+        return target
+
+    translator._calculate_output_path = publish_after_planning
+    plan = plan_batch_inputs(translator, [(str(source), _config())], options)
+    assert plan.skipped_count == int(own)
+    assert len(plan.pending_items) == int(not own)
+
+
 def test_backend_plan_owns_existing_output_skip_and_resume_order(tmp_path):
     source_paths = [tmp_path / f"page-{index}.png" for index in range(1, 4)]
     for path in source_paths:

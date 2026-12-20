@@ -838,6 +838,7 @@ class MainWindow(FluentWindow):
                 info.get("files"),
                 overwrite=bool(info.get("overwrite", False)),
                 output_layout=info.get("output_layout"),
+                workflow_mode=info.get("workflow_mode") or "normal",
             )
             self._file_catalog_snapshot = self.main_view.file_list.catalog_model.snapshot
         self._output_sync_timer.start()
@@ -846,7 +847,9 @@ class MainWindow(FluentWindow):
     def _on_translating_state_sync(self, is_translating: bool):
         if not is_translating:
             self._stop_output_sync_polling()
-            self.main_view.file_list.catalog_model.finish_task_run()
+            self.main_view.file_list.catalog_model.finish_task_run(
+                scan_generation=self._main_catalog_generation if self._main_catalog_loading else None,
+            )
 
     def _stop_output_sync_polling(self):
         if self._output_sync_timer.isActive():

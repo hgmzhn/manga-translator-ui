@@ -303,6 +303,8 @@ class FileCatalogModel(QAbstractItemModel):
         self.snapshot = FileCatalogSnapshot.empty()
         self._task_active = False
         self._task_layout = None
+        self._task_workflow = "normal"
+        self._finishing_scan: int | None = None
         self._pending_overwrites: set[str] = set()
         self._early_completions: dict[str, CheckedOutput] = {}
 
@@ -405,9 +407,9 @@ class FileCatalogModel(QAbstractItemModel):
 
     def set_snapshot(self, snapshot: FileCatalogSnapshot) -> None:
         # A scan requested before a completion may finish after its signal. Keep
-        # only the active task's changes for the same source, never across tasks.
+        # changes for the active task or the one scan still in flight when stopped.
         completed = {}
-        if self._task_active:
+        if self._task_active or self._finishing_scan == snapshot.generation:
             completed = snapshot.unchanged_results(
                 self.snapshot,
                 self._early_completions | {
@@ -422,6 +424,9 @@ class FileCatalogModel(QAbstractItemModel):
                     for path, item in completed.items()
                 })
         self._early_completions.clear()
+        self._finishing_scan = None
+        if not self._task_active:
+            self._task_layout = None
         self.beginResetModel()
         self.snapshot = snapshot
         self._roots = [_CatalogItem(node, row=index) for index, node in enumerate(snapshot.roots)]
@@ -505,13 +510,16 @@ class FileCatalogModel(QAbstractItemModel):
         norm_json = os.path.abspath(json_path) if json_path else None
         norm_output = os.path.abspath(output_path) if output_path else None
         candidates = self._matching_items(source_path)
-        requires_output = any(item.requires_output for item in candidates)
+        text_export = self._task_workflow in {"export_original", "export_translation"}
+        requires_output = text_export or self._task_workflow == "translate_json_only" or any(
+            item.requires_output for item in candidates
+        )
         if requires_output and not norm_output:
             return ()
         output_mtime_ns = 0
         if norm_output:
             if not valid_output(
-                norm_output, text_output=requires_output,
+                norm_output, text_output=text_export or (not self._task_active and requires_output),
                 layout=self._task_layout, verified_only=self._task_layout is not None,
             ):
                 return ()
@@ -608,10 +616,13 @@ class FileCatalogModel(QAbstractItemModel):
         *,
         overwrite: bool = False,
         output_layout: OutputLayout | None = None,
+        workflow_mode: str = "normal",
     ) -> None:
         """新任务启动时清理旧失败状态；若覆盖输出，将本轮待处理文件置为进行中待翻译状态。"""
         self._task_active = True
         self._task_layout = output_layout
+        self._task_workflow = workflow_mode
+        self._finishing_scan = None
         self._early_completions.clear()
         self._pending_overwrites = {
             canonical_path_key(path) for path in (source_paths or self.image_paths()) if path
@@ -646,12 +657,15 @@ class FileCatalogModel(QAbstractItemModel):
             self.snapshot = self.snapshot.without_failures(cleared)
         self._emit_changes(changed_items)
 
-    def finish_task_run(self) -> None:
-        """Release pending items on cancel or completion without erasing real failures."""
+    def finish_task_run(self, *, scan_generation: int | None = None) -> None:
+        """Release pending pages, keeping saves only for a scan already in progress."""
         self._task_active = False
-        self._task_layout = None
+        self._task_workflow = "normal"
+        self._finishing_scan = scan_generation
+        if scan_generation is None:
+            self._task_layout = None
+            self._early_completions.clear()
         self._pending_overwrites.clear()
-        self._early_completions.clear()
         changed = []
         for item in self._image_items:
             if item.task_status == "pending":
@@ -685,12 +699,14 @@ class FileCatalogModel(QAbstractItemModel):
                 except OSError:
                     continue
                 target = os.path.abspath(output)
+            # Only new state needs a final version check. Never decode pixels on the UI thread.
+            candidates = [
+                item for item in candidates if item.completed_ns <= checked_ns
+                and not (item.is_translated and item.output_path == target and item.output_mtime_ns == mtime_ns)
+            ]
+            if not candidates or (isinstance(output, CheckedOutput) and not output.still_current()):
+                continue
             for item in candidates:
-                # A completion or a newer catalog may have arrived while the worker was reading.
-                if item.completed_ns > checked_ns:
-                    continue
-                if item.is_translated and item.output_path == target and item.output_mtime_ns == mtime_ns:
-                    continue
                 item.output_path = target
                 item.output_mtime_ns = mtime_ns
                 self._thumbnails.pop(canonical_path_key(item.path), None)
@@ -1472,8 +1488,11 @@ class FileListView(TreeView):
         *,
         overwrite: bool = False,
         output_layout: OutputLayout | None = None,
+        workflow_mode: str = "normal",
     ) -> None:
-        self.catalog_model.prepare_for_task_run(source_paths, overwrite=overwrite, output_layout=output_layout)
+        self.catalog_model.prepare_for_task_run(
+            source_paths, overwrite=overwrite, output_layout=output_layout, workflow_mode=workflow_mode,
+        )
         self.viewport().update()
 
     def clear_failure_states(self) -> None:

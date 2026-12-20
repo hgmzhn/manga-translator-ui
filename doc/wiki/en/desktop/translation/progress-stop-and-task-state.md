@@ -48,7 +48,7 @@ The progress card shows a detail line, a `current/total (percentage%)` counter, 
 
 The detail can include “批量处理中” or “并发处理中”, average seconds per image, estimated remaining time, skipped count, and failed count. The controller also writes `[current/total] message` to the state manager. Log output is throttled to roughly once per second, while the first, final, and boundary progress events are logged.
 
-Saving a page updates its folder’s progress. The app also checks existing outputs in small batches in the background and reconciles the complete results at the end. In concurrent mode, detection waits for capacity when rendering or saving falls behind. This limits the number of images kept in memory, including failed pages and pages without text.
+Saving a page updates its folder’s progress. The app also checks existing outputs in small batches in the background and reconciles the complete results at the end. If you start and stop a task while the list is still loading, pages confirmed as saved appear complete when the scan finishes. In concurrent mode, detection waits for capacity when rendering or saving falls behind. This limits the number of images kept in memory, including failed pages and pages without text.
 
 To resume after an interruption, add the same input folders at the same level, keep the output folder and format unchanged, and enable “Skip existing outputs (incremental)” before starting again. Valid outputs count towards progress. Missing or incomplete outputs still need processing.
 
@@ -63,7 +63,7 @@ Stopping is cooperative cancellation. It cannot guarantee interruption of an alr
 
 ### Completion or failure
 
-At completion, the app checks each submitted file against backend results and disk artifacts. Old or empty files cannot establish success in overwrite mode. The report groups failures and missing outputs by source folder. Select a row to inspect its paths and error. The copy action exports the affected originals in the background, preserves folder structure and adds suffixes such as `_2` or `_3` on name collisions. Wait for copying to finish before closing the report.
+At completion, the app checks each submitted file against backend results and disk artifacts. Old or truncated files cannot establish success in overwrite mode. A zero-byte text export for a blank page needs a matching `.mt-empty` marker. The report groups failures and missing outputs by source folder. Select a row to inspect its paths and error. The copy action exports the affected originals in the background, preserves folder structure and adds suffixes such as `_2` or `_3` on name collisions. If an extracted page has been replaced or removed, the earlier report skips it and reports the copy failure. Wait for copying to finish before closing the report.
 
 ![Folder report in the Chinese UI](/images/desktop/task-report.png)
 

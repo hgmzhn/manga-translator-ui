@@ -1045,6 +1045,25 @@ def test_intentional_empty_template_export_survives_audit_rescan_and_incremental
     assert not OutputDirectoryIndex().find_existing_output(source, workflow_mode=mode)
 
 
+def test_archive_failure_export_rejects_replaced_extracted_page(tmp_path):
+    from services.task_audit_service import OutputDirectoryIndex
+
+    from manga_translator.output_paths import OutputLayout
+
+    archive = str(tmp_path / "book.cbz")
+    source = _save_dummy_image(tmp_path / "extracted" / "page.png")
+    layout = OutputLayout.from_sources({source: archive})
+    layout.capture_source(source)
+    report = build_task_audit_report(
+        [source], {source: archive}, [{"original_path": source, "success": False, "error": "retry"}],
+        output_index=OutputDirectoryIndex(layout),
+    )
+    assert export_failed_files(report, str(tmp_path / "first")).copied_count == 1
+    Image.new("RGB", (19, 24), "red").save(source)
+    changed = export_failed_files(report, str(tmp_path / "second"))
+    assert not changed.copied_files and changed.errors
+
+
 def test_archive_cache_distinguishes_same_name_and_timestamp(tmp_path, monkeypatch):
     from desktop_qt_ui.utils import archive_extractor
 
@@ -1057,6 +1076,11 @@ def test_archive_cache_distinguishes_same_name_and_timestamp(tmp_path, monkeypat
         os.utime(path, (1600000000, 1600000000))
         caches.append(archive_extractor.get_temp_extract_dir(str(path)))
     assert caches[0] != caches[1]
+    # A new archive with a preserved timestamp must not reuse a directory
+    # whose pages are still held by a previous report.
+    path.write_bytes(b"another archive")
+    os.utime(path, (1600000000, 1600000000))
+    assert archive_extractor.get_temp_extract_dir(str(path)) != caches[-1]
 
 
 @pytest.mark.parametrize("mode", ["export_original", "export_translation", "translate_json_only"])
@@ -1324,7 +1348,8 @@ def test_editor_reuses_own_single_page_output_despite_unselected_sibling(tmp_pat
     project = Path(get_json_path(source))
     info = {"regions": [], "last_export_dir": str(out), "last_output_path": target}
     project.write_text(json.dumps({source: info}), encoding="utf-8")
-    assert service.build_output_path(options, source) == target
+    # A historical path alone cannot authorize replacing an occupied alternate.
+    assert service.build_output_path(options, source) == str(out / "page.jpg.png")
     # A different page's metadata and an explicitly conflicting map are not proof of ownership.
     separate = str(out / "page.jpg.png")
     project.write_text(json.dumps({sibling: info}), encoding="utf-8")
@@ -1336,6 +1361,32 @@ def test_editor_reuses_own_single_page_output_despite_unselected_sibling(tmp_pat
     assert service.build_output_path(options, source) == target
     options["cli"]["format"] = "webp"
     assert service.build_output_path(options, source) == str(out / "page.jpg.webp")
+
+
+def test_editor_never_uses_unowned_occupied_history_as_an_alternate_target(tmp_path):
+    from services.export_service import ExportService
+
+    from manga_translator.utils.path_manager import get_json_path
+
+    source = _save_dummy_image(tmp_path / "page.jpg")
+    out = tmp_path / "out"
+    out.mkdir()
+    other = out / "page.jpg_2.png"
+    Path(get_json_path(source)).write_text(json.dumps({source: {
+        "regions": [], "last_export_dir": str(out), "last_output_path": str(other),
+    }}), encoding="utf-8")
+    editor = ExportService()
+    config = {"cli": {"format": "png"}, "app": {"last_output_path": str(out)}}
+    earlier = editor.build_output_path(config, source)
+    assert earlier == str(other)
+    _save_dummy_image(other)
+    before = other.read_bytes()
+    assert editor.build_output_path(config, source) == str(out / "page.png")
+    with pytest.raises(FileExistsError):
+        editor._save_rendered_image(Image.new("RGB", (8, 6)), earlier, config, source_path=source)
+    assert other.read_bytes() == before
+    (out / "translation_map.json").write_text(json.dumps({earlier: source}), encoding="utf-8")
+    assert editor.build_output_path(config, source) == earlier
 
 
 def test_editor_later_sibling_reserves_a_previously_numbered_target(tmp_path):

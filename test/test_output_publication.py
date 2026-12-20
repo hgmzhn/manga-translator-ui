@@ -232,7 +232,8 @@ def test_overwrite_follows_the_output_symlink_without_replacing_it(tmp_path, edi
 
     from services.export_service import ExportService
 
-    source = str(tmp_path / "source.png")
+    source = str(tmp_path / "result.png")
+    _saved_image(Path(source))
     target = tmp_path / "out" / "target.png"
     target.parent.mkdir()
     _saved_image(target)
@@ -245,7 +246,8 @@ def test_overwrite_follows_the_output_symlink_without_replacing_it(tmp_path, edi
         pytest.skip(f"Symbolic links unavailable: {exc}")
     image = Image.new("RGB", (8, 6), "green")
     if editor:
-        ExportService()._save_rendered_image(image, str(output), {}, source_path=source)
+        config = {"app": {"last_output_path": str(output.parent)}}
+        ExportService()._save_rendered_image(image, str(output), config, source_path=source)
     else:
         assert _translator()._save_translated_image(image, str(output), source, overwrite=True)
     assert output.is_symlink()
@@ -311,6 +313,58 @@ def test_incremental_save_replaces_damaged_images_only_once(tmp_path, empty):
     assert translator._save_translated_image(Image.new("RGB", (3, 2)), str(destination), source, overwrite=False) is None
     with Image.open(destination) as result:
         assert result.size == (8, 6)
+
+
+def test_incremental_save_recovers_broken_png_stream_but_rejects_io_errors(tmp_path, monkeypatch):
+    from manga_translator.output_paths import check_image
+
+    source = str(tmp_path / "page.png")
+    output = tmp_path / "result.png"
+    Image.new("RGB", (20, 30), "red").save(output)
+    data = bytearray(output.read_bytes())
+    data[data.index(b"IDAT") + 4] = 0  # Invalid compression header inside the image stream.
+    output.write_bytes(data)
+    assert not check_image(str(output))
+    assert _translator()._save_translated_image(Image.new("RGB", (8, 6)), str(output), source, overwrite=False)
+    assert check_image(str(output))
+    with Image.open(output) as result:
+        assert result.size == (8, 6)
+
+    for error in (PermissionError(13, "truncated"), OSError("unknown decoder issue")):
+        def unavailable(*_args, reason=error, **_kwargs):
+            raise reason
+
+        monkeypatch.setattr(Image, "open", unavailable)
+        with pytest.raises(type(error)):
+            check_image(str(output))
+
+
+def test_replanned_output_is_tracked_before_overwrite_on_coarse_filesystems(tmp_path):
+    import os
+    import time
+
+    from manga_translator.output_paths import OutputLayout, valid_output
+
+    source = str(tmp_path / "page.png")
+    _saved_image(Path(source))
+    out = tmp_path / "out"
+    out.mkdir()
+    target = out / "page.png"
+    layout = OutputLayout.from_sources({source: None})
+    layout.capture_output(str(target))
+    _saved_image(target)
+    (out / "translation_map.json").write_text(json.dumps({str(target): "another.png"}), encoding="utf-8")
+    info = dict(_save_info(out), output_layout=layout, overwrite=True)
+    translator = _translator()
+    image = Image.new("RGB", (8, 6), "red")
+    ctx = Context(image_name=source, input=image, result=image.copy(), text_regions=[])
+    minimum = time.time_ns()
+    assert translator._save_and_cleanup_context(ctx, info, _config())
+    assert ctx.output_path != str(target)
+    # Coarse timestamps can round a newly written alternate down by one second.
+    stamp = minimum - 1_000_000_000
+    os.utime(ctx.output_path, ns=(stamp, stamp))
+    assert valid_output(ctx.output_path, minimum, layout=layout)
 
 
 def test_parallel_incremental_writers_publish_one_matching_pair(tmp_path):
@@ -911,6 +965,48 @@ def test_implicit_project_link_cannot_redirect_an_edit_to_another_directory(tmp_
         _translator(save_text=True)._write_project_metadata(ctx, _config())
         assert not ctx.success
     assert project.is_symlink() and external.read_bytes() == previous
+
+
+@pytest.mark.parametrize("backup_allowed", [True, False])
+def test_recovery_preserves_edits_from_a_version_that_ignored_the_checkpoint(tmp_path, monkeypatch, backup_allowed):
+    from manga_translator.output_paths import pending_project_path
+    from manga_translator.output_publication import ProjectCommit
+
+    source = str(tmp_path / "page.png")
+    project = tmp_path / "book.json"
+    marker = Path(pending_project_path(str(project)))
+
+    def page(text):
+        return json.dumps({source: {"regions": [{"text": text}]}}).encode()
+
+    marker.write_bytes(page("previous"))
+    project.write_bytes(page("manual correction"))
+
+    def recover():
+        with ProjectCommit() as writer:
+            writer.write(str(project), page("regenerated"), source=source)
+
+    if not backup_allowed:
+        import tempfile
+
+        create = tempfile.NamedTemporaryFile
+
+        def deny_copy(*args, **kwargs):
+            if kwargs.get("prefix") == ".mt-unconfirmed-":
+                raise PermissionError("backup unavailable")
+            return create(*args, **kwargs)
+
+        monkeypatch.setattr(tempfile, "NamedTemporaryFile", deny_copy)
+        with pytest.raises(PermissionError, match="backup unavailable"):
+            recover()
+        assert marker.read_bytes() == page("previous")
+        assert project.read_bytes() == page("manual correction")
+        return
+
+    recover()
+    assert project.read_bytes() == page("regenerated") and not marker.exists()
+    assert [p.read_bytes() for p in tmp_path.glob(".mt-recovered-*.bak")] == [page("previous")]
+    assert [p.read_bytes() for p in tmp_path.glob(".mt-unconfirmed-*.bak")] == [page("manual correction")]
 
 
 @pytest.mark.parametrize("had_project", [False, True])

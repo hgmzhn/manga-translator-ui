@@ -145,8 +145,14 @@ def get_temp_extract_dir(archive_path: str) -> str:
     # Identical archive names and timestamps are common across different series.
     # Keep each source in its own extraction cache, even on case-sensitive filesystems.
     identity = _archive_cache_id(archive_path)
-    mtime = os.stat(archive_path).st_mtime_ns if os.path.exists(archive_path) else 0
-    unique_name = f"{identity}_{mtime}"
+    # A report can still own the previous extraction when an archive is
+    # replaced with a different size but the same modification time.
+    try:
+        info = os.stat(archive_path)
+        version = f"{info.st_mtime_ns}_{info.st_size}"
+    except FileNotFoundError:
+        version = "0_0"
+    unique_name = f"{identity}_{version}"
 
     return os.path.join(base_temp, unique_name)
 
@@ -479,7 +485,7 @@ def cleanup_archive_temp(archive_path: str, *, extracted_dir: Optional[str] = No
     expected = _archive_cache_id(archive_path)
     if (
         os.path.realpath(os.path.dirname(temp_dir)) != os.path.realpath(root)
-        or not re.fullmatch(rf"{expected}_-?[0-9]+", os.path.basename(temp_dir))
+        or not re.fullmatch(rf"{expected}_-?[0-9]+_[0-9]+", os.path.basename(temp_dir))
         or os.path.islink(temp_dir) or os.path.isjunction(temp_dir)
     ):
         raise ValueError("Unexpected archive cache path")

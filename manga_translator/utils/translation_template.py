@@ -138,11 +138,9 @@ def _render_template_items(items, template_parts, fallback_field: str) -> str:
     if not items:
         return prefix + suffix
 
-    formatted_items = []
-    for item in items:
-        formatted_item = item_template.replace('<original>', item['original'])
-        formatted_item = formatted_item.replace('<translated>', item['translated'])
-        formatted_items.append(formatted_item)
+    # Expand the template once. Text inserted from a page may itself contain a placeholder.
+    fields = re.compile(r"<(original|translated)>")
+    formatted_items = [fields.sub(lambda match: item[match[1]], item_template) for item in items]
     return prefix + separator.join(formatted_items) + suffix
 
 

@@ -272,8 +272,8 @@ class ExportService:
             # directory. Only reuse a compatible image name in this output folder.
             stem, ext = os.path.splitext(os.path.basename(previous))
             numbered = stem.startswith(name + "_") and stem[len(name) + 1:].isdigit()
-            # A single-page selection can have a plain name even when a sibling
-            # exists on disk. Respect the project unless a later save reassigned it.
+            # A project can suggest a filename. Replacing an existing alternate
+            # requires a matching output map, even when the project names it.
             compatible = stem in {name, os.path.splitext(name)[0]} or numbered
             if compatible and ext.lower() in SUPPORTED_IMAGE_EXTENSIONS and (not fmt or ext.lower() == "." + fmt):
                 if path_key(previous) == path_key(target):
@@ -281,7 +281,7 @@ class ExportService:
                 owner = owners.get(os.path.normcase(os.path.basename(previous)))
                 if owner and owner != path_key(source_path):
                     return target
-                if OutputFileIndex().belongs_to(previous, source_path):
+                if not os.path.lexists(previous) or OutputFileIndex().belongs_to(previous, source_path, require_map=True):
                     return previous
         return target
 
@@ -900,6 +900,10 @@ class ExportService:
                 if target != publication_target(output_path, source_path):
                     raise OSError("Output target changed during encoding")
                 with mapped_output(output_path, source_path):
+                    if source_path and os.path.lexists(output_path):
+                        # An unowned file may have appeared while rendering.
+                        if path_key(self.build_output_path(config, source_path)) != path_key(output_path):
+                            raise FileExistsError(f"Editor output changed during rendering: {output_path}")
                     _atomic_replace_file(temp_output_path, target, logger=self.logger)
             self.logger.info(f"Image saved: {output_path}")
 

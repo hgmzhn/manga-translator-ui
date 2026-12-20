@@ -894,11 +894,10 @@ def batch_update_directory_translations(
         if not image_path:
             results.append(f"✗ {os.path.basename(json_path)}: 无法唯一确定工程对应的原图")
             continue
-        if os.path.dirname(os.path.abspath(json_path)) == os.path.dirname(image_path):
-            # Legacy text files live next to the project.
+        txt_path = get_original_txt_path(image_path, create_dir=False, output_format=output_format)
+        if not os.path.lexists(txt_path) and os.path.dirname(os.path.abspath(json_path)) == os.path.dirname(image_path):
+            # Older projects may still have their edits beside the JSON.
             txt_path = os.path.splitext(json_path)[0] + ".txt"
-        else:
-            txt_path = get_original_txt_path(image_path, create_dir=False, output_format=output_format)
 
         if not os.path.exists(txt_path):
             logger.warning(f"Could not find matching TXT file for '{os.path.basename(json_path)}', skipping.")
