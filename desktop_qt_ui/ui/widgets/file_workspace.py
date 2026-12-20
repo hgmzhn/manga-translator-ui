@@ -215,18 +215,23 @@ class _WorkspaceDelegate(QStyledItemDelegate):
                 elif prog_font.pixelSize() > 0:
                     prog_font.setPixelSize(max(11, prog_font.pixelSize() - 1))
                 prog_metrics = QFontMetrics(prog_font)
-                prog_width = prog_metrics.horizontalAdvance(progress_text) + 4
-                prog_rect = QRect(rect.right() - 12 - prog_width, rect.top(), prog_width, rect.height())
-                painter.save()
-                painter.setFont(prog_font)
-                painter.setPen(QColor(140, 140, 140))
-                painter.drawText(
-                    prog_rect,
-                    int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter),
-                    progress_text,
-                )
-                painter.restore()
-                right_reserved = (rect.right() - prog_rect.left()) + 12
+                max_prog_width = max(0, rect.right() - 12 - (icon_rect.right() + 12 + 48))
+                if max_prog_width > 24:
+                    elided_progress = prog_metrics.elidedText(
+                        progress_text, Qt.TextElideMode.ElideRight, max_prog_width
+                    )
+                    prog_width = min(max_prog_width, prog_metrics.horizontalAdvance(elided_progress) + 4)
+                    prog_rect = QRect(rect.right() - 12 - prog_width, rect.top(), prog_width, rect.height())
+                    painter.save()
+                    painter.setFont(prog_font)
+                    painter.setPen(QColor(140, 140, 140))
+                    painter.drawText(
+                        prog_rect,
+                        int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter),
+                        elided_progress,
+                    )
+                    painter.restore()
+                    right_reserved = (rect.right() - prog_rect.left()) + 12
             elif total > 0:
                 bar_width = 88
                 bar_height = 6
@@ -328,6 +333,9 @@ class _WorkspaceDelegate(QStyledItemDelegate):
             elif translated:
                 status = self._t("Translated")
                 status_color = QColor("#6BCB77" if isDarkTheme() else "#0F9D58")
+            elif getattr(node, "outputs_checking", False):
+                status = self._t("Scanning...")
+                status_color = QColor(140, 140, 140)
             else:
                 status = self._t("Untranslated")
                 status_color = QColor(127, 127, 127)

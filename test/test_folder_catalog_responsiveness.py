@@ -964,6 +964,159 @@ def test_file_list_view_accepts_preliminary_after_loading_placeholder_and_reject
     view._on_catalog_preliminary(channel, 1, prelim)
     assert view.catalog_model.item_for_path(page).is_translated is True
 
+    # A stale queued loading signal must never roll _expected_catalog_generation backward.
+    view._expected_catalog_generation = 5
+    view._on_catalog_loading(channel, 2)
+    assert view._expected_catalog_generation == 5
+    assert view.catalog_model.image_paths() == (page,)
+
+
+def test_main_window_keeps_verified_snapshot_isolated_during_preliminary_phase(tmp_path, request):
+    from PyQt6.QtCore import QRect
+    from PyQt6.QtGui import QImage, QPainter
+    from PyQt6.QtWidgets import QStyleOptionViewItem
+    from services.file_list_data_service import FileCatalogSnapshot
+    from ui.main_window import MainWindow
+    from ui.widgets.file_list_view import FileListView
+
+    folder, out = tmp_path / "vol", tmp_path / "out"
+    p1 = _save_dummy_image(folder / "01.png")
+    p2 = _save_dummy_image(folder / "02.png")
+    out1 = _save_dummy_image(out / "vol" / "01.png", "green")
+    jdir = folder / "manga_translator_work" / "json"
+    jdir.mkdir(parents=True)
+    j1 = jdir / "01_translations.json"
+    j1.write_text(__import__("json").dumps({p1: {"regions": []}}), encoding="utf-8")
+
+    workspace = managed_widget(request, FileWorkspace())
+    batch_snapshots = []
+    window = SimpleNamespace(
+        main_view=SimpleNamespace(
+            file_list=workspace,
+            batch_edit_panel=SimpleNamespace(set_catalog_snapshot=batch_snapshots.append),
+        ),
+        _main_catalog_generation=1,
+        _main_catalog_loading=True,
+        _file_catalog_snapshot=FileCatalogSnapshot.empty(),
+        _archive_results={},
+        _pending_task_failure_markers={},
+        _pending_editor_open=None,
+        editor_view=None,
+        editor_logic=None,
+        logger=SimpleNamespace(warning=lambda *_: None),
+    )
+
+    prelims = []
+    final = build_file_catalog_snapshot(
+        [str(folder)], generation=1, output_folder=str(out), on_preliminary=prelims.append,
+    )
+    assert len(prelims) == 1
+    MainWindow._on_main_preliminary_ready(window, "main", 1, prelims[0])
+    assert workspace.catalog_model.snapshot.output_verified is False
+
+    # Paint narrow-width folder and expanded image tile cleanly while outputs_checking is True.
+    workspace.view.workspace_model.toggle_folder(str(folder))
+    for width, height, row in ((180, 44, 0), (140, 180, 1)):
+        canvas = QImage(width, height, QImage.Format.Format_ARGB32)
+        painter = QPainter(canvas)
+        try:
+            opt = QStyleOptionViewItem()
+            opt.rect = QRect(0, 0, width, height)
+            opt.font = workspace.view.font()
+            workspace.view._delegate.paint(painter, opt, workspace.view.workspace_model.index(row, 0))
+        finally:
+            painter.end()
+
+    # Also exercise FileCatalogDelegate.paint on a Phase-1 image row.
+    tree_view = managed_widget(request, FileListView())
+    tree_view.set_snapshot(prelims[0])
+    tree_canvas = QImage(300, 56, QImage.Format.Format_ARGB32)
+    tree_painter = QPainter(tree_canvas)
+    try:
+        opt = QStyleOptionViewItem()
+        opt.rect = QRect(0, 0, 300, 56)
+        opt.font = tree_view.font()
+        tree_view._delegate.paint(tree_painter, opt, tree_view.catalog_model.index_for_path(p1))
+    finally:
+        tree_painter.end()
+
+    # Live translation completion during Phase 1 must NOT overwrite _file_catalog_snapshot
+    # with an unverified preliminary snapshot or push json_by_file={} to batch_edit_panel.
+    MainWindow._on_file_translated(window, {"source_path": p1, "output_path": out1})
+    assert window._file_catalog_snapshot.output_verified is True
+    assert not batch_snapshots
+
+    # Live failure during Phase 1 must NOT wipe catalog_model.snapshot back to empty.
+    MainWindow._on_file_failed(window, {"source_path": p2, "error": "boom"})
+    assert len(workspace.catalog_model.snapshot.files) == 2
+    assert workspace.catalog_model.item_for_path(p2).failed is True
+
+    # Phase 2 verified snapshot publishes complete json_by_file to batch_edit_panel.
+    MainWindow._on_main_catalog_ready(window, "main", 1, final)
+    assert window._file_catalog_snapshot.output_verified is True
+    assert len(batch_snapshots) == 1 and batch_snapshots[0].json_by_file.get(p1) == str(j1)
+
+
+def test_early_completions_do_not_revive_obsolete_output_across_preliminary_mixed_case(tmp_path):
+    from manga_translator.output_paths import OutputLayout, valid_output
+
+    folder, out = tmp_path / "MixedCaseVol", tmp_path / "OutDir"
+    page = _save_dummy_image(folder / "Page01.png")
+
+    layout = OutputLayout.from_sources({page: str(folder)})
+    layout.capture_source(page)
+    prelims = []
+    # Scan starts before any output exists on disk.
+    final_snap = build_file_catalog_snapshot(
+        [str(folder)], generation=3, output_folder=str(out), on_preliminary=prelims.append,
+    )
+    assert len(prelims) == 1
+    assert final_snap.roots[0].translated_count == 0
+
+    model = FileCatalogModel()
+    model.prepare_for_task_run([page], overwrite=True, output_layout=layout)
+    out_a = _save_dummy_image(out / "MixedCaseVol" / "Page01.png", "green")
+    assert valid_output(out_a, layout=layout)
+    # Recorded before Phase 1 => lands in _early_completions under canonical lowercase key.
+    assert model.mark_file_translated(page, output_path=out_a)
+    model.set_snapshot(prelims[0])
+
+    # Newer save writes out_b, which then vanishes while out_a remains on disk.
+    out_b = _save_dummy_image(out / "MixedCaseVol" / "Page01.jpg", "blue")
+    assert valid_output(out_b, layout=layout)
+    assert model.mark_file_translated(page, output_path=out_b)
+    Path(out_b).unlink()
+
+    model.finish_task_run(scan_generation=3)
+    model.set_snapshot(final_snap)
+    assert model.item_for_path(page).is_translated is False
+    assert model.item_for_path(page).output_path is None
+
+
+def test_corrupt_translation_map_is_not_permanently_cached_as_missing(tmp_path):
+    import json
+
+    from manga_translator.output_paths import OutputFileIndex
+
+    out = tmp_path / "out"
+    target = _save_dummy_image(out / "01.png")
+    src_a = _save_dummy_image(tmp_path / "a" / "01.png")
+    src_b = _save_dummy_image(tmp_path / "b" / "01.png")
+    map_file = out / "translation_map.json"
+    map_file.write_text("{truncated", encoding="utf-8")
+
+    index = OutputFileIndex(snapshot_cache=True)
+    # Truncated JSON fails to parse, so ownership is temporarily unknown.
+    assert index.candidate_image_for_find(target, source=src_a) == target
+
+    # Once a valid map is published assigning target to src_b, even cached candidate
+    # lookup must detect the updated file version instead of keeping _MISSING_MAP.
+    map_file.write_text(json.dumps({target: src_b}), encoding="utf-8")
+    assert index.candidate_image_for_find(target, source=src_a) is None
+    assert index.candidate_image_for_find(target, source=src_b) == target
+    assert index.find(target, source=src_a) is None
+    assert index.find(target, source=src_b) == target
+
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q"]))

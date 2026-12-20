@@ -428,12 +428,14 @@ class FileCatalogModel(QAbstractItemModel):
         # changes for the active task or the one scan still in flight when stopped.
         completed = {}
         if self._task_active or self._finishing_scan == snapshot.generation:
+            # Key canonically so live items always supersede earlier entries even on case-insensitive paths.
+            live_completions = dict(self._early_completions)
+            for item in self._image_items:
+                if item.task_status == "translated" and item.output_check:
+                    live_completions[canonical_path_key(item.path)] = item.output_check
             completed = snapshot.unchanged_results(
                 self.snapshot,
-                self._early_completions | {
-                    item.path: item.output_check for item in self._image_items
-                    if item.task_status == "translated" and item.output_check
-                },
+                live_completions,
                 self._task_layout.source_versions if self._task_layout is not None else None,
                 completion_time=lambda item: item.completed_ns,
             )
@@ -446,7 +448,7 @@ class FileCatalogModel(QAbstractItemModel):
                         if not final:
                             # Retain invalidated completions until the final verified snapshot
                             # arrives so an obsolete scan entry cannot revive a vanished save.
-                            self._early_completions.setdefault(canonical_path_key(path), item)
+                            self._early_completions[canonical_path_key(path)] = item
                 snapshot = snapshot.with_task_completions(completed, invalidated=stale)
         if final:
             self._early_completions.clear()
@@ -589,11 +591,14 @@ class FileCatalogModel(QAbstractItemModel):
             item_key = canonical_path_key(item.path)
             self._thumbnails.pop(item_key, None)
             self._thumbnail_keys.pop(item_key, None)
+            self._early_completions.pop(item_key, None)
             item.task_status = "translated"
             item.completed_ns = checked.completed_ns if checked else time.perf_counter_ns()
             item.translated_count = 1
-            self._pending_overwrites.discard(canonical_path_key(item.path))
+            self._pending_overwrites.discard(item_key)
             updated_paths.append(item.path)
+        if updated_paths:
+            self._early_completions.pop(canonical_path_key(source_path), None)
         self._emit_changes(candidates)
 
         if snapshot is not None:
@@ -753,6 +758,7 @@ class FileCatalogModel(QAbstractItemModel):
                 item_key = canonical_path_key(item.path)
                 self._thumbnails.pop(item_key, None)
                 self._thumbnail_keys.pop(item_key, None)
+                self._early_completions.pop(item_key, None)
                 item.task_status = "translated"
                 item.completed_ns = checked.completed_ns
                 item.translated_count = 1
@@ -979,6 +985,9 @@ class FileCatalogDelegate(QStyledItemDelegate):
             elif node.is_translated:
                 status = "Translated"
                 status_color = QColor("#6BCB77" if dark else "#0F9D58")
+            elif getattr(node, "outputs_checking", False):
+                status = "Scanning..."
+                status_color = QColor(255, 255, 255, 150) if dark else QColor(0, 0, 0, 130)
             else:
                 status = "Untranslated"
                 status_color = QColor(255, 255, 255, 150) if dark else QColor(0, 0, 0, 130)
@@ -1257,7 +1266,7 @@ class FileListView(TreeView):
 
     @pyqtSlot(str, int)
     def _on_catalog_loading(self, channel: str, generation: int) -> None:
-        if channel != self._channel:
+        if channel != self._channel or generation < self._expected_catalog_generation:
             return
         self._expected_catalog_generation = generation
         self.set_loading()

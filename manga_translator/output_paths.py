@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import stat
@@ -374,7 +375,23 @@ def write_text_export(path: str, content: str) -> None:
             _write_empty_text(target)
 
 
+def _require_writable_target(target: str) -> int | None:
+    """Reject read-only regular targets before staging, and return POSIX mode to preserve."""
+    try:
+        info = os.stat(target)
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        return None
+    # POSIX rename only checks parent directory permissions; checking before staging
+    # also prevents temp/marker/checkpoint side effects for read-only targets on Windows.
+    if not os.access(target, os.W_OK):
+        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), target)
+    return (stat.S_IMODE(info.st_mode) & 0o777) if os.name != "nt" else None
+
+
 def _write_empty_text(path: str) -> None:
+    mode = _require_writable_target(path)
     marker = _empty_text_marker(path)
     previous = None
     if os.path.lexists(marker):
@@ -388,8 +405,8 @@ def _write_empty_text(path: str) -> None:
     with tempfile.NamedTemporaryFile(dir=os.path.dirname(os.path.abspath(path)), delete=False) as stream:
         staged = stream.name
     try:
-        if os.name != "nt" and os.path.isfile(path):
-            os.chmod(staged, stat.S_IMODE(os.stat(path).st_mode) & 0o777)
+        if mode is not None:
+            os.chmod(staged, mode)
         signature = _empty_text_signature(os.stat(staged))
         if previous is None:
             # An occupied name must never be deleted when exclusive creation fails.
@@ -524,34 +541,33 @@ def prefetch_readable_images(
     # Initialize Pillow plugin registries once before worker threads decode concurrently.
     Image.init()
 
-    parallel_targets: list[tuple[str, tuple[int, ...], int]] = []
-    for path, version in candidates:
-        if cancel_event is not None and cancel_event.is_set():
-            return
-        est_bytes = _estimated_decoded_bytes(path)
-        if est_bytes is None or est_bytes > max_parallel_image_bytes:
-            # Leave oversized or unreadable-header images to serial validation.
-            continue
-        parallel_targets.append((path, version, est_bytes))
-
-    if not parallel_targets:
-        return
-    if len(parallel_targets) == 1:
+    if len(candidates) == 1:
         if cancel_event is None or not cancel_event.is_set():
-            try:
-                _readable_image(parallel_targets[0][0], parallel_targets[0][1])
-            except (OSError, ValueError):
-                pass
+            path, version = candidates[0]
+            est_bytes = _estimated_decoded_bytes(path)
+            if est_bytes is not None and est_bytes <= max_parallel_image_bytes:
+                try:
+                    _readable_image(path, version)
+                except (OSError, ValueError):
+                    pass
         return
 
-    workers = min(len(parallel_targets), max_workers or min(8, max(2, os.cpu_count() or 4)))
+    default_workers = min(8, max(2, os.cpu_count() or 4))
+    worker_limit = max(1, int(max_workers)) if max_workers is not None else default_workers
+    workers = min(len(candidates), worker_limit)
     budget = max(1, int(memory_budget_bytes))
     budget_cond = threading.Condition()
     in_flight_bytes = 0
 
-    def _probe(item: tuple[str, tuple[int, ...], int]) -> None:
+    def _probe(item: tuple[str, tuple[int, ...]]) -> None:
         nonlocal in_flight_bytes
-        path, version, est_bytes = item
+        if cancel_event is not None and cancel_event.is_set():
+            return
+        path, version = item
+        est_bytes = _estimated_decoded_bytes(path)
+        if est_bytes is None or est_bytes > max_parallel_image_bytes:
+            # Leave oversized or unreadable-header images to serial validation.
+            return
         with budget_cond:
             while (
                 in_flight_bytes > 0
@@ -574,7 +590,7 @@ def prefetch_readable_images(
     executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="image_check")
     futures = []
     try:
-        for item in parallel_targets:
+        for item in candidates:
             if cancel_event is not None and cancel_event.is_set():
                 break
             futures.append(executor.submit(_probe, item))
@@ -682,6 +698,7 @@ def read_project_regions(path: str, source: str, *, sidecar: bool) -> list | Non
 def atomic_write_bytes(path: str, content: bytes) -> tuple[int, ...]:
     """Publish complete metadata only after the same-directory temporary file closes."""
     target = os.path.realpath(path)
+    _require_writable_target(target)
     temporary = None
     try:
         with tempfile.NamedTemporaryFile(dir=os.path.dirname(target), suffix=".tmp", delete=False) as stream:
@@ -689,8 +706,9 @@ def atomic_write_bytes(path: str, content: bytes) -> tuple[int, ...]:
             stream.write(content)
             stream.flush()
             os.fsync(stream.fileno())
-        if os.name != "nt" and os.path.isfile(target):
-            os.chmod(temporary, stat.S_IMODE(os.stat(target).st_mode))
+        mode = _require_writable_target(target)
+        if mode is not None:
+            os.chmod(temporary, mode)
         identity = file_identity(os.stat(temporary))
         os.replace(temporary, target)
         temporary = None
@@ -854,22 +872,28 @@ class OutputFileIndex:
             cached = self._sources.get(dir_key)
             if cached is _MISSING_MAP:
                 return set()
-            if cached is not None:
+            if cached is not None and cached[1] is not None:
                 return cached[1].sources(path)
-            status = self._dir_status.get(dir_key)
-            if status == "missing" or (status == "scanned" and dir_key not in self._dirs_with_map):
-                self._sources[dir_key] = _MISSING_MAP
-                return set()
+            if cached is None:
+                status = self._dir_status.get(dir_key)
+                if status == "missing" or (status == "scanned" and dir_key not in self._dirs_with_map):
+                    self._sources[dir_key] = _MISSING_MAP
+                    return set()
         map_path = os.path.join(directory, "translation_map.json")
         try:
             version = file_version(os.stat(map_path))
             cached = self._sources.get(dir_key)
             if not cached or cached is _MISSING_MAP or cached[0] != version:
-                with open(map_path, encoding="utf-8-sig") as stream:
-                    raw = json.load(stream)
+                try:
+                    with open(map_path, encoding="utf-8-sig") as stream:
+                        raw = json.load(stream)
+                except ValueError:
+                    # Do not cache a corrupt or mid-write map as permanently missing;
+                    # key the invalid sentinel to this stat version so updates reload immediately.
+                    self._sources[dir_key] = version, None
+                    return set()
                 if not isinstance(raw, dict):
-                    if self._snapshot_cache:
-                        self._sources[dir_key] = _MISSING_MAP
+                    self._sources[dir_key] = version, None
                     return set()
                 symlinks = (
                     self._dir_symlinks.get(dir_key)
@@ -877,10 +901,13 @@ class OutputFileIndex:
                     else None
                 )
                 self._sources[dir_key] = version, OutputOwners(directory, raw, symlinks=symlinks)
-            return self._sources[dir_key][1].sources(path)
-        except (FileNotFoundError, NotADirectoryError, ValueError):
+            owners = self._sources[dir_key][1]
+            return owners.sources(path) if owners is not None else set()
+        except (FileNotFoundError, NotADirectoryError):
             if self._snapshot_cache:
                 self._sources[dir_key] = _MISSING_MAP
+            else:
+                self._sources.pop(dir_key, None)
             return set()
         except OSError:
             return set()
