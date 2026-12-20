@@ -491,11 +491,12 @@ class BatchEditPanel(CardWidget):
         self._editor_reload = reload_callback
 
     def _json_paths(self) -> list[str]:
-        seen: dict[str, None] = {}
+        seen: dict[str, str] = {}
         for json_path in self._json_by_file.values():
             if json_path:
-                seen.setdefault(os.path.abspath(json_path), None)
-        return list(seen)
+                key = os.path.normcase(os.path.realpath(json_path))
+                seen.setdefault(key, os.path.abspath(json_path))
+        return list(seen.values())
 
     def _update_scope_label(self) -> None:
         self.scope_label.setText(

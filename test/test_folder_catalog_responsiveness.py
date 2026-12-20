@@ -1345,6 +1345,30 @@ def test_final_validation_rechecks_negative_json_cache_after_preliminary_snapsho
         )
     assert snap_multi_ab.json_by_file.get(p_ma) == str(j_ma_legacy)
 
+    # 10. Empty 0-byte placeholder JSON files must NOT repeatedly invalidate _json_index.
+    vol_empty_jsons = tmp_path / "vol_empty_jsons"
+    jdir_empty = vol_empty_jsons / "manga_translator_work" / "json"
+    jdir_empty.mkdir(parents=True)
+    for i in range(6):
+        _save_dummy_image(vol_empty_jsons / f"{i:02d}.png")
+        (jdir_empty / f"{i:02d}_translations.json").write_bytes(b"")
+
+    from manga_translator.output_paths import OutputFileIndex
+
+    invalidations = 0
+    real_invalidate = OutputFileIndex.invalidate_directory
+
+    def track_invalidate(self, directory):
+        nonlocal invalidations
+        invalidations += 1
+        return real_invalidate(self, directory)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(OutputFileIndex, "invalidate_directory", track_invalidate)
+        snap_empty_jsons = build_file_catalog_snapshot([str(vol_empty_jsons)], generation=20)
+    assert snap_empty_jsons.roots[0].file_count == 6 and not snap_empty_jsons.json_by_file
+    assert invalidations == 0
+
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q"]))
