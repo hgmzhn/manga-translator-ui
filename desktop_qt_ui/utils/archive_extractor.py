@@ -205,6 +205,17 @@ def get_temp_extract_dir(archive_path: str, *, digest: Optional[str] = None) -> 
     return candidate
 
 
+def _render_page(page, output_dir: str, number: int) -> str:
+    import fitz
+
+    path = os.path.join(output_dir, f"page_{number:04d}.png")
+    try:
+        page.get_pixmap(matrix=fitz.Matrix(2.0, 2.0)).save(path)
+    except Exception as exc:
+        raise OSError(f"Page {page.number + 1}: {exc}") from exc
+    return path
+
+
 def extract_images_from_pdf(pdf_path: str, output_dir: str) -> List[str]:
     """从 PDF 文件中提取图片（优先提取嵌入原图，无嵌入图时回退渲染）"""
     try:
@@ -232,20 +243,12 @@ def extract_images_from_pdf(pdf_path: str, output_dir: str) -> List[str]:
                         with open(image_path, 'wb') as f:
                             f.write(base['image'])
                         extracted_images.append(image_path)
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        raise OSError(f"PDF page {page.number + 1}, image {xref}: {exc}") from exc
             else:
                 # 无嵌入图（纯文字/矢量页），回退渲染为 PNG
-                try:
-                    mat = fitz.Matrix(2.0, 2.0)
-                    pix = page.get_pixmap(matrix=mat)
-                    img_count += 1
-                    image_path = os.path.join(output_dir, f"page_{img_count:04d}.png")
-                    pix.save(image_path)
-                    extracted_images.append(image_path)
-                    pix = None
-                except Exception:
-                    pass
+                img_count += 1
+                extracted_images.append(_render_page(page, output_dir, img_count))
     finally:
         if doc is not None:
             doc.close()
@@ -260,7 +263,7 @@ def extract_images_from_epub(epub_path: str, output_dir: str) -> List[str]:
     2. 优先直接提取每页引用的原始高清图片（零损耗保留原图分辨率与格式）；
     3. 若页面为纯文字/SVG/无独立原图页，回退使用 PyMuPDF (fitz) 渲染当前页为 PNG；
     4. 统一命名为 page_{count:04d}.{ext}，与 PDF 处理逻辑完全对齐；
-    5. 异常情况自动兜底处理，确保绝对不漏页、不乱序。
+    5. 如有页面提取失败，向扫描器报告，避免把残缺结果缓存为整本书。
     """
     os.makedirs(output_dir, exist_ok=True)
     extracted_images = []
@@ -314,7 +317,7 @@ def extract_images_from_epub(epub_path: str, output_dir: str) -> List[str]:
                     )
 
                     seen_in_spine = set()
-                    for sid in spine_ids:
+                    for spine_idx, sid in enumerate(spine_ids):
                         href = manifest.get(sid)
                         if not href:
                             continue
@@ -341,7 +344,7 @@ def extract_images_from_epub(epub_path: str, output_dir: str) -> List[str]:
                                         found = True
                             if not found:
                                 # 纯文本/SVG/无独立原图页，记录其在 spine 中的页码以供 fitz 渲染
-                                ordered_targets.append((None, len(ordered_targets)))
+                                ordered_targets.append((None, spine_idx))
                 except Exception:
                     ordered_targets.clear()
 
@@ -356,16 +359,11 @@ def extract_images_from_epub(epub_path: str, output_dir: str) -> List[str]:
                         dst.write(src.read())
                     extracted_images.append(out_path)
                     extracted_paths.add(zip_rel)
-                elif fitz_doc is not None and spine_page_idx is not None and spine_page_idx < len(fitz_doc):
-                    try:
-                        mat = fitz.Matrix(2.0, 2.0)
-                        pix = fitz_doc[spine_page_idx].get_pixmap(matrix=mat)
-                        img_count += 1
-                        out_path = os.path.join(output_dir, f"page_{img_count:04d}.png")
-                        pix.save(out_path)
-                        extracted_images.append(out_path)
-                    except Exception:
-                        pass
+                elif spine_page_idx is not None:
+                    if fitz_doc is None or spine_page_idx >= len(fitz_doc):
+                        raise OSError(f"Cannot render EPUB page {spine_page_idx + 1}")
+                    img_count += 1
+                    extracted_images.append(_render_page(fitz_doc[spine_page_idx], output_dir, img_count))
 
             # 4. 追加未在 spine 显式引用的剩余图片（确保绝对不漏页）
             remaining = [
@@ -384,15 +382,8 @@ def extract_images_from_epub(epub_path: str, output_dir: str) -> List[str]:
             # 5. 若未提取出任何图片，通过 fitz 全书渲染兜底
             if not extracted_images and fitz_doc is not None:
                 for fitz_page in fitz_doc:
-                    try:
-                        mat = fitz.Matrix(2.0, 2.0)
-                        pix = fitz_page.get_pixmap(matrix=mat)
-                        img_count += 1
-                        out_path = os.path.join(output_dir, f"page_{img_count:04d}.png")
-                        pix.save(out_path)
-                        extracted_images.append(out_path)
-                    except Exception:
-                        pass
+                    img_count += 1
+                    extracted_images.append(_render_page(fitz_page, output_dir, img_count))
     finally:
         if fitz_doc is not None:
             fitz_doc.close()

@@ -127,7 +127,8 @@ def test_empty_or_excluded_sibling_keeps_the_same_layout_for_saving_polling_and_
     completed = []
     scanner.signals.finished.connect(completed.append)
     scanner.run()
-    files, mapping, _, _, _, layout = completed[0]
+    files, mapping, _, _, _, layout, errors = completed[0]
+    assert not errors
     assert files == [page]
     opts = dict(output_folder=str(output), output_layout=layout, overwrite=False)
     translator = MangaTranslator(params={"translator": "none", "use_gpu": False})
@@ -1047,6 +1048,68 @@ def test_intentional_empty_template_export_survives_audit_rescan_and_incremental
     assert not OutputDirectoryIndex().find_existing_output(source, workflow_mode=mode)
 
 
+def test_scan_with_only_a_broken_archive_shows_the_actual_error():
+    failures = []
+    owner = SimpleNamespace(
+        _scan_request_id=7, _shutdown_started=False, _ui_log=lambda *_: None, _flush_archive_cleanup=lambda: None,
+        on_scanning_error=lambda request, reason: failures.append((request, reason)),
+    )
+    message = "Failed to extract book.pdf: Page 2: page render failed"
+    MainAppLogic.on_scanning_finished(owner, 7, {}, [], {}, {}, set(), set(), archive_errors={"book.pdf": message})
+    assert failures == [(7, message)]
+
+
+@pytest.mark.parametrize("ext", ["pdf", "epub"])
+def test_failed_page_is_reported_and_the_next_scan_retries_the_book(tmp_path, monkeypatch, ext):
+    import fitz
+    from test_epub_extractor import _create_sample_epub
+
+    from desktop_qt_ui.app_logic import FileScannerRunnable
+
+    archive = tmp_path / f"book.{ext}"
+    if ext == "pdf":
+        with fitz.open() as doc:
+            doc.new_page(width=32, height=32)
+            doc.new_page(width=32, height=32)
+            doc.save(archive)
+    else:
+        archive.write_bytes(_create_sample_epub())
+    output = tmp_path / "out"
+    output.mkdir()
+    other = _save_dummy_image(tmp_path / "unrelated.png")
+    scanner = FileScannerRunnable(
+        [str(archive), other], set(), set(),
+        SimpleNamespace(is_archive_file=lambda p: p == str(archive), validate_image_file=lambda _: True, _natural_sort_key=str),
+        str(output), None, None, None,
+    )
+    completed = []
+    scanner.signals.finished.connect(completed.append)
+    render = fitz.Page.get_pixmap
+
+    def fail_later(page, *args, **kwargs):
+        if page.number:
+            raise OSError("page render failed")
+        return render(page, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(fitz.Page, "get_pixmap", fail_later)
+        scanner.run()
+
+    assert not list(output.rglob(".extract_meta.json"))
+    files, mapping, _, _, _, layout, errors = completed[0]
+    assert files == [other] and "page render failed" in errors[str(archive)]
+    report = build_task_audit_report(
+        files, mapping, [{"original_path": other, "skipped": True}],
+        output_index=OutputDirectoryIndex(layout), archive_errors=errors,
+    )
+    assert report.failed_count == 1 and report.skipped_count == 1
+    assert report.archive_results[str(archive)]
+    assert report.all_issue_entries[0].source_path == str(archive)
+    pages = _scan_archive(archive, output)
+    assert len(pages) == (2 if ext == "pdf" else 3)
+    assert _scan_archive(archive, output) == pages
+
+
 def _scan_archive(archive, output):
     from desktop_qt_ui.app_logic import FileScannerRunnable
 
@@ -1207,17 +1270,18 @@ def test_replacing_an_archive_preserves_the_old_reports_extracted_page(tmp_path,
     assert Path(exported.copied_files[0][1]).read_bytes() == previous
 
 
-def test_archive_failure_export_rejects_replaced_extracted_page(tmp_path):
+@pytest.mark.parametrize("kind", ["archive", "folder", "loose"])
+def test_failure_export_rejects_replaced_original(tmp_path, kind):
     from services.task_audit_service import OutputDirectoryIndex
 
     from manga_translator.output_paths import OutputLayout
 
-    archive = str(tmp_path / "book.cbz")
+    root = {"archive": str(tmp_path / "book.cbz"), "folder": str(tmp_path / "extracted"), "loose": None}[kind]
     source = _save_dummy_image(tmp_path / "extracted" / "page.png")
-    layout = OutputLayout.from_sources({source: archive})
+    layout = OutputLayout.from_sources({source: root})
     layout.capture_source(source)
     report = build_task_audit_report(
-        [source], {source: archive}, [{"original_path": source, "success": False, "error": "retry"}],
+        [source], {source: root}, [{"original_path": source, "success": False, "error": "retry"}],
         output_index=OutputDirectoryIndex(layout),
     )
     assert export_failed_files(report, str(tmp_path / "first")).copied_count == 1
