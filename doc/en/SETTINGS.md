@@ -768,7 +768,7 @@ Older versions grouped the interface into broad settings tabs. In the current de
 - **`Mask Dilation Offset` (`mask_dilation_offset`)**: mask dilation offset.
   - Current UI location: `Settings` -> `Inpainting` -> `Mask Dilation Offset`
   - Default: `70`
-  - Controls how far the text-erasure mask expands
+  - Controls how far the text-erasure mask expands (when using `koharu_layout_highres`, whose raw text mask already provides fuller coverage, or low-resolution images, `10-20` is usually sufficient)
 
 ### Filter List
 

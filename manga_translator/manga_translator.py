@@ -72,7 +72,7 @@ from .inpainting.ballon_fill import (
     inpaint_regions_per_block,
     solid_fill_pure_bubbles,
 )
-from .mask_refinement import dispatch as dispatch_mask_refinement
+from .mask_refinement import dilate_mask_simple, dispatch as dispatch_mask_refinement
 from .ocr import dispatch as dispatch_ocr
 from .ocr import prepare as prepare_ocr
 from .ocr import unload as unload_ocr
@@ -3522,6 +3522,21 @@ class MangaTranslator:
             bubble_mask=ctx.bubble_mask,
         )
 
+    def _fallback_simple_mask_dilation(self, config: Config, ctx: Context):
+        target_shape = ctx.img_rgb.shape[:2] if getattr(ctx, 'img_rgb', None) is not None else None
+        fallback_kernel_size = getattr(
+            config,
+            'kernel_size',
+            self.kernel_size if getattr(self, 'kernel_size', None) is not None else 3,
+        )
+        return dilate_mask_simple(
+            getattr(ctx, 'mask_raw', None),
+            dilation_offset=getattr(config, 'mask_dilation_offset', 0),
+            kernel_size=fallback_kernel_size,
+            target_shape=target_shape,
+            apply_kernel=True,
+        )
+
     async def _run_inpainting(self, config: Config, ctx: Context):
         # ✅ 检查停止标志
         await asyncio.sleep(0)
@@ -5108,8 +5123,7 @@ class MangaTranslator:
                     logger.error(f"Error during mask refinement:\n{traceback.format_exc()}")
                     # 降级到简单膨胀
                     logger.warning("Falling back to simple mask dilation")
-                    kernel = np.ones((config.kernel_size, config.kernel_size), np.uint8)
-                    ctx.mask = cv2.dilate(ctx.mask_raw, kernel, iterations=config.mask_dilation_offset // config.kernel_size)
+                    ctx.mask = self._fallback_simple_mask_dilation(config, ctx)
                     mask_pixels = np.count_nonzero(ctx.mask) if ctx.mask is not None else 0
                     logger.info(f"Simple dilated mask has {mask_pixels} non-zero pixels")
             

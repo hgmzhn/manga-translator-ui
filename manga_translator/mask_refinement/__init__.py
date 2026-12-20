@@ -10,7 +10,7 @@ from ..utils import (
     imwrite_unicode,
 )
 from ..utils.log import get_logger
-from .text_mask_utils import complete_mask, complete_mask_fill
+from .text_mask_utils import complete_mask, complete_mask_fill, dilate_mask_simple
 
 logger = get_logger('mask_refinement')
 
