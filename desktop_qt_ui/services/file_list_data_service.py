@@ -11,8 +11,6 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Iterable, Mapping, Optional
 
-from PyQt6.QtCore import QObject, pyqtSignal
-
 from manga_translator.image_formats import SUPPORTED_IMAGE_EXTENSIONS
 from manga_translator.output_paths import (
     SUPPORTED_ARCHIVE_EXTENSIONS,
@@ -26,6 +24,8 @@ from manga_translator.utils.path_manager import (
     json_path_candidates,
     resolve_original_image_path,
 )
+from PyQt6.QtCore import QObject, pyqtSignal
+
 from services.task_audit_service import (
     CheckedOutput,
     OutputDirectoryIndex,
@@ -728,6 +728,10 @@ class _CatalogBuilder:
                     prefetch_readable_images(candidates, cancel_event=self.cancel_event)
                     self._check_cancelled()
 
+            # Re-verify negative per-folder JSON caches before final verification so projects
+            # published after the preliminary snapshot are not missed.
+            self._invalidate_negative_json_candidates()
+
             for idx, (normalized, source_path, source_root) in enumerate(chunk):
                 self._check_cancelled()
                 json_path = self._find_json_path(source_path)
@@ -805,7 +809,12 @@ class _CatalogBuilder:
 
         return tuple(apply_verified(root) for root in roots)
 
-    def _folder_has_json_candidates(self, folder_path: str) -> bool:
+    def _invalidate_negative_json_candidates(self) -> None:
+        self._folder_json_candidates = {
+            key: value for key, value in self._folder_json_candidates.items() if value
+        }
+
+    def _folder_has_json_candidates(self, folder_path: str, *, revalidate: bool = False) -> bool:
         cached = self._folder_json_candidates.get(folder_path)
         if cached is not None:
             return cached
@@ -826,9 +835,36 @@ class _CatalogBuilder:
             self._folder_json_candidates[folder_path] = True
             return True
         if not has_work_dir:
-            self._folder_json_candidates[folder_key] = False
-            self._folder_json_candidates[folder_path] = False
-            return False
+            if not revalidate:
+                self._folder_json_candidates[folder_key] = False
+                self._folder_json_candidates[folder_path] = False
+                return False
+            # Re-confirm once per folder during final verification so a project
+            # directory or legacy sidecar published after the preliminary snapshot
+            # is never missed (even within a single filesystem mtime tick), while
+            # keeping clean folders free of per-page candidate lookups.
+            found_legacy = False
+            try:
+                with os.scandir(folder_path) as entries:
+                    for entry in entries:
+                        name = entry.name
+                        if name == "manga_translator_work" or (
+                            os.name == "nt" and name.lower() == "manga_translator_work"
+                        ):
+                            has_work_dir = True
+                        elif name.lower().endswith("_translations.json"):
+                            found_legacy = True
+                            break
+            except OSError:
+                found_legacy = True
+            if found_legacy:
+                self._folder_json_candidates[folder_key] = True
+                self._folder_json_candidates[folder_path] = True
+                return True
+            if not has_work_dir:
+                self._folder_json_candidates[folder_key] = False
+                self._folder_json_candidates[folder_path] = False
+                return False
 
         json_dir = os.path.join(folder_path, "manga_translator_work", "json")
         has_json = False
@@ -930,7 +966,7 @@ class _CatalogBuilder:
         return os.path.abspath(resolve_original_image_path(image_path))
 
     def _find_json_path(self, source_path: str) -> Optional[str]:
-        if not self._folder_has_json_candidates(os.path.dirname(source_path)):
+        if not self._folder_has_json_candidates(os.path.dirname(source_path), revalidate=True):
             return None
         for candidate in json_path_candidates(source_path):
             if path := self._json_index.find(candidate):

@@ -743,36 +743,28 @@ class OutputOwners:
     ):
         self.mapping = mapping
         self._names = defaultdict(set)
-        self._dir_key = path_key(directory or ".")
-        self._has_symlinks = True
         for name in mapping:
             if name:
                 self._names[filename_bucket(os.path.basename(name))].add(name)
         # An old map may record only a symlink, even when the new writer is
         # publishing through its physical filename. Index those links once.
         if not mapping:
-            self._has_symlinks = False
             return
         if symlinks is not None:
-            links = tuple(symlinks)
-            self._has_symlinks = bool(links)
-            for entry_name, entry_path in links:
+            for entry_name, entry_path in symlinks:
                 aliases = self._names.get(filename_bucket(entry_name))
                 if aliases:
                     target = os.path.basename(os.path.realpath(entry_path))
                     self._names[filename_bucket(target)].update(aliases)
             return
         try:
-            has_links = False
             with os.scandir(directory or ".") as entries:
                 for entry in entries:
                     if entry.is_symlink():
-                        has_links = True
                         aliases = self._names.get(filename_bucket(entry.name))
                         if aliases:
                             target = os.path.basename(os.path.realpath(entry.path))
                             self._names[filename_bucket(target)].update(aliases)
-            self._has_symlinks = has_links
         except OSError:
             # Search-only directories still allow looking up a known filename.
             # Keep the exact map even if the optional alias scan was denied.
@@ -783,8 +775,10 @@ class OutputOwners:
                     self._names[filename_bucket(target)].add(name)
 
     def keys_for(self, path: str) -> set[str]:
+        if not self._names:
+            return set()
         names = self._names.get(filename_bucket(os.path.basename(path)), set())
-        if (self._has_symlinks or path_key(os.path.dirname(path) or ".") != self._dir_key) and os.path.islink(path):
+        if os.path.islink(path):
             target = os.path.basename(os.path.realpath(path))
             names = names.union(self._names.get(filename_bucket(target), ()))
         return {name for name in names if same_path(name, path)}
@@ -897,7 +891,7 @@ class OutputFileIndex:
                     return set()
                 symlinks = (
                     self._dir_symlinks.get(dir_key)
-                    if (self._snapshot_cache and not verify_fresh)
+                    if (self._snapshot_cache and not verify_fresh and dir_key in self._dirs_with_map)
                     else None
                 )
                 self._sources[dir_key] = version, OutputOwners(directory, raw, symlinks=symlinks)
