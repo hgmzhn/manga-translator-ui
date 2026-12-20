@@ -230,6 +230,7 @@ class BatchEditPanel(CardWidget):
         self._editor_has_unsaved: Optional[Callable[[], bool]] = None
         self._editor_edit_token: Optional[Callable[[], object]] = None
         self._editor_mark_conflict: Optional[Callable[[str], None]] = None
+        self._editor_invalidate_prefetch: Optional[Callable[[], None]] = None
         self._confirmed_discard_by_run: dict[tuple[str, int], tuple[str, object]] = {}
         self._progress = None
 
@@ -495,6 +496,7 @@ class BatchEditPanel(CardWidget):
         has_unsaved_getter: Optional[Callable[[], bool]] = None,
         edit_token_getter: Optional[Callable[[], object]] = None,
         mark_conflict_callback: Optional[Callable[[str], None]] = None,
+        invalidate_prefetch_callback: Optional[Callable[[], None]] = None,
     ) -> None:
         """编辑器当前图与无自动保存重载入口 —— 用来处理内存覆盖盘上修改的风险。"""
         self._editor_image_getter = current_image_getter
@@ -502,6 +504,7 @@ class BatchEditPanel(CardWidget):
         self._editor_has_unsaved = has_unsaved_getter
         self._editor_edit_token = edit_token_getter
         self._editor_mark_conflict = mark_conflict_callback
+        self._editor_invalidate_prefetch = invalidate_prefetch_callback
 
     def _json_paths(self) -> list[str]:
         seen: dict[str, str] = {}
@@ -867,6 +870,15 @@ class BatchEditPanel(CardWidget):
         except Exception:
             pass
 
+    def _invalidate_editor_prefetches(self) -> None:
+        invalidator = getattr(self, "_editor_invalidate_prefetch", None)
+        if invalidator is None:
+            return
+        try:
+            invalidator()
+        except Exception:
+            pass
+
     def _confirm_discard_unsaved_reload(self, conflict: str) -> bool:
         return (
             themed_question(
@@ -899,7 +911,12 @@ class BatchEditPanel(CardWidget):
         )
         if after_cancel:
             confirmed_entry = None
-        if not touched_paths or self._editor_reload is None:
+        if not touched_paths:
+            return
+        # 只要有任意工程落盘（含取消前已写入的邻页），先失效全部邻页预取快照，
+        # 避免切到邻页时安装批量写入前的旧内存副本。
+        self._invalidate_editor_prefetches()
+        if self._editor_reload is None:
             return
         conflict = self._conflicting_editor_image(touched_paths)
         if not conflict:
