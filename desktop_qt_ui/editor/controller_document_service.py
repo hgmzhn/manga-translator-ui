@@ -206,6 +206,19 @@ class EditorControllerDocumentService:
             self._prefetched_documents.pop(key, None)
             doc_versions.pop(key, None)
 
+    def invalidate_all_prefetched_documents(self) -> None:
+        """作废全部在途与已缓存的邻页预取快照，防止批量写盘后切图读到旧工程。"""
+        if self._is_shutdown:
+            return
+        self._cancel_pending_prefetch()
+        with self._prefetch_lock:
+            key_versions, doc_versions = self._ensure_prefetch_version_maps()
+            for key in set(self._prefetched_documents) | set(self._desired_prefetch_keys):
+                key_versions[key] = key_versions.get(key, 0) + 1
+            self._prefetched_documents.clear()
+            doc_versions.clear()
+            self._desired_prefetch_keys.clear()
+
     def clear_pending_auto_export(self) -> None:
         """清除当前文档的待重试自动导出状态（例如手动导出成功提交后）。"""
         self._pending_auto_export = False

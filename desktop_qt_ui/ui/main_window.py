@@ -341,6 +341,7 @@ class MainWindow(FluentWindow):
                 has_unsaved_getter=self.editor_controller.document_service.has_unsaved_editor_changes,
                 edit_token_getter=self.editor_controller.document_service.editor_edit_token,
                 mark_conflict_callback=self.editor_controller.document_service.mark_external_project_conflict,
+                invalidate_prefetch_callback=self.editor_controller.document_service.invalidate_all_prefetched_documents,
             )
 
     def _create_ui_actions(self):

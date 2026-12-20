@@ -1542,6 +1542,7 @@ def test_batch_edit_panel_cancel_reloads_editor_only_when_file_was_written(tmp_p
     )
     panel._conflicting_editor_image = lambda targets: BatchEditPanel._conflicting_editor_image(panel, targets)
     panel._editor_has_unsaved_changes = lambda: BatchEditPanel._editor_has_unsaved_changes(panel)
+    panel._invalidate_editor_prefetches = lambda: BatchEditPanel._invalidate_editor_prefetches(panel)
     panel._reload_conflicting_editor_if_touched = (
         lambda touched, **kw: BatchEditPanel._reload_conflicting_editor_if_touched(panel, touched, **kw)
     )
@@ -1688,6 +1689,7 @@ def test_editor_reload_from_disk_never_autosaves_and_panel_prompts_unsaved_chang
     reloads: list[str] = []
     prompts: list[str] = []
     marked_conflicts: list[str] = []
+    prefetch_invalidations = [0]
     unsaved = [True]
     edit_token = [(1, 5)]
     answer = [QMessageBox.StandardButton.No]
@@ -1703,6 +1705,7 @@ def test_editor_reload_from_disk_never_autosaves_and_panel_prompts_unsaved_chang
         _editor_has_unsaved=lambda: unsaved[0],
         _editor_edit_token=lambda: edit_token[0],
         _editor_mark_conflict=marked_conflicts.append,
+        _editor_invalidate_prefetch=lambda: prefetch_invalidations.__setitem__(0, prefetch_invalidations[0] + 1),
         _confirmed_discard_by_run={},
         _t=lambda key, **_kw: key,
     )
@@ -1710,6 +1713,7 @@ def test_editor_reload_from_disk_never_autosaves_and_panel_prompts_unsaved_chang
     panel._editor_has_unsaved_changes = lambda: BatchEditPanel._editor_has_unsaved_changes(panel)
     panel._current_editor_edit_token = lambda: BatchEditPanel._current_editor_edit_token(panel)
     panel._mark_editor_external_conflict = lambda c: BatchEditPanel._mark_editor_external_conflict(panel, c)
+    panel._invalidate_editor_prefetches = lambda: BatchEditPanel._invalidate_editor_prefetches(panel)
     panel._translate_fallback = lambda key, **kw: BatchEditPanel._translate_fallback(panel, key, **kw)
     panel._confirm_discard_unsaved_reload = lambda c: BatchEditPanel._confirm_discard_unsaved_reload(panel, c)
 
@@ -1762,15 +1766,26 @@ def test_editor_reload_from_disk_never_autosaves_and_panel_prompts_unsaved_chang
         assert len(prompts) == 4
         assert reloads == []
 
-        # Dirty editor but untouched project -> neither prompts nor reloads.
+        # Dirty editor but untouched current project -> neither prompts nor reloads,
+        # yet STILL invalidates neighbor prefetches (even when _editor_reload is None).
         reloads.clear()
         other_json = str(tmp_path / "other_translations.json")
         Path(other_json).write_text("{}", encoding="utf-8")
+        inv_before = prefetch_invalidations[0]
         BatchEditPanel._reload_conflicting_editor_if_touched(
             panel, [other_json], channel=CHANNEL_APPLY, generation=6
         )
         assert len(prompts) == 4
         assert reloads == []
+        assert prefetch_invalidations[0] == inv_before + 1
+
+        saved_reload = panel._editor_reload
+        panel._editor_reload = None
+        BatchEditPanel._reload_conflicting_editor_if_touched(
+            panel, [other_json], channel=CHANNEL_APPLY, generation=66, after_cancel=True
+        )
+        assert prefetch_invalidations[0] == inv_before + 2
+        panel._editor_reload = saved_reload
 
         # Clean editor -> reloads directly without prompt.
         unsaved[0] = False
@@ -1779,6 +1794,33 @@ def test_editor_reload_from_disk_never_autosaves_and_panel_prompts_unsaved_chang
         )
         assert len(prompts) == 4
         assert reloads == [img]
+
+    # 3b. EditorControllerDocumentService.invalidate_all_prefetched_documents evicts all
+    #     cached & desired neighbor prefetches and bumps generation + key versions.
+    import threading
+
+    neighbor_key = EditorControllerDocumentService._prefetch_key(img)
+    prefetch_doc = SimpleNamespace(
+        _is_shutdown=False,
+        _prefetch_generation=3,
+        _active_prefetch_future=None,
+        _prefetch_lock=threading.RLock(),
+        _prefetched_documents={neighbor_key: object()},
+        _prefetch_key_versions={neighbor_key: 1},
+        _prefetched_document_versions={neighbor_key: 1},
+        _desired_prefetch_keys={neighbor_key},
+    )
+    prefetch_doc._cancel_pending_prefetch = (
+        lambda: EditorControllerDocumentService._cancel_pending_prefetch(prefetch_doc)
+    )
+    prefetch_doc._ensure_prefetch_version_maps = (
+        lambda: EditorControllerDocumentService._ensure_prefetch_version_maps(prefetch_doc)
+    )
+    EditorControllerDocumentService.invalidate_all_prefetched_documents(prefetch_doc)
+    assert prefetch_doc._prefetch_generation == 4
+    assert prefetch_doc._prefetched_documents == {}
+    assert prefetch_doc._desired_prefetch_keys == set()
+    assert prefetch_doc._prefetch_key_versions[neighbor_key] == 2
 
     # 3. Once marked with external project conflict, switching images in EditorControllerDocumentService
     #    must NOT auto-save/auto-export over disk; it must ask and respect cancel / discard / save.
