@@ -1562,6 +1562,62 @@ def test_output_owners_detects_retargeted_mapped_symlink_without_map_change(tmp_
     # O(N) reverse-index lookup (~2 calls per item: keys_for + belongs_to), far below O(N^2)=1024.
     assert same_path_calls < 160
 
+    # Output directory itself is a symlink: retargeting a mapped link inside the real directory
+    # must invalidate the cached OutputOwners even though the directory symlink itself did not change.
+    real_out = tmp_path / "real_out"
+    real_out.mkdir()
+    out_link = tmp_path / "out_link"
+    try:
+        out_link.symlink_to(real_out, target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"Directory symlinks unavailable: {exc}")
+    dir_old = real_out / "old.png"
+    dir_new = real_out / "new.png"
+    _saved_image(dir_old)
+    _saved_image(dir_new)
+    dir_alias = real_out / "alias.png"
+    dir_alias.symlink_to(dir_old)
+    (real_out / "translation_map.json").write_text(
+        json.dumps({str(out_link / "alias.png"): str(src_a)}), encoding="utf-8",
+    )
+    os.utime(real_out, (past, past))
+
+    dir_index = OutputFileIndex()
+    assert not dir_index.belongs_to(str(out_link / "old.png"), str(src_b))
+    dir_alias.unlink()
+    dir_alias.symlink_to(dir_new)
+    assert not dir_index.belongs_to(str(out_link / "new.png"), str(src_b))
+    assert dir_index.belongs_to(str(out_link / "new.png"), str(src_a))
+
+    # Chained symlink through an external intermediate link: retargeting the intermediate link
+    # without modifying the output directory or translation_map.json must still invalidate.
+    chain_out = tmp_path / "chain_out"
+    ext_dir = tmp_path / "ext_dir"
+    chain_out.mkdir()
+    ext_dir.mkdir()
+    c_old = chain_out / "old.png"
+    c_new = chain_out / "new.png"
+    _saved_image(c_old)
+    _saved_image(c_new)
+    mid_link = ext_dir / "mid.png"
+    mid_link.symlink_to(c_old)
+    c_alias = chain_out / "alias.png"
+    c_alias.symlink_to(mid_link)
+    (chain_out / "translation_map.json").write_text(
+        json.dumps({str(c_alias): str(src_a)}), encoding="utf-8",
+    )
+    os.utime(chain_out, (past, past))
+    os.utime(ext_dir, (past, past))
+
+    chain_index = OutputFileIndex()
+    assert not chain_index.belongs_to(str(c_old), str(src_b))
+    assert chain_index.belongs_to(str(c_new), str(src_b))
+    mid_link.unlink()
+    mid_link.symlink_to(c_new)
+    assert not chain_index.belongs_to(str(c_new), str(src_b))
+    assert chain_index.belongs_to(str(c_new), str(src_a))
+    assert chain_index.belongs_to(str(c_old), str(src_b))
+
 
 def test_valid_output_rejects_image_replaced_during_decode_with_older_mtime(tmp_path, monkeypatch):
     import os

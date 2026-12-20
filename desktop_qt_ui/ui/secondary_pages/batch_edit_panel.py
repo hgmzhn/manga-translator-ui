@@ -811,8 +811,15 @@ class BatchEditPanel(CardWidget):
             os.path.abspath(current)
         ) or self._json_by_file.get(current)
         if not current_json:
+            current_key = os.path.normcase(os.path.realpath(current))
+            for img_path, json_path in self._json_by_file.items():
+                if json_path and os.path.normcase(os.path.realpath(img_path)) == current_key:
+                    current_json = json_path
+                    break
+        if not current_json:
             return None
-        return current if os.path.abspath(current_json) in set(target_paths) else None
+        target_keys = {os.path.normcase(os.path.realpath(path)) for path in target_paths if path}
+        return current if os.path.normcase(os.path.realpath(current_json)) in target_keys else None
 
     def _on_apply(self) -> None:
         selected = self._selected_matches()

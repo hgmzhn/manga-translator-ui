@@ -739,6 +739,43 @@ def same_path(first: str, second: str) -> bool:
         return False
 
 
+def _stat_dir_version(path: str) -> tuple[int, ...] | None:
+    """Stat the real directory (following directory symlinks) for cache invalidation."""
+    try:
+        return file_version(os.stat(path))
+    except OSError:
+        return None
+
+
+def _symlink_watch_dirs(link_path: str, base_dir_keys: set[str]) -> tuple[str, ...]:
+    """Return external parent directories traversed by a chained symlink."""
+    extra: list[str] = []
+    seen = set(base_dir_keys)
+    current = link_path
+    for _ in range(40):
+        try:
+            raw_target = os.readlink(current)
+        except OSError:
+            break
+        next_path = (
+            raw_target
+            if os.path.isabs(raw_target)
+            else os.path.join(os.path.dirname(current), raw_target)
+        )
+        next_path = os.path.normpath(next_path)
+        parent = os.path.dirname(next_path) or "."
+        parent_key = path_key(parent)
+        real_parent_key = path_key(os.path.realpath(parent))
+        if parent_key not in seen and real_parent_key not in seen:
+            seen.add(parent_key)
+            seen.add(real_parent_key)
+            extra.append(parent)
+        if not os.path.islink(next_path):
+            break
+        current = next_path
+    return tuple(extra)
+
+
 class OutputOwners:
     """Index recorded names, but confirm aliases against the filesystem before use."""
 
@@ -747,6 +784,7 @@ class OutputOwners:
     ):
         self.mapping = mapping
         self._names = defaultdict(set)
+        self.watched_dirs: tuple[str, ...] = ()
         for name in mapping:
             if name:
                 self._names[filename_bucket(os.path.basename(name))].add(name)
@@ -754,29 +792,42 @@ class OutputOwners:
         # publishing through its physical filename. Index those links once.
         if not mapping:
             return
+        base_dir = directory or "."
+        base_dir_keys = {path_key(base_dir), path_key(os.path.realpath(base_dir))}
+        watched: list[str] = []
+        watched_keys = set(base_dir_keys)
+
+        def record_link(entry_path: str, aliases: Iterable[str]) -> None:
+            for ext_dir in _symlink_watch_dirs(entry_path, base_dir_keys):
+                ext_key = path_key(os.path.realpath(ext_dir))
+                if ext_key not in watched_keys:
+                    watched_keys.add(ext_key)
+                    watched.append(ext_dir)
+            target = os.path.basename(os.path.realpath(entry_path))
+            self._names[filename_bucket(target)].update(aliases)
+
         if symlinks is not None:
             for entry_name, entry_path in symlinks:
                 aliases = self._names.get(filename_bucket(entry_name))
                 if aliases:
-                    target = os.path.basename(os.path.realpath(entry_path))
-                    self._names[filename_bucket(target)].update(aliases)
+                    record_link(entry_path, aliases)
+            self.watched_dirs = tuple(watched)
             return
         try:
-            with os.scandir(directory or ".") as entries:
+            with os.scandir(base_dir) as entries:
                 for entry in entries:
                     if entry.is_symlink():
                         aliases = self._names.get(filename_bucket(entry.name))
                         if aliases:
-                            target = os.path.basename(os.path.realpath(entry.path))
-                            self._names[filename_bucket(target)].update(aliases)
+                            record_link(entry.path, aliases)
         except OSError:
             # Search-only directories still allow looking up a known filename.
             # Keep the exact map even if the optional alias scan was denied.
             for name in mapping:
                 link = os.path.join(directory, os.path.basename(name))
                 if os.path.islink(link):
-                    target = os.path.basename(os.path.realpath(link))
-                    self._names[filename_bucket(target)].add(name)
+                    record_link(link, (name,))
+        self.watched_dirs = tuple(watched)
 
     def keys_for(self, path: str) -> set[str]:
         if not self._names:
@@ -880,8 +931,8 @@ class OutputFileIndex:
             cached = self._sources.get(dir_key)
             if cached is _MISSING_MAP:
                 return set()
-            if cached is not None and cached[1] is not None:
-                return cached[1].sources(path)
+            if cached is not None and cached[3] is not None:
+                return cached[3].sources(path)
             if cached is None:
                 status = self._dir_status.get(dir_key)
                 if status == "missing" or (status == "scanned" and dir_key not in self._dirs_with_map):
@@ -890,31 +941,41 @@ class OutputFileIndex:
         map_path = os.path.join(directory, "translation_map.json")
         try:
             map_version = file_version(os.stat(map_path))
-            try:
-                dir_version = file_version(os.stat(directory or ".", follow_symlinks=False))
-            except OSError:
-                dir_version = None
-            version = (map_version, dir_version)
+            dir_version = _stat_dir_version(directory or ".")
             cached = self._sources.get(dir_key)
-            if not cached or cached is _MISSING_MAP or cached[0] != version:
+            cache_valid = False
+            if cached and cached is not _MISSING_MAP:
+                cached_map_ver, cached_dir_ver, cached_extra_vers, _ = cached
+                if (
+                    cached_map_ver == map_version
+                    and cached_dir_ver is not None
+                    and cached_dir_ver == dir_version
+                ):
+                    cache_valid = not cached_extra_vers or all(
+                        ext_ver is not None and _stat_dir_version(ext_dir) == ext_ver
+                        for ext_dir, ext_ver in cached_extra_vers
+                    )
+            if not cache_valid:
                 try:
                     with open(map_path, encoding="utf-8-sig") as stream:
                         raw = json.load(stream)
                 except ValueError:
                     # Do not cache a corrupt or mid-write map as permanently missing;
                     # key the invalid sentinel to this stat version so updates reload immediately.
-                    self._sources[dir_key] = version, None
+                    self._sources[dir_key] = (map_version, dir_version, (), None)
                     return set()
                 if not isinstance(raw, dict):
-                    self._sources[dir_key] = version, None
+                    self._sources[dir_key] = (map_version, dir_version, (), None)
                     return set()
                 symlinks = (
                     self._dir_symlinks.get(dir_key)
                     if (self._snapshot_cache and not verify_fresh and dir_key in self._dirs_with_map)
                     else None
                 )
-                self._sources[dir_key] = version, OutputOwners(directory, raw, symlinks=symlinks)
-            owners = self._sources[dir_key][1]
+                owners = OutputOwners(directory, raw, symlinks=symlinks)
+                extra_vers = tuple((ext_dir, _stat_dir_version(ext_dir)) for ext_dir in owners.watched_dirs)
+                self._sources[dir_key] = (map_version, dir_version, extra_vers, owners)
+            owners = self._sources[dir_key][3]
             return owners.sources(path) if owners is not None else set()
         except (FileNotFoundError, NotADirectoryError):
             if self._snapshot_cache:

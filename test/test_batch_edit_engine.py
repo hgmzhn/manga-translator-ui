@@ -20,6 +20,18 @@ from services import batch_edit_engine as engine  # noqa: E402
 from services import batch_edit_schemes as schemes  # noqa: E402
 
 
+class _StandaloneSkip(BaseException):
+    pass
+
+
+def _skip_test(reason: str) -> None:
+    try:
+        import pytest
+    except ImportError:
+        raise _StandaloneSkip(reason) from None
+    pytest.skip(reason)
+
+
 # ─── 夹具 ───
 
 
@@ -756,7 +768,7 @@ def test_write_json_document_preserves_existing_backup_for_readonly_target():
         os.chmod(json_path, stat_mod.S_IREAD)
         try:
             if os.name == "posix" and os.access(json_path, os.W_OK):
-                return
+                _skip_test("Privileged POSIX runner bypasses read-only mode bits")
             try:
                 engine.write_json_document(json_path, {"page.png": {"regions": [{"text": "v3"}]}}, backup=True)
             except PermissionError:
@@ -900,8 +912,8 @@ def test_apply_and_restore_follow_symlink_project_without_replacing_link():
         linked_json = os.path.join(link_dir, "p1_translations.json")
         try:
             os.symlink(real_json, linked_json)
-        except OSError:
-            return
+        except OSError as exc:
+            _skip_test(f"Symbolic links unavailable: {exc}")
 
         scan = engine.scan_matches([linked_json], scheme)
         report = engine.apply_matches([item.key for item in scan.matches], scheme, backup=True)
@@ -930,8 +942,8 @@ def test_apply_and_restore_deduplicate_real_and_symlink_paths_to_same_project():
         linked_json = os.path.join(link_dir, "p1_translations.json")
         try:
             os.symlink(real_json, linked_json)
-        except OSError:
-            return
+        except OSError as exc:
+            _skip_test(f"Symbolic links unavailable: {exc}")
 
         image_key = next(iter(read_page(real_json)))
         # Both the real path and a symlink pointing to it enter apply_matches together.
@@ -955,6 +967,51 @@ def test_apply_and_restore_deduplicate_real_and_symlink_paths_to_same_project():
         assert len(restored.restored_files) == 1
         assert read_page(real_json)[image_key]["regions"][0]["translation"] == "a"
         assert os.path.islink(linked_json)
+
+
+def test_apply_and_restore_reject_retargeted_symlink_mid_batch():
+    scheme = make_scheme(actions=[{"type": "set_fields", "fields": {"font_size": 30}}])
+    with tempfile.TemporaryDirectory() as directory:
+        dir_a = os.path.join(directory, "a")
+        dir_b = os.path.join(directory, "b")
+        link_dir = os.path.join(directory, "links")
+        os.makedirs(dir_a)
+        os.makedirs(dir_b)
+        os.makedirs(link_dir)
+        json_a = write_page(dir_a, "p1", [make_region(font_size=24)])
+        json_b = write_page(dir_b, "p2", [make_region(font_size=24)])
+        linked_b = os.path.join(link_dir, "p2_translations.json")
+        try:
+            os.symlink(json_b, linked_b)
+        except OSError as exc:
+            _skip_test(f"Symbolic links unavailable: {exc}")
+
+        key_a = next(iter(read_page(json_a)))
+        key_b = next(iter(read_page(json_b)))
+        real_write = engine.write_json_document
+
+        def retarget_after_first_write(path, *args, **kwargs):
+            result = real_write(path, *args, **kwargs)
+            if os.path.normcase(os.path.realpath(path)) == os.path.normcase(os.path.realpath(json_a)):
+                os.unlink(linked_b)
+                os.symlink(json_a, linked_b)
+            return result
+
+        engine.write_json_document = retarget_after_first_write
+        try:
+            report = engine.apply_matches(
+                [(json_a, key_a, 0), (linked_b, key_b, 0)],
+                scheme,
+                backup=True,
+            )
+        finally:
+            engine.write_json_document = real_write
+
+        assert len(report.written_files) == 1
+        assert len(report.errors) == 1
+        assert "changed" in report.errors[0][1].lower()
+        assert read_page(json_a)[key_a]["regions"][0]["font_size"] == 30
+        assert read_page(json_b)[key_b]["regions"][0]["font_size"] == 24
 
 
 def test_write_json_document_rejects_readonly_or_dir_backup_without_touching_target():
@@ -1004,17 +1061,26 @@ def test_write_json_document_rejects_readonly_or_dir_backup_without_touching_tar
 
 def main() -> int:
     failures = []
+    skipped = 0
     for name, func in sorted(globals().items()):
         if not name.startswith("test_") or not callable(func):
             continue
         try:
             func()
-        except Exception as exc:  # noqa: BLE001 - 汇总所有失败再退出
-            failures.append(f"{name}: {type(exc).__name__}: {exc}")
+        except _StandaloneSkip:
+            skipped += 1
+        except BaseException as exc:  # noqa: BLE001 - 汇总所有失败再退出
+            if type(exc).__name__ == "Skipped":
+                skipped += 1
+            elif isinstance(exc, Exception):
+                failures.append(f"{name}: {type(exc).__name__}: {exc}")
+            else:
+                raise
     for line in failures:
         print("FAIL", line)
     total = sum(1 for name, func in globals().items() if name.startswith("test_") and callable(func))
-    print(f"{total - len(failures)}/{total} passed")
+    passed = total - len(failures) - skipped
+    print(f"{passed}/{total} passed ({skipped} skipped)")
     return 1 if failures else 0
 
 
