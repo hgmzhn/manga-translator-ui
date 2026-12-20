@@ -314,6 +314,10 @@ def preserve_output_mode(staged: str, output: str) -> None:
             mode = os.stat(output).st_mode
         except FileNotFoundError:
             return
+        # POSIX rename only requires directory access. Respect the existing
+        # file's write protection just as a direct save would.
+        if not os.access(output, os.W_OK):
+            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), output)
         os.chmod(staged, stat.S_IMODE(mode) & 0o777)
 
 

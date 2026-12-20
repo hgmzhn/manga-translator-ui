@@ -74,12 +74,16 @@ def _build_extract_meta(archive_path: str, digest: Optional[str] = None) -> dict
     # Keep the directory name short even on Windows. A changed timestamp
     # still selects a new cache when the extracted pages belong to a report.
     version = hashlib.sha256(f"{file_version(info)}:{digest}".encode("ascii")).hexdigest()[:20]
-    return {
+    meta = {
         "archive_path": _normalize_abs_path(archive_path),
         "archive_mtime": int(info.st_mtime),
         "archive_size": info.st_size,
         "archive_version": version,
     }
+    if os.path.splitext(archive_path)[1].lower() == ".epub":
+        # A page list from the old flat renderer may omit or duplicate text pages.
+        meta["epub_layout"] = "chapters"
+    return meta
 
 
 def _cached_images(output_dir: str, expected: dict) -> Optional[List[str]]:
@@ -212,7 +216,7 @@ def _render_page(page, output_dir: str, number: int) -> str:
     try:
         page.get_pixmap(matrix=fitz.Matrix(2.0, 2.0)).save(path)
     except Exception as exc:
-        raise OSError(f"Page {page.number + 1}: {exc}") from exc
+        raise OSError(f"Failed to render {os.path.basename(path)}: {exc}") from exc
     return path
 
 
@@ -343,14 +347,14 @@ def extract_images_from_epub(epub_path: str, output_dir: str) -> List[str]:
                                         ordered_targets.append((real_img, None))
                                         found = True
                             if not found:
-                                # 纯文本/SVG/无独立原图页，记录其在 spine 中的页码以供 fitz 渲染
+                                # 一个 spine 项对应一个章节，排版后可能有多页。
                                 ordered_targets.append((None, spine_idx))
                 except Exception:
                     ordered_targets.clear()
 
             # 3. 按阅读顺序提取原始高清图片（或回退渲染）
             extracted_paths = set()
-            for zip_rel, spine_page_idx in ordered_targets:
+            for zip_rel, chapter in ordered_targets:
                 if zip_rel:
                     ext = os.path.splitext(zip_rel)[1].lower() or '.png'
                     img_count += 1
@@ -359,11 +363,13 @@ def extract_images_from_epub(epub_path: str, output_dir: str) -> List[str]:
                         dst.write(src.read())
                     extracted_images.append(out_path)
                     extracted_paths.add(zip_rel)
-                elif spine_page_idx is not None:
-                    if fitz_doc is None or spine_page_idx >= len(fitz_doc):
-                        raise OSError(f"Cannot render EPUB page {spine_page_idx + 1}")
-                    img_count += 1
-                    extracted_images.append(_render_page(fitz_doc[spine_page_idx], output_dir, img_count))
+                elif chapter is not None:
+                    if fitz_doc is None or fitz_doc.chapter_count != len(spine_ids):
+                        raise OSError(f"Cannot locate EPUB chapter {chapter + 1}")
+                    for page_idx in range(fitz_doc.chapter_page_count(chapter)):
+                        page = fitz_doc.load_page((chapter, page_idx))
+                        img_count += 1
+                        extracted_images.append(_render_page(page, output_dir, img_count))
 
             # 4. 追加未在 spine 显式引用的剩余图片（确保绝对不漏页）
             remaining = [

@@ -2,6 +2,8 @@ import io
 import os
 import tempfile
 import zipfile
+from pathlib import Path
+
 import pytest
 
 from desktop_qt_ui.utils.archive_extractor import extract_images_from_epub
@@ -75,6 +77,56 @@ def test_extract_images_from_epub_spine_order_and_naming():
         # page 2 was moe-017805 (dummy_jpg)
         assert os.path.getsize(extracted[0]) == 67
         assert os.path.getsize(extracted[1]) == 149
+
+
+@pytest.mark.parametrize("page_break", [False, True])
+def test_epub_renders_every_page_of_the_text_chapter(tmp_path, page_break):
+    import fitz
+    from PIL import Image
+
+    from desktop_qt_ui.utils.archive_extractor import extract_images_from_archive
+
+    # Two original images can occupy either one or two layout pages.
+    # Both pages of the following text chapter must be rendered in order.
+    archive = tmp_path / "mixed.epub"
+    split = ' style="page-break-before: always"' if page_break else ""
+    images = []
+    with (
+        zipfile.ZipFile(io.BytesIO(_create_sample_epub(False))) as book,
+        zipfile.ZipFile(archive, "w") as target,
+    ):
+        for name in book.namelist():
+            data = book.read(name)
+            if name.endswith(".jpg"):
+                buf = io.BytesIO()
+                Image.new("RGB", (64, 64), "blue" if images else "red").save(buf, "JPEG")
+                data = buf.getvalue()
+                images.append(data)
+            elif name.endswith("/p1.xhtml"):
+                data = (
+                    '<html xmlns="http://www.w3.org/1999/xhtml"><body>'
+                    '<p><img src="../image/moe-017804.jpg"/></p>'
+                    f'<p{split}><img src="../image/moe-017805.jpg"/></p></body></html>'
+                )
+            elif name.endswith("/p2.xhtml"):
+                data = (
+                    '<html xmlns="http://www.w3.org/1999/xhtml"><body><p>First note</p>'
+                    '<p style="page-break-before: always">Second note</p></body></html>'
+                )
+            target.writestr(name, data)
+
+    out = str(tmp_path / "out")
+    paths, _ = extract_images_from_archive(str(archive), out)
+    assert len(paths) == 4
+    assert [Path(p).read_bytes() for p in paths[:2]] == images[::-1]  # Fixture writes files in reverse.
+    with fitz.open(archive) as doc:
+        assert doc.chapter_page_count(0) == 1 + page_break
+        assert doc.chapter_page_count(1) == 2
+        for i, path in enumerate(paths[2:]):
+            expected = doc.load_page((1, i)).get_pixmap(matrix=fitz.Matrix(2, 2))
+            with Image.open(path) as rendered:
+                assert rendered.tobytes() == expected.samples
+    assert extract_images_from_archive(str(archive), out)[0] == paths
 
 
 def test_extract_images_from_epub_without_opf_fallback():
