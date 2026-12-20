@@ -143,6 +143,7 @@ class MainAppLogic(QObject):
         self._task_failures: List[Dict[str, str]] = []
         self._task_failure_keys: set[str] = set()
         self._active_task_files: List[str] = []
+        self._archive_errors: Dict[str, str] = {}
         self._active_task_file_to_folder_map: Dict[str, Optional[str]] = {}
         self._active_task_config: Dict[str, Any] = {}
         self._active_task_started_at_ns: int = 0
@@ -1799,6 +1800,7 @@ class MainAppLogic(QObject):
         excluded_subfolders,
         excluded_files,
         output_layout=None,
+        archive_errors=None,
     ):
         """文件扫描完成，启动翻译任务"""
         if request_id != self._scan_request_id or self._shutdown_started:
@@ -1810,12 +1812,16 @@ class MainAppLogic(QObject):
 
         self.file_to_folder_map = file_map
         self.archive_to_temp_map = archive_map
+        self._archive_errors = archive_errors or {}
         self._flush_archive_cleanup()
         self.excluded_subfolders = excluded_subfolders
         self.excluded_files = excluded_files
         
         # 检查文件列表是否为空
         if not resolved_files:
+            if self._archive_errors:
+                self.on_scanning_error(request_id, "\n".join(self._archive_errors.values()))
+                return
             self._cleanup_after_task()
             self._ui_log("No valid image files found; task aborted", "WARNING")
             self.state_manager.set_translating(False)
@@ -1995,6 +2001,7 @@ class MainAppLogic(QObject):
         return dict(
             submitted_files=submitted_files,
             file_to_folder_map=task_folder_map,
+            archive_errors=dict(getattr(self, "_archive_errors", {})),
             output_folder=str(app_cfg.get("last_output_path", "") or ""),
             output_format=cli_cfg.get("format"),
             save_to_source_dir=bool(cli_cfg.get("save_to_source_dir", False)),
@@ -3619,6 +3626,7 @@ class FileScannerRunnable(QRunnable):
             self._emit_progress("Scanning files...")
             resolved_files = []
             processed_archives = set()
+            archive_errors = {}
              
             # 分离文件和文件夹
             folders = []
@@ -3728,7 +3736,9 @@ class FileScannerRunnable(QRunnable):
                         self._emit_progress(f"Warning: no images found in {os.path.basename(archive_path)}")
                 except Exception as e:
                     if self._is_running:
-                        self._emit_progress(f"Failed to extract {os.path.basename(archive_path)}: {e}")
+                        message = f"Failed to extract {os.path.basename(archive_path)}: {e}"
+                        archive_errors[archive_path] = message
+                        self._emit_progress(message)
 
             # 处理顶层压缩包文件
             for archive_path in archive_files:
@@ -3798,6 +3808,7 @@ class FileScannerRunnable(QRunnable):
                     self.excluded_subfolders,
                     self.excluded_files,
                     folder_layout,
+                    archive_errors,
                 )
             
         except Exception as e:

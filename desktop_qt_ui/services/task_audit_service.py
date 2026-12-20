@@ -246,12 +246,12 @@ class TaskFailureEntry:
     summary: str
     source_version: tuple[int, ...] | None = None
 
-    def check_extracted_page(self, stream) -> None:
+    def check_source(self, stream) -> None:
         if self.source_version is None:
             return
         info = os.stat(self.source_path)
         if file_version(info) != self.source_version or file_identity(os.fstat(stream.fileno())) != file_identity(info):
-            raise OSError("Extracted page changed since the task ran")
+            raise OSError("Source file changed since the task ran")
 
 
 @dataclass(frozen=True, slots=True)
@@ -489,6 +489,7 @@ def build_task_audit_report(
     output_index: Optional[OutputDirectoryIndex] = None,
     verify_disk_outputs: bool = True,
     min_output_mtime_ns: int | None = None,
+    archive_errors: Mapping[str, str] | None = None,
 ) -> TaskAuditReport:
     """Audit task results against submitted files and actual output folder contents."""
     minimum = min_output_mtime_ns or 0
@@ -532,6 +533,14 @@ def build_task_audit_report(
             seen_file_keys.add(key)
             ordered_files.append(norm)
 
+    # A book that failed to extract is one failed input. Its partial pages
+    # must not be sent to the translator or counted as a successful archive.
+    for archive, reason in (archive_errors or {}).items():
+        key = canonical_path_key(archive)
+        folder_map_by_key[key] = archive
+        ordered_files.append(archive)
+        result_by_key[key] = {"success": False, "error": reason}
+
     source_roots = [folder_map_by_key.get(canonical_path_key(p)) for p in ordered_files]
     group_meta = _build_group_metadata(source_roots, standalone_label)
 
@@ -562,9 +571,7 @@ def build_task_audit_report(
     missing_total = 0
     all_issues: list[TaskFailureEntry] = []
 
-    def archive_version(path, root):
-        if not root or not _is_archive_path(root):
-            return None
+    def source_version(path):
         key = canonical_path_key(path)
         if index.layout and key in index.layout.source_versions:
             return index.layout.source_versions[key] or ()
@@ -582,7 +589,7 @@ def build_task_audit_report(
         group_totals[group_key] += 1
 
         rel_path = _compute_relative_path(source_path, resolved_root)
-        expected_out = resolve_expected_output_path(
+        expected_out = None if archive_errors and source_path in archive_errors else resolve_expected_output_path(
             source_path,
             source_root=resolved_root,
             output_folder=output_folder,
@@ -615,7 +622,7 @@ def build_task_audit_report(
             entry = TaskFailureEntry(
                 source_path=source_path,
                 source_root=resolved_root,
-                source_version=archive_version(source_path, source_root),
+                source_version=source_version(source_path),
                 group_key=group_key,
                 group_label=group_label,
                 export_subdir=export_subdir,
@@ -668,7 +675,7 @@ def build_task_audit_report(
             entry = TaskFailureEntry(
                 source_path=source_path,
                 source_root=resolved_root,
-                source_version=archive_version(source_path, source_root),
+                source_version=source_version(source_path),
                 group_key=group_key,
                 group_label=group_label,
                 export_subdir=export_subdir,
@@ -805,7 +812,7 @@ def export_failed_files(
             stem, ext = os.path.splitext(target_path)
             suffix = 1
             with open(src_path, "rb") as source_file:
-                entry.check_extracted_page(source_file)
+                entry.check_source(source_file)
                 while True:
                     try:
                         destination = open(target_path, "xb")
@@ -816,7 +823,7 @@ def export_failed_files(
                 try:
                     with destination:
                         shutil.copyfileobj(source_file, destination)
-                        entry.check_extracted_page(source_file)
+                        entry.check_source(source_file)
                 except OSError:
                     os.unlink(target_path)
                     raise
