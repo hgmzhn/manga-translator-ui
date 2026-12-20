@@ -1614,3 +1614,24 @@ def test_valid_output_rejects_image_replaced_during_decode_with_older_mtime(tmp_
 
     # The stale version key must not have been poisoned in _readable_image.
     assert output_paths._readable_image.cache_info().currsize == 0
+
+
+def test_readable_image_cache_returns_false_when_file_unlinked_during_decode(tmp_path, monkeypatch):
+    import os
+
+    from manga_translator import output_paths
+
+    target = tmp_path / "vanish.png"
+    _saved_image(target)
+    version = output_paths.file_version(os.stat(target))
+    output_paths._readable_image.cache_clear()
+
+    def unlink_during_decode(path: str) -> bool:
+        os.unlink(path)
+        return True
+
+    with monkeypatch.context() as patch:
+        patch.setattr(output_paths, "check_image", unlink_during_decode)
+        assert output_paths._readable_image(str(target), version) is False
+
+    assert output_paths._readable_image.cache_info().currsize == 0
