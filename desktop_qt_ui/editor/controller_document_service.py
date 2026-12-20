@@ -55,6 +55,7 @@ class EditorControllerDocumentService:
         self._is_shutdown = False
         self._pending_prefetch_paths: list[str] = []
         self._pending_auto_export = False
+        self._external_conflict_paths: set[str] = set()
 
     @property
     def model(self):
@@ -98,6 +99,14 @@ class EditorControllerDocumentService:
         self._cancel_pending_load()
         self._loading_source_path = None
         self._pending_auto_export = False
+        conflict_paths = getattr(self, "_external_conflict_paths", None)
+        if conflict_paths:
+            try:
+                current_source = self.model.get_source_image_path()
+            except AttributeError:
+                current_source = None
+            if current_source:
+                conflict_paths.discard(os.path.normcase(os.path.realpath(current_source)))
         self.model.clear_document()
 
         # Only cancellable editor work lives in AsyncService. Export jobs use a
@@ -310,7 +319,31 @@ class EditorControllerDocumentService:
         self.controller.commit_pending_edits()
         has_unsaved = self.controller.export_service.has_unsaved_changes()
         pending_auto_export = bool(getattr(self, "_pending_auto_export", False))
-        if has_unsaved or pending_auto_export:
+        conflict_paths = getattr(self, "_external_conflict_paths", None)
+        conflict_key: Optional[str] = None
+        if conflict_paths:
+            try:
+                current_source = self.model.get_source_image_path()
+            except AttributeError:
+                current_source = None
+            if current_source:
+                conflict_key = os.path.normcase(os.path.realpath(current_source))
+        has_external_conflict = bool(
+            conflict_key and conflict_paths and conflict_key in conflict_paths
+        )
+        if has_external_conflict and (has_unsaved or pending_auto_export):
+            # 磁盘工程已被批量操作改写且用户先前拒绝重载：禁止静默自动保存/自动导出覆盖磁盘结果。
+            action = self._ask_unsaved_action()
+            if action == "cancel":
+                return
+            if action == "save" and not self.controller.save_editor_state():
+                self.logger.warning("Save request failed; image switch aborted")
+                return
+            self._pending_auto_export = False
+            conflict_paths.discard(conflict_key)
+        elif has_external_conflict:
+            conflict_paths.discard(conflict_key)
+        elif has_unsaved or pending_auto_export:
             auto_export = self._auto_export_on_switch_enabled()
             auto_save = self._auto_save_on_switch_enabled()
             if has_unsaved and auto_save and not self.controller.save_editor_state():
@@ -345,14 +378,36 @@ class EditorControllerDocumentService:
         self.controller.commit_pending_edits()
         return bool(self.controller.export_service.has_unsaved_changes())
 
+    def editor_edit_token(self) -> tuple[int, int]:
+        """提交挂起草稿后返回当前文档与编辑历史版本令牌，用来绑定丢弃确认。"""
+        if self._is_shutdown:
+            return (self._load_generation, 0)
+        self.controller.commit_pending_edits()
+        return (self._load_generation, self.history_service.current_revision())
+
+    def mark_external_project_conflict(self, image_path: str) -> None:
+        """标记某页磁盘工程已被外部批量改写且用户暂未重载，阻止切图静默回写。"""
+        if self._is_shutdown or not image_path:
+            return
+        conflict_paths = getattr(self, "_external_conflict_paths", None)
+        if conflict_paths is None:
+            conflict_paths = set()
+            self._external_conflict_paths = conflict_paths
+        conflict_paths.add(os.path.normcase(os.path.realpath(image_path)))
+
     def reload_image_from_disk(self, image_path: str) -> None:
         """不先回写旧内存快照，驱逐过时预取后直接从磁盘重载最新工程。"""
         if self._is_shutdown:
             return
         self._pending_prefetch_paths = []
+        conflict_paths = getattr(self, "_external_conflict_paths", None)
         current = self.model.get_source_image_path()
         if current:
+            if conflict_paths:
+                conflict_paths.discard(os.path.normcase(os.path.realpath(current)))
             self.invalidate_prefetched_document(current)
+        if conflict_paths and image_path:
+            conflict_paths.discard(os.path.normcase(os.path.realpath(image_path)))
         self.invalidate_prefetched_document(image_path)
         self.do_load_image(image_path)
 

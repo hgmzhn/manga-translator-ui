@@ -339,6 +339,8 @@ class MainWindow(FluentWindow):
                 self.editor_model.get_source_image_path,
                 self.editor_controller.document_service.reload_image_from_disk,
                 has_unsaved_getter=self.editor_controller.document_service.has_unsaved_editor_changes,
+                edit_token_getter=self.editor_controller.document_service.editor_edit_token,
+                mark_conflict_callback=self.editor_controller.document_service.mark_external_project_conflict,
             )
 
     def _create_ui_actions(self):

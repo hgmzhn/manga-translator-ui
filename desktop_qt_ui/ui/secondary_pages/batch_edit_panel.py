@@ -228,7 +228,9 @@ class BatchEditPanel(CardWidget):
         self._editor_image_getter: Optional[Callable[[], Optional[str]]] = None
         self._editor_reload: Optional[Callable[[str], None]] = None
         self._editor_has_unsaved: Optional[Callable[[], bool]] = None
-        self._confirmed_discard_by_run: dict[tuple[str, int], str] = {}
+        self._editor_edit_token: Optional[Callable[[], object]] = None
+        self._editor_mark_conflict: Optional[Callable[[str], None]] = None
+        self._confirmed_discard_by_run: dict[tuple[str, int], tuple[str, object]] = {}
         self._progress = None
 
         self._service = BatchEditService(self)
@@ -491,11 +493,15 @@ class BatchEditPanel(CardWidget):
         current_image_getter: Optional[Callable[[], Optional[str]]] = None,
         reload_callback: Optional[Callable[[str], None]] = None,
         has_unsaved_getter: Optional[Callable[[], bool]] = None,
+        edit_token_getter: Optional[Callable[[], object]] = None,
+        mark_conflict_callback: Optional[Callable[[str], None]] = None,
     ) -> None:
         """编辑器当前图与无自动保存重载入口 —— 用来处理内存覆盖盘上修改的风险。"""
         self._editor_image_getter = current_image_getter
         self._editor_reload = reload_callback
         self._editor_has_unsaved = has_unsaved_getter
+        self._editor_edit_token = edit_token_getter
+        self._editor_mark_conflict = mark_conflict_callback
 
     def _json_paths(self) -> list[str]:
         seen: dict[str, str] = {}
@@ -843,6 +849,24 @@ class BatchEditPanel(CardWidget):
         except Exception:
             return False
 
+    def _current_editor_edit_token(self) -> object:
+        getter = getattr(self, "_editor_edit_token", None)
+        if getter is None:
+            return None
+        try:
+            return getter()
+        except Exception:
+            return None
+
+    def _mark_editor_external_conflict(self, conflict: str) -> None:
+        marker = getattr(self, "_editor_mark_conflict", None)
+        if marker is None:
+            return
+        try:
+            marker(conflict)
+        except Exception:
+            pass
+
     def _confirm_discard_unsaved_reload(self, conflict: str) -> bool:
         return (
             themed_question(
@@ -865,13 +889,16 @@ class BatchEditPanel(CardWidget):
         *,
         channel: Optional[str] = None,
         generation: Optional[int] = None,
+        after_cancel: bool = False,
     ) -> None:
         confirmed_map = getattr(self, "_confirmed_discard_by_run", None)
-        confirmed_key = (
+        confirmed_entry = (
             confirmed_map.pop((channel, generation), None)
             if confirmed_map is not None and channel is not None and generation is not None
             else None
         )
+        if after_cancel:
+            confirmed_entry = None
         if not touched_paths or self._editor_reload is None:
             return
         conflict = self._conflicting_editor_image(touched_paths)
@@ -886,8 +913,16 @@ class BatchEditPanel(CardWidget):
             conflict_key = (
                 os.path.normcase(os.path.realpath(conflict_json)) if conflict_json else None
             )
-            if not (confirmed_key and conflict_key == confirmed_key):
+            current_token = self._current_editor_edit_token()
+            preconfirmed = (
+                confirmed_entry is not None
+                and confirmed_entry[0] == conflict_key
+                and confirmed_entry[1] is not None
+                and confirmed_entry[1] == current_token
+            )
+            if not preconfirmed:
                 if not self._confirm_discard_unsaved_reload(conflict):
+                    self._mark_editor_external_conflict(conflict)
                     return
         try:
             self._editor_reload(conflict)
@@ -895,14 +930,18 @@ class BatchEditPanel(CardWidget):
             pass
 
     def _record_confirmed_discard(
-        self, channel: str, generation: int, project_key: Optional[str]
+        self,
+        channel: str,
+        generation: int,
+        project_key: Optional[str],
+        edit_token: object,
     ) -> None:
-        if not project_key:
+        if not project_key or edit_token is None:
             return
         if len(self._confirmed_discard_by_run) >= 8:
             for oldest in list(self._confirmed_discard_by_run)[:4]:
                 self._confirmed_discard_by_run.pop(oldest, None)
-        self._confirmed_discard_by_run[(channel, generation)] = project_key
+        self._confirmed_discard_by_run[(channel, generation)] = (project_key, edit_token)
 
     def _on_apply(self) -> None:
         selected = self._selected_matches()
@@ -920,6 +959,7 @@ class BatchEditPanel(CardWidget):
         )
         conflict = self._conflicting_editor_image({item.json_path for item in selected})
         confirm_discard_key: Optional[str] = None
+        confirm_edit_token: object = None
         if conflict:
             if self._editor_has_unsaved_changes():
                 message += "\n\n" + self._translate_fallback(
@@ -935,6 +975,7 @@ class BatchEditPanel(CardWidget):
                 )
                 if conflict_json:
                     confirm_discard_key = os.path.normcase(os.path.realpath(conflict_json))
+                    confirm_edit_token = self._current_editor_edit_token()
             else:
                 message += "\n\n" + self._t(
                     "The editor currently has '{name}' open. Its in-memory copy will overwrite these "
@@ -964,7 +1005,9 @@ class BatchEditPanel(CardWidget):
             self._collect_scheme(),
             backup=self.backup_box.isChecked(),
         )
-        self._record_confirmed_discard(CHANNEL_APPLY, generation, confirm_discard_key)
+        self._record_confirmed_discard(
+            CHANNEL_APPLY, generation, confirm_discard_key, confirm_edit_token
+        )
 
     def _on_apply_ready(self, generation: int, report) -> None:
         self._close_progress()
@@ -1012,6 +1055,7 @@ class BatchEditPanel(CardWidget):
             os.path.abspath(path) for path in paths
         )
         confirm_discard_key: Optional[str] = None
+        confirm_edit_token: object = None
         if conflict:
             if self._editor_has_unsaved_changes():
                 message += "\n\n" + self._translate_fallback(
@@ -1027,6 +1071,7 @@ class BatchEditPanel(CardWidget):
                 )
                 if conflict_json:
                     confirm_discard_key = os.path.normcase(os.path.realpath(conflict_json))
+                    confirm_edit_token = self._current_editor_edit_token()
             else:
                 message += "\n\n" + self._t(
                     "The editor currently has '{name}' open. Its in-memory copy will overwrite these "
@@ -1052,7 +1097,9 @@ class BatchEditPanel(CardWidget):
             CHANNEL_RESTORE,
         )
         generation = self._service.request_restore(paths)
-        self._record_confirmed_discard(CHANNEL_RESTORE, generation, confirm_discard_key)
+        self._record_confirmed_discard(
+            CHANNEL_RESTORE, generation, confirm_discard_key, confirm_edit_token
+        )
 
     def _on_restore_ready(self, generation: int, report) -> None:
         self._close_progress()
@@ -1083,6 +1130,11 @@ class BatchEditPanel(CardWidget):
     def _on_cancelled(self, channel: str) -> None:
         """取消后 worker 不再发结果信号，状态得在这里收尾。"""
         self._service.cancel(channel)
+        self._confirmed_discard_by_run = {
+            key: value
+            for key, value in self._confirmed_discard_by_run.items()
+            if key[0] != channel
+        }
         self._progress = None
         self._set_status(self._t("Cancelled"))
 
@@ -1100,7 +1152,7 @@ class BatchEditPanel(CardWidget):
         else:
             return
         self._reload_conflicting_editor_if_touched(
-            touched, channel=channel, generation=generation
+            touched, channel=channel, generation=generation, after_cancel=True
         )
         if touched and self._matches:
             touched_keys = {os.path.normcase(os.path.realpath(path)) for path in touched if path}

@@ -1682,12 +1682,14 @@ def test_editor_reload_from_disk_never_autosaves_and_panel_prompts_unsaved_chang
     assert EditorControllerDocumentService.has_unsaved_editor_changes(doc_service) is True
     assert saved == ["commit"]
 
-    # 2. BatchEditPanel._reload_conflicting_editor_if_touched prompts before discarding
-    #    unconfirmed unsaved editor changes, respects No, reloads on Yes, and skips prompt
-    #    when pre-confirmed for that (channel, generation).
+    # 2. BatchEditPanel._reload_conflicting_editor_if_touched binds pre-confirmation to
+    #    (project_key, edit_token), revokes it on cancel, and marks external conflicts when the
+    #    user declines reload so switching images cannot silently auto-save over batch edits.
     reloads: list[str] = []
     prompts: list[str] = []
+    marked_conflicts: list[str] = []
     unsaved = [True]
+    edit_token = [(1, 5)]
     answer = [QMessageBox.StandardButton.No]
 
     def fake_question(_parent, _title, text, *_args, **_kwargs):
@@ -1699,22 +1701,27 @@ def test_editor_reload_from_disk_never_autosaves_and_panel_prompts_unsaved_chang
         _editor_image_getter=lambda: img,
         _editor_reload=reloads.append,
         _editor_has_unsaved=lambda: unsaved[0],
+        _editor_edit_token=lambda: edit_token[0],
+        _editor_mark_conflict=marked_conflicts.append,
         _confirmed_discard_by_run={},
         _t=lambda key, **_kw: key,
     )
     panel._conflicting_editor_image = lambda targets: BatchEditPanel._conflicting_editor_image(panel, targets)
     panel._editor_has_unsaved_changes = lambda: BatchEditPanel._editor_has_unsaved_changes(panel)
+    panel._current_editor_edit_token = lambda: BatchEditPanel._current_editor_edit_token(panel)
+    panel._mark_editor_external_conflict = lambda c: BatchEditPanel._mark_editor_external_conflict(panel, c)
     panel._translate_fallback = lambda key, **kw: BatchEditPanel._translate_fallback(panel, key, **kw)
     panel._confirm_discard_unsaved_reload = lambda c: BatchEditPanel._confirm_discard_unsaved_reload(panel, c)
 
     with monkeypatch.context() as patch:
         patch.setattr(panel_mod, "themed_question", fake_question)
-        # Unconfirmed dirty editor + user declines -> must NOT reload.
+        # Unconfirmed dirty editor + user declines -> must NOT reload, and MUST mark external conflict.
         BatchEditPanel._reload_conflicting_editor_if_touched(
             panel, [json_p], channel=CHANNEL_APPLY, generation=1
         )
         assert len(prompts) == 1 and "p1.png" in prompts[0]
         assert reloads == []
+        assert marked_conflicts == [img]
 
         # Unconfirmed dirty editor + user accepts -> reloads.
         answer[0] = QMessageBox.StandardButton.Yes
@@ -1724,9 +1731,10 @@ def test_editor_reload_from_disk_never_autosaves_and_panel_prompts_unsaved_chang
         assert len(prompts) == 2
         assert reloads == [img]
 
-        # Pre-confirmed dirty editor for (CHANNEL_APPLY, 3) -> reloads without second prompt.
+        # Pre-confirmed dirty editor with SAME edit_token on normal completion -> reloads without second prompt.
         reloads.clear()
-        panel._confirmed_discard_by_run[(CHANNEL_APPLY, 3)] = os.path.normcase(os.path.realpath(json_p))
+        proj_key = os.path.normcase(os.path.realpath(json_p))
+        panel._confirmed_discard_by_run[(CHANNEL_APPLY, 3)] = (proj_key, (1, 5))
         BatchEditPanel._reload_conflicting_editor_if_touched(
             panel, [json_p], channel=CHANNEL_APPLY, generation=3
         )
@@ -1734,23 +1742,108 @@ def test_editor_reload_from_disk_never_autosaves_and_panel_prompts_unsaved_chang
         assert reloads == [img]
         assert (CHANNEL_APPLY, 3) not in panel._confirmed_discard_by_run
 
+        # Pre-confirmed dirty editor but edit_token CHANGED (new edit made) -> MUST prompt again!
+        reloads.clear()
+        answer[0] = QMessageBox.StandardButton.No
+        edit_token[0] = (1, 6)
+        panel._confirmed_discard_by_run[(CHANNEL_APPLY, 4)] = (proj_key, (1, 5))
+        BatchEditPanel._reload_conflicting_editor_if_touched(
+            panel, [json_p], channel=CHANNEL_APPLY, generation=4
+        )
+        assert len(prompts) == 3
+        assert reloads == []
+
+        # Cancelled run (after_cancel=True) MUST ignore pre-confirmation even with same edit_token.
+        reloads.clear()
+        panel._confirmed_discard_by_run[(CHANNEL_APPLY, 5)] = (proj_key, (1, 6))
+        BatchEditPanel._reload_conflicting_editor_if_touched(
+            panel, [json_p], channel=CHANNEL_APPLY, generation=5, after_cancel=True
+        )
+        assert len(prompts) == 4
+        assert reloads == []
+
         # Dirty editor but untouched project -> neither prompts nor reloads.
         reloads.clear()
         other_json = str(tmp_path / "other_translations.json")
         Path(other_json).write_text("{}", encoding="utf-8")
         BatchEditPanel._reload_conflicting_editor_if_touched(
-            panel, [other_json], channel=CHANNEL_APPLY, generation=4
+            panel, [other_json], channel=CHANNEL_APPLY, generation=6
         )
-        assert len(prompts) == 2
+        assert len(prompts) == 4
         assert reloads == []
 
         # Clean editor -> reloads directly without prompt.
         unsaved[0] = False
         BatchEditPanel._reload_conflicting_editor_if_touched(
-            panel, [json_p], channel=CHANNEL_APPLY, generation=5
+            panel, [json_p], channel=CHANNEL_APPLY, generation=7
         )
-        assert len(prompts) == 2
+        assert len(prompts) == 4
         assert reloads == [img]
+
+    # 3. Once marked with external project conflict, switching images in EditorControllerDocumentService
+    #    must NOT auto-save/auto-export over disk; it must ask and respect cancel / discard / save.
+    img2 = _save_dummy_image(tmp_path / "p2.png")
+    switch_events: list[str] = []
+    ask_choice = ["cancel"]
+    switch_doc = SimpleNamespace(
+        _is_shutdown=False,
+        _load_generation=2,
+        _pending_prefetch_paths=[],
+        _pending_auto_export=False,
+        _external_conflict_paths=set(),
+        model=SimpleNamespace(get_source_image_path=lambda: img),
+        history_service=SimpleNamespace(current_revision=lambda: 9),
+        controller=SimpleNamespace(
+            commit_pending_edits=lambda: None,
+            save_editor_state=lambda: switch_events.append("save") or True,
+            export_image=lambda **_: switch_events.append("export") or True,
+            export_service=SimpleNamespace(has_unsaved_changes=lambda: True),
+        ),
+        _auto_export_on_switch_enabled=lambda: True,
+        _auto_save_on_switch_enabled=lambda: True,
+        _suppress_unsaved_warning_enabled=lambda: True,
+        _ask_unsaved_action=lambda: switch_events.append(f"ask:{ask_choice[0]}") or ask_choice[0],
+        do_load_image=lambda p: switch_events.append(f"load:{os.path.basename(p)}"),
+        logger=SimpleNamespace(warning=lambda *a, **k: None),
+    )
+    assert EditorControllerDocumentService.editor_edit_token(switch_doc) == (2, 9)
+    EditorControllerDocumentService.mark_external_project_conflict(switch_doc, img)
+    # Cancel -> aborts switch without auto-save/auto-export.
+    EditorControllerDocumentService.load_image_and_regions(switch_doc, img2)
+    assert switch_events == ["ask:cancel"]
+    # Discard -> switches without auto-save/auto-export, preserving disk batch edits.
+    switch_events.clear()
+    ask_choice[0] = "discard"
+    EditorControllerDocumentService.load_image_and_regions(switch_doc, img2)
+    assert switch_events == ["ask:discard", "load:p2.png"]
+    assert not switch_doc._external_conflict_paths
+    # Explicit save -> saves only after user confirms and clears conflict.
+    switch_events.clear()
+    EditorControllerDocumentService.mark_external_project_conflict(switch_doc, img)
+    ask_choice[0] = "save"
+    EditorControllerDocumentService.load_image_and_regions(switch_doc, img2)
+    assert switch_events == ["ask:save", "save", "load:p2.png"]
+    assert not switch_doc._external_conflict_paths
+
+    # 4. All 6 locales include the 4 new unsaved-editor discard/reload prompts.
+    import json
+
+    locales_dir = Path(_bootstrap.ROOT) / "desktop_qt_ui" / "locales"
+    required_keys = (
+        "Reload from disk",
+        "'{name}' was updated on disk by the batch operation, but the editor has unsaved changes. "
+        "Discard the unsaved editor changes and reload from disk?",
+        "The editor currently has unsaved changes for '{name}'. Continuing will discard those "
+        "unsaved editor changes and reload the updated project from disk. Choose No if you want "
+        "to save in the editor first.",
+        "The editor currently has unsaved changes for '{name}'. Continuing will discard those "
+        "unsaved editor changes and reload the restored project from disk. Choose No if you want "
+        "to keep your editor changes.",
+    )
+    for locale_name in ("en_US", "zh_CN", "zh_TW", "ja_JP", "ko_KR", "es_ES"):
+        data = json.loads((locales_dir / f"{locale_name}.json").read_text(encoding="utf-8"))
+        for key in required_keys:
+            assert key in data and data[key], f"{locale_name}.json missing {key!r}"
 
 
 if __name__ == "__main__":
