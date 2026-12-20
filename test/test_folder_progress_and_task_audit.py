@@ -391,12 +391,14 @@ def test_archive_counts_as_one_item_after_audit_even_with_mixed_folder_and_resca
 
 
 def test_batch_snapshot_updates_do_not_mutate_siblings_or_revive_failed_files(tmp_path):
+    from services.task_audit_service import CheckedOutput
+
     folder = tmp_path / "chapter"
     paths = [_save_dummy_image(folder / part / name) for part in ("a", "b") for name in ("1.png", "2.png")]
     snapshot = build_file_catalog_snapshot([str(folder)])
     marked = snapshot.with_failures({paths[0]: "bad", paths[1]: "missing"})
     assert marked.roots[0].children[1] is snapshot.roots[0].children[1]
-    synced = marked.with_task_completions({p: (p, None, os.stat(p).st_mtime_ns) for p in paths})
+    synced = marked.with_task_completions({p: CheckedOutput.capture(p, 1) for p in paths})
     assert snapshot.roots[0].failed_count == 0
     assert synced.roots[0].failed_count == 2
     assert synced.roots[0].translated_count == 2
@@ -1832,7 +1834,7 @@ def test_catalog_compares_each_output_when_its_page_is_scanned(tmp_path, monkeyp
     model = FileCatalogModel()
     model.set_snapshot(build_file_catalog_snapshot(pages))
     model.prepare_for_task_run(pages, overwrite=True)
-    find = OutputDirectoryIndex.find_existing_output
+    find = OutputDirectoryIndex.checked_output
 
     def finish_after_first_check(index, source, **kwargs):
         found = find(index, source, **kwargs)
@@ -1845,7 +1847,7 @@ def test_catalog_compares_each_output_when_its_page_is_scanned(tmp_path, monkeyp
                 (out / "b.png").rename(out / "moved.png")
         return found
 
-    monkeypatch.setattr(OutputDirectoryIndex, "find_existing_output", finish_after_first_check)
+    monkeypatch.setattr(OutputDirectoryIndex, "checked_output", finish_after_first_check)
     scan = build_file_catalog_snapshot(pages, output_folder=str(out))
     model.set_snapshot(scan)
     assert model.item_for_path(pages[0]).is_translated

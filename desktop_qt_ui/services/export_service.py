@@ -41,6 +41,7 @@ from manga_translator.output_publication import (
     preserve_output_mode,
     publication_target,
     require_complete_project,
+    sidecar_target,
 )
 from manga_translator.rendering.rich_text import is_redundant_plain_document
 from manga_translator.utils import open_pil_image, save_pil_image
@@ -169,7 +170,7 @@ class ExportService:
                     )
 
             inpainted_path = get_inpainted_path(source_image_path, create_dir=True)
-            target = publication_target(inpainted_path, source_image_path)
+            target = sidecar_target(inpainted_path, source_image_path)
             save_quality = (config or {}).get("cli", {}).get("save_quality", 95)
             try:
                 source_image = open_pil_image(
@@ -195,7 +196,7 @@ class ExportService:
             if not check_image(temporary):
                 raise OSError("Inpaint encoder did not produce a complete image")
             with publication_lock(inpaint_cache_marker(source_image_path)):
-                if target != publication_target(inpainted_path, source_image_path):
+                if target != sidecar_target(inpainted_path, source_image_path):
                     raise OSError("Inpaint target changed during encoding")
                 _atomic_replace_file(temporary, target, logger=self.logger)
                 temporary = None
@@ -808,10 +809,10 @@ class ExportService:
         self.logger.info(f"Saving region data to: {json_path}")
         self.logger.info(f"Region count: {len(save_data)}")
 
-        target = publication_target(json_path, image_key)
+        target = sidecar_target(json_path, image_key)
         os.makedirs(os.path.dirname(target), exist_ok=True)
         with publication_lock(target):
-            if target != publication_target(json_path, image_key):
+            if target != sidecar_target(json_path, image_key):
                 raise OSError("Project target changed before save")
             require_complete_project(target)
             pages = {}
@@ -851,7 +852,7 @@ class ExportService:
                 f.flush()
                 os.fsync(f.fileno())
             current = file_version(os.stat(target)) if os.path.exists(target) else None
-            if target != publication_target(json_path, image_key) or current != version:
+            if target != sidecar_target(json_path, image_key) or current != version:
                 raise OSError("Project changed during encoding")
             require_complete_project(target)
             _atomic_replace_file(temp_path, target, logger=self.logger)

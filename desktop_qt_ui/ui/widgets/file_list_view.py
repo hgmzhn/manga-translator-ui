@@ -187,6 +187,7 @@ def _load_thumbnail_worker(
     maximum_size: int = 40,
     output_path: Optional[str] = None,
     json_path: Optional[str] = None,
+    output_check: CheckedOutput | None = None,
 ) -> tuple[str, QImage]:
     """工作线程只返回 QImage；QPixmap 必须留在 GUI 线程创建。"""
     target_path = _resolve_thumbnail_source_path(
@@ -194,8 +195,11 @@ def _load_thumbnail_worker(
         output_path=output_path,
         json_path=json_path,
     )
+    # A file may be replaced in the queue or while Qt is decoding it.
+    if output_check and not output_check.still_current():
+        target_path = file_path
     image = _read_scaled_qimage(target_path, maximum_size)
-    if image.isNull() and target_path != file_path:
+    if target_path != file_path and (image.isNull() or (output_check and not output_check.still_current())):
         image = _read_scaled_qimage(file_path, maximum_size)
     return file_path, image
 
@@ -223,6 +227,7 @@ class _CatalogItem:
         "size",
         "output_path",
         "output_mtime_ns",
+        "output_check",
         "requires_output",
         "parent",
         "children",
@@ -243,6 +248,7 @@ class _CatalogItem:
         self.requires_output = node.requires_output
         self.output_path = node.output_path
         self.output_mtime_ns = node.output_mtime_ns
+        self.output_check = node.output_check
         self.failed = bool(getattr(node, "failed", False))
         self.failure_message = getattr(node, "failure_message", None)
         self.is_scanning = scanning
@@ -286,6 +292,7 @@ class _CatalogItem:
             self.size,
             canonical_path_key(preview_ref) if preview_ref else "",
             self.output_mtime_ns,
+            self.output_check.version if self.output_check else None,
         )
 
 
@@ -413,16 +420,17 @@ class FileCatalogModel(QAbstractItemModel):
             completed = snapshot.unchanged_results(
                 self.snapshot,
                 self._early_completions | {
-                    item.path: item for item in self._image_items if item.task_status == "translated"
+                    item.path: item.output_check for item in self._image_items
+                    if item.task_status == "translated" and item.output_check
                 },
                 self._task_layout.source_versions if self._task_layout is not None else None,
                 completion_time=lambda item: item.completed_ns,
             )
             if completed:
-                snapshot = snapshot.with_task_completions({
-                    path: (item.output_path, item.json_path, item.output_mtime_ns)
-                    for path, item in completed.items()
-                })
+                stale = [path for path, item in completed.items() if not item.still_current()]
+                for path in stale:
+                    del completed[path]
+                snapshot = snapshot.with_task_completions(completed, invalidated=stale)
         self._early_completions.clear()
         self._finishing_scan = None
         if not self._task_active:
@@ -437,6 +445,7 @@ class FileCatalogModel(QAbstractItemModel):
             if item and not item.failed:
                 item.task_status = "translated"
                 item.completed_ns = previous.completed_ns
+                item.output_check = previous
         for key in self._pending_overwrites:
             item = self._path_items.get(key)
             if item and not item.failed:
@@ -516,25 +525,23 @@ class FileCatalogModel(QAbstractItemModel):
         )
         if requires_output and not norm_output:
             return ()
-        output_mtime_ns = 0
-        if norm_output:
-            if not valid_output(
-                norm_output, text_output=text_export or (not self._task_active and requires_output),
-                layout=self._task_layout, verified_only=self._task_layout is not None,
-            ):
-                return ()
-            try:
-                output_mtime_ns = os.stat(norm_output).st_mtime_ns
-            except OSError:
-                return ()
+        checked = CheckedOutput.capture(
+            norm_output, time.perf_counter_ns(), json_path=norm_json,
+            project=self._task_workflow == "translate_json_only",
+        )
+        if norm_output and not valid_output(
+            norm_output, text_output=text_export or (not self._task_active and requires_output),
+            layout=self._task_layout, verified_only=self._task_layout is not None,
+        ):
+            return ()
+        if (norm_output or norm_json) and (not checked or not checked.still_current()):
+            return ()
 
         if not candidates and self._task_active and self._task_layout is not None:
             # A task can start and save pages before the first catalog arrives.
             key = canonical_path_key(source_path)
-            if key in self._task_layout.source_versions and (norm_output or norm_json):
-                self._early_completions[key] = CheckedOutput(
-                    norm_output, output_mtime_ns, time.perf_counter_ns(), norm_json,
-                )
+            if key in self._task_layout.source_versions and checked:
+                self._early_completions[key] = checked
                 self._pending_overwrites.discard(key)
                 return (source_path,)
 
@@ -544,13 +551,14 @@ class FileCatalogModel(QAbstractItemModel):
                 item.json_path = norm_json
             if norm_output:
                 item.output_path = norm_output
-                item.output_mtime_ns = output_mtime_ns
+                item.output_mtime_ns = checked.output_mtime_ns
+            item.output_check = checked
             item.failed = False
             item.failure_message = None
             item.failed_count = 0
             self._thumbnails.pop(canonical_path_key(item.path), None)
             item.task_status = "translated"
-            item.completed_ns = time.perf_counter_ns()
+            item.completed_ns = checked.completed_ns if checked else time.perf_counter_ns()
             item.translated_count = 1
             self._pending_overwrites.discard(canonical_path_key(item.path))
             updated_paths.append(item.path)
@@ -563,7 +571,7 @@ class FileCatalogModel(QAbstractItemModel):
                 source_path,
                 json_path=norm_json,
                 output_path=norm_output,
-                output_mtime_ns=output_mtime_ns,
+                output_check=checked,
             )
         return tuple(updated_paths)
 
@@ -685,36 +693,37 @@ class FileCatalogModel(QAbstractItemModel):
             if not candidates:
                 continue
             if isinstance(output, CheckedOutput):
-                target = os.path.abspath(output.output_path)
-                mtime_ns, checked_ns = output.output_mtime_ns, output.completed_ns
+                checked = output
             else:
-                checked_ns = time.perf_counter_ns()
-                if not valid_output(
+                checked = CheckedOutput.capture(os.path.abspath(output), time.perf_counter_ns())
+                if not checked or not valid_output(
                     output, text_output=any(item.requires_output for item in candidates),
                     layout=self._task_layout, verified_only=self._task_layout is not None,
                 ):
                     continue
-                try:
-                    mtime_ns = os.stat(output).st_mtime_ns
-                except OSError:
-                    continue
-                target = os.path.abspath(output)
+            target = checked.output_path
+            if not target:
+                continue
             # Only new state needs a final version check. Never decode pixels on the UI thread.
             candidates = [
-                item for item in candidates if item.completed_ns <= checked_ns
-                and not (item.is_translated and item.output_path == target and item.output_mtime_ns == mtime_ns)
+                item for item in candidates if item.completed_ns <= checked.completed_ns
+                and not (
+                    item.is_translated and item.output_path == target
+                    and item.output_check and item.output_check.version == checked.version
+                )
             ]
-            if not candidates or (isinstance(output, CheckedOutput) and not output.still_current()):
+            if not candidates or not checked.still_current():
                 continue
             for item in candidates:
                 item.output_path = target
-                item.output_mtime_ns = mtime_ns
+                item.output_mtime_ns = checked.output_mtime_ns
+                item.output_check = checked
                 self._thumbnails.pop(canonical_path_key(item.path), None)
                 item.task_status = "translated"
-                item.completed_ns = checked_ns
+                item.completed_ns = checked.completed_ns
                 item.translated_count = 1
                 self._pending_overwrites.discard(canonical_path_key(item.path))
-                accepted[item.path] = (target, None, mtime_ns)
+                accepted[item.path] = checked
                 changed.append(item)
         if accepted:
             self.snapshot = self.snapshot.with_task_completions(accepted)
@@ -988,7 +997,7 @@ class FileListView(TreeView):
     files_dropped = pyqtSignal(list)
     _THUMBNAIL_CACHE_SIZE = _THUMBNAIL_LIMIT
     _UI_COALESCE_MS = 16
-    _thumbnail_cache: OrderedDict[tuple[str, int, int, int], QPixmap] = OrderedDict()
+    _thumbnail_cache: OrderedDict[tuple, QPixmap] = OrderedDict()
 
     def __init__(
         self,
@@ -1033,7 +1042,7 @@ class FileListView(TreeView):
         self._restore_top_offset = 0
         self._restore_scroll_value = 0
         self._thumbnail_update_scheduled = False
-        self._thumbnail_pending: set[tuple[int, tuple[str, int, int, int]]] = set()
+        self._thumbnail_pending: set[tuple[int, tuple]] = set()
         self._thumbnail_bridge = _ThumbnailBridge(self)
 
         self.empty_hint_label = StrongBodyLabel(self._empty_state_text(), self.viewport())
@@ -1404,6 +1413,7 @@ class FileListView(TreeView):
             self._thumbnail_size,
             item.output_path,
             item.json_path,
+            item.output_check,
         )
 
         def done(completed: Future, token=generation, key=cache_key, path=item.path) -> None:

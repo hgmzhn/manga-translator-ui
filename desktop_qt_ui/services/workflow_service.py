@@ -20,8 +20,8 @@ from manga_translator.output_paths import (
     write_text_export,
 )
 from manga_translator.output_publication import (
-    publication_target,
     require_complete_project,
+    sidecar_target,
 )
 from manga_translator.runtime_paths import get_config_path
 from manga_translator.utils.path_manager import (
@@ -58,7 +58,7 @@ def restore_translation_to_text(json_path: str) -> bool:
             logger.warning(f"JSON file not found: {json_path}")
             return False
             
-        target = publication_target(json_path, None)
+        target = sidecar_target(json_path, None)
         require_complete_project(target)
         version = file_version(os.stat(target))
         with open(target, encoding="utf-8-sig") as f:
@@ -99,7 +99,7 @@ def restore_translation_to_text(json_path: str) -> bool:
             payload = json.dumps(data, ensure_ascii=False, indent=4).encode("utf-8")
             with publication_lock(target):
                 require_complete_project(target)
-                if publication_target(json_path, None) != target or file_version(os.stat(target)) != version:
+                if sidecar_target(json_path, None) != target or file_version(os.stat(target)) != version:
                     raise OSError("Project changed during text restore")
                 atomic_write_bytes(target, payload)
             
@@ -708,7 +708,7 @@ def safe_update_large_json_from_text(
 
     temp_path = None
     try:
-        target = publication_target(json_file_path, source_path)
+        target = sidecar_target(json_file_path, source_path)
         require_complete_project(target)
         original = os.stat(target)
         start_time = time.time()
@@ -824,7 +824,7 @@ def safe_update_large_json_from_text(
         with publication_lock(target):
             require_complete_project(target)
             if (
-                publication_target(json_file_path, source_path) != target
+                sidecar_target(json_file_path, source_path) != target
                 or file_version(os.stat(target)) != file_version(original)
             ):
                 raise OSError("Project changed during text import")

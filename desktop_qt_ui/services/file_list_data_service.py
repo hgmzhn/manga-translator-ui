@@ -25,7 +25,7 @@ from manga_translator.utils.path_manager import (
     json_path_candidates,
     resolve_original_image_path,
 )
-from services.task_audit_service import OutputDirectoryIndex
+from services.task_audit_service import CheckedOutput, OutputDirectoryIndex
 
 SUPPORTED_LIST_EXTENSIONS = frozenset(SUPPORTED_IMAGE_EXTENSIONS) | SUPPORTED_ARCHIVE_EXTENSIONS
 KIND_FOLDER = "folder"
@@ -61,6 +61,7 @@ class FileCatalogNode:
     failure_message: Optional[str] = None
     requires_output: bool = False
     output_mtime_ns: int = 0
+    output_check: CheckedOutput | None = None
     source_identity: tuple[int, ...] | None = None
     # Zero when a source-only scan could not inspect this page's output.
     output_checked_ns: int = field(default=0, compare=False)
@@ -174,7 +175,7 @@ class FileCatalogSnapshot:
         return node
 
     def _with_changes(
-        self, changes, *, polling: bool = False, clearing: bool = False, mtimes=None, verified: bool = False,
+        self, changes, *, polling: bool = False, clearing: bool = False, checks=None, verified: bool = False,
     ) -> "FileCatalogSnapshot":
         """Group edits by tree coordinates so each affected folder is rebuilt only once."""
         index = self._get_node_coords_by_key()
@@ -209,6 +210,15 @@ class FileCatalogSnapshot:
                         translated_count=sum(child.translated_count for child in children),
                         failed_count=sum(child.failed_count for child in children),
                     )
+                elif change is None:
+                    # A save disappeared before replay. The scan itself may
+                    # also describe an obsolete version of the same path.
+                    if node.failed or not node.output_check or node.output_check.still_current():
+                        continue
+                    replacement = replace(
+                        node, output_path=None, output_check=None, output_mtime_ns=0,
+                        translated_count=int(bool(node.json_path and not node.requires_output)),
+                    )
                 else:
                     output_path, json_path, failure = change
                     if polling and node.failed:
@@ -225,9 +235,11 @@ class FileCatalogSnapshot:
                     translated = not failed
                     if clearing:
                         translated = bool(node.output_path or (node.json_path and not node.requires_output))
+                    check = (checks or {}).get(output_path or json_path)
                     replacement = replace(
                         node, output_path=output_path or node.output_path,
-                        output_mtime_ns=(mtimes or {}).get(output_path, node.output_mtime_ns),
+                        output_check=check if output_path else node.output_check,
+                        output_mtime_ns=check.output_mtime_ns if check and output_path else node.output_mtime_ns,
                         json_path=json_path or node.json_path,
                         translated_count=int(translated), failed_count=int(failed),
                         failed=failed, failure_message=failure or None,
@@ -248,12 +260,12 @@ class FileCatalogSnapshot:
 
     def with_file_translated(
         self, source_path: str, *, json_path: Optional[str] = None, output_path: Optional[str] = None,
-        output_mtime_ns: int | None = None,
+        output_check: CheckedOutput | None = None,
     ) -> "FileCatalogSnapshot":
         output = os.path.abspath(output_path) if output_path else None
         metadata = os.path.abspath(json_path) if json_path else None
-        mtimes = {output: output_mtime_ns} if output and output_mtime_ns is not None else None
-        return self._with_changes([(source_path, (output, metadata, None))], mtimes=mtimes)
+        checks = {output: output_check} if output_check else None
+        return self._with_changes([(source_path, (output, metadata, None))], checks=checks)
 
     def with_file_failed(
         self, source_path: str, *, error_message: Optional[str] = None
@@ -291,12 +303,19 @@ class FileCatalogSnapshot:
                 retained[path] = result
         return retained
 
-    def with_task_completions(self, pages: Mapping) -> "FileCatalogSnapshot":
+    def with_task_completions(
+        self, pages: Mapping[str, CheckedOutput], *, invalidated: Iterable[str] = (),
+    ) -> "FileCatalogSnapshot":
         """Replay worker-confirmed updates in one pass over an older in-flight scan."""
+        def changes():
+            for path in invalidated:
+                yield path, None
+            for path, item in pages.items():
+                yield path, (item.output_path, item.json_path, None)
+
         return self._with_changes(
-            ((path, (output, project, None)) for path, (output, project, _) in pages.items()),
-            polling=True,
-            mtimes={output: mtime for output, _, mtime in pages.values() if output},
+            changes(), polling=True,
+            checks={item.output_path: item for item in pages.values() if item.output_path},
             verified=True,
         )
 
@@ -556,6 +575,7 @@ class _CatalogBuilder:
         translated_count = 0
         output_mtime_ns = 0
         output_checked_ns = 0
+        output = None
         if kind == KIND_IMAGE:
             source_path = self._resolve_source_path(normalized)
             json_path = self._find_json_path(source_path)
@@ -602,6 +622,7 @@ class _CatalogBuilder:
             size=size,
             output_path=output_path,
             output_mtime_ns=output_mtime_ns,
+            output_check=output,
             requires_output=kind == KIND_IMAGE and self.workflow_mode in {
                 "export_original", "export_translation", "translate_json_only",
             },

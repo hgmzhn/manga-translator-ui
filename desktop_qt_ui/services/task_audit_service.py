@@ -17,6 +17,7 @@ from manga_translator.output_paths import (
     file_identity,
     file_version,
     normalize_output_format,
+    pending_project_path,
     read_project_regions,
     valid_output,
 )
@@ -98,17 +99,23 @@ class OutputDirectoryIndex(OutputFileIndex):
             return read_project_regions(output, source, sidecar=sidecar) is not None
         return text or self.belongs_to(output, source)
 
-    def find_existing_output(
+    def find_existing_output(self, source_path: str, **options) -> Optional[str]:
+        checked = self.checked_output(source_path, checked_ns=time.perf_counter_ns(), **options)
+        return checked.output_path if checked else None
+
+    def checked_output(
         self,
         source_path: str,
         *,
+        checked_ns: int,
         source_root: Optional[str] = None,
         output_folder: Optional[str] = None,
         output_format: Optional[str] = None,
         save_to_source_dir: bool = False,
         workflow_mode: str = "normal",
         min_mtime_ns: int = 0,
-    ) -> Optional[str]:
+    ) -> CheckedOutput | None:
+        """Associate the result with the exact version validated by this worker."""
         expected = resolve_expected_output_path(
             source_path,
             source_root=source_root,
@@ -121,33 +128,23 @@ class OutputDirectoryIndex(OutputFileIndex):
         if not expected:
             return None
         if workflow_mode in {"export_translation", "export_original", "translate_json_only"}:
-            return expected if self.valid_reported_output(
-                expected, source_path, workflow_mode, min_mtime_ns or 0,
-            ) else None
+            checked = CheckedOutput.capture(expected, checked_ns, project=workflow_mode == "translate_json_only")
+            if not checked or not self.valid_reported_output(expected, source_path, workflow_mode, min_mtime_ns or 0):
+                return None
+            return checked if checked.still_current() else None
         allow_alternate = (
             self.layout.allow_other_format(source_path, output_format)
             if self.layout else normalize_output_format(output_format) is None
         )
-        return self.find(
-            expected,
-            source=source_path, allow_alternate=allow_alternate,
-            layout=self.layout,
-            min_mtime_ns=min_mtime_ns or 0,
+        layout = self.layout or OutputLayout()
+        output = self.find(
+            expected, source=source_path, allow_alternate=allow_alternate,
+            layout=layout, min_mtime_ns=min_mtime_ns or 0,
         )
-
-    def checked_output(self, source: str, *, checked_ns: int, workflow_mode: str, **options) -> CheckedOutput | None:
-        """Capture the timestamp of the image version that passed validation."""
-        output = self.find_existing_output(source, workflow_mode=workflow_mode, **options)
-        if not output:
-            return None
-        try:
-            info = os.stat(output)
-        except OSError:
-            return None
-        if self.layout and workflow_mode not in {"export_translation", "export_original", "translate_json_only"}:
-            if self.layout.verified_images.get(canonical_path_key(output)) != file_version(info):
-                return None
-        return CheckedOutput(output, info.st_mtime_ns, checked_ns, version=file_version(info))
+        checked = CheckedOutput.capture(output, checked_ns)
+        if checked and layout.verified_images.get(canonical_path_key(output)) == checked.version:
+            return checked
+        return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -155,13 +152,38 @@ class CheckedOutput:
     output_path: str | None
     output_mtime_ns: int
     completed_ns: int
+    version: tuple[int, ...]
     json_path: str | None = None
-    version: tuple[int, ...] | None = None
+    project: bool = False
+
+    @classmethod
+    def capture(
+        cls, output_path: str | None, checked_ns: int, *, json_path: str | None = None, project: bool = False,
+    ) -> CheckedOutput | None:
+        path = output_path or json_path
+        if not path:
+            return None
+        try:
+            info = os.stat(path)
+        except OSError:
+            return None
+        return cls(
+            output_path, info.st_mtime_ns if output_path else 0, checked_ns,
+            file_version(info), json_path, project or not output_path,
+        )
 
     def still_current(self) -> bool:
-        """Reject files removed or replaced while a poll result was queued."""
+        """Reject replacements, interrupted projects and invalidated blank exports."""
+        path = self.output_path or self.json_path
         try:
-            return bool(self.output_path) and file_version(os.stat(self.output_path)) == self.version
+            if not path:
+                return False
+            info = os.stat(path)
+            if file_version(info) != self.version:
+                return False
+            if self.project:
+                return not os.path.lexists(pending_project_path(path))
+            return info.st_size > 0 or valid_output(path, text_output=True)
         except OSError:
             return False
 

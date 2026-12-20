@@ -212,7 +212,7 @@ def test_catalog_snapshot_and_model_mark_file_translated_and_resolve_thumbnail(t
         str(source_path), "stale_pixmap", expected_key=old_thumb_key
     )
 
-    # Verify FileListView._on_thumbnail_loaded compares the 6-tuple (*item.thumbnail_key, _thumbnail_size)
+    # Verify FileListView._on_thumbnail_loaded compares the complete cache key, including the output version and size
     from collections import OrderedDict
 
     from PyQt6.QtGui import QImage

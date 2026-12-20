@@ -276,7 +276,7 @@ def test_an_interrupted_project_cannot_validate_a_previous_image(tmp_path, monke
             str(project), json.dumps({str(source): {"regions": []}}).encode(), source=str(source), sidecar=True,
         )
     checkpoint = Path(pending_project_path(str(project)))
-    assert checkpoint.read_bytes() == previous
+    assert checkpoint.read_bytes().partition(b"\n")[2] == previous
     translator = _translator(save_text=True)
     items = [(str(source), _config())]
     plan = plan_batch_inputs(translator, items, _save_info(output))
@@ -293,7 +293,7 @@ def test_an_interrupted_project_cannot_validate_a_previous_image(tmp_path, monke
         patch.setattr("manga_translator.manga_translator.install_image", fail_image)
         failed = Context(image_name=str(source), input=image, result=image.copy(), text_regions=[])
         assert not translator._save_and_cleanup_context(failed, dict(_save_info(output), overwrite=True), _config())
-    assert checkpoint.read_bytes() == previous
+    assert checkpoint.read_bytes().partition(b"\n")[2] == previous
     assert plan_batch_inputs(translator, items, _save_info(output)).skipped_contexts[0].skip_reason == "existing_output_without_project"
     ctx = Context(image_name=str(source), input=image, result=image.copy(), text_regions=[])
     assert translator._save_and_cleanup_context(ctx, dict(_save_info(output), overwrite=True), _config())
@@ -554,6 +554,41 @@ def test_late_output_with_a_different_owner_is_not_an_incremental_success(tmp_pa
     assert target.read_bytes() == prior and json.loads(mapping.read_bytes()) == other
 
 
+def test_editor_keeps_existing_image_when_the_source_map_is_locked(tmp_path, monkeypatch):
+    import builtins
+    import os
+
+    from services.export_service import ExportService
+
+    source = str(tmp_path / "page.png")
+    _saved_image(Path(source))
+    out = tmp_path / "out"
+    out.mkdir()
+    target = out / "page.png"
+    original = _saved_image(target)
+    mapping = out / "translation_map.json"
+    contents = json.dumps({str(target): source}).encode()
+    mapping.write_bytes(contents)
+    config = {"app": {"last_output_path": str(out)}}
+    service = ExportService()
+    assert service.build_output_path(config, source) == str(target)
+    op = builtins.open
+
+    def deny_map(path, *args, **kwargs):
+        if isinstance(path, (str, os.PathLike)) and Path(path) == mapping:
+            raise PermissionError("source map in use")
+        return op(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(builtins, "open", deny_map)
+        with pytest.raises(PermissionError, match="source map in use"):
+            service._save_rendered_image(Image.new("RGB", (4, 4)), str(target), config, source_path=source)
+    assert target.read_bytes() == original and mapping.read_bytes() == contents
+    service._save_rendered_image(Image.new("RGB", (4, 4)), str(target), config, source_path=source)
+    with Image.open(target) as result:
+        assert result.size == (4, 4)
+
+
 def test_a_damaged_map_is_preserved_before_recording_new_outputs(tmp_path):
     target = tmp_path / "page.png"
     source = str(tmp_path / "src" / "page.png")
@@ -667,14 +702,14 @@ def test_failed_checkpoint_retirement_reports_incomplete_project_but_keeps_saved
     marker = Path(pending_project_path(str(project)))
     if interrupted:
         marker.write_bytes(previous)
-    replace, unlink = os.replace, os.unlink
+    unlink = os.unlink
 
     def deny_retirement(path, *args, **kw):
         if Path(path) == marker:
             raise PermissionError("checkpoint locked")
-        return (replace if interrupted else unlink)(path, *args, **kw)
+        return unlink(path, *args, **kw)
 
-    monkeypatch.setattr(os, "replace" if interrupted else "unlink", deny_retirement)
+    monkeypatch.setattr(os, "unlink", deny_retirement)
     image = Image.new("RGB", (7, 11), "green")
     ctx = Context(image_name=str(source), input=image, result=image.copy(), text_regions=[])
     backend = _translator(save_text=True)
@@ -682,8 +717,11 @@ def test_failed_checkpoint_retirement_reports_incomplete_project_but_keeps_saved
     assert not ctx.success and not ctx.json_path and not ctx.result
     assert "checkpoint locked" in ctx.translation_error
     assert ctx.output_path == str(output / source.name)
-    assert marker.read_bytes() == previous and not find_json_path(str(source))
-    assert not list(project.parent.glob(".mt-recovered-*.bak"))
+    checkpoint = marker.read_bytes()
+    assert (checkpoint if interrupted else checkpoint.partition(b"\n")[2]) == previous
+    assert not find_json_path(str(source))
+    backups = [p.read_bytes() for p in project.parent.glob(".mt-recovered-*.bak")]
+    assert backups == ([previous] if interrupted else [])
     with Image.open(ctx.output_path) as saved:
         assert saved.size == (7, 11)
 
@@ -967,6 +1005,100 @@ def test_implicit_project_link_cannot_redirect_an_edit_to_another_directory(tmp_
     assert project.is_symlink() and external.read_bytes() == previous
 
 
+@pytest.mark.parametrize("kind", ["project", "inpaint"])
+def test_editor_sidecar_link_cannot_overwrite_another_page_in_the_same_folder(tmp_path, kind):
+    from services.export_service import ExportService
+
+    from manga_translator.utils.path_manager import get_inpainted_path
+
+    first, second = str(tmp_path / "one.png"), str(tmp_path / "two.png")
+    _saved_image(Path(first))
+    _saved_image(Path(second))
+    # With a same-stem sibling, the path manager reuses an existing by_filename
+    # sidecar. A plain unambiguous filename already falls back to a separate path.
+    if kind == "project":
+        _saved_image(tmp_path / "one.jpg")
+        _saved_image(tmp_path / "two.jpg")
+    path_for = get_json_path if kind == "project" else get_inpainted_path
+    alias, target = Path(path_for(first)), Path(path_for(second))
+    if kind == "project":
+        target.write_text(json.dumps({second: {"regions": []}}), encoding="utf-8")
+    else:
+        _saved_image(target)
+    original = target.read_bytes()
+    try:
+        alias.symlink_to(target)
+    except OSError as exc:
+        pytest.skip(f"Symbolic links unavailable: {exc}")
+    assert Path(path_for(first)) == alias
+    service = ExportService()
+    with pytest.raises(OSError, match="link"):
+        if kind == "project":
+            service.save_editor_project(first, [], None, {})
+        else:
+            service.save_inpainted_image(first, Image.new("RGB", (5, 6), "red"))
+    assert alias.is_symlink() and target.read_bytes() == original
+
+
+@pytest.mark.parametrize("sidecar", [False, True])
+def test_repeated_save_of_identical_project_still_requires_the_interrupted_page(tmp_path, sidecar):
+    from manga_translator.output_paths import pending_project_path
+    from manga_translator.output_publication import ProjectCommit
+
+    first, second = str(tmp_path / "one.png"), str(tmp_path / "two.png")
+    project = tmp_path / "book.json"
+    contents = json.dumps({first: {"regions": []}, second: {"regions": []}}).encode()
+    project.write_bytes(contents)
+    marker = Path(pending_project_path(str(project)))
+    ProjectCommit().write(str(project), contents, source=first, sidecar=sidecar)
+    before = marker.read_bytes()
+    with pytest.raises(OSError, match="Another page"), ProjectCommit() as other:
+        other.write(str(project), contents, source=second, sidecar=sidecar)
+    assert marker.read_bytes() == before and project.read_bytes() == contents
+    with ProjectCommit() as original:
+        original.write(str(project), contents, source=first, sidecar=sidecar)
+    assert not marker.exists() and project.read_bytes() == contents
+    assert [p.read_bytes() for p in tmp_path.glob(".mt-recovered-*.bak")] == [contents]
+
+
+def test_unattributed_legacy_checkpoint_does_not_clear_an_unchanged_shared_project(tmp_path):
+    from manga_translator.output_paths import pending_project_path
+    from manga_translator.output_publication import ProjectCommit
+
+    first, second = str(tmp_path / "a.png"), str(tmp_path / "b.png")
+    project = tmp_path / "shared.json"
+    data = json.dumps({first: {"regions": []}, second: {"regions": []}}).encode()
+    project.write_bytes(data)
+    marker = Path(pending_project_path(str(project)))
+    marker.write_bytes(data)
+    with pytest.raises(OSError, match="interrupted page"), ProjectCommit() as attempt:
+        attempt.write(str(project), data, source=second)
+    assert marker.read_bytes() == data and project.read_bytes() == data
+
+
+def test_backup_directory_sync_failure_stops_recovery_before_project_replacement(tmp_path, monkeypatch):
+    from manga_translator import output_publication
+    from manga_translator.output_paths import pending_project_path
+
+    source = str(tmp_path / "a.png")
+    project = tmp_path / "book.json"
+    marker = Path(pending_project_path(str(project)))
+    before = json.dumps({source: {"regions": ["prior correction"]}}).encode()
+    edited = json.dumps({source: {"regions": ["manual edit"]}}).encode()
+    marker.write_bytes(before)
+    project.write_bytes(edited)
+
+    def deny_sync(path):
+        assert Path(path).parent == tmp_path
+        assert Path(path).read_bytes() == edited
+        raise OSError("directory sync failed")
+
+    monkeypatch.setattr(output_publication, "_sync_parent_directory", deny_sync)
+    with pytest.raises(OSError, match="directory sync failed"), output_publication.ProjectCommit() as writer:
+        writer.write(str(project), json.dumps({source: {"regions": []}}).encode(), source=source)
+    assert marker.read_bytes() == before and project.read_bytes() == edited
+
+
 @pytest.mark.parametrize("backup_allowed", [True, False])
 def test_recovery_preserves_edits_from_a_version_that_ignored_the_checkpoint(tmp_path, monkeypatch, backup_allowed):
     from manga_translator.output_paths import pending_project_path
@@ -1035,7 +1167,7 @@ def test_only_the_interrupted_page_may_retire_a_shared_project_checkpoint(tmp_pa
         return backend._save_and_cleanup_context(ctx, dict(_save_info(output), overwrite=True), _config())
 
     assert not save(second)
-    assert marker.read_bytes() == previous and project.read_bytes() == unfinished
+    assert marker.read_bytes().partition(b"\n")[2] == previous and project.read_bytes() == unfinished
     assert not (output / "b.png").exists()
     assert save(first)
     assert (output / "a.png").is_file() and not marker.exists()

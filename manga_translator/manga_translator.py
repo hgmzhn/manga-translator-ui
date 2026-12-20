@@ -37,6 +37,7 @@ from .output_publication import (
     mapped_output,
     publication_target,
     require_complete_project,
+    sidecar_target,
 )
 from .server_paths import normalize_server_resource_path
 from .utils import (
@@ -849,14 +850,10 @@ class MangaTranslator:
                 except Exception as psd_err:
                     logger.error(f"Error exporting PSD for {os.path.basename(ctx.image_name)}: {psd_err}")
             
-            # ✅ 保存后立即清理result以释放内存
-            ctx.result = None
-            
             return bool(ctx.success)
         except ProjectRecoveryError as exc:
             # Keep the path of the published image for the report. The project
             # must not be advertised to the editor until recovery is complete.
-            ctx.result = None
             ctx.json_path = None
             self._mark_context_failure(ctx, exc, stage="saving")
             logger.error("%s", exc)
@@ -865,6 +862,9 @@ class MangaTranslator:
             logger.error(f"Error in _save_and_cleanup_context: {e}")
             self._mark_context_failure(ctx, e, stage='saving')
             return False
+        finally:
+            # Disk jobs keep per-page metadata for retries, even if planning or saving raised.
+            ctx.result = None
 
     def _write_project_metadata(self, ctx: Context, config: Config) -> None:
         """A failure creating the JSON directory is also a per-image save failure."""
@@ -878,7 +878,7 @@ class MangaTranslator:
     def _project_target(self, path: str, source: str) -> str:
         # An explicitly chosen project can be shared. Automatically discovered
         # sidecars must stay in the directory chosen by the path manager.
-        return os.path.realpath(path) if self.text_output_file else publication_target(path, source)
+        return os.path.realpath(path) if self.text_output_file else sidecar_target(path, source)
 
     def _save_text_to_file(
         self, image_path: str, ctx: Context, config: Config = None,
@@ -1335,7 +1335,7 @@ class MangaTranslator:
         staged = None
         try:
             destination = get_inpainted_path(image_path, create_dir=True)
-            target = publication_target(destination, image_path)
+            target = sidecar_target(destination, image_path)
             with tempfile.NamedTemporaryFile(
                 dir=os.path.dirname(target), suffix=os.path.splitext(destination)[1], delete=False,
             ) as stream:
@@ -1345,7 +1345,7 @@ class MangaTranslator:
             if not check_image(staged):
                 return None
             with nullcontext() if locked else publication_lock(inpaint_cache_marker(image_path)):
-                if target != publication_target(destination, image_path):
+                if target != sidecar_target(destination, image_path):
                     return None
                 install_image(staged, target, True)
                 staged = None
