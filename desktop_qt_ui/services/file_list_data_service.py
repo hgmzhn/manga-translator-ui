@@ -379,8 +379,10 @@ class _CatalogBuilder:
         self.seen_files: set[str] = set()
         self.visited_folders: set[str] = set()
         self._folder_files: dict[str, list[str]] = {}
-        self._scanned_folder_meta: dict[str, tuple[bool, bool, int]] = {}
+        self._scanned_folder_meta: dict[str, tuple[bool, bool, int, tuple[int, ...] | None]] = {}
         self._folder_json_candidates: dict[str, bool] = {}
+        self._folder_meta_versions: dict[str, tuple[int, ...] | None] = {}
+        self._negative_folder_paths: dict[str, str] = {}
         self._work_subdir_missing: dict[tuple[str, str], int | None] = {}
         self._excluded_folder_cache: dict[str, bool] = {}
         self._image_entries: list[tuple[str, str, Optional[str]]] = []
@@ -517,12 +519,14 @@ class _CatalogBuilder:
         structure_roots = tuple(roots)
 
         needs_output = bool(self._output_index is not None and self._image_entries)
-        needs_json = bool(
-            self._image_entries
-            and any(self._folder_has_json_candidates(os.path.dirname(src)) for _, src, _ in self._image_entries)
-        )
-        if not needs_output and not needs_json:
-            return self._make_snapshot(structure_roots, json_by_file={}, output_verified=True)
+        if not needs_output:
+            unique_dirs = dict.fromkeys(os.path.dirname(src) for _, src, _ in self._image_entries)
+            needs_json = any(
+                self._folder_has_json_candidates(folder_dir, revalidate=True, force_scan=True)
+                for folder_dir in unique_dirs
+            )
+            if not needs_json:
+                return self._make_snapshot(structure_roots, json_by_file={}, output_verified=True)
 
         if on_preliminary is not None:
             self._check_cancelled()
@@ -548,6 +552,14 @@ class _CatalogBuilder:
         has_translation_map = False
         scan_complete = True
         folder_scanned_ns = time.perf_counter_ns()
+        folder_version: tuple[int, ...] | None = None
+        mtime_ns = 0
+        try:
+            folder_stat = os.stat(normalized, follow_symlinks=False)
+            mtime_ns = folder_stat.st_mtime_ns
+            folder_version = file_version(folder_stat)
+        except OSError:
+            pass
         try:
             with os.scandir(normalized) as entries:
                 for entry in entries:
@@ -577,7 +589,12 @@ class _CatalogBuilder:
             self.warnings.append(f"无法扫描目录 {normalized}: {exc}")
 
         if scan_complete:
-            self._scanned_folder_meta[folder_key] = (has_work_dir, has_legacy_json, folder_scanned_ns)
+            self._scanned_folder_meta[folder_key] = (
+                has_work_dir,
+                has_legacy_json,
+                folder_scanned_ns,
+                folder_version,
+            )
             if not has_translation_map:
                 self._translation_maps[folder_key] = {}
 
@@ -588,11 +605,6 @@ class _CatalogBuilder:
             if node is not None:
                 children.append(node)
 
-        mtime_ns = 0
-        try:
-            mtime_ns = os.stat(normalized, follow_symlinks=False).st_mtime_ns
-        except OSError:
-            pass
         return FileCatalogNode(
             path=normalized,
             kind=KIND_FOLDER,
@@ -784,6 +796,41 @@ class _CatalogBuilder:
                     translated_count,
                 )
 
+        # Perform one final per-folder scan on directories that remained negative throughout
+        # chunked verification, catching coarse-mtime same-tick legacy sidecars without O(N^2)
+        # re-enumeration across chunks.
+        if self._negative_folder_paths:
+            newly_found_folders: set[str] = set()
+            for folder_key, folder_path in list(self._negative_folder_paths.items()):
+                self._check_cancelled()
+                if not self._folder_json_candidates.get(folder_key):
+                    if self._folder_has_json_candidates(folder_path, revalidate=True, force_scan=True):
+                        newly_found_folders.add(folder_key)
+            if newly_found_folders:
+                for normalized, source_path, _source_root in self._image_entries:
+                    self._check_cancelled()
+                    if canonical_path_key(os.path.dirname(source_path)) not in newly_found_folders:
+                        continue
+                    prev = verified_by_path.get(normalized)
+                    if prev is None or prev[0] is not None:
+                        continue
+                    json_path = self._find_json_path(source_path)
+                    if not json_path:
+                        continue
+                    self.json_by_file[normalized] = json_path
+                    self.json_by_file.setdefault(source_path, json_path)
+                    _, output_path, output_mtime_ns, output, output_checked_ns, translated_count = prev
+                    if work_subdir is None:
+                        translated_count = 1
+                    verified_by_path[normalized] = (
+                        json_path,
+                        output_path,
+                        output_mtime_ns,
+                        output,
+                        output_checked_ns,
+                        translated_count,
+                    )
+
         def apply_verified(node: FileCatalogNode) -> FileCatalogNode:
             if node.kind == KIND_FOLDER:
                 children = tuple(apply_verified(child) for child in node.children)
@@ -814,58 +861,7 @@ class _CatalogBuilder:
             key: value for key, value in self._folder_json_candidates.items() if value
         }
 
-    def _folder_has_json_candidates(self, folder_path: str, *, revalidate: bool = False) -> bool:
-        cached = self._folder_json_candidates.get(folder_path)
-        if cached is not None:
-            return cached
-        folder_key = canonical_path_key(folder_path)
-        cached = self._folder_json_candidates.get(folder_key)
-        if cached is not None:
-            self._folder_json_candidates[folder_path] = cached
-            return cached
-        meta = self._scanned_folder_meta.get(folder_key)
-        if meta is None:
-            # Folder was not enumerated by _scan_folder (e.g. standalone file or mapped target).
-            self._folder_json_candidates[folder_key] = True
-            self._folder_json_candidates[folder_path] = True
-            return True
-        has_work_dir, has_legacy_json, _ = meta
-        if has_legacy_json:
-            self._folder_json_candidates[folder_key] = True
-            self._folder_json_candidates[folder_path] = True
-            return True
-        if not has_work_dir:
-            if not revalidate:
-                self._folder_json_candidates[folder_key] = False
-                self._folder_json_candidates[folder_path] = False
-                return False
-            # Re-confirm once per folder during final verification so a project
-            # directory or legacy sidecar published after the preliminary snapshot
-            # is never missed (even within a single filesystem mtime tick), while
-            # keeping clean folders free of per-page candidate lookups.
-            found_legacy = False
-            try:
-                with os.scandir(folder_path) as entries:
-                    for entry in entries:
-                        name = entry.name
-                        if name == "manga_translator_work" or (
-                            os.name == "nt" and name.lower() == "manga_translator_work"
-                        ):
-                            has_work_dir = True
-                        elif name.lower().endswith("_translations.json"):
-                            found_legacy = True
-                            break
-            except OSError:
-                found_legacy = True
-            if found_legacy:
-                self._folder_json_candidates[folder_key] = True
-                self._folder_json_candidates[folder_path] = True
-                return True
-            if not has_work_dir:
-                self._folder_json_candidates[folder_key] = False
-                self._folder_json_candidates[folder_path] = False
-                return False
-
+    def _scan_work_json_dir(self, folder_path: str) -> bool:
         json_dir = os.path.join(folder_path, "manga_translator_work", "json")
         has_json = False
         has_by_filename = False
@@ -894,10 +890,106 @@ class _CatalogBuilder:
                 has_json = False
             except OSError:
                 has_json = True
-
-        self._folder_json_candidates[folder_key] = has_json
-        self._folder_json_candidates[folder_path] = has_json
         return has_json
+
+    def _scan_folder_for_json_entries(self, folder_path: str, folder_key: str) -> tuple[bool, bool]:
+        try:
+            self._folder_meta_versions[folder_key] = file_version(os.stat(folder_path, follow_symlinks=False))
+        except OSError:
+            self._folder_meta_versions[folder_key] = None
+        has_work_dir = False
+        found_legacy = False
+        try:
+            with os.scandir(folder_path) as entries:
+                for entry in entries:
+                    name = entry.name
+                    if name == "manga_translator_work" or (
+                        os.name == "nt" and name.lower() == "manga_translator_work"
+                    ):
+                        has_work_dir = True
+                    elif name.lower().endswith("_translations.json"):
+                        found_legacy = True
+                        break
+        except OSError:
+            found_legacy = True
+        return has_work_dir, found_legacy
+
+    def _folder_has_json_candidates(
+        self, folder_path: str, *, revalidate: bool = False, force_scan: bool = False,
+    ) -> bool:
+        if not force_scan:
+            cached = self._folder_json_candidates.get(folder_path)
+            if cached is not None:
+                return cached
+        folder_key = canonical_path_key(folder_path)
+        if not force_scan:
+            cached = self._folder_json_candidates.get(folder_key)
+            if cached is not None:
+                self._folder_json_candidates[folder_path] = cached
+                return cached
+        meta = self._scanned_folder_meta.get(folder_key)
+        if meta is None:
+            # Folder was not enumerated by _scan_folder (e.g. standalone file or mapped target).
+            self._folder_json_candidates[folder_key] = True
+            self._folder_json_candidates[folder_path] = True
+            return True
+        has_work_dir, has_legacy_json, _, scanned_version = meta
+        if has_legacy_json:
+            self._folder_json_candidates[folder_key] = True
+            self._folder_json_candidates[folder_path] = True
+            return True
+
+        def record(result: bool) -> bool:
+            self._folder_json_candidates[folder_key] = result
+            self._folder_json_candidates[folder_path] = result
+            if result:
+                self._negative_folder_paths.pop(folder_key, None)
+            else:
+                self._negative_folder_paths[folder_key] = folder_path
+            return result
+
+        if not revalidate:
+            if not has_work_dir:
+                return record(False)
+            return record(self._scan_work_json_dir(folder_path))
+
+        # O(1) check for a newly created manga_translator_work directory (coarse-mtime proof).
+        if not has_work_dir:
+            work_dir = os.path.join(folder_path, "manga_translator_work")
+            try:
+                os.stat(work_dir)
+                has_work_dir = True
+            except (FileNotFoundError, NotADirectoryError):
+                has_work_dir = False
+            except OSError:
+                return record(True)
+
+        if has_work_dir and self._scan_work_json_dir(folder_path):
+            return record(True)
+
+        # Also check for newly added root-level legacy *_translations.json regardless of
+        # whether manga_translator_work already existed. Re-enumerate only when the folder
+        # metadata changed or during the single final supplementary sweep (force_scan=True).
+        need_dir_scan = force_scan
+        if not need_dir_scan:
+            last_version = self._folder_meta_versions.get(folder_key, scanned_version)
+            if last_version is None:
+                need_dir_scan = True
+            else:
+                try:
+                    current_version = file_version(os.stat(folder_path, follow_symlinks=False))
+                    need_dir_scan = current_version != last_version
+                except OSError:
+                    need_dir_scan = True
+
+        if need_dir_scan:
+            scandir_work, found_legacy = self._scan_folder_for_json_entries(folder_path, folder_key)
+            if found_legacy:
+                return record(True)
+            if scandir_work and not has_work_dir and self._scan_work_json_dir(folder_path):
+                return record(True)
+
+        return record(False)
 
     def _work_subdir_missing_ns(self, normalized_image: str, subdir: str) -> int | None:
         parent = os.path.dirname(normalized_image)
@@ -971,6 +1063,10 @@ class _CatalogBuilder:
         for candidate in json_path_candidates(source_path):
             if path := self._json_index.find(candidate):
                 return path
+            if os.path.isfile(candidate):
+                self._json_index.invalidate_directory(os.path.dirname(candidate))
+                if path := self._json_index.find(candidate):
+                    return path
         return None
 
 
