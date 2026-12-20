@@ -3352,6 +3352,7 @@ class FileScannerRunnable(QRunnable):
                         individual_files.append(path)
 
             from desktop_qt_ui.utils.archive_extractor import (
+                archive_digest,
                 check_output_extract_conflict,
                 extract_images_from_archive,
                 get_output_extract_dir,
@@ -3393,6 +3394,9 @@ class FileScannerRunnable(QRunnable):
                     nested_base = os.path.join(nested_base, relative_parent)
                 return os.path.normpath(nested_base)
 
+            def cancelled() -> bool:
+                return not self._is_running
+
             def _extract_archive(archive_path: str, scan_root: str = None) -> None:
                 if not self._is_running:
                     return
@@ -3404,23 +3408,29 @@ class FileScannerRunnable(QRunnable):
 
                 try:
                     self._emit_progress(f"Extracting: {os.path.basename(archive_path)}")
+                    # Read a large archive just once on a cache hit, including
+                    # when several previous versions occupy output directories.
+                    digest = archive_digest(archive_path, cancelled)
                     archive_output_base_dir = _get_archive_output_base_dir(archive_path, scan_root)
                     if archive_output_base_dir:
                         # Overwrite governs translations, never another archive's extracted sources.
                         base = archive_output_base_dir
                         parent = os.path.basename(os.path.dirname(archive_path)) or "archive"
                         suffix = 1
-                        while check_output_extract_conflict(archive_output_base_dir, archive_path):
+                        while check_output_extract_conflict(archive_output_base_dir, archive_path, digest=digest):
+                            if cancelled():
+                                return
                             suffix += 1
                             archive_output_base_dir = os.path.join(base, f"{parent}_{suffix}")
                         extract_dir = get_output_extract_dir(archive_output_base_dir, archive_path)
-                        images, _ = extract_images_from_archive(archive_path, extract_dir, preserve_existing=True)
-                        if images:
-                            write_output_extract_marker(archive_output_base_dir, archive_path)
                     else:
-                        extract_dir = get_temp_extract_dir(archive_path)
+                        extract_dir = get_temp_extract_dir(archive_path, digest=digest)
                         self.archive_to_temp_map[archive_path] = extract_dir
-                        images, _ = extract_images_from_archive(archive_path, extract_dir)
+                    images, _ = extract_images_from_archive(
+                        archive_path, extract_dir, preserve_existing=True, digest=digest, cancelled=cancelled,
+                    )
+                    if images and archive_output_base_dir:
+                        write_output_extract_marker(archive_output_base_dir, archive_path)
 
                     if not self._is_running:
                         return
@@ -3432,7 +3442,8 @@ class FileScannerRunnable(QRunnable):
                     else:
                         self._emit_progress(f"Warning: no images found in {os.path.basename(archive_path)}")
                 except Exception as e:
-                    self._emit_progress(f"Failed to extract {os.path.basename(archive_path)}: {e}")
+                    if self._is_running:
+                        self._emit_progress(f"Failed to extract {os.path.basename(archive_path)}: {e}")
 
             # 处理顶层压缩包文件
             for archive_path in archive_files:

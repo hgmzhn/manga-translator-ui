@@ -195,11 +195,11 @@ def test_cancelling_archive_scan_retains_the_directory_for_cleanup(tmp_path, mon
     )
     extracted = str(tmp_path / "cached")
 
-    def cancel_while_extracting(*args):
+    def cancel_while_extracting(*args, **kwargs):
         scanner.stop()
         return [str(tmp_path / "page.png")], extracted
 
-    monkeypatch.setattr(archive_extractor, "get_temp_extract_dir", lambda _: extracted)
+    monkeypatch.setattr(archive_extractor, "get_temp_extract_dir", lambda _, **kwargs: extracted)
     monkeypatch.setattr(archive_extractor, "extract_images_from_archive", cancel_while_extracting)
     scanner.run()
     assert scanner.archive_to_temp_map == {str(path): extracted}
@@ -1047,10 +1047,118 @@ def test_intentional_empty_template_export_survives_audit_rescan_and_incremental
     assert not OutputDirectoryIndex().find_existing_output(source, workflow_mode=mode)
 
 
+def _scan_archive(archive, output):
+    from desktop_qt_ui.app_logic import FileScannerRunnable
+
+    scanner = FileScannerRunnable(
+        [str(archive)], set(), set(),
+        SimpleNamespace(is_archive_file=lambda _: True, _natural_sort_key=str),
+        str(output), None, None, None,
+    )
+    scanner.run()
+    return list(scanner.file_to_folder_map)
+
+
+@pytest.mark.parametrize("missing, legacy", [(1, False), (2, False), (2, True)])
+@pytest.mark.parametrize("temporary", [False, True])
+def test_archive_scan_recovers_incomplete_extractions_without_removing_old_files(
+    tmp_path, monkeypatch, missing, legacy, temporary,
+):
+    from zipfile import ZipFile
+
+    from desktop_qt_ui.utils import archive_extractor
+
+    monkeypatch.setattr(archive_extractor.tempfile, "gettempdir", lambda: str(tmp_path))
+    output = "" if temporary else tmp_path / "out"
+    if output:
+        output.mkdir()
+    archive = tmp_path / "book.cbz"
+    with ZipFile(archive, "w") as book:
+        for name in ("one.png", "two.png"):
+            book.write(_save_dummy_image(tmp_path / name), name)
+    first = [Path(p) for p in _scan_archive(archive, output)]
+    assert len(first) == 2
+    folder = first[0].parent
+    meta_path = folder / ".extract_meta.json"
+    if legacy:
+        data = json.loads(meta_path.read_bytes())
+        del data["image_names"]
+        del data["archive_version"]
+        meta_path.write_text(json.dumps(data), encoding="utf-8")
+    original_meta = meta_path.read_bytes()
+    for page in first[:missing]:
+        page.rename(tmp_path / page.name)
+    monkeypatch.setattr(
+        archive_extractor, "_clear_extract_output_dir", lambda *_: pytest.fail("must preserve the old cache"),
+    )
+    next_pages = _scan_archive(archive, output)
+    assert {Path(p).name for p in next_pages} == {p.name for p in first}
+    assert all(Path(p).is_file() and Path(p).parent != folder for p in next_pages)
+    assert all(p.is_file() for p in first[missing:])
+    assert (folder / ".extract_meta.json").read_bytes() == original_meta
+    assert _scan_archive(archive, output) == next_pages
+    if temporary:
+        calls = []
+        monkeypatch.setattr(archive_extractor.shutil, "rmtree", lambda path, **kwargs: calls.append(Path(path)))
+        active = Path(next_pages[0]).parent
+        archive_extractor.cleanup_archive_temp(str(archive), extracted_dir=str(active))
+        assert calls == [active]
+
+
+@pytest.mark.parametrize("temporary", [False, True])
+def test_in_place_archive_change_with_identical_size_and_time_reloads_pages(tmp_path, monkeypatch, temporary):
+    from zipfile import ZipFile
+
+    from desktop_qt_ui.utils import archive_extractor
+
+    monkeypatch.setattr(archive_extractor.tempfile, "gettempdir", lambda: str(tmp_path))
+    output = "" if temporary else tmp_path / "out"
+    if output:
+        output.mkdir()
+    archive = tmp_path / "book.cbz"
+    source = tmp_path / "page.bmp"
+
+    def rewrite(color):
+        Image.new("RGB", (12, 15), color).save(source)
+        with ZipFile(archive, "w") as book:
+            book.write(source, source.name)
+        os.utime(archive, (1600000000, 1600000000))
+        info = archive.stat()
+        return info.st_ino, info.st_size, info.st_mtime_ns
+
+    before = rewrite("red")
+    first, = _scan_archive(archive, output)
+    original = Path(first).read_bytes()
+    assert rewrite("blue") == before
+    second, = _scan_archive(archive, output)
+    assert Path(second).read_bytes() == source.read_bytes() != original
+    assert Path(first).read_bytes() == original
+
+    # A cache hit must not read the archive again for each older extraction.
+    calls = []
+    digest = archive_extractor.archive_digest
+
+    def count_reads(path, cancelled=None):
+        calls.append(path)
+        return digest(path, cancelled)
+
+    monkeypatch.setattr(archive_extractor, "archive_digest", count_reads)
+    assert _scan_archive(archive, output) == [second]
+    assert calls == [str(archive)]
+
+
+def test_archive_scan_can_stop_while_reading_the_digest(tmp_path):
+    from desktop_qt_ui.utils.archive_extractor import archive_digest
+
+    archive = tmp_path / "book.cbz"
+    archive.write_bytes(b"contents")
+    with pytest.raises(InterruptedError, match="cancelled"):
+        archive_digest(str(archive), cancelled=lambda: True)
+
+
 def test_replacing_an_archive_preserves_the_old_reports_extracted_page(tmp_path, monkeypatch):
     from zipfile import ZipFile
 
-    from desktop_qt_ui.app_logic import FileScannerRunnable
     from desktop_qt_ui.utils import archive_extractor
     from manga_translator.output_paths import OutputLayout
 
@@ -1060,13 +1168,7 @@ def test_replacing_an_archive_preserves_the_old_reports_extracted_page(tmp_path,
     source = tmp_path / "page.png"
 
     def scan():
-        scanner = FileScannerRunnable(
-            [str(archive)], set(), set(),
-            SimpleNamespace(is_archive_file=lambda _: True, _natural_sort_key=str),
-            str(output), None, None, None,
-        )
-        scanner.run()
-        page, = scanner.file_to_folder_map
+        page, = _scan_archive(archive, output)
         return page
 
     def replace(color, comment):
@@ -1085,6 +1187,7 @@ def test_replacing_an_archive_preserves_the_old_reports_extracted_page(tmp_path,
     meta_path = Path(first).parent / ".extract_meta.json"
     legacy = json.loads(meta_path.read_bytes())
     del legacy["archive_version"]
+    del legacy["image_names"]
     meta_path.write_text(json.dumps(legacy), encoding="utf-8")
     assert scan() == first
     sources = {first: str(archive)}
