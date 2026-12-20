@@ -1478,3 +1478,70 @@ def test_output_owners_checks_symlinks_created_after_directory_indexed(tmp_path,
     assert index.belongs_to(str(alias), str(src_a), verify_fresh=True)
     if not snapshot_cache:
         assert index.find(str(alias), source=str(src_a)) == str(alias)
+
+
+def test_output_owners_detects_retargeted_mapped_symlink_without_map_change(tmp_path):
+    from manga_translator.output_paths import OutputFileIndex
+
+    input_dir = tmp_path / "input"
+    input_dir.mkdir()
+    src_a = input_dir / "a.png"
+    src_b = input_dir / "b.png"
+    _saved_image(src_a)
+    _saved_image(src_b)
+
+    out = tmp_path / "out"
+    out.mkdir()
+    old_target = out / "old.png"
+    new_target = out / "new.png"
+    _saved_image(old_target)
+    _saved_image(new_target)
+    alias = out / "alias.png"
+    try:
+        alias.symlink_to(old_target)
+    except OSError as exc:
+        pytest.skip(f"Symbolic links unavailable: {exc}")
+
+    mapping = out / "translation_map.json"
+    mapping.write_text(json.dumps({str(alias): str(src_a)}), encoding="utf-8")
+
+    index = OutputFileIndex()
+    assert not index.belongs_to(str(old_target), str(src_b))
+    assert index.belongs_to(str(old_target), str(src_a))
+    assert index.belongs_to(str(new_target), str(src_b))  # Unowned before retargeting.
+
+    # Retarget the mapped symlink to new.png without modifying translation_map.json.
+    alias.unlink()
+    alias.symlink_to(new_target)
+
+    # Cached OutputOwners must resolve the retargeted alias to src_a (rejecting src_b)
+    # while no longer attributing old.png to src_a.
+    assert not index.belongs_to(str(new_target), str(src_b))
+    assert index.belongs_to(str(new_target), str(src_a))
+    assert index.belongs_to(str(old_target), str(src_b))
+
+
+def test_valid_output_rejects_image_replaced_during_decode_with_older_mtime(tmp_path, monkeypatch):
+    import os
+
+    from manga_translator import output_paths
+
+    target = tmp_path / "page.png"
+    _saved_image(target)
+    fresh_ns = os.stat(target).st_mtime_ns
+    older_ns = fresh_ns - 10_000_000_000  # 10 seconds older than min_mtime_ns
+
+    output_paths._readable_image.cache_clear()
+    real_check = output_paths.check_image
+
+    def replace_during_decode(path: str) -> bool:
+        Image.new("RGB", (9, 9), "green").save(path)
+        os.utime(path, ns=(older_ns, older_ns))
+        return real_check(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(output_paths, "check_image", replace_during_decode)
+        assert not output_paths.valid_output(str(target), min_mtime_ns=fresh_ns)
+
+    # The stale version key must not have been poisoned in _readable_image.
+    assert output_paths._readable_image.cache_info().currsize == 0

@@ -1220,6 +1220,131 @@ def test_final_validation_rechecks_negative_json_cache_after_preliminary_snapsho
     assert len(clean_prelims) == 1
     assert snap_clean.roots[0].file_count == 6 and not snap_clean.json_by_file
 
+    # 5. Existing empty manga_translator_work + root-level legacy JSON added after preliminary
+    #    (even under frozen directory mtime) must still be discovered.
+    vol_work_legacy = tmp_path / "vol_work_legacy"
+    p_wl = _save_dummy_image(vol_work_legacy / "01.png")
+    (vol_work_legacy / "manga_translator_work").mkdir(parents=True)
+    wl_legacy_json = vol_work_legacy / "01_translations.json"
+    initial_wl_stat = real_stat(vol_work_legacy, follow_symlinks=False)
+    freeze_wl = False
+
+    def coarse_wl_stat(path, *args, **kwargs):
+        if freeze_wl and os.path.normcase(os.path.abspath(path)) == os.path.normcase(str(vol_work_legacy)):
+            return initial_wl_stat
+        return real_stat(path, *args, **kwargs)
+
+    def on_prelim_wl(_snap):
+        nonlocal freeze_wl
+        wl_legacy_json.write_text(json.dumps({p_wl: {"regions": []}}), encoding="utf-8")
+        freeze_wl = True
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "stat", coarse_wl_stat)
+        snap_wl = build_file_catalog_snapshot(
+            [str(vol_work_legacy)],
+            generation=15,
+            output_folder=str(out),
+            on_preliminary=on_prelim_wl,
+        )
+    assert snap_wl.json_by_file.get(p_wl) == str(wl_legacy_json)
+    assert snap_wl.roots[0].translated_count == 1
+
+    # 6. Project JSON published after _json_index already cached manga_translator_work/json
+    #    must still be discovered for later pages in the same snapshot build.
+    vol_mid = tmp_path / "vol_mid"
+    p_m1 = _save_dummy_image(vol_mid / "01.png")
+    p_m2 = _save_dummy_image(vol_mid / "02.png")
+    jdir_mid = vol_mid / "manga_translator_work" / "json"
+    jdir_mid.mkdir(parents=True)
+    j_m1 = jdir_mid / "01_translations.json"
+    j_m2 = jdir_mid / "02_translations.json"
+    j_m1.write_text(json.dumps({p_m1: {"regions": []}}), encoding="utf-8")
+
+    real_candidates = file_list_data_service.json_path_candidates
+
+    def publish_second_on_page2(src):
+        if os.path.normcase(os.path.abspath(src)) == os.path.normcase(p_m2) and not j_m2.exists():
+            j_m2.write_text(json.dumps({p_m2: {"regions": []}}), encoding="utf-8")
+        return real_candidates(src)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(file_list_data_service, "json_path_candidates", publish_second_on_page2)
+        snap_mid = build_file_catalog_snapshot([str(vol_mid)], generation=16, output_folder=str(out))
+    assert snap_mid.json_by_file.get(p_m1) == str(j_m1)
+    assert snap_mid.json_by_file.get(p_m2) == str(j_m2)
+
+    # 7. Multi-chunk clean folder does NOT re-enumerate with os.scandir on every chunk (O(N), not O(N^2)).
+    clean_multi = tmp_path / "clean_multi"
+    for i in range(8):
+        _save_dummy_image(clean_multi / f"{i:02d}.png")
+    real_scandir = os.scandir
+    scandir_count = 0
+
+    def count_scandir(path):
+        nonlocal scandir_count
+        if os.path.normcase(os.path.abspath(path)) == os.path.normcase(str(clean_multi)):
+            scandir_count += 1
+        return real_scandir(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(file_list_data_service, "_VERIFY_CHUNK_SIZE", 2)
+        patch.setattr(os, "scandir", count_scandir)
+        snap_multi = build_file_catalog_snapshot([str(clean_multi)], generation=17, output_folder=str(out))
+    assert snap_multi.roots[0].file_count == 8 and not snap_multi.json_by_file
+    # 1 scandir in _scan_folder + 1 final supplementary sweep across all 4 chunks (not 1 + 4).
+    assert scandir_count == 2
+
+    # 8. Without output_folder, a project published after _scan_folder must not be missed by fast exit.
+    vol_no_out = tmp_path / "vol_no_out"
+    p_no_out = _save_dummy_image(vol_no_out / "01.png")
+    j_no_out = vol_no_out / "manga_translator_work" / "json" / "01_translations.json"
+    real_populate = file_list_data_service._CatalogBuilder._populate_folder_structure
+
+    def publish_during_populate(self, folder):
+        node = real_populate(self, folder)
+        if os.path.normcase(os.path.abspath(folder.path)) == os.path.normcase(str(vol_no_out)) and not j_no_out.exists():
+            j_no_out.parent.mkdir(parents=True, exist_ok=True)
+            j_no_out.write_text(json.dumps({p_no_out: {"regions": []}}), encoding="utf-8")
+        return node
+
+    with monkeypatch.context() as patch:
+        patch.setattr(file_list_data_service._CatalogBuilder, "_populate_folder_structure", publish_during_populate)
+        snap_no_out = build_file_catalog_snapshot([str(vol_no_out)], generation=18)
+    assert snap_no_out.json_by_file.get(p_no_out) == str(j_no_out)
+    assert snap_no_out.roots[0].translated_count == 1
+
+    # 9. Multi-folder chunked scan still runs final supplementary sweep for folders from earlier chunks.
+    multi_a, multi_b = tmp_path / "multi_a", tmp_path / "multi_b"
+    p_ma = _save_dummy_image(multi_a / "01.png")
+    _save_dummy_image(multi_a / "02.png")
+    _save_dummy_image(multi_b / "01.png")
+    _save_dummy_image(multi_b / "02.png")
+    j_ma_legacy = multi_a / "01_translations.json"
+    initial_ma_stat = real_stat(multi_a, follow_symlinks=False)
+    freeze_ma = False
+
+    def coarse_ma_stat(path, *args, **kwargs):
+        if freeze_ma and os.path.normcase(os.path.abspath(path)) == os.path.normcase(str(multi_a)):
+            return initial_ma_stat
+        return real_stat(path, *args, **kwargs)
+
+    def on_prelim_multi(_snap):
+        nonlocal freeze_ma
+        j_ma_legacy.write_text(json.dumps({p_ma: {"regions": []}}), encoding="utf-8")
+        freeze_ma = True
+
+    with monkeypatch.context() as patch:
+        patch.setattr(file_list_data_service, "_VERIFY_CHUNK_SIZE", 2)
+        patch.setattr(os, "stat", coarse_ma_stat)
+        snap_multi_ab = build_file_catalog_snapshot(
+            [str(multi_a), str(multi_b)],
+            generation=19,
+            output_folder=str(out),
+            on_preliminary=on_prelim_multi,
+        )
+    assert snap_multi_ab.json_by_file.get(p_ma) == str(j_ma_legacy)
+
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q"]))
