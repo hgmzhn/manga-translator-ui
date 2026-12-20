@@ -1480,7 +1480,11 @@ def test_output_owners_checks_symlinks_created_after_directory_indexed(tmp_path,
         assert index.find(str(alias), source=str(src_a)) == str(alias)
 
 
-def test_output_owners_detects_retargeted_mapped_symlink_without_map_change(tmp_path):
+def test_output_owners_detects_retargeted_mapped_symlink_without_map_change(tmp_path, monkeypatch):
+    import os
+    import time
+
+    from manga_translator import output_paths
     from manga_translator.output_paths import OutputFileIndex
 
     input_dir = tmp_path / "input"
@@ -1504,6 +1508,10 @@ def test_output_owners_detects_retargeted_mapped_symlink_without_map_change(tmp_
 
     mapping = out / "translation_map.json"
     mapping.write_text(json.dumps({str(alias): str(src_a)}), encoding="utf-8")
+    # Anchor the directory mtime in the past so retargeting advances dir_version deterministically
+    # even on coarse-tick filesystems (e.g. Windows 15.6ms clock tick).
+    past = time.time() - 2.0
+    os.utime(out, (past, past))
 
     index = OutputFileIndex()
     assert not index.belongs_to(str(old_target), str(src_b))
@@ -1514,11 +1522,45 @@ def test_output_owners_detects_retargeted_mapped_symlink_without_map_change(tmp_
     alias.unlink()
     alias.symlink_to(new_target)
 
-    # Cached OutputOwners must resolve the retargeted alias to src_a (rejecting src_b)
-    # while no longer attributing old.png to src_a.
+    # Cached OutputOwners must invalidate on dir_version change and rebuild the reverse index:
+    # resolve the retargeted alias to src_a (rejecting src_b) while releasing old.png.
     assert not index.belongs_to(str(new_target), str(src_b))
     assert index.belongs_to(str(new_target), str(src_a))
     assert index.belongs_to(str(old_target), str(src_b))
+
+    # Verify O(N) lookup complexity (not O(N^2)) when a directory contains many mapped symlinks.
+    many_out = tmp_path / "many_out"
+    many_out.mkdir()
+    many_map = {}
+    targets = []
+    sources = []
+    for i in range(32):
+        src_i = input_dir / f"s_{i:02d}.png"
+        _saved_image(src_i)
+        tgt_i = many_out / f"t_{i:02d}.png"
+        _saved_image(tgt_i)
+        lnk_i = many_out / f"l_{i:02d}.png"
+        lnk_i.symlink_to(tgt_i)
+        many_map[str(lnk_i)] = str(src_i)
+        targets.append(tgt_i)
+        sources.append(src_i)
+    (many_out / "translation_map.json").write_text(json.dumps(many_map), encoding="utf-8")
+
+    many_index = OutputFileIndex()
+    same_path_calls = 0
+    real_same_path = output_paths.same_path
+
+    def count_same_path(first: str, second: str) -> bool:
+        nonlocal same_path_calls
+        same_path_calls += 1
+        return real_same_path(first, second)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(output_paths, "same_path", count_same_path)
+        for tgt_i, src_i in zip(targets, sources):
+            assert many_index.belongs_to(str(tgt_i), str(src_i))
+    # O(N) reverse-index lookup (~2 calls per item: keys_for + belongs_to), far below O(N^2)=1024.
+    assert same_path_calls < 160
 
 
 def test_valid_output_rejects_image_replaced_during_decode_with_older_mtime(tmp_path, monkeypatch):

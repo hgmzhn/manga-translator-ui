@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -1063,7 +1064,14 @@ class _CatalogBuilder:
         for candidate in json_path_candidates(source_path):
             if path := self._json_index.find(candidate):
                 return path
-            if os.path.isfile(candidate):
+            try:
+                info = os.stat(candidate)
+            except OSError:
+                continue
+            # Only refresh the directory cache for non-empty regular files that
+            # OutputFileIndex can index; empty 0-byte placeholders must not trigger
+            # repeated full-directory rescans on every page.
+            if stat.S_ISREG(info.st_mode) and info.st_size > 0:
                 self._json_index.invalidate_directory(os.path.dirname(candidate))
                 if path := self._json_index.find(candidate):
                     return path

@@ -907,6 +907,11 @@ def _resolve_project_path(json_path: str) -> str:
     return os.path.realpath(json_path) if os.path.islink(json_path) else json_path
 
 
+def _project_identity_key(json_path: str) -> str:
+    """Canonical key for deduplicating aliases/symlinks that resolve to the same project file."""
+    return os.path.normcase(os.path.realpath(json_path))
+
+
 def write_json_document(
     json_path: str, data: Any, indent: int = 4, backup: bool = True, *,
     expected_version: tuple[int, ...] | None = None,
@@ -1100,16 +1105,22 @@ def apply_matches(
     执行时重新读盘再跑一遍方案（而不是套用预览缓存的结果），预览与执行之间
     文件被别的进程改过时不会写出基于陈旧数据的结果。
     """
-    grouped: dict[str, dict[str, set[int]]] = {}
+    grouped: dict[str, tuple[str, str, dict[str, set[int]]]] = {}
     for json_path, image_key, region_index in selected:
-        grouped.setdefault(json_path, {}).setdefault(image_key, set()).add(int(region_index))
+        target = _resolve_project_path(json_path)
+        identity = _project_identity_key(target)
+        entry = grouped.get(identity)
+        if entry is None:
+            entry = (json_path, target, {})
+            grouped[identity] = entry
+        entry[2].setdefault(image_key, set()).add(int(region_index))
 
     report = ApplyReport()
-    total = len(grouped)
-    for position, (json_path, pages) in enumerate(sorted(grouped.items()), start=1):
+    ordered = sorted(grouped.values(), key=lambda item: item[1])
+    total = len(ordered)
+    for position, (json_path, target, pages) in enumerate(ordered, start=1):
         _check_cancelled(cancel_event)
         try:
-            target = _resolve_project_path(json_path)
             version = file_version(os.stat(target))
             data, indent = read_json_document(target)
         except (OSError, ValueError) as exc:
@@ -1183,11 +1194,14 @@ def restore_files(
     既比逐字节拷贝快，本身也已经是原子的 —— 没有折中。
     """
     report = RestoreReport()
-    paths = sorted({os.path.abspath(path) for path in json_paths})
-    total = len(paths)
-    for position, json_path in enumerate(paths, start=1):
+    deduped: dict[str, tuple[str, str]] = {}
+    for path in sorted({os.path.abspath(p) for p in json_paths}):
+        target = _resolve_project_path(path)
+        deduped.setdefault(_project_identity_key(target), (path, target))
+    ordered = list(deduped.values())
+    total = len(ordered)
+    for position, (json_path, target) in enumerate(ordered, start=1):
         _check_cancelled(cancel_event)
-        target = _resolve_project_path(json_path)
         backup = target + ".bak"
         if not os.path.isfile(backup):
             report.missing_files.append(json_path)

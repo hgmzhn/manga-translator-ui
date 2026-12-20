@@ -919,6 +919,44 @@ def test_apply_and_restore_follow_symlink_project_without_replacing_link():
         assert not engine.has_backup(linked_json)
 
 
+def test_apply_and_restore_deduplicate_real_and_symlink_paths_to_same_project():
+    scheme = make_scheme(actions=[{"type": "replace_text", "pattern": "a", "replace": "aa"}])
+    with tempfile.TemporaryDirectory() as directory:
+        real_dir = os.path.join(directory, "real")
+        link_dir = os.path.join(directory, "links")
+        os.makedirs(real_dir)
+        os.makedirs(link_dir)
+        real_json = write_page(real_dir, "p1", [make_region(translation="a")])
+        linked_json = os.path.join(link_dir, "p1_translations.json")
+        try:
+            os.symlink(real_json, linked_json)
+        except OSError:
+            return
+
+        image_key = next(iter(read_page(real_json)))
+        # Both the real path and a symlink pointing to it enter apply_matches together.
+        report = engine.apply_matches(
+            [(real_json, image_key, 0), (linked_json, image_key, 0)],
+            scheme,
+            backup=True,
+        )
+        assert report.errors == []
+        assert len(report.written_files) == 1
+        assert len(report.backups) == 1
+        # Replacement must run exactly once ("a" -> "aa", not "aaaa").
+        assert read_page(real_json)[image_key]["regions"][0]["translation"] == "aa"
+        # Undo backup must preserve the original pre-edit "a".
+        assert read_page(real_json + ".bak")[image_key]["regions"][0]["translation"] == "a"
+        assert os.path.islink(linked_json)
+
+        # Restoring both aliases together must succeed once without a spurious missing_files entry.
+        restored = engine.restore_files([real_json, linked_json])
+        assert restored.errors == [] and restored.missing_files == []
+        assert len(restored.restored_files) == 1
+        assert read_page(real_json)[image_key]["regions"][0]["translation"] == "a"
+        assert os.path.islink(linked_json)
+
+
 def test_write_json_document_rejects_readonly_or_dir_backup_without_touching_target():
     import stat as stat_mod
 

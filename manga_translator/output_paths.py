@@ -747,7 +747,6 @@ class OutputOwners:
     ):
         self.mapping = mapping
         self._names = defaultdict(set)
-        self._mapped_links: list[tuple[str, tuple[str, ...]]] = []
         for name in mapping:
             if name:
                 self._names[filename_bucket(os.path.basename(name))].add(name)
@@ -759,7 +758,6 @@ class OutputOwners:
             for entry_name, entry_path in symlinks:
                 aliases = self._names.get(filename_bucket(entry_name))
                 if aliases:
-                    self._mapped_links.append((entry_path, tuple(aliases)))
                     target = os.path.basename(os.path.realpath(entry_path))
                     self._names[filename_bucket(target)].update(aliases)
             return
@@ -769,7 +767,6 @@ class OutputOwners:
                     if entry.is_symlink():
                         aliases = self._names.get(filename_bucket(entry.name))
                         if aliases:
-                            self._mapped_links.append((entry.path, tuple(aliases)))
                             target = os.path.basename(os.path.realpath(entry.path))
                             self._names[filename_bucket(target)].update(aliases)
         except OSError:
@@ -778,7 +775,6 @@ class OutputOwners:
             for name in mapping:
                 link = os.path.join(directory, os.path.basename(name))
                 if os.path.islink(link):
-                    self._mapped_links.append((link, (name,)))
                     target = os.path.basename(os.path.realpath(link))
                     self._names[filename_bucket(target)].add(name)
 
@@ -789,16 +785,7 @@ class OutputOwners:
         if os.path.islink(path):
             target = os.path.basename(os.path.realpath(path))
             names = names.union(self._names.get(filename_bucket(target), ()))
-        matched = {name for name in names if same_path(name, path)}
-        if self._mapped_links:
-            # Re-check recorded symlink aliases against their live targets so retargeting a
-            # mapped symlink without changing translation_map.json cannot leak ownership.
-            for link_path, aliases in self._mapped_links:
-                if os.path.islink(link_path) and same_path(link_path, path):
-                    for name in aliases:
-                        if same_path(name, path):
-                            matched.add(name)
-        return matched
+        return {name for name in names if same_path(name, path)}
 
     def sources(self, path: str) -> set[str]:
         return {
