@@ -238,22 +238,27 @@ def _project_owner(source: str, project: str) -> bool | None:
     return None
 
 
-def _sidecar_path(image_path: str, subdir: str, suffix: str, create_dir: bool) -> str:
-    """Preserve existing names; isolate ambiguous pages even when processed separately."""
-    source = resolve_original_image_path(image_path)
+def _sidecar_locations(source: str, subdir: str, suffix: str) -> tuple[str, str]:
     folder, filename = os.path.split(source)
     directory = os.path.join(folder, WORK_DIR_NAME, subdir)
     standard = os.path.join(directory, os.path.splitext(filename)[0] + suffix)
     distinct = os.path.join(directory, BY_FILENAME_SUBDIR, filename + suffix)
+    return standard, distinct
+
+
+def _sidecar_path(image_path: str, subdir: str, suffix: str, create_dir: bool) -> str:
+    """Preserve existing names; isolate ambiguous pages even when processed separately."""
+    source = resolve_original_image_path(image_path)
+    standard, distinct = _sidecar_locations(source, subdir, suffix)
     if os.path.isfile(distinct):
         return distinct
-    project = os.path.join(folder, WORK_DIR_NAME, JSON_SUBDIR, os.path.splitext(filename)[0] + "_translations.json")
+    project = standard if subdir == JSON_SUBDIR else _sidecar_locations(source, JSON_SUBDIR, "_translations.json")[0]
     if not os.path.isfile(project):
         project = get_legacy_json_path(source)
     owner = _project_owner(source, project)
     # A sibling can be added or removed after the user has edited their text.
     # Do not reassign its files, even if the recorded source has since moved.
-    separate = owner is False or (_shared_stem(source) and (not owner or not os.path.isfile(standard)))
+    separate = owner is False or ((not owner or not os.path.isfile(standard)) and _shared_stem(source))
     path = distinct if separate else standard
     if create_dir:
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -449,12 +454,18 @@ def find_translated_source_json(target_image_path: str, translated_dir: str) -> 
 def json_path_candidates(image_path: str):
     """Look up the current project first, then a compatible legacy sidecar."""
     source = resolve_original_image_path(image_path)
+    standard, distinct = _sidecar_locations(source, JSON_SUBDIR, "_translations.json")
+    legacy = get_legacy_json_path(source)
+    # Most newly dropped pages have no project. Avoid resolving missing paths
+    # through every parent directory or looking up sibling ownership for them.
+    if not (os.path.isfile(standard) or os.path.isfile(distinct) or os.path.isfile(legacy)):
+        return
     project = get_json_path(source, create_dir=False)
+    # Even an absent current project may have a checkpoint hiding the legacy copy.
     if os.path.lexists(pending_project_path(project)):
         return
     yield project
-    legacy = get_legacy_json_path(source)
-    if os.path.lexists(pending_project_path(legacy)):
+    if not os.path.isfile(legacy) or os.path.lexists(pending_project_path(legacy)):
         return
     owner = _project_owner(source, legacy)
     if owner is True or (owner is None and not _shared_stem(source)):

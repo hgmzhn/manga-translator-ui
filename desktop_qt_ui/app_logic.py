@@ -1534,6 +1534,11 @@ class MainAppLogic(QObject):
     # endregion
 
     # region 文件管理
+    @property
+    def source_folders(self) -> tuple[str, ...]:
+        """Folders already classified by add_files, in selection order."""
+        return tuple(self._source_folders.values())
+
     def add_files(self, file_paths: List[str]):
         """
         Adds files/folders to the list for processing.

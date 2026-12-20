@@ -33,20 +33,28 @@ With nothing selected, “Clear List” removes all input sources and the exclus
 
 ### Folder rows, thumbnails, and selection removal
 
+When you drop several folders, their names appear immediately with a “Scanning...” label. If you drop a parent folder, expand it to see the subfolders as soon as the directory walk finishes. Page counts and progress appear after the background checks finish. Expanded folders stay open.
+
+![Names appear immediately when dropping multiple folders](/images/desktop/translation/folder-scan.png)
+
+::: details How large folders appeared during a scan in earlier versions
+![Previously the list showed only a loading message until every page had been checked](/images/desktop/translation/folder-scan-before.png)
+:::
+
 Folders retain compact tree rows with an expansion arrow, folder icon, name, and file count. Newly added folders start collapsed. Double-clicking a folder or clicking its arrow lays out its image thumbnails directly below it; subsequent folders follow in the same scrolling area. Folder progress includes completed and failed counts. Image cards show the thumbnail, file name and a translated, untranslated or failed state. Archives show an archive icon.
 
 - Click an image to select it and double-click to open it in the editor. Checkboxes, Ctrl, and Shift support multiple selection. Opening a folder does not leave that folder selected for removal.
 - Visible image thumbnails load asynchronously and use a bounded cache. A thumbnail read failure leaves the file node in place instead of turning it into a list-scan failure.
 - Thumbnails have no close icon. Select items and use “Clear Selected” above the file area. Removing a folder removes its descendants; if an item is still covered by a retained parent folder, the removal is recorded as an excluded file/subfolder so the next scan does not add it again.
 - Removing an item preserves other expanded directories and the current browsing position. If the item at the top of the viewport is removed, the view stays nearby; positions at the end of the list are clamped to the remaining content.
-- The main page keeps the existing list visible during a rescan, then restores expanded directories, any surviving selection, and the browsing position. Initial loading shows a loading message.
+- The main page keeps the existing list visible during a rescan, then restores expanded directories, any surviving selection, and the browsing position. Adding individual images to an empty list shows a loading message.
 
 ### Empty, loading, ready, and error states
 
 | State | UI behavior | User action |
 | --- | --- | --- |
 | Empty | The list shows “Drag and drop files or folders here / or click the buttons above to add” and a dashed area | Click “Add Files” or “Add Folder”, or drop local paths |
-| Loading | The existing list stays visible; an empty list shows “正在加载文件列表...” | Wait for the background scan; an older result cannot replace a newer request |
+| Loading | The existing list stays visible and new folders show “Scanning...” | You can expand folders or start the task. Older scans cannot replace newer results |
 | Ready | The folder tree, counts, thumbnails, and “Translated”/“Untranslated” status are visible | Select files, expand directories, or remove an item |
 | Error | The list model is cleared and the specific message is shown in an error color | Correct the path or permissions and add it again; do not copy private paths from the error into a public report |
 

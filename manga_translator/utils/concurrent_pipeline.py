@@ -71,6 +71,10 @@ class ConcurrentPipeline:
         # 结果存储 {image_name: ctx}
         # 使用线程锁保护共享数据
         self._lock = threading.Lock()
+        self._capacity = threading.Condition(self._lock)
+        # Allow a complete API batch plus one in flight. No-text and failed
+        # pages bypass the translation queue but still occupy full-size images.
+        self._context_limit = max(4, 2 * batch_size)
         self.translation_done = {}  # 翻译完成的ctx（包含翻译后的text_regions）
         self.inpaint_done = {}      # 修复完成的ctx（包含img_inpainted）
         self.pending_redo = set()   # 翻译过滤后需要重做修复的图片名（用于协调入渲染队列的时机）
@@ -163,6 +167,26 @@ class ConcurrentPipeline:
             return True, f'OCR completed, translating the remaining {len(batch)} images'
 
         return False, ""
+
+    def _wait_for_capacity(self):
+        while True:
+            with self._capacity:
+                if self.stop_workers:
+                    raise PipelineAbortError("Concurrent pipeline stopped")
+                if len(self.base_contexts) < self._context_limit:
+                    return
+                self._capacity.wait(timeout=0.1)
+            self._check_cancelled_or_raise("Detection+OCR")
+
+    def _release_context(self, ctx):
+        self.translator._cleanup_context_memory(ctx, keep_result=True)
+        with self._capacity:
+            name = ctx.image_name
+            self.base_contexts.pop(name, None)
+            self.translation_done.pop(name, None)
+            self.inpaint_done.pop(name, None)
+            self.pending_redo.discard(name)
+            self._capacity.notify()
 
     def _enqueue_translation_task(self, image_name: str, config):
         """
@@ -272,6 +296,7 @@ class ConcurrentPipeline:
                     logger.warning(f"[Detection+OCR] Stop signal received, processed {idx}/{len(file_paths)} images")
                     break
                 
+                self._wait_for_capacity()
                 image = None
                 ctx = None
                 current_stage = 'preprocessing'
@@ -869,10 +894,7 @@ class ConcurrentPipeline:
 
                         if hasattr(self.translator, '_notify_file_failed'):
                             self.translator._notify_file_failed(ctx)
-                        self.translator._cleanup_context_memory(ctx, keep_result=True)
-                        with self._lock:
-                            if ctx.image_name in self.base_contexts:
-                                del self.base_contexts[ctx.image_name]
+                        self._release_context(ctx)
                         continue
                     
                     # 检查渲染所需的数据是否完整
@@ -885,10 +907,7 @@ class ConcurrentPipeline:
                         self._emit_status(f"[Rendering] Skipping failed file {rendered_count}/{self.total_images}: {os.path.basename(ctx.image_name)}")
                         if hasattr(self.translator, '_notify_file_failed'):
                             self.translator._notify_file_failed(ctx)
-                        self.translator._cleanup_context_memory(ctx, keep_result=True)
-                        with self._lock:
-                            if ctx.image_name in self.base_contexts:
-                                del self.base_contexts[ctx.image_name]
+                        self._release_context(ctx)
                         continue
                     
                     # Rendering may release context arrays; retain the generated sidecar image.
@@ -967,14 +986,8 @@ class ConcurrentPipeline:
 
                     # 清理内存 - 调用统一清理函数
                     logger.debug(f"[Rendering] Releasing memory: {ctx.image_name}")
-                    self.translator._cleanup_context_memory(ctx, keep_result=True)
+                    self._release_context(ctx)
 
-                    # 清理base_contexts
-                    with self._lock:
-                        if ctx.image_name in self.base_contexts:
-                            del self.base_contexts[ctx.image_name]
-                            logger.debug(f"[Rendering] Cleared base context for {ctx.image_name}")
-                    
                 except Exception as e:
                     try:
                         error_msg = str(e)
@@ -998,10 +1011,7 @@ class ConcurrentPipeline:
                         self._emit_status(f"[Rendering] Skipping failed file {rendered_count}/{self.total_images}: {os.path.basename(ctx.image_name)}")
                         if hasattr(self.translator, '_notify_file_failed'):
                             self.translator._notify_file_failed(ctx)
-                        self.translator._cleanup_context_memory(ctx, keep_result=True)
-                        with self._lock:
-                            if ctx.image_name in self.base_contexts:
-                                del self.base_contexts[ctx.image_name]
+                        self._release_context(ctx)
                         continue
 
                     self.has_critical_error = True

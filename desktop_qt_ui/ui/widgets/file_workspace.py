@@ -31,7 +31,12 @@ from PyQt6.QtWidgets import (
 )
 from qfluentwidgets import FluentIcon as FIF
 from qfluentwidgets import isDarkTheme, setFont, themeColor
-from services.file_list_data_service import KIND_FOLDER, KIND_IMAGE, canonical_path_key
+from services.file_list_data_service import (
+    KIND_FOLDER,
+    KIND_IMAGE,
+    FileCatalogNode,
+    canonical_path_key,
+)
 
 from ui.widgets.file_list_view import (
     KIND_ROLE,
@@ -198,6 +203,8 @@ class _WorkspaceDelegate(QStyledItemDelegate):
             done = int(getattr(node, "translated_count", 0) or 0) if node else 0
             failed = int(getattr(node, "failed_count", 0) or 0) if node else 0
             folder_name = os.path.basename(getattr(node, "path", "") or "") or title
+            if node.task_status == "scanning":
+                folder_name = title
 
             right_reserved = 12
             if total > 0:
@@ -568,8 +575,12 @@ class FileWorkspace(QWidget):
         self.tree.set_snapshot(snapshot)
         self._update_content()
 
-    def set_loading(self, text=None, *, keep_items=False):
+    def set_loading(self, text=None, *, keep_items=False, folders=()):
         self.tree.set_loading(text, keep_items=keep_items)
+        if keep_items:
+            self.catalog_model.show_scanning_folders(
+                tuple(FileCatalogNode(path, KIND_FOLDER) for path in folders)
+            )
         self._update_content()
 
     def set_error(self, message):

@@ -103,7 +103,7 @@ class FileCatalogSnapshot:
             if node.kind in {KIND_IMAGE, KIND_ARCHIVE}:
                 node_key = canonical_path_key(node.path)
                 coords_map.setdefault(node_key, []).append(coord)
-                if node.source_path:
+                if node.source_path and node.source_path != node.path:
                     src_key = canonical_path_key(node.source_path)
                     if src_key != node_key:
                         coords_map.setdefault(src_key, []).append(coord)
@@ -358,6 +358,7 @@ class _CatalogBuilder:
         )
         self.seen_files: set[str] = set()
         self.visited_folders: set[str] = set()
+        self._folder_files: dict[str, list[str]] = {}
         self.files: list[str] = []
         self.image_files: list[str] = []
         self.editor_files: list[str] = []
@@ -427,22 +428,29 @@ class _CatalogBuilder:
         ]
         return tuple(sorted(folders, key=natural_sort_key)), tuple(sorted(files, key=natural_sort_key))
 
-    def build(self) -> FileCatalogSnapshot:
-        roots: list[FileCatalogNode] = []
+    def build(
+        self, on_folders: Callable[[tuple[FileCatalogNode, ...]], None] | None = None,
+    ) -> FileCatalogSnapshot:
+        directories: list[FileCatalogNode] = []
         folders, standalone_files = self._root_sources()
         if self._output_index:
             self._output_index.layout = OutputLayout(folders, standalone_files)
         for folder in folders:
             node = self._scan_folder(folder, folder)
             if node is not None:
-                roots.append(node)
+                directories.append(node)
+        # Do not wait for per-page metadata or pixel decoding to show the tree.
+        if on_folders and any(folder.children for folder in directories):
+            self._check_cancelled()
+            on_folders(tuple(directories))
+        roots = [self._populate_folder(folder) for folder in directories]
         for file_path in standalone_files:
             node = self._scan_file(file_path, None)
             if node is not None:
                 roots.append(node)
 
         roots.sort(key=lambda node: natural_sort_key(node.path))
-        return FileCatalogSnapshot(
+        snapshot = FileCatalogSnapshot(
             generation=self.generation,
             sources=self.sources,
             roots=tuple(roots),
@@ -456,6 +464,11 @@ class _CatalogBuilder:
             excluded_files=self.excluded_file_paths,
             warnings=tuple(self.warnings),
         )
+        if self.cancel_event is not None:
+            # Build the page index in the catalog worker, before the first live GUI update.
+            self._check_cancelled()
+            snapshot._get_node_coords_by_key()
+        return snapshot
 
     def _scan_folder(self, folder_path: str, source_root: str) -> Optional[FileCatalogNode]:
         self._check_cancelled()
@@ -485,16 +498,10 @@ class _CatalogBuilder:
         except OSError as exc:
             self.warnings.append(f"无法扫描目录 {normalized}: {exc}")
 
-        if self._output_index:
-            self._output_index.layout.register_files(p for p in files if canonical_path_key(p) not in self.excluded_files)
-
+        self._folder_files[normalized] = files
         children: list[FileCatalogNode] = []
         for directory in sorted(directories, key=natural_sort_key):
             node = self._scan_folder(directory, source_root)
-            if node is not None:
-                children.append(node)
-        for file_path in sorted(files, key=natural_sort_key):
-            node = self._scan_file(file_path, source_root)
             if node is not None:
                 children.append(node)
 
@@ -507,9 +514,24 @@ class _CatalogBuilder:
             path=normalized,
             kind=KIND_FOLDER,
             children=tuple(children),
-            file_count=sum(child.file_count for child in children),
             source_root=source_root,
             mtime_ns=mtime_ns,
+        )
+
+    def _populate_folder(self, folder: FileCatalogNode) -> FileCatalogNode:
+        self._check_cancelled()
+        files = self._folder_files.pop(folder.path)
+        if self._output_index:
+            self._output_index.layout.register_files(p for p in files if canonical_path_key(p) not in self.excluded_files)
+        children = [self._populate_folder(child) for child in folder.children]
+        for file_path in sorted(files, key=natural_sort_key):
+            node = self._scan_file(file_path, folder.source_root)
+            if node is not None:
+                children.append(node)
+        return replace(
+            folder,
+            children=tuple(children),
+            file_count=sum(child.file_count for child in children),
             translated_count=sum(child.translated_count for child in children),
             failed_count=sum(child.failed_count for child in children),
         )
@@ -644,6 +666,7 @@ def build_file_catalog_snapshot(
     output_format: Optional[str] = None,
     save_to_source_dir: bool = False,
     workflow_mode: str = "normal",
+    on_folders: Callable[[tuple[FileCatalogNode, ...]], None] | None = None,
 ) -> FileCatalogSnapshot:
     """同步构建函数，供后台线程和小型确定性测试共同使用。"""
     return _CatalogBuilder(
@@ -656,13 +679,14 @@ def build_file_catalog_snapshot(
         output_format=output_format,
         save_to_source_dir=save_to_source_dir,
         workflow_mode=workflow_mode,
-    ).build()
+    ).build(on_folders)
 
 
 class FileListDataService(QObject):
     """两个常驻线程构建快照；每个频道只接受最新 generation。"""
 
     loading = pyqtSignal(str, int)
+    folders_ready = pyqtSignal(str, int, object)
     snapshot_ready = pyqtSignal(str, int, object)
     error = pyqtSignal(str, int, str)
 
@@ -710,6 +734,7 @@ class FileListDataService(QObject):
             output_format=output_format,
             save_to_source_dir=save_to_source_dir,
             workflow_mode=workflow_mode,
+            on_folders=lambda roots: self.folders_ready.emit(channel, generation, roots),
         )
         with self._lock:
             self._futures[channel] = future
