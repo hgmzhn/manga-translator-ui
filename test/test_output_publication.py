@@ -1635,3 +1635,31 @@ def test_readable_image_cache_returns_false_when_file_unlinked_during_decode(tmp
         assert output_paths._readable_image(str(target), version) is False
 
     assert output_paths._readable_image.cache_info().currsize == 0
+
+
+def test_valid_output_rejects_image_replaced_during_cache_hit_lookup(tmp_path, monkeypatch):
+    import os
+
+    from manga_translator import output_paths
+
+    target = tmp_path / "cached.png"
+    _saved_image(target)
+    fresh_ns = os.stat(target).st_mtime_ns
+    version = output_paths.file_version(os.stat(target))
+    output_paths._readable_image.cache_clear()
+
+    # Warm the _readable_image LRU cache with the valid version.
+    assert output_paths._readable_image(str(target), version) is True
+    assert output_paths._readable_image.cache_info().currsize == 1
+
+    real_cache = output_paths._readable_image
+
+    def replace_on_cache_hit(path: str, ver: tuple[int, ...]) -> bool:
+        hit = real_cache(path, ver)
+        assert hit is True
+        target.write_bytes(b"")  # Truncate file between initial stat and cache-hit return.
+        return hit
+
+    with monkeypatch.context() as patch:
+        patch.setattr(output_paths, "_readable_image", replace_on_cache_hit)
+        assert not output_paths.valid_output(str(target), min_mtime_ns=fresh_ns)
