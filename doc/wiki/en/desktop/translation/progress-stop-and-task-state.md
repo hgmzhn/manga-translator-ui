@@ -48,6 +48,10 @@ The progress card shows a detail line, a `current/total (percentage%)` counter, 
 
 The detail can include “批量处理中” or “并发处理中”, average seconds per image, estimated remaining time, skipped count, and failed count. The controller also writes `[current/total] message` to the state manager. Log output is throttled to roughly once per second, while the first, final, and boundary progress events are logged.
 
+Saving a page updates its folder’s progress. The app also checks existing outputs in small batches in the background and reconciles the complete results at the end. In concurrent mode, detection waits for capacity when rendering or saving falls behind. This limits the number of images kept in memory, including failed pages and pages without text.
+
+To resume after an interruption, add the same input folders at the same level, keep the output folder and format unchanged, and enable “Skip existing outputs (incremental)” before starting again. Valid outputs count towards progress. Missing or incomplete outputs still need processing.
+
 ### Stop a task
 
 1. When the task is running and the delayed stop button is enabled, click “Stop Translation”.

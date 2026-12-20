@@ -6,12 +6,15 @@ import os
 import re
 import shutil
 import textwrap
+import threading
+import time
 from dataclasses import dataclass
 from typing import Any, Iterable, Mapping, Optional, Sequence
 
 from manga_translator.output_paths import (
     OutputFileIndex,
     OutputLayout,
+    file_version,
     normalize_output_format,
     read_project_regions,
     valid_output,
@@ -128,6 +131,74 @@ class OutputDirectoryIndex(OutputFileIndex):
             layout=self.layout,
             min_mtime_ns=min_mtime_ns or 0,
         )
+
+    def checked_output(self, source: str, *, checked_ns: int, workflow_mode: str, **options) -> CheckedOutput | None:
+        """Capture the timestamp of the image version that passed validation."""
+        output = self.find_existing_output(source, workflow_mode=workflow_mode, **options)
+        if not output:
+            return None
+        try:
+            info = os.stat(output)
+        except OSError:
+            return None
+        if self.layout and workflow_mode not in {"export_translation", "export_original", "translate_json_only"}:
+            if self.layout.verified_images.get(canonical_path_key(output)) != file_version(info):
+                return None
+        return CheckedOutput(output, info.st_mtime_ns, checked_ns)
+
+
+@dataclass(frozen=True, slots=True)
+class CheckedOutput:
+    output_path: str | None
+    output_mtime_ns: int
+    completed_ns: int
+    json_path: str | None = None
+
+
+class TaskOutputPoller:
+    """Bound the disk fallback per tick. Completion hooks still report every page immediately."""
+
+    def __init__(self, info: Mapping[str, Any], *, chunk_size: int = 128):
+        self.task_id = int(info.get("task_id") or 0)
+        self._files = tuple(info.get("files") or ())
+        self._roots = info.get("file_to_folder_map") or {}
+        self._layout = info.get("output_layout")
+        self._options = {
+            "output_folder": str(info.get("output_folder") or ""),
+            "output_format": info.get("output_format"),
+            "save_to_source_dir": bool(info.get("save_to_source_dir", False)),
+            "workflow_mode": str(info.get("workflow_mode") or "normal"),
+            "min_mtime_ns": int(info.get("started_at_ns") or 0) if info.get("overwrite", True) else 0,
+        }
+        self._offset = 0
+        self._chunk_size = max(1, chunk_size)
+        self._cancelled = threading.Event()
+        self._index = None
+
+    def cancel(self) -> None:
+        self._cancelled.set()
+
+    def scan_next(self) -> dict[str, CheckedOutput]:
+        """Called serially by the worker. Rebuild the directory index once per sweep."""
+        if not self._files or self._cancelled.is_set():
+            return {}
+        if self._layout is None:
+            self._layout = OutputLayout.from_sources({src: self._roots.get(src) for src in self._files})
+        if not self._offset:
+            self._index = OutputDirectoryIndex(self._layout)
+        start = self._offset
+        end = min(start + self._chunk_size, len(self._files))
+        self._offset = end % len(self._files)
+        found = {}
+        for src in self._files[start:end]:
+            if self._cancelled.is_set():
+                return {}
+            output = self._index.checked_output(
+                src, source_root=self._roots.get(src), checked_ns=time.perf_counter_ns(), **self._options,
+            )
+            if output:
+                found[src] = output
+        return found
 
 
 @dataclass(frozen=True, slots=True)

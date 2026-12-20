@@ -396,7 +396,7 @@ def test_batch_snapshot_updates_do_not_mutate_siblings_or_revive_failed_files(tm
     snapshot = build_file_catalog_snapshot([str(folder)])
     marked = snapshot.with_failures({paths[0]: "bad", paths[1]: "missing"})
     assert marked.roots[0].children[1] is snapshot.roots[0].children[1]
-    synced = marked.with_output_paths(dict(zip(paths, paths)))
+    synced = marked.with_task_completions({p: (p, None, os.stat(p).st_mtime_ns) for p in paths})
     assert snapshot.roots[0].failed_count == 0
     assert synced.roots[0].failed_count == 2
     assert synced.roots[0].translated_count == 2

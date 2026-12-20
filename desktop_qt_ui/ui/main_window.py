@@ -26,12 +26,12 @@ from services import (
     get_state_manager,
 )
 from services.file_list_data_service import FileCatalogSnapshot, FileListDataService
-from services.task_audit_service import OutputDirectoryIndex, TaskAuditReport
+from services.task_audit_service import TaskAuditReport, TaskOutputPoller
 from services.workflow_pipeline_service import resolve_workflow_mode_key
 from theme_registry import THEME_OPTIONS
 from utils.app_version import format_app_title, get_app_version
 
-from manga_translator.output_paths import OutputLayout, path_key
+from manga_translator.output_paths import path_key
 from manga_translator.utils.system_proxy import set_system_proxy_enabled
 from ui.main_page.view import MainView
 from ui.secondary_pages.task_report_dialog import TaskReportDialog
@@ -131,7 +131,7 @@ class MainWindow(FluentWindow):
         self._main_catalog_loading = False
         self._pending_editor_open = None
         self._pending_editor_sync = False
-        self._active_output_sync_context: dict | None = None
+        self._output_poller: TaskOutputPoller | None = None
         self._output_sync_executor = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="output_folder_sync"
         )
@@ -509,6 +509,10 @@ class MainWindow(FluentWindow):
             self._on_main_catalog_loading,
             type=Qt.ConnectionType.QueuedConnection,
         )
+        self.file_list_data_service.folders_ready.connect(
+            self._on_main_folders_ready,
+            type=Qt.ConnectionType.QueuedConnection,
+        )
         self.file_list_data_service.snapshot_ready.connect(
             self._on_main_catalog_ready,
             type=Qt.ConnectionType.QueuedConnection,
@@ -596,7 +600,7 @@ class MainWindow(FluentWindow):
     @pyqtSlot()
     def _request_main_file_snapshot(self):
         self._main_catalog_loading = True
-        self.main_view.file_list.set_loading(keep_items=True)
+        self.main_view.file_list.set_loading(keep_items=True, folders=self.app_logic.source_folders)
         try:
             output_opts = self._current_catalog_output_options()
             self._main_catalog_generation = (
@@ -614,10 +618,14 @@ class MainWindow(FluentWindow):
 
     @pyqtSlot(str, int)
     def _on_main_catalog_loading(self, channel: str, generation: int):
-        if channel != "main":
-            return
-        self._main_catalog_loading = True
-        self._main_catalog_generation = generation
+        # A queued loading signal must not roll back a newer drop.
+        if channel == "main" and generation == self._main_catalog_generation:
+            self._main_catalog_loading = True
+
+    @pyqtSlot(str, int, object)
+    def _on_main_folders_ready(self, channel: str, generation: int, folders: object):
+        if channel == "main" and generation == self._main_catalog_generation and self._main_catalog_loading:
+            self.main_view.file_list.catalog_model.show_scanning_folders(folders)
 
     @pyqtSlot(str, int, object)
     def _on_main_catalog_ready(self, channel: str, generation: int, snapshot: object):
@@ -822,7 +830,9 @@ class MainWindow(FluentWindow):
             self.main_view.file_list.set_snapshot(self._file_catalog_snapshot)
             self._archive_results.clear()
         self._task_source_versions = getattr(info.get("output_layout"), "source_versions", {})
-        self._active_output_sync_context = dict(info)
+        if self._output_poller is not None:
+            self._output_poller.cancel()
+        self._output_poller = TaskOutputPoller(info)
         if hasattr(self.main_view.file_list, "prepare_for_task_run"):
             self.main_view.file_list.prepare_for_task_run(
                 info.get("files"),
@@ -841,45 +851,17 @@ class MainWindow(FluentWindow):
     def _stop_output_sync_polling(self):
         if self._output_sync_timer.isActive():
             self._output_sync_timer.stop()
-        self._active_output_sync_context = None
+        if self._output_poller is not None:
+            self._output_poller.cancel()
+            self._output_poller = None
 
     def _poll_active_task_outputs(self):
-        context = self._active_output_sync_context
-        if not context or not self.state_manager.is_translating():
+        poller = self._output_poller
+        if poller is None or not self.state_manager.is_translating():
             self._stop_output_sync_polling()
             return
         if self._output_sync_future is not None and not self._output_sync_future.done():
             return
-        task_id = int(context.get("task_id", 0) or 0)
-        files = list(context.get("files") or ())
-        if not files:
-            return
-        folder_map = dict(context.get("file_to_folder_map") or {})
-        overwrite = bool(context.get("overwrite", True))
-        started_at_ns = int(context.get("started_at_ns", 0) or 0)
-        min_mtime_ns = started_at_ns if overwrite else 0
-        output_folder = str(context.get("output_folder") or "")
-        output_format = context.get("output_format")
-        save_to_source_dir = bool(context.get("save_to_source_dir", False))
-        workflow_mode = str(context.get("workflow_mode") or "normal")
-
-        def _scan():
-            layout = context.get("output_layout") or OutputLayout.from_sources({src: folder_map.get(src) for src in files})
-            index = OutputDirectoryIndex(layout)
-            found: dict[str, str] = {}
-            for src in files:
-                out_path = index.find_existing_output(
-                    src,
-                    source_root=folder_map.get(src),
-                    output_folder=output_folder,
-                    output_format=output_format,
-                    save_to_source_dir=save_to_source_dir,
-                    workflow_mode=workflow_mode,
-                    min_mtime_ns=min_mtime_ns,
-                )
-                if out_path:
-                    found[src] = out_path
-            return found
 
         def _done(fut):
             try:
@@ -888,12 +870,12 @@ class MainWindow(FluentWindow):
                 return
             if found:
                 try:
-                    self._output_sync_ready.emit(task_id, found)
+                    self._output_sync_ready.emit(poller.task_id, found)
                 except RuntimeError:
                     pass
 
         try:
-            future = self._output_sync_executor.submit(_scan)
+            future = self._output_sync_executor.submit(poller.scan_next)
             self._output_sync_future = future
             future.add_done_callback(_done)
         except RuntimeError:
@@ -901,8 +883,7 @@ class MainWindow(FluentWindow):
 
     @pyqtSlot(int, dict)
     def _apply_output_sync_results(self, task_id: int, found_outputs: dict):
-        context = self._active_output_sync_context
-        if not context or int(context.get("task_id", 0) or 0) != task_id or not found_outputs:
+        if self._output_poller is None or self._output_poller.task_id != task_id or not found_outputs:
             return
         accepted = {
             src: out for src, out in found_outputs.items()
