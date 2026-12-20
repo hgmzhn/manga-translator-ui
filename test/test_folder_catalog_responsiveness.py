@@ -1395,5 +1395,253 @@ def test_batch_edit_panel_conflicting_editor_image_matches_symlink_aliases(tmp_p
     assert BatchEditPanel._conflicting_editor_image(panel, deduped) == linked_img
 
 
+def test_final_validation_backfills_cross_chunk_and_work_subdir_and_symlink_dir(tmp_path, monkeypatch):
+    import json
+
+    from services import file_list_data_service
+
+    # 1. Cross-chunk negative -> positive transition must backfill pages skipped in earlier chunks.
+    vol, out = tmp_path / "vol_cross_chunk", tmp_path / "out"
+    imgs = [_save_dummy_image(vol / f"{i:02d}.png") for i in range(1, 5)]
+    j_first = vol / "manga_translator_work" / "json" / "01_translations.json"
+    orig_inv = file_list_data_service._CatalogBuilder._invalidate_negative_caches
+    inv_calls = 0
+
+    def publish_before_chunk2(self):
+        nonlocal inv_calls
+        inv_calls += 1
+        if inv_calls == 2 and not j_first.exists():
+            j_first.parent.mkdir(parents=True, exist_ok=True)
+            j_first.write_text(json.dumps({imgs[0]: {"regions": []}}), encoding="utf-8")
+        return orig_inv(self)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(file_list_data_service, "_VERIFY_CHUNK_SIZE", 2)
+        patch.setattr(file_list_data_service._CatalogBuilder, "_invalidate_negative_caches", publish_before_chunk2)
+        snap = build_file_catalog_snapshot([str(vol)], generation=21, output_folder=str(out))
+    assert snap.json_by_file.get(imgs[0]) == str(j_first)
+    assert snap.roots[0].children[0].json_path == str(j_first)
+    assert snap.roots[0].translated_count == 1
+
+    # 2. translate_json_only and export_original must discover work_subdir created after preliminary.
+    vol_json_only = tmp_path / "vol_json_only"
+    p_jo = _save_dummy_image(vol_json_only / "01.png")
+    j_jo = vol_json_only / "manga_translator_work" / "json" / "01_translations.json"
+
+    def publish_json_only(_snap):
+        j_jo.parent.mkdir(parents=True, exist_ok=True)
+        j_jo.write_text(json.dumps({p_jo: {"regions": []}}), encoding="utf-8")
+
+    snap_jo = build_file_catalog_snapshot(
+        [str(vol_json_only)],
+        generation=22,
+        workflow_mode="translate_json_only",
+        on_preliminary=publish_json_only,
+    )
+    assert snap_jo.roots[0].children[0].json_path == str(j_jo)
+    assert snap_jo.roots[0].children[0].output_path == str(j_jo)
+    assert snap_jo.roots[0].translated_count == 1
+
+    from services.task_audit_service import resolve_expected_output_path
+
+    vol_exp = tmp_path / "vol_export_orig"
+    exp_imgs = [_save_dummy_image(vol_exp / f"{i:02d}.png") for i in range(1, 5)]
+    exp_txt = Path(resolve_expected_output_path(exp_imgs[0], workflow_mode="export_original"))
+    exp_inv_calls = 0
+
+    def publish_exp_before_chunk2(self):
+        nonlocal exp_inv_calls
+        exp_inv_calls += 1
+        if exp_inv_calls == 2 and not exp_txt.exists():
+            exp_txt.parent.mkdir(parents=True, exist_ok=True)
+            exp_txt.write_text("hello", encoding="utf-8")
+        return orig_inv(self)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(file_list_data_service, "_VERIFY_CHUNK_SIZE", 2)
+        patch.setattr(
+            file_list_data_service._CatalogBuilder,
+            "_invalidate_negative_caches",
+            publish_exp_before_chunk2,
+        )
+        snap_exp = build_file_catalog_snapshot(
+            [str(vol_exp)], generation=23, workflow_mode="export_original",
+        )
+    assert snap_exp.roots[0].children[0].output_path == str(exp_txt)
+    assert snap_exp.roots[0].translated_count == 1
+
+    # 3. Symlinked source folder must follow the real directory when tracking metadata changes.
+    real_vol = tmp_path / "real_vol"
+    link_vol = tmp_path / "link_vol"
+    _save_dummy_image(real_vol / "01.png")
+    try:
+        link_vol.symlink_to(real_vol, target_is_directory=True)
+    except OSError:
+        return
+    linked_img = str(link_vol / "01.png")
+    real_legacy = real_vol / "01_translations.json"
+
+    def publish_in_real_vol(_snap):
+        real_legacy.write_text(json.dumps({linked_img: {"regions": []}}), encoding="utf-8")
+
+    snap_link = build_file_catalog_snapshot(
+        [str(link_vol)],
+        generation=24,
+        output_folder=str(out),
+        on_preliminary=publish_in_real_vol,
+    )
+    assert snap_link.roots[0].translated_count == 1
+    assert snap_link.json_by_file.get(linked_img) == str(link_vol / "01_translations.json")
+
+
+def test_batch_edit_panel_cancel_reloads_editor_only_when_file_was_written(tmp_path):
+    import json
+    import threading
+    import time
+
+    from PyQt6.QtCore import Qt
+    from services import batch_edit_engine as engine
+    from services.batch_edit_service import CHANNEL_APPLY, CHANNEL_RESTORE, BatchEditService
+    from ui.secondary_pages.batch_edit_panel import BatchEditPanel
+
+    img_a = _save_dummy_image(tmp_path / "a.png")
+    img_b = _save_dummy_image(tmp_path / "b.png")
+    json_a = str(tmp_path / "a_translations.json")
+    json_b = str(tmp_path / "b_translations.json")
+    def _make_region() -> dict:
+        return {
+            "texts": ["src"],
+            "lines": [[[0, 0], [10, 0], [10, 10], [0, 10]]],
+            "translation": "old",
+            "font_size": 24,
+        }
+
+    for img, jpath in ((img_a, json_a), (img_b, json_b)):
+        Path(jpath).write_text(
+            json.dumps({img: {"regions": [_make_region()]}}),
+            encoding="utf-8",
+        )
+
+    scheme = {
+        "name": "t",
+        "match": {"logic": "all", "conditions": []},
+        "actions": [{"type": "set_fields", "fields": {"font_size": 30}}],
+    }
+
+    reloads: list[str] = []
+    cleared = [0]
+    editor_current = [img_a]
+    service = BatchEditService(max_workers=1)
+    cancelled_events: list[tuple[str, int, object]] = []
+    panel = SimpleNamespace(
+        _json_by_file={img_a: json_a, img_b: json_b},
+        _editor_image_getter=lambda: editor_current[0],
+        _editor_reload=reloads.append,
+        _matches=[SimpleNamespace(json_path=json_a), SimpleNamespace(json_path=json_b)],
+        _clear_matches=lambda: cleared.__setitem__(0, cleared[0] + 1),
+    )
+    panel._conflicting_editor_image = lambda targets: BatchEditPanel._conflicting_editor_image(panel, targets)
+    panel._reload_conflicting_editor_if_touched = (
+        lambda touched: BatchEditPanel._reload_conflicting_editor_if_touched(panel, touched)
+    )
+
+    def on_cancelled(channel, generation, report):
+        cancelled_events.append((channel, generation, report))
+        BatchEditPanel._on_operation_cancelled(panel, channel, generation, report)
+
+    service.cancelled.connect(on_cancelled, Qt.ConnectionType.QueuedConnection)
+
+    def wait_for_cancelled(expected_count: int) -> None:
+        deadline = time.monotonic() + 5.0
+        while len(cancelled_events) < expected_count and time.monotonic() < deadline:
+            _QT_APP.processEvents()
+            time.sleep(0.01)
+        assert len(cancelled_events) >= expected_count
+
+    real_write = engine.write_json_document
+    try:
+        # Case 1: Cancel after file A (open in editor) was written, before file B is written.
+        wrote_first = threading.Event()
+        allow_continue = threading.Event()
+
+        def pause_after_first(path, *args, **kwargs):
+            res = real_write(path, *args, **kwargs)
+            if os.path.normcase(os.path.realpath(path)) == os.path.normcase(os.path.realpath(json_a)):
+                wrote_first.set()
+                allow_continue.wait(timeout=5.0)
+            return res
+
+        engine.write_json_document = pause_after_first
+        service.request_apply([(json_a, img_a, 0), (json_b, img_b, 0)], scheme, backup=True)
+        assert wrote_first.wait(timeout=5.0)
+        service.cancel(CHANNEL_APPLY)
+        allow_continue.set()
+        wait_for_cancelled(1)
+        assert reloads == [img_a]
+        assert cleared[0] == 1
+        assert json.loads(Path(json_b).read_text(encoding="utf-8"))[img_b]["regions"][0]["font_size"] == 24
+
+        # Case 2: Cancel when editor has file B open (NOT written yet) -> must NOT reload editor.
+        reloads.clear()
+        editor_current[0] = img_b
+        Path(json_a).write_text(
+            json.dumps({img_a: {"regions": [_make_region()]}}),
+            encoding="utf-8",
+        )
+        wrote_first.clear()
+        allow_continue.clear()
+        service.request_apply([(json_a, img_a, 0), (json_b, img_b, 0)], scheme, backup=True)
+        assert wrote_first.wait(timeout=5.0)
+        service.cancel(CHANNEL_APPLY)
+        allow_continue.set()
+        wait_for_cancelled(2)
+        assert reloads == []
+
+        # Case 3: Cancel right as worker finishes the single file (returns ApplyReport after cancel()).
+        reloads.clear()
+        editor_current[0] = img_a
+        Path(json_a).write_text(
+            json.dumps({img_a: {"regions": [_make_region()]}}),
+            encoding="utf-8",
+        )
+        wrote_first.clear()
+        allow_continue.clear()
+        service.request_apply([(json_a, img_a, 0)], scheme, backup=True)
+        assert wrote_first.wait(timeout=5.0)
+        service.cancel(CHANNEL_APPLY)
+        allow_continue.set()
+        wait_for_cancelled(3)
+        assert reloads == [img_a]
+
+        # Case 4: Restore cancelled after restoring file A (open in editor) -> reloads editor.
+        reloads.clear()
+        editor_current[0] = img_a
+        engine.write_json_document = real_write
+        Path(json_b + ".bak").write_text(Path(json_b).read_text(encoding="utf-8"), encoding="utf-8")
+        restored_first = threading.Event()
+        allow_restore = threading.Event()
+        real_replace = engine.os.replace
+
+        def pause_restore(src, dst):
+            real_replace(src, dst)
+            if os.path.normcase(os.path.realpath(dst)) == os.path.normcase(os.path.realpath(json_a)):
+                restored_first.set()
+                allow_restore.wait(timeout=5.0)
+
+        engine.os.replace = pause_restore
+        try:
+            service.request_restore([json_a, json_b])
+            assert restored_first.wait(timeout=5.0)
+            service.cancel(CHANNEL_RESTORE)
+            allow_restore.set()
+            wait_for_cancelled(4)
+        finally:
+            engine.os.replace = real_replace
+        assert reloads == [img_a]
+    finally:
+        engine.write_json_document = real_write
+        service.shutdown()
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q"]))

@@ -1059,6 +1059,95 @@ def test_write_json_document_rejects_readonly_or_dir_backup_without_touching_tar
         assert leftovers == []
 
 
+def test_apply_and_restore_cancelled_carry_partial_reports():
+    import threading
+
+    scheme = make_scheme(actions=[{"type": "set_fields", "fields": {"font_size": 30}}])
+    with tempfile.TemporaryDirectory() as directory:
+        json_a = write_page(directory, "a", [make_region(font_size=24)])
+        json_b = write_page(directory, "b", [make_region(font_size=24)])
+        key_a = next(iter(read_page(json_a)))
+        key_b = next(iter(read_page(json_b)))
+
+        cancel_apply = threading.Event()
+        real_write = engine.write_json_document
+
+        def cancel_after_first_write(path, *args, **kwargs):
+            res = real_write(path, *args, **kwargs)
+            if os.path.abspath(path) == os.path.abspath(json_a):
+                cancel_apply.set()
+            return res
+
+        engine.write_json_document = cancel_after_first_write
+        caught_apply = None
+        try:
+            try:
+                engine.apply_matches(
+                    [(json_a, key_a, 0), (json_b, key_b, 0)],
+                    scheme,
+                    backup=True,
+                    cancel_event=cancel_apply,
+                )
+            except engine.BatchEditCancelled as exc:
+                caught_apply = exc
+            else:
+                raise AssertionError("expected BatchEditCancelled during apply")
+        finally:
+            engine.write_json_document = real_write
+
+        assert caught_apply is not None and caught_apply.report is not None
+        assert caught_apply.report.written_files == [json_a]
+        assert read_page(json_a)[key_a]["regions"][0]["font_size"] == 30
+        assert read_page(json_b)[key_b]["regions"][0]["font_size"] == 24
+
+        # Prepare a backup for json_b too, then cancel restore after json_a is restored.
+        engine.write_json_document(json_b, read_page(json_b), backup=True)
+        cancel_restore = threading.Event()
+        real_replace = engine.os.replace
+
+        def cancel_after_first_restore(src, dst):
+            real_replace(src, dst)
+            if os.path.abspath(dst) == os.path.abspath(json_a):
+                cancel_restore.set()
+
+        engine.os.replace = cancel_after_first_restore
+        caught_restore = None
+        try:
+            try:
+                engine.restore_files([json_a, json_b], cancel_event=cancel_restore)
+            except engine.BatchEditCancelled as exc:
+                caught_restore = exc
+            else:
+                raise AssertionError("expected BatchEditCancelled during restore")
+        finally:
+            engine.os.replace = real_replace
+
+        assert caught_restore is not None and caught_restore.report is not None
+        assert caught_restore.report.restored_files == [json_a]
+        assert read_page(json_a)[key_a]["regions"][0]["font_size"] == 24
+        assert os.path.isfile(json_b + ".bak")
+
+
+def test_restore_files_refuses_symlink_backup():
+    with tempfile.TemporaryDirectory() as directory:
+        json_path = write_page(directory, "p1", [make_region(font_size=30)])
+        external = os.path.join(directory, "other.json")
+        with open(external, "w", encoding="utf-8") as handle:
+            handle.write('{"other": {"regions": []}}')
+        backup_link = json_path + ".bak"
+        try:
+            os.symlink(external, backup_link)
+        except OSError as exc:
+            _skip_test(f"Symbolic links unavailable: {exc}")
+
+        report = engine.restore_files([json_path])
+        assert report.restored_files == []
+        assert len(report.errors) == 1
+        assert "linked" in report.errors[0][1].lower()
+        assert not os.path.islink(json_path)
+        assert read_page(json_path)[next(iter(read_page(json_path)))]["regions"][0]["font_size"] == 30
+
+
 def main() -> int:
     failures = []
     skipped = 0

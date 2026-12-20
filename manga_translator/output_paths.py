@@ -58,7 +58,10 @@ class _ImageReadableCache:
             self._misses += 1
         # Only cache a definitive result for this exact version, never pixels or I/O errors.
         result = check_image(path)
-        if file_version(os.stat(path)) != version:
+        try:
+            if file_version(os.stat(path)) != version:
+                return False
+        except OSError:
             return False
         with self._lock:
             self._cache[key] = result
@@ -631,8 +634,6 @@ def valid_output(
                 if layout and layout.verified_images.get(path_key(path)) == version:
                     return True
                 if verified_only or not _readable_image(path, version):
-                    return False
-                if file_version(os.stat(path)) != version:
                     return False
                 if layout:
                     layout.verified_images[path_key(path)] = version

@@ -227,7 +227,6 @@ class BatchEditPanel(CardWidget):
         self._matches: list = []
         self._editor_image_getter: Optional[Callable[[], Optional[str]]] = None
         self._editor_reload: Optional[Callable[[str], None]] = None
-        self._pending_editor_reload: Optional[str] = None
         self._progress = None
 
         self._service = BatchEditService(self)
@@ -239,6 +238,9 @@ class BatchEditPanel(CardWidget):
         )
         self._service.restore_ready.connect(
             self._on_restore_ready, Qt.ConnectionType.QueuedConnection
+        )
+        self._service.cancelled.connect(
+            self._on_operation_cancelled, Qt.ConnectionType.QueuedConnection
         )
         self._service.progress.connect(
             self._on_progress, Qt.ConnectionType.QueuedConnection
@@ -818,6 +820,17 @@ class BatchEditPanel(CardWidget):
         target_keys = {os.path.normcase(os.path.realpath(path)) for path in target_paths if path}
         return current if os.path.normcase(os.path.realpath(current_json)) in target_keys else None
 
+    def _reload_conflicting_editor_if_touched(self, touched_paths) -> None:
+        if not touched_paths or self._editor_reload is None:
+            return
+        conflict = self._conflicting_editor_image(touched_paths)
+        if not conflict:
+            return
+        try:
+            self._editor_reload(conflict)
+        except Exception:
+            pass
+
     def _on_apply(self) -> None:
         selected = self._selected_matches()
         if not selected:
@@ -854,7 +867,6 @@ class BatchEditPanel(CardWidget):
         ):
             return
 
-        self._pending_editor_reload = conflict
         self._open_progress(
             self._t("Apply to selected"), self._t("Writing..."), files, CHANNEL_APPLY
         )
@@ -873,13 +885,7 @@ class BatchEditPanel(CardWidget):
                 files=len(report.written_files),
             )
         )
-        reload_target = getattr(self, "_pending_editor_reload", None)
-        self._pending_editor_reload = None
-        if reload_target and self._editor_reload is not None:
-            try:
-                self._editor_reload(reload_target)
-            except Exception:
-                pass
+        self._reload_conflicting_editor_if_touched(report.written_files)
         if report.errors:
             show_error_dialog(
                 self,
@@ -931,7 +937,6 @@ class BatchEditPanel(CardWidget):
         ):
             return
 
-        self._pending_editor_reload = conflict
         self._open_progress(
             self._t("Restore from backup"),
             self._t("Restoring..."),
@@ -945,13 +950,7 @@ class BatchEditPanel(CardWidget):
         self._set_status(
             self._t("Restored {files} files", files=len(report.restored_files))
         )
-        reload_target = getattr(self, "_pending_editor_reload", None)
-        self._pending_editor_reload = None
-        if reload_target and self._editor_reload is not None:
-            try:
-                self._editor_reload(reload_target)
-            except Exception:
-                pass
+        self._reload_conflicting_editor_if_touched(report.restored_files)
         if report.errors:
             show_error_dialog(
                 self,
@@ -975,6 +974,27 @@ class BatchEditPanel(CardWidget):
         self._service.cancel(channel)
         self._progress = None
         self._set_status(self._t("Cancelled"))
+
+    def _on_operation_cancelled(self, channel: str, _generation: int, report) -> None:
+        """worker 彻底结束后，若取消前已有工程落盘，仅重载实际被修改的编辑器工程。"""
+        if report is None:
+            return
+        if channel == CHANNEL_APPLY:
+            touched = getattr(report, "written_files", ())
+        elif channel == CHANNEL_RESTORE:
+            touched = getattr(report, "restored_files", ())
+        else:
+            return
+        if not touched:
+            return
+        self._reload_conflicting_editor_if_touched(touched)
+        if self._matches:
+            touched_keys = {os.path.normcase(os.path.realpath(path)) for path in touched if path}
+            if any(
+                os.path.normcase(os.path.realpath(item.json_path)) in touched_keys
+                for item in self._matches
+            ):
+                self._clear_matches()
 
     def _on_progress(
         self, _channel: str, _generation: int, done: int, total: int

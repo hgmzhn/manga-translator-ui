@@ -383,7 +383,8 @@ class _CatalogBuilder:
         self._scanned_folder_meta: dict[str, tuple[bool, bool, int, tuple[int, ...] | None]] = {}
         self._folder_json_candidates: dict[str, bool] = {}
         self._folder_meta_versions: dict[str, tuple[int, ...] | None] = {}
-        self._negative_folder_paths: dict[str, str] = {}
+        self._skipped_json_folders: dict[str, str] = {}
+        self._skipped_work_folders: dict[str, str] = {}
         self._work_subdir_missing: dict[tuple[str, str], int | None] = {}
         self._excluded_folder_cache: dict[str, bool] = {}
         self._image_entries: list[tuple[str, str, Optional[str]]] = []
@@ -556,7 +557,7 @@ class _CatalogBuilder:
         folder_version: tuple[int, ...] | None = None
         mtime_ns = 0
         try:
-            folder_stat = os.stat(normalized, follow_symlinks=False)
+            folder_stat = os.stat(normalized)
             mtime_ns = folder_stat.st_mtime_ns
             folder_version = file_version(folder_stat)
         except OSError:
@@ -741,9 +742,9 @@ class _CatalogBuilder:
                     prefetch_readable_images(candidates, cancel_event=self.cancel_event)
                     self._check_cancelled()
 
-            # Re-verify negative per-folder JSON caches before final verification so projects
-            # published after the preliminary snapshot are not missed.
-            self._invalidate_negative_json_candidates()
+            # Re-verify negative per-folder JSON and work-subdir caches before final verification
+            # so artifacts published after the preliminary snapshot are not missed.
+            self._invalidate_negative_caches()
 
             for idx, (normalized, source_path, source_root) in enumerate(chunk):
                 self._check_cancelled()
@@ -797,20 +798,21 @@ class _CatalogBuilder:
                     translated_count,
                 )
 
-        # Perform one final per-folder scan on directories that remained negative throughout
-        # chunked verification, catching coarse-mtime same-tick legacy sidecars without O(N^2)
-        # re-enumeration across chunks.
-        if self._negative_folder_paths:
-            newly_found_folders: set[str] = set()
-            for folder_key, folder_path in list(self._negative_folder_paths.items()):
+        # Backfill any folder where earlier chunks skipped JSON lookups: either it already turned
+        # positive during a later chunk, or one final supplementary scandir catches coarse-mtime
+        # same-tick legacy sidecars without O(N^2) re-enumeration across chunks.
+        if self._skipped_json_folders:
+            backfill_json_folders: set[str] = set()
+            for folder_key, folder_path in list(self._skipped_json_folders.items()):
                 self._check_cancelled()
-                if not self._folder_json_candidates.get(folder_key):
-                    if self._folder_has_json_candidates(folder_path, revalidate=True, force_scan=True):
-                        newly_found_folders.add(folder_key)
-            if newly_found_folders:
+                if self._folder_json_candidates.get(folder_key) or self._folder_has_json_candidates(
+                    folder_path, revalidate=True, force_scan=True,
+                ):
+                    backfill_json_folders.add(folder_key)
+            if backfill_json_folders:
                 for normalized, source_path, _source_root in self._image_entries:
                     self._check_cancelled()
-                    if canonical_path_key(os.path.dirname(source_path)) not in newly_found_folders:
+                    if canonical_path_key(os.path.dirname(source_path)) not in backfill_json_folders:
                         continue
                     prev = verified_by_path.get(normalized)
                     if prev is None or prev[0] is not None:
@@ -831,6 +833,53 @@ class _CatalogBuilder:
                         output_checked_ns,
                         translated_count,
                     )
+
+        if work_subdir is not None and self._output_index is not None and self._skipped_work_folders:
+            backfill_work_folders: set[str] = set()
+            for folder_key, source_dir in list(self._skipped_work_folders.items()):
+                self._check_cancelled()
+                cache_key = (folder_key, work_subdir)
+                if cache_key in self._work_subdir_missing and self._work_subdir_missing[cache_key] is None:
+                    backfill_work_folders.add(folder_key)
+                    continue
+                try:
+                    os.stat(os.path.join(source_dir, "manga_translator_work", work_subdir))
+                    self._work_subdir_missing[cache_key] = None
+                    backfill_work_folders.add(folder_key)
+                except (FileNotFoundError, NotADirectoryError):
+                    pass
+                except OSError:
+                    self._work_subdir_missing[cache_key] = None
+                    backfill_work_folders.add(folder_key)
+            if backfill_work_folders:
+                for normalized, _source_path, source_root in self._image_entries:
+                    self._check_cancelled()
+                    src_dir = self._work_source_dir(normalized)
+                    if canonical_path_key(src_dir) not in backfill_work_folders:
+                        continue
+                    prev = verified_by_path.get(normalized)
+                    if prev is None or prev[1] is not None:
+                        continue
+                    output_checked_ns = time.perf_counter_ns()
+                    output = self._output_index.checked_output(
+                        normalized,
+                        checked_ns=output_checked_ns,
+                        source_root=source_root,
+                        output_folder=self.output_folder,
+                        output_format=self.output_format,
+                        save_to_source_dir=self.save_to_source_dir,
+                        workflow_mode=self.workflow_mode,
+                    )
+                    if output:
+                        json_path, _, _, _, _, _ = prev
+                        verified_by_path[normalized] = (
+                            json_path,
+                            output.output_path,
+                            output.output_mtime_ns,
+                            output,
+                            output_checked_ns,
+                            1,
+                        )
 
         def apply_verified(node: FileCatalogNode) -> FileCatalogNode:
             if node.kind == KIND_FOLDER:
@@ -857,9 +906,12 @@ class _CatalogBuilder:
 
         return tuple(apply_verified(root) for root in roots)
 
-    def _invalidate_negative_json_candidates(self) -> None:
+    def _invalidate_negative_caches(self) -> None:
         self._folder_json_candidates = {
             key: value for key, value in self._folder_json_candidates.items() if value
+        }
+        self._work_subdir_missing = {
+            key: value for key, value in self._work_subdir_missing.items() if value is None
         }
 
     def _scan_work_json_dir(self, folder_path: str) -> bool:
@@ -895,7 +947,7 @@ class _CatalogBuilder:
 
     def _scan_folder_for_json_entries(self, folder_path: str, folder_key: str) -> tuple[bool, bool]:
         try:
-            self._folder_meta_versions[folder_key] = file_version(os.stat(folder_path, follow_symlinks=False))
+            self._folder_meta_versions[folder_key] = file_version(os.stat(folder_path))
         except OSError:
             self._folder_meta_versions[folder_key] = None
         has_work_dir = False
@@ -943,10 +995,8 @@ class _CatalogBuilder:
         def record(result: bool) -> bool:
             self._folder_json_candidates[folder_key] = result
             self._folder_json_candidates[folder_path] = result
-            if result:
-                self._negative_folder_paths.pop(folder_key, None)
-            else:
-                self._negative_folder_paths[folder_key] = folder_path
+            if not result:
+                self._skipped_json_folders[folder_key] = folder_path
             return result
 
         if not revalidate:
@@ -978,7 +1028,7 @@ class _CatalogBuilder:
                 need_dir_scan = True
             else:
                 try:
-                    current_version = file_version(os.stat(folder_path, follow_symlinks=False))
+                    current_version = file_version(os.stat(folder_path))
                     need_dir_scan = current_version != last_version
                 except OSError:
                     need_dir_scan = True
@@ -992,26 +1042,26 @@ class _CatalogBuilder:
 
         return record(False)
 
-    def _work_subdir_missing_ns(self, normalized_image: str, subdir: str) -> int | None:
+    @staticmethod
+    def _work_source_dir(normalized_image: str) -> str:
         parent = os.path.dirname(normalized_image)
         parent_name = os.path.basename(parent)
         if parent_name == "editor_base" or parent_name == "manga_translator_work":
-            source_dir = os.path.dirname(resolve_original_image_path(normalized_image))
-        else:
-            source_dir = parent
+            return os.path.dirname(resolve_original_image_path(normalized_image))
+        return parent
+
+    def _work_subdir_missing_ns(self, normalized_image: str, subdir: str) -> int | None:
+        source_dir = self._work_source_dir(normalized_image)
         folder_key = canonical_path_key(source_dir)
         cache_key = (folder_key, subdir)
         if cache_key in self._work_subdir_missing:
             return self._work_subdir_missing[cache_key]
-        meta = self._scanned_folder_meta.get(folder_key)
-        if meta is not None and not meta[0]:
-            self._work_subdir_missing[cache_key] = meta[2]
-            return meta[2]
         checked_ns = time.perf_counter_ns()
         try:
             os.stat(os.path.join(source_dir, "manga_translator_work", subdir))
         except (FileNotFoundError, NotADirectoryError):
             self._work_subdir_missing[cache_key] = checked_ns
+            self._skipped_work_folders[folder_key] = source_dir
             return checked_ns
         except OSError:
             pass

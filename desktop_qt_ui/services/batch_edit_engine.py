@@ -68,7 +68,11 @@ from .batch_edit_schemes import (
 
 
 class BatchEditCancelled(RuntimeError):
-    """扫描/执行被调用方取消。"""
+    """扫描/执行被调用方取消；若已有部分文件落盘，通过 ``report`` 带回给调用方收尾。"""
+
+    def __init__(self, report: Any = None):
+        super().__init__()
+        self.report = report
 
 
 # ─── 字段表 ───
@@ -867,9 +871,11 @@ def _summarize(before: dict, after: dict) -> str:
     return ", ".join(changes)
 
 
-def _check_cancelled(cancel_event: Optional[threading.Event]) -> None:
+def _check_cancelled(
+    cancel_event: Optional[threading.Event], report: Any = None
+) -> None:
     if cancel_event is not None and cancel_event.is_set():
-        raise BatchEditCancelled()
+        raise BatchEditCancelled(report)
 
 
 def iter_pages(data: Any) -> Iterable[tuple[str, dict]]:
@@ -1121,7 +1127,7 @@ def apply_matches(
     ordered = sorted(grouped.values(), key=lambda item: item[2])
     total = len(ordered)
     for position, (json_path, original_paths, initial_identity, pages) in enumerate(ordered, start=1):
-        _check_cancelled(cancel_event)
+        _check_cancelled(cancel_event, report)
         # Re-verify that every original alias still resolves to the grouped identity before
         # touching disk so mid-batch symlink or directory-link retargeting cannot write twice
         # or mutate an unrelated project.
@@ -1160,6 +1166,7 @@ def apply_matches(
 
         if not changed:
             continue
+        _check_cancelled(cancel_event, report)
         if any(_project_identity_key(path) != initial_identity for path in original_paths):
             report.errors.append((json_path, "Project link target changed during batch edit"))
             continue
@@ -1221,7 +1228,7 @@ def restore_files(
     ordered = list(deduped.values())
     total = len(ordered)
     for position, (json_path, original_paths, initial_identity) in enumerate(ordered, start=1):
-        _check_cancelled(cancel_event)
+        _check_cancelled(cancel_event, report)
         if any(_project_identity_key(path) != initial_identity for path in original_paths):
             report.errors.append((json_path, "Project link target changed during restore"))
             continue
@@ -1229,11 +1236,17 @@ def restore_files(
             continue
         target = _resolve_project_path(json_path)
         backup = target + ".bak"
+        if os.path.islink(backup):
+            report.errors.append((json_path, "Refusing to restore from a linked project backup"))
+            continue
         if not os.path.isfile(backup):
             report.missing_files.append(json_path)
             continue
         try:
             with publication_lock(target):
+                _check_cancelled(cancel_event, report)
+                if os.path.islink(backup):
+                    raise OSError("Refusing to restore from a linked project backup")
                 if any(_project_identity_key(path) != initial_identity for path in original_paths):
                     raise OSError("Project link target changed during restore")
                 require_complete_project(target)
