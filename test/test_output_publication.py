@@ -1379,3 +1379,55 @@ def test_unreadable_checkpoint_cannot_authorize_shared_or_custom_project_recover
     assert not backend._save_and_cleanup_context(ctx, dict(_save_info(output), overwrite=True), _config())
     assert project.read_bytes() == before and marker.read_bytes() == b"damaged"
     assert not (output / "a.png").exists()
+
+
+def test_atomic_write_and_paired_project_save_respect_read_only_targets(tmp_path, monkeypatch):
+    import os
+
+    from manga_translator.output_paths import (
+        atomic_write_bytes,
+        pending_project_path,
+        write_text_export,
+    )
+    from manga_translator.output_publication import ProjectCommit
+
+    source = str(tmp_path / "page.png")
+    _saved_image(Path(source))
+    project = Path(get_json_path(source))
+    original = json.dumps({source: {"regions": []}}).encode("utf-8")
+    project.write_bytes(original)
+
+    text_export = tmp_path / "page_translated.txt"
+    text_export.write_text("keep", encoding="utf-8")
+
+    project.chmod(0o444)
+    text_export.chmod(0o444)
+    try:
+        if os.name == "posix" and os.access(project, os.W_OK):
+            # Privileged POSIX runners bypass mode bits on os.access; simulate non-root user.
+            real_access = os.access
+            protected = {os.path.realpath(project), os.path.realpath(text_export)}
+            monkeypatch.setattr(
+                os,
+                "access",
+                lambda p, mode: False if os.path.realpath(p) in protected else real_access(p, mode),
+            )
+        with pytest.raises(PermissionError):
+            atomic_write_bytes(str(project), b'{"overwrite": true}')
+        assert project.read_bytes() == original
+        assert not list(project.parent.glob("*.tmp"))
+
+        with pytest.raises(PermissionError):
+            write_text_export(str(text_export), "")
+        assert text_export.read_text(encoding="utf-8") == "keep"
+        assert not (tmp_path / f".{text_export.name}.mt-empty").exists()
+
+        output = tmp_path / "out" / "page.png"
+        with pytest.raises(PermissionError):
+            with ProjectCommit(str(output)) as commit:
+                commit.write(str(project), b'{"overwrite": true}', source=source, sidecar=True)
+        assert project.read_bytes() == original
+        assert not Path(pending_project_path(str(project))).exists()
+    finally:
+        project.chmod(0o644)
+        text_export.chmod(0o644)

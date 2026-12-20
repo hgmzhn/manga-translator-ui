@@ -847,7 +847,13 @@ class MainWindow(FluentWindow):
         self._pending_task_failure_markers.clear()
         if self._archive_results:
             self._file_catalog_snapshot = self._file_catalog_snapshot.without_failures(self._archive_results)
-            self.main_view.file_list.set_snapshot(self._file_catalog_snapshot)
+            model = getattr(self.main_view.file_list, "catalog_model", None)
+            if model is None or getattr(model.snapshot, "output_verified", True):
+                self.main_view.file_list.set_snapshot(self._file_catalog_snapshot)
+            else:
+                self.main_view.file_list.set_snapshot(
+                    model.snapshot.without_failures(self._archive_results)
+                )
             self._archive_results.clear()
         self._task_source_versions = getattr(info.get("output_layout"), "source_versions", {})
         if self._output_poller is not None:
@@ -860,7 +866,13 @@ class MainWindow(FluentWindow):
                 output_layout=info.get("output_layout"),
                 workflow_mode=info.get("workflow_mode") or "normal",
             )
-            self._file_catalog_snapshot = self.main_view.file_list.catalog_model.snapshot
+            model_snapshot = self.main_view.file_list.catalog_model.snapshot
+            if getattr(model_snapshot, "output_verified", True):
+                self._file_catalog_snapshot = model_snapshot
+            else:
+                self._file_catalog_snapshot = self._file_catalog_snapshot.without_failures(
+                    self._file_catalog_snapshot.image_files
+                )
         self._output_sync_timer.start()
 
     @pyqtSlot(bool)
@@ -913,7 +925,9 @@ class MainWindow(FluentWindow):
             if path_key(src) not in self._pending_task_failure_markers
         }
         if self.main_view.file_list.sync_output_paths(accepted):
-            self._file_catalog_snapshot = self.main_view.file_list.catalog_model.snapshot
+            model_snapshot = self.main_view.file_list.catalog_model.snapshot
+            if getattr(model_snapshot, "output_verified", True):
+                self._file_catalog_snapshot = model_snapshot
 
     @pyqtSlot(dict)
     def _on_file_translated(self, info: dict):
@@ -929,10 +943,18 @@ class MainWindow(FluentWindow):
             source_path, output_path=output_path, json_path=json_path
         ):
             self._pending_task_failure_markers.pop(path_key(source_path), None)
-            self._file_catalog_snapshot = self.main_view.file_list.catalog_model.snapshot
-            if hasattr(self.main_view, "batch_edit_panel"):
-                self.main_view.batch_edit_panel.set_catalog_snapshot(
-                    self._file_catalog_snapshot
+            model_snapshot = self.main_view.file_list.catalog_model.snapshot
+            if getattr(model_snapshot, "output_verified", True):
+                self._file_catalog_snapshot = model_snapshot
+                if hasattr(self.main_view, "batch_edit_panel"):
+                    self.main_view.batch_edit_panel.set_catalog_snapshot(
+                        self._file_catalog_snapshot
+                    )
+            else:
+                self._file_catalog_snapshot = self._file_catalog_snapshot.with_file_translated(
+                    source_path,
+                    output_path=output_path,
+                    json_path=json_path,
                 )
         # The editor may have opened an extracted page independently of the archive row.
         if self.editor_logic is not None:
@@ -957,10 +979,12 @@ class MainWindow(FluentWindow):
             error_message=error_summary,
         )
         if hasattr(self.main_view.file_list, "mark_file_failed"):
+            model = getattr(self.main_view.file_list, "catalog_model", None)
+            verified_model = model is None or getattr(model.snapshot, "output_verified", True)
             self.main_view.file_list.mark_file_failed(
                 source_path,
                 error_message=error_summary,
-                snapshot=self._file_catalog_snapshot,
+                snapshot=self._file_catalog_snapshot if verified_model else None,
             )
 
     @staticmethod
@@ -987,8 +1011,11 @@ class MainWindow(FluentWindow):
             self._file_catalog_snapshot = self._file_catalog_snapshot.with_failures(
                 self._pending_task_failure_markers
             )
-            self.main_view.file_list.catalog_model.mark_failures(
-                self._pending_task_failure_markers, snapshot=self._file_catalog_snapshot
+            model = self.main_view.file_list.catalog_model
+            verified_model = getattr(model.snapshot, "output_verified", True)
+            model.mark_failures(
+                self._pending_task_failure_markers,
+                snapshot=self._file_catalog_snapshot if verified_model else None,
             )
 
             if self.isMinimized():

@@ -860,6 +860,7 @@ class _CatalogBuilder:
                 has_json = True
 
         self._folder_json_candidates[folder_key] = has_json
+        self._folder_json_candidates[folder_path] = has_json
         return has_json
 
     def _work_subdir_missing_ns(self, normalized_image: str, subdir: str) -> int | None:

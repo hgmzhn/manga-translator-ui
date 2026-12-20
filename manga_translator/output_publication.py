@@ -12,6 +12,7 @@ from contextlib import contextmanager
 
 from .output_paths import (
     OutputOwners,
+    _require_writable_target,
     atomic_write_bytes,
     check_image,
     file_identity,
@@ -189,6 +190,7 @@ class ProjectCommit:
                 self.previous = old.read()
         except FileNotFoundError:
             pass
+        _require_writable_target(path)
         if self.interrupted:
             self._check_recovery(pending, data, source, sidecar)
         else:
