@@ -46,22 +46,25 @@ def resolve_expected_output_path(
     save_to_source_dir: bool = False,
     workflow_mode: str = "normal",
     layout: OutputLayout | None = None,
+    owners: OutputFileIndex | None = None,
 ) -> Optional[str]:
     """Compute the expected output artifact path matching MangaTranslator._calculate_output_path."""
     if not source_path:
         return None
 
-    norm_source = os.path.abspath(os.path.normpath(str(source_path)))
+    norm_source = os.path.abspath(str(source_path))
     if workflow_mode == "export_translation":
-        return os.path.abspath(os.path.normpath(get_translated_txt_path(norm_source, create_dir=False)))
+        return os.path.abspath(get_translated_txt_path(norm_source, create_dir=False))
     if workflow_mode == "export_original":
-        return os.path.abspath(os.path.normpath(get_original_txt_path(norm_source, create_dir=False)))
+        return os.path.abspath(get_original_txt_path(norm_source, create_dir=False))
     if workflow_mode == "translate_json_only":
-        return os.path.abspath(os.path.normpath(get_json_path(norm_source, create_dir=False)))
+        return os.path.abspath(get_json_path(norm_source, create_dir=False))
 
     layout = layout or OutputLayout([source_root] if source_root else ())
-    path = layout.image_path(norm_source, output_folder, output_format, save_to_source_dir, root=source_root)
-    return os.path.abspath(path) if path else None
+    return layout.image_path(
+        norm_source, output_folder, output_format, save_to_source_dir,
+        root=source_root, owners=owners,
+    )
 
 
 def capture_output_versions(files: Iterable[str], save_info: Mapping[str, Any], workflow_mode: str) -> None:
@@ -84,9 +87,41 @@ def capture_output_versions(files: Iterable[str], save_info: Mapping[str, Any], 
 class OutputDirectoryIndex(OutputFileIndex):
     """Resolve workflow-specific artifacts against a single task's directory cache."""
 
-    def __init__(self, layout: OutputLayout | None = None):
-        super().__init__()
+    def __init__(self, layout: OutputLayout | None = None, *, snapshot_cache: bool = False):
+        super().__init__(snapshot_cache=snapshot_cache)
         self.layout = layout
+        self.last_checked_ns: int | None = None
+
+    def candidate_image_output(
+        self,
+        source_path: str,
+        *,
+        source_root: Optional[str] = None,
+        output_folder: Optional[str] = None,
+        output_format: Optional[str] = None,
+        save_to_source_dir: bool = False,
+        workflow_mode: str = "normal",
+    ) -> Optional[str]:
+        """Resolve the candidate image output path for parallel decode prefetching."""
+        if workflow_mode in {"export_translation", "export_original", "translate_json_only"}:
+            return None
+        expected = resolve_expected_output_path(
+            source_path,
+            source_root=source_root,
+            output_folder=output_folder,
+            output_format=output_format,
+            save_to_source_dir=save_to_source_dir,
+            workflow_mode=workflow_mode,
+            layout=self.layout,
+            owners=self,
+        )
+        if not expected:
+            return None
+        allow_alternate = (
+            self.layout.allow_other_format(source_path, output_format)
+            if self.layout else normalize_output_format(output_format) is None
+        )
+        return self.candidate_image_for_find(expected, source=source_path, allow_alternate=allow_alternate)
 
     def valid_reported_output(self, output, source, mode, minimum=0) -> bool:
         """Use the same checks for live completions, incremental skips and the final report."""
@@ -114,17 +149,21 @@ class OutputDirectoryIndex(OutputFileIndex):
         save_to_source_dir: bool = False,
         workflow_mode: str = "normal",
         min_mtime_ns: int = 0,
+        expected: Optional[str] = None,
     ) -> CheckedOutput | None:
         """Associate the result with the exact version validated by this worker."""
-        expected = resolve_expected_output_path(
-            source_path,
-            source_root=source_root,
-            output_folder=output_folder,
-            output_format=output_format,
-            save_to_source_dir=save_to_source_dir,
-            workflow_mode=workflow_mode,
-            layout=self.layout,
-        )
+        self.last_checked_ns = checked_ns
+        if expected is None:
+            expected = resolve_expected_output_path(
+                source_path,
+                source_root=source_root,
+                output_folder=output_folder,
+                output_format=output_format,
+                save_to_source_dir=save_to_source_dir,
+                workflow_mode=workflow_mode,
+                layout=self.layout,
+                owners=self,
+            )
         if not expected:
             return None
         if workflow_mode in {"export_translation", "export_original", "translate_json_only"}:
@@ -141,6 +180,11 @@ class OutputDirectoryIndex(OutputFileIndex):
             expected, source=source_path, allow_alternate=allow_alternate,
             layout=layout, min_mtime_ns=min_mtime_ns or 0,
         )
+        if output is None:
+            cached_ns = self.dir_checked_ns(os.path.dirname(expected))
+            if cached_ns is not None:
+                self.last_checked_ns = min(checked_ns, cached_ns)
+            return None
         checked = CheckedOutput.capture(output, checked_ns)
         if checked and layout.verified_images.get(canonical_path_key(output)) == checked.version:
             return checked
