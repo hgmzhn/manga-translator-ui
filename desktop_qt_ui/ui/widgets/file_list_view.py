@@ -1069,6 +1069,7 @@ class FileListView(TreeView):
         self._thumbnail_size = thumbnail_size
         self._channel = f"file-list-view-{id(self)}"
         self._expected_catalog_generation = 0
+        self._applied_final_generation: Optional[int] = None
         self._view_generation = 0
         self._sources: list[str] = []
         self._source_keys: set[str] = set()
@@ -1266,16 +1267,14 @@ class FileListView(TreeView):
         if (
             channel == self._channel
             and generation == self._expected_catalog_generation
-            and not (
-                self.catalog_model.snapshot.generation == generation
-                and getattr(self.catalog_model.snapshot, "output_verified", True)
-            )
+            and self._applied_final_generation != generation
         ):
             self.set_snapshot(snapshot)
 
     @pyqtSlot(str, int, object)
     def _on_catalog_ready(self, channel: str, generation: int, snapshot: object) -> None:
         if channel == self._channel and generation == self._expected_catalog_generation:
+            self._applied_final_generation = generation
             self.set_snapshot(snapshot)
 
     @pyqtSlot(str, int, str)
@@ -1366,6 +1365,7 @@ class FileListView(TreeView):
     def clear(self, clear_cache: bool = False) -> None:
         self._data_service.cancel(self._channel)
         self._expected_catalog_generation += 1
+        self._applied_final_generation = None
         self._view_generation += 1
         self._sources.clear()
         self._source_keys.clear()

@@ -676,6 +676,35 @@ def test_default_scheme_file_is_loadable():
     assert len(loaded) == 1 and loaded[0]["enabled"] is False
 
 
+def test_write_json_document_preserves_existing_backup_when_write_protection_rejects():
+    with tempfile.TemporaryDirectory() as directory:
+        json_path = os.path.join(directory, "page_translations.json")
+        backup_path = json_path + ".bak"
+        with open(json_path, "w", encoding="utf-8") as handle:
+            json.dump({"page.png": {"regions": []}}, handle)
+        with open(backup_path, "w", encoding="utf-8") as handle:
+            handle.write("previous-undo-backup")
+
+        original_preserve = engine.preserve_output_mode
+
+        def deny_readonly(_staged: str, target: str) -> None:
+            raise PermissionError(13, "Permission denied", target)
+
+        engine.preserve_output_mode = deny_readonly
+        try:
+            try:
+                engine.write_json_document(json_path, {"page.png": {"regions": [{"text": "new"}]}}, backup=True)
+            except PermissionError:
+                pass
+            else:
+                raise AssertionError("expected PermissionError for read-only project")
+        finally:
+            engine.preserve_output_mode = original_preserve
+
+        with open(backup_path, "r", encoding="utf-8") as handle:
+            assert handle.read() == "previous-undo-backup"
+
+
 def main() -> int:
     failures = []
     for name, func in sorted(globals().items()):

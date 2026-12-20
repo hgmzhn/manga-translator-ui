@@ -922,12 +922,12 @@ def write_json_document(
             require_complete_project(json_path)
             if expected_version is not None and file_version(os.stat(json_path)) != expected_version:
                 raise OSError("Project changed during batch edit")
+            preserve_output_mode(temp_path, json_path)
             if backup and os.path.exists(json_path):
                 backup_path = json_path + ".bak"
                 if os.path.islink(backup_path):
                     raise OSError("Refusing to overwrite a linked project backup")
                 shutil.copy2(json_path, backup_path)
-            preserve_output_mode(temp_path, json_path)
             os.replace(temp_path, json_path)
     except BaseException:
         try:
