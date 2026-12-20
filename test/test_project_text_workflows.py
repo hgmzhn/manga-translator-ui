@@ -453,3 +453,34 @@ def test_shared_renderer_preserves_literal_wrapper_without_duplicating_placehold
     template.write_text("output_format: txt\n" + body, encoding="utf-8")
     page = [{"text": "first", "translation": "last"}]
     assert render_page_text(page, str(template), original=False) == ("txt", expected)
+
+
+@pytest.mark.parametrize("stored", ["current", "legacy", "both"])
+def test_legacy_project_prefers_current_template_export_then_falls_back(tmp_path, stored):
+    from services.workflow_service import batch_update_directory_translations
+
+    source = tmp_path / "page.png"
+    _saved_image(source)
+    project = tmp_path / "page_translations.json"
+    project.write_text(json.dumps({str(source): {"regions": [{"text": "hello", "translation": "old"}]}}), encoding="utf-8")
+    template = tmp_path / "format.txt"
+    template.write_text("output_format: tr.txt\n<original>|<translated>", encoding="utf-8")
+    if stored != "legacy":
+        Path(get_original_txt_path(str(source), output_format="tr.txt")).write_text('{"hello":"new"}', encoding="utf-8")
+    if stored != "current":
+        project.with_suffix(".txt").write_text('{"hello":"legacy"}', encoding="utf-8")
+    assert "1/1" in batch_update_directory_translations(str(tmp_path), str(template))
+    expected = "legacy" if stored == "legacy" else "new"
+    assert json.loads(project.read_bytes())[str(source)]["regions"][0]["translation"] == expected
+
+
+def test_rendering_does_not_expand_placeholders_inside_user_text(tmp_path):
+    from manga_translator.utils.translation_template import render_page_text
+
+    template = tmp_path / "template.txt"
+    template.write_text("output_format: txt\n<original>|<translated>", encoding="utf-8")
+    page = [{"text": r"literal <translated> \1", "translation": r"world <original> \2"}]
+    for original in (True, False):
+        assert render_page_text(page, str(template), original=original) == (
+            "txt", r"literal <translated> \1|world <original> \2",
+        )

@@ -179,6 +179,77 @@ def test_start_during_scan_replays_only_current_success_and_hides_old_outputs(tm
     assert model.item_for_path(pages[1]).is_translated
 
 
+@pytest.mark.parametrize("cancel", [False, True])
+@pytest.mark.parametrize("mode", ["normal", "export_original", "export_translation"])
+def test_early_save_is_visible_after_the_pending_scan_even_if_stopped(tmp_path, request, mode, cancel):
+    from manga_translator.output_paths import (
+        OutputLayout,
+        valid_output,
+        write_text_export,
+    )
+
+    workspace = managed_widget(request, FileWorkspace())
+    source = _save_dummy_image(tmp_path / "book" / "a.png")
+    out = tmp_path / "output"
+    layout = OutputLayout.from_sources({source: None})
+    layout.capture_source(source)
+    scan = build_file_catalog_snapshot([source], generation=3, output_folder=str(out), workflow_mode=mode)
+    workspace.prepare_for_task_run([source], overwrite=True, output_layout=layout, workflow_mode=mode)
+    if mode == "normal":
+        output = _save_dummy_image(out / "a.png")
+        assert valid_output(output, layout=layout)
+    else:
+        out.mkdir()
+        output = str(out / "empty.txt")
+        Path(output).touch()
+        assert not workspace.mark_file_translated(source, output_path=output)
+        write_text_export(output, "")
+    assert workspace.mark_file_translated(source, output_path=output)
+    if cancel:
+        workspace.catalog_model.finish_task_run(scan_generation=3)
+    workspace.set_snapshot(scan)
+    assert workspace.catalog_model.item_for_path(source).is_translated
+    assert workspace.catalog_model.snapshot.roots[0].output_path == output
+
+
+def test_early_save_is_not_replayed_after_a_change_of_output_context(tmp_path):
+    from manga_translator.output_paths import OutputLayout, valid_output
+
+    model = FileCatalogModel()
+    source = _save_dummy_image(tmp_path / "a.png")
+    layout = OutputLayout.from_sources({source: None})
+    layout.capture_source(source)
+    other = build_file_catalog_snapshot([source], generation=4, output_folder=str(tmp_path / "other"))
+    model.prepare_for_task_run([source], output_layout=layout)
+    output = _save_dummy_image(tmp_path / "old" / "a.png")
+    assert valid_output(output, layout=layout)
+    assert model.mark_file_translated(source, output_path=output)
+    model.finish_task_run(scan_generation=3)
+    model.set_snapshot(other)
+    assert not model.item_for_path(source).is_translated
+
+
+@pytest.mark.parametrize("replace", [True, False])
+def test_output_changed_while_queued_does_not_clear_pending_overwrite(tmp_path, replace):
+    from services.task_audit_service import TaskOutputPoller
+
+    source = _save_dummy_image(tmp_path / "a.png")
+    out = tmp_path / "out"
+    model = FileCatalogModel()
+    model.set_snapshot(build_file_catalog_snapshot([source]))
+    model.prepare_for_task_run([source], overwrite=True)
+    old = Path(_save_dummy_image(out / "a.png"))
+    checked = TaskOutputPoller({"files": [source], "output_folder": str(out)}).scan_next()
+    assert list(checked) == [source]
+    mtime = old.stat().st_mtime_ns
+    old.rename(out / "other.png")
+    if replace:
+        _save_dummy_image(old, "red")
+        os.utime(old, ns=(mtime, mtime))
+    assert not model.sync_output_paths(checked)
+    assert model.item_for_path(source).task_status == "pending"
+
+
 def test_replaced_image_between_validation_and_stat_is_not_counted(tmp_path, monkeypatch):
     from services.task_audit_service import OutputDirectoryIndex, TaskOutputPoller
 
@@ -227,7 +298,7 @@ def test_catalog_skips_missing_sidecars_but_never_bypasses_a_pending_project(tmp
     assert not build_file_catalog_snapshot([pages[0]]).json_by_file
 
 
-def test_background_output_checks_rotate_and_do_no_filesystem_work_on_gui(tmp_path, monkeypatch):
+def test_background_output_checks_rotate_and_restat_only_new_results(tmp_path, monkeypatch):
     from services.task_audit_service import TaskOutputPoller
 
     folder, out = tmp_path / "volume", tmp_path / "out"
@@ -259,7 +330,8 @@ def test_background_output_checks_rotate_and_do_no_filesystem_work_on_gui(tmp_pa
         patch.setattr(os, "stat", record)
         assert not model.sync_output_paths(first)
         assert model.sync_output_paths(second) == (pages[2],)
-    assert not observed
+        assert not model.sync_output_paths(second)
+    assert observed == [outputs[2]]
     assert model.item_for_path(pages[0]).output_path == newer
     assert model.item_for_path(pages[1]).failed
     assert model.item_for_path(pages[2]).output_path == outputs[2]

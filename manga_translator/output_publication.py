@@ -100,10 +100,21 @@ class ProjectCommit:
                     or project_page_key(pages, source, sidecar=True) is None
                 ):
                     raise OSError(f"Cannot confirm the interrupted page: {pending}") from exc
-            return
-        for version in versions:
-            if self._other_pages(version, source, sidecar) != others:
-                raise OSError(f"Another page still needs recovery: {pending}")
+        else:
+            for version in versions:
+                if self._other_pages(version, source, sidecar) != others:
+                    raise OSError(f"Another page still needs recovery: {pending}")
+
+        # An older editor can ignore the checkpoint and modify the interrupted
+        # project. Keep those bytes too, before attempting to regenerate the page.
+        if self.previous and self.previous not in (checkpoint, data):
+            with tempfile.NamedTemporaryFile(
+                dir=os.path.dirname(pending), prefix=".mt-unconfirmed-", suffix=".bak", delete=False,
+            ) as backup:
+                backup.write(self.previous)
+                backup.flush()
+                os.fsync(backup.fileno())
+            logger.warning("Preserved the unconfirmed project at %s", backup.name)
 
     def write(self, path: str, data: bytes, *, source: str, sidecar: bool = False) -> None:
         path = os.path.realpath(path)

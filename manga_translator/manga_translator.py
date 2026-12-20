@@ -768,6 +768,8 @@ class MangaTranslator:
         try:
             overwrite = save_info.get('overwrite', True)
             final_output_path = self._calculate_output_path(ctx.image_name, save_info)
+            if overwrite and (layout := save_info.get("output_layout")) is not None:
+                layout.capture_replanned_output(final_output_path)
             ctx.final_output_dir = os.path.dirname(final_output_path)
             ctx.output_path = final_output_path
             direct_paste = mode_label == "REPLACE" and config.render.enable_template_alignment

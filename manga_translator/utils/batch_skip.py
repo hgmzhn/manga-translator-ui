@@ -142,9 +142,10 @@ def _skip_decision(
     output_path = index.find(
         expected_output_path,
         layout=save_info["output_layout"],
-        alternate_for=image_path if save_info["output_layout"].allow_other_format(
+        source=image_path,
+        allow_alternate=save_info["output_layout"].allow_other_format(
             image_path, save_info.get("format")
-        ) else None,
+        ),
     )
     if not output_path:
         return None

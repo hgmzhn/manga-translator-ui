@@ -14,6 +14,7 @@ from typing import Any, Iterable, Mapping, Optional, Sequence
 from manga_translator.output_paths import (
     OutputFileIndex,
     OutputLayout,
+    file_identity,
     file_version,
     normalize_output_format,
     read_project_regions,
@@ -129,7 +130,7 @@ class OutputDirectoryIndex(OutputFileIndex):
         )
         return self.find(
             expected,
-            alternate_for=source_path if allow_alternate else None,
+            source=source_path, allow_alternate=allow_alternate,
             layout=self.layout,
             min_mtime_ns=min_mtime_ns or 0,
         )
@@ -146,7 +147,7 @@ class OutputDirectoryIndex(OutputFileIndex):
         if self.layout and workflow_mode not in {"export_translation", "export_original", "translate_json_only"}:
             if self.layout.verified_images.get(canonical_path_key(output)) != file_version(info):
                 return None
-        return CheckedOutput(output, info.st_mtime_ns, checked_ns)
+        return CheckedOutput(output, info.st_mtime_ns, checked_ns, version=file_version(info))
 
 
 @dataclass(frozen=True, slots=True)
@@ -155,6 +156,14 @@ class CheckedOutput:
     output_mtime_ns: int
     completed_ns: int
     json_path: str | None = None
+    version: tuple[int, ...] | None = None
+
+    def still_current(self) -> bool:
+        """Reject files removed or replaced while a poll result was queued."""
+        try:
+            return bool(self.output_path) and file_version(os.stat(self.output_path)) == self.version
+        except OSError:
+            return False
 
 
 class TaskOutputPoller:
@@ -215,6 +224,14 @@ class TaskFailureEntry:
     reason_kind: str  # "failed" | "missing"
     error: str
     summary: str
+    source_version: tuple[int, ...] | None = None
+
+    def check_extracted_page(self, stream) -> None:
+        if self.source_version is None:
+            return
+        info = os.stat(self.source_path)
+        if file_version(info) != self.source_version or file_identity(os.fstat(stream.fileno())) != file_identity(info):
+            raise OSError("Extracted page changed since the task ran")
 
 
 @dataclass(frozen=True, slots=True)
@@ -457,6 +474,17 @@ def build_task_audit_report(
     missing_total = 0
     all_issues: list[TaskFailureEntry] = []
 
+    def archive_version(path, root):
+        if not root or not _is_archive_path(root):
+            return None
+        key = canonical_path_key(path)
+        if index.layout and key in index.layout.source_versions:
+            return index.layout.source_versions[key] or ()
+        try:
+            return file_version(os.stat(path))
+        except OSError:
+            return ()  # A later file at an unreadable path cannot be attributed to this report.
+
     for source_path in ordered_files:
         key = canonical_path_key(source_path)
         source_root = folder_map_by_key.get(key)
@@ -497,6 +525,7 @@ def build_task_audit_report(
             entry = TaskFailureEntry(
                 source_path=source_path,
                 source_root=resolved_root,
+                source_version=archive_version(source_path, source_root),
                 group_key=group_key,
                 group_label=group_label,
                 export_subdir=export_subdir,
@@ -549,6 +578,7 @@ def build_task_audit_report(
             entry = TaskFailureEntry(
                 source_path=source_path,
                 source_root=resolved_root,
+                source_version=archive_version(source_path, source_root),
                 group_key=group_key,
                 group_label=group_label,
                 export_subdir=export_subdir,
@@ -685,6 +715,7 @@ def export_failed_files(
             stem, ext = os.path.splitext(target_path)
             suffix = 1
             with open(src_path, "rb") as source_file:
+                entry.check_extracted_page(source_file)
                 while True:
                     try:
                         destination = open(target_path, "xb")
@@ -695,6 +726,7 @@ def export_failed_files(
                 try:
                     with destination:
                         shutil.copyfileobj(source_file, destination)
+                        entry.check_extracted_page(source_file)
                 except OSError:
                     os.unlink(target_path)
                     raise
