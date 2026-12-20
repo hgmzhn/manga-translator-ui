@@ -370,7 +370,9 @@ class FileCatalogModel(QAbstractItemModel):
             return Qt.ItemFlag.NoItemFlags
         return Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
 
-    def show_scanning_folders(self, folders: tuple[FileCatalogNode, ...]) -> None:
+    def show_scanning_folders(
+        self, folders: tuple[FileCatalogNode, ...], *, keep_subtrees: bool = False,
+    ) -> None:
         """Show new roots immediately without publishing incomplete pages to the editor."""
         roots = [item for item in self._roots if not item.is_scanning]
         # An already expanded child can be a former root when its parent is added.
@@ -384,6 +386,12 @@ class FileCatalogModel(QAbstractItemModel):
 
         for node in folders:
             if canonical_path_key(node.path) in loaded:
+                continue
+            # A new drop initially has only root names. Retain the last known
+            # children so a reset cannot discard their expansion or selection.
+            known = self.item_for_path(node.path) if keep_subtrees else None
+            if known is not None and known.is_scanning:
+                roots.append(known)
                 continue
             preview = _CatalogItem(node, row=len(roots), scanning=True)
             if loaded:

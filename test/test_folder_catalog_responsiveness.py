@@ -100,6 +100,25 @@ def test_parent_folder_shows_subfolders_before_page_checks_and_keeps_expansion(r
     assert len(workspace.catalog_model.image_paths()) == 14
 
 
+def test_another_drop_keeps_expanded_chapters_during_a_scan(tmp_path, request):
+    workspace = managed_widget(request, FileWorkspace())
+    root, extra = tmp_path / "book", tmp_path / "more"
+    chapter = root / "chapter"
+    page = _save_dummy_image(chapter / "page.jpg")
+    _save_dummy_image(extra / "extra.jpg")
+    workspace.set_loading(keep_items=True, folders=(str(root),))
+    view = workspace.view.model()
+    view.toggle_folder(str(root))
+    build_file_catalog_snapshot([str(root)], on_folders=workspace.catalog_model.show_scanning_folders)
+    view.toggle_folder(str(chapter))
+    roots = (str(root), str(extra))
+    workspace.set_loading(keep_items=True, folders=roots)
+    assert view.index_for_path(str(chapter)).isValid()
+    assert view.index_for_path(str(extra)).isValid()
+    workspace.set_snapshot(build_file_catalog_snapshot(roots))
+    assert view.index_for_path(page).isValid()
+
+
 def test_removing_one_scanning_subfolder_keeps_its_siblings(tmp_path, request):
     workspace = managed_widget(request, FileWorkspace())
     root = tmp_path / "book"

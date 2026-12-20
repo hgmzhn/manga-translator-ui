@@ -579,7 +579,7 @@ class FileWorkspace(QWidget):
         self.tree.set_loading(text, keep_items=keep_items)
         if keep_items:
             self.catalog_model.show_scanning_folders(
-                tuple(FileCatalogNode(path, KIND_FOLDER) for path in folders)
+                tuple(FileCatalogNode(path, KIND_FOLDER) for path in folders), keep_subtrees=True,
             )
         self._update_content()
 
