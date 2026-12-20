@@ -309,14 +309,6 @@ class FileCatalogSnapshot:
     def without_failures(self, paths: Iterable[str]) -> "FileCatalogSnapshot":
         return self._with_changes(((path, (None, None, None)) for path in paths), clearing=True)
 
-    def with_output_paths(
-        self, output_by_source: Mapping[str, str], *, mtimes: Mapping[str, int] | None = None,
-    ) -> "FileCatalogSnapshot":
-        return self._with_changes(
-            ((path, (os.path.abspath(output), None, None)) for path, output in output_by_source.items() if output),
-            polling=True, mtimes=mtimes,
-        )
-
 
 class FileCatalogCancelled(RuntimeError):
     pass
@@ -571,20 +563,17 @@ class _CatalogBuilder:
                 # A scan can straddle many completions. Compare each page with
                 # the time this worker actually started its output check.
                 output_checked_ns = time.perf_counter_ns()
-                output_path = self._output_index.find_existing_output(
-                    normalized,
+                output = self._output_index.checked_output(
+                    normalized, checked_ns=output_checked_ns,
                     source_root=source_root,
                     output_folder=self.output_folder,
                     output_format=self.output_format,
                     save_to_source_dir=self.save_to_source_dir,
                     workflow_mode=self.workflow_mode,
                 )
-            if output_path:
-                # Keep thumbnail invalidation metadata in the worker, off the UI thread.
-                try:
-                    output_mtime_ns = os.stat(output_path).st_mtime_ns
-                except OSError:
-                    output_path = None
+                if output:
+                    output_path = output.output_path
+                    output_mtime_ns = output.output_mtime_ns
             # Project JSON is editor metadata, not proof of a completed TXT export.
             if self.workflow_mode in {"export_original", "export_translation", "translate_json_only"}:
                 translated_count = int(bool(output_path))

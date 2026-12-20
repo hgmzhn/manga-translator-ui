@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
 from PIL import Image
 from PyQt6.QtWidgets import QApplication
 from services.file_list_data_service import build_file_catalog_snapshot
@@ -108,6 +109,76 @@ def test_removing_one_scanning_subfolder_keeps_its_siblings(tmp_path, request):
     workspace.remove_file(str(root / "a"))
     assert workspace.catalog_model.item_for_path(str(root / "a")) is None
     assert workspace.catalog_model.item_for_path(str(root / "b")) is not None
+
+
+def test_dropping_a_parent_does_not_duplicate_an_already_loaded_subfolder(tmp_path, request):
+    workspace = managed_widget(request, FileWorkspace())
+    root = tmp_path / "book"
+    child = root / "chapter"
+    page = _save_dummy_image(child / "page.jpg")
+    other = root / "another"
+    _save_dummy_image(other / "page.jpg")
+    workspace.set_snapshot(build_file_catalog_snapshot([str(child)]))
+    model = workspace.catalog_model
+    view = workspace.view.model()
+    view.toggle_folder(str(child))
+    workspace.set_loading(keep_items=True, folders=(str(root),))
+    view.toggle_folder(str(root))
+    scan = build_file_catalog_snapshot([str(root)], on_folders=model.show_scanning_folders)
+    paths = list(model.visible_paths(view.expanded))
+    assert paths.count(str(child)) == 1
+    assert page in paths and str(other) in paths
+    assert model.item_for_path(str(child)).file_count == 1
+    workspace.set_snapshot(scan)
+    assert list(model.visible_paths(view.expanded)).count(page) == 1
+
+
+@pytest.mark.parametrize("source_changed", [False, True])
+def test_start_during_scan_replays_only_current_success_and_hides_old_outputs(tmp_path, source_changed):
+    from manga_translator.output_paths import OutputLayout, valid_output
+
+    folder, out = tmp_path / "book", tmp_path / "out"
+    pages = [_save_dummy_image(folder / name) for name in ("1.png", "2.png")]
+    _save_dummy_image(out / "book" / "2.png")
+    layout = OutputLayout.from_sources(dict.fromkeys(pages, str(folder)))
+    for page in pages:
+        layout.capture_source(page)
+    model = FileCatalogModel()
+    model.prepare_for_task_run(pages, overwrite=True, output_layout=layout)
+    if source_changed:
+        Image.new("RGB", (24, 12)).save(pages[0])
+    scan = build_file_catalog_snapshot([str(folder)], output_folder=str(out))
+    saved = _save_dummy_image(out / "book" / "1.png")
+    assert valid_output(saved, layout=layout)
+    model.mark_file_translated(pages[0], output_path=saved)
+    assert not model.image_paths()
+    model.set_snapshot(scan)
+    assert not model.item_for_path(pages[1]).is_translated
+    assert model.item_for_path(pages[0]).is_translated is not source_changed
+    assert model.item_for_path(str(folder)).translated_count == int(not source_changed)
+    model.finish_task_run()
+    assert model.item_for_path(pages[1]).is_translated
+
+
+def test_replaced_image_between_validation_and_stat_is_not_counted(tmp_path, monkeypatch):
+    from services.task_audit_service import OutputDirectoryIndex, TaskOutputPoller
+
+    source = _save_dummy_image(tmp_path / "page.png")
+    out = tmp_path / "out"
+    target = Path(_save_dummy_image(out / "page.png"))
+    find = OutputDirectoryIndex.find_existing_output
+
+    def replace_after_check(index, path, **kwargs):
+        found = find(index, path, **kwargs)
+        assert found == str(target)
+        target.write_bytes(b"broken")
+        return found
+
+    monkeypatch.setattr(OutputDirectoryIndex, "find_existing_output", replace_after_check)
+    poller = TaskOutputPoller({"files": [source], "output_folder": str(out), "overwrite": False})
+    assert not poller.scan_next()
+    _save_dummy_image(target)
+    assert not build_file_catalog_snapshot([source], output_folder=str(out)).roots[0].translated_count
 
 
 def test_catalog_skips_missing_sidecars_but_never_bypasses_a_pending_project(tmp_path, monkeypatch):
@@ -231,3 +302,7 @@ def test_collapsed_folder_counts_updates_without_loading_hidden_thumbnails(tmp_p
     workspace.view.workspace_model.toggle_folder(str(folder))
     workspace.view._load_thumbnails()
     assert set(submitted) == set(files)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-q"]))

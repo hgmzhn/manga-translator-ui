@@ -55,7 +55,7 @@ from services.file_list_data_service import (
     canonical_path_key,
     natural_sort_key,
 )
-from services.task_audit_service import PolledOutput
+from services.task_audit_service import CheckedOutput
 
 from manga_translator.output_paths import OutputLayout, valid_output
 
@@ -214,6 +214,7 @@ class _CatalogItem:
         "failed",
         "failure_message",
         "task_status",
+        "is_scanning",
         "completed_ns",
         "source_path",
         "json_path",
@@ -244,7 +245,8 @@ class _CatalogItem:
         self.output_mtime_ns = node.output_mtime_ns
         self.failed = bool(getattr(node, "failed", False))
         self.failure_message = getattr(node, "failure_message", None)
-        self.task_status = "scanning" if scanning else ("failed" if self.failed else "")
+        self.is_scanning = scanning
+        self.task_status = "failed" if self.failed else ""
         self.completed_ns = node.output_checked_ns
         self.parent = parent
         self.row = row
@@ -301,6 +303,8 @@ class FileCatalogModel(QAbstractItemModel):
         self.snapshot = FileCatalogSnapshot.empty()
         self._task_active = False
         self._task_layout = None
+        self._pending_overwrites: set[str] = set()
+        self._early_completions: dict[str, CheckedOutput] = {}
 
     def index(self, row: int, column: int, parent: QModelIndex = QModelIndex()) -> QModelIndex:
         if column != 0 or row < 0:
@@ -334,7 +338,7 @@ class FileCatalogModel(QAbstractItemModel):
         if role == int(Qt.ItemDataRole.DisplayRole):
             name = os.path.basename(item.path) or item.path
             if item.kind == KIND_FOLDER:
-                if item.task_status == "scanning":
+                if item.is_scanning:
                     return f"{name} · {self._translate('Scanning...')}"
                 if item.translated_count > 0 or item.failed_count > 0:
                     return f"{name} ({item.translated_count}/{item.file_count})"
@@ -368,12 +372,23 @@ class FileCatalogModel(QAbstractItemModel):
 
     def show_scanning_folders(self, folders: tuple[FileCatalogNode, ...]) -> None:
         """Show new roots immediately without publishing incomplete pages to the editor."""
-        roots = [item for item in self._roots if item.task_status != "scanning"]
+        roots = [item for item in self._roots if not item.is_scanning]
+        # An already expanded child can be a former root when its parent is added.
+        # Keep that subtree intact until the final snapshot replaces both roots.
+        loaded = {canonical_path_key(item.path) for item in roots}
+
+        def skip_loaded(item):
+            item.children = [child for child in item.children if canonical_path_key(child.path) not in loaded]
+            for child in item.children:
+                skip_loaded(child)
+
         for node in folders:
-            item = self.item_for_path(node.path)
-            if item is not None and item.task_status != "scanning":
+            if canonical_path_key(node.path) in loaded:
                 continue
-            roots.append(_CatalogItem(node, row=len(roots), scanning=True))
+            preview = _CatalogItem(node, row=len(roots), scanning=True)
+            if loaded:
+                skip_loaded(preview)
+            roots.append(preview)
         if roots != self._roots:
             self.beginResetModel()
             self._roots = roots
@@ -387,7 +402,9 @@ class FileCatalogModel(QAbstractItemModel):
         if self._task_active:
             completed = snapshot.unchanged_results(
                 self.snapshot,
-                {item.path: item for item in self._image_items if item.task_status == "translated"},
+                self._early_completions | {
+                    item.path: item for item in self._image_items if item.task_status == "translated"
+                },
                 self._task_layout.source_versions if self._task_layout is not None else None,
                 completion_time=lambda item: item.completed_ns,
             )
@@ -396,7 +413,7 @@ class FileCatalogModel(QAbstractItemModel):
                     path: (item.output_path, item.json_path, item.output_mtime_ns)
                     for path, item in completed.items()
                 })
-        pending = {key for key, item in self._path_items.items() if item.task_status == "pending"}
+        self._early_completions.clear()
         self.beginResetModel()
         self.snapshot = snapshot
         self._roots = [_CatalogItem(node, row=index) for index, node in enumerate(snapshot.roots)]
@@ -407,11 +424,11 @@ class FileCatalogModel(QAbstractItemModel):
             if item and not item.failed:
                 item.task_status = "translated"
                 item.completed_ns = previous.completed_ns
-        for key in pending:
+        for key in self._pending_overwrites:
             item = self._path_items.get(key)
             if item and not item.failed:
                 item.task_status = "pending"
-        if pending:
+        if self._pending_overwrites:
             self._recompute_all_folder_counts()
         self.endResetModel()
 
@@ -495,6 +512,16 @@ class FileCatalogModel(QAbstractItemModel):
             except OSError:
                 return ()
 
+        if not candidates and self._task_active and self._task_layout is not None:
+            # A task can start and save pages before the first catalog arrives.
+            key = canonical_path_key(source_path)
+            if key in self._task_layout.source_versions and (norm_output or norm_json):
+                self._early_completions[key] = CheckedOutput(
+                    norm_output, output_mtime_ns, time.perf_counter_ns(), norm_json,
+                )
+                self._pending_overwrites.discard(key)
+                return (source_path,)
+
         updated_paths = []
         for item in candidates:
             if norm_json:
@@ -509,6 +536,7 @@ class FileCatalogModel(QAbstractItemModel):
             item.task_status = "translated"
             item.completed_ns = time.perf_counter_ns()
             item.translated_count = 1
+            self._pending_overwrites.discard(canonical_path_key(item.path))
             updated_paths.append(item.path)
         self._emit_changes(candidates)
 
@@ -539,6 +567,7 @@ class FileCatalogModel(QAbstractItemModel):
         for path, message in failures.items():
             if not path:
                 continue
+            self._early_completions.pop(canonical_path_key(path), None)
             for item in self._matching_items(path):
                 item.failed = True
                 item.failure_message = message.strip() or None
@@ -575,11 +604,10 @@ class FileCatalogModel(QAbstractItemModel):
         """新任务启动时清理旧失败状态；若覆盖输出，将本轮待处理文件置为进行中待翻译状态。"""
         self._task_active = True
         self._task_layout = output_layout
-        target_keys = (
-            {canonical_path_key(path) for path in source_paths if path}
-            if source_paths
-            else None
-        )
+        self._early_completions.clear()
+        self._pending_overwrites = {
+            canonical_path_key(path) for path in (source_paths or self.image_paths()) if path
+        } if overwrite else set()
         changed_items: list[_CatalogItem] = []
         cleared = []
         for item in self._image_items:
@@ -591,9 +619,8 @@ class FileCatalogModel(QAbstractItemModel):
                 item.task_status = ""
                 cleared.append(item.path)
                 item_changed = True
-            if overwrite:
-                in_target = target_keys is None or canonical_path_key(item.path) in target_keys
-                if in_target and item.task_status != "pending":
+            if overwrite and canonical_path_key(item.path) in self._pending_overwrites:
+                if item.task_status != "pending":
                     item.task_status = "pending"
                     item_changed = True
             elif item.task_status in {"pending", "translated"}:
@@ -615,6 +642,8 @@ class FileCatalogModel(QAbstractItemModel):
         """Release pending items on cancel or completion without erasing real failures."""
         self._task_active = False
         self._task_layout = None
+        self._pending_overwrites.clear()
+        self._early_completions.clear()
         changed = []
         for item in self._image_items:
             if item.task_status == "pending":
@@ -623,7 +652,7 @@ class FileCatalogModel(QAbstractItemModel):
                 changed.append(item)
         self._emit_changes(changed)
 
-    def sync_output_paths(self, output_by_source: dict[str, str | PolledOutput]) -> tuple[str, ...]:
+    def sync_output_paths(self, output_by_source: dict[str, str | CheckedOutput]) -> tuple[str, ...]:
         """Only confirmed backend success may supersede a failure, never a disk poll."""
         accepted = {}
         changed = []
@@ -633,9 +662,9 @@ class FileCatalogModel(QAbstractItemModel):
             candidates = [item for item in self._matching_items(source) if not item.failed]
             if not candidates:
                 continue
-            if isinstance(output, PolledOutput):
-                target = os.path.abspath(output.path)
-                mtime_ns, checked_ns = output.mtime_ns, output.checked_ns
+            if isinstance(output, CheckedOutput):
+                target = os.path.abspath(output.output_path)
+                mtime_ns, checked_ns = output.output_mtime_ns, output.completed_ns
             else:
                 checked_ns = time.perf_counter_ns()
                 if not valid_output(
@@ -660,6 +689,7 @@ class FileCatalogModel(QAbstractItemModel):
                 item.task_status = "translated"
                 item.completed_ns = checked_ns
                 item.translated_count = 1
+                self._pending_overwrites.discard(canonical_path_key(item.path))
                 accepted[item.path] = (target, None, mtime_ns)
                 changed.append(item)
         if accepted:
@@ -751,7 +781,7 @@ class FileCatalogModel(QAbstractItemModel):
         # 扫描中所有预览节点的页数都为 0，不能据此判定父文件夹已空。
         while (
             target.parent is not None
-            and target.task_status != "scanning"
+            and not target.is_scanning
             and target.parent.file_count == target.file_count
         ):
             target = target.parent
@@ -1442,7 +1472,7 @@ class FileListView(TreeView):
         self.catalog_model.clear_failure_states()
         self.viewport().update()
 
-    def sync_output_paths(self, output_by_source: dict[str, str | PolledOutput]) -> tuple[str, ...]:
+    def sync_output_paths(self, output_by_source: dict[str, str | CheckedOutput]) -> tuple[str, ...]:
         updated_paths = self.catalog_model.sync_output_paths(output_by_source)
         if not updated_paths:
             return ()

@@ -203,7 +203,7 @@ class _WorkspaceDelegate(QStyledItemDelegate):
             done = int(getattr(node, "translated_count", 0) or 0) if node else 0
             failed = int(getattr(node, "failed_count", 0) or 0) if node else 0
             folder_name = os.path.basename(getattr(node, "path", "") or "") or title
-            if node.task_status == "scanning":
+            if node.is_scanning:
                 folder_name = title
 
             right_reserved = 12
