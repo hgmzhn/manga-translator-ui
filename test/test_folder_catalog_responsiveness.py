@@ -1118,5 +1118,108 @@ def test_corrupt_translation_map_is_not_permanently_cached_as_missing(tmp_path):
     assert index.find(target, source=src_b) == target
 
 
+def test_final_validation_rechecks_negative_json_cache_after_preliminary_snapshot(tmp_path, monkeypatch):
+    import json
+
+    from services import file_list_data_service
+
+    # 1. Clean folder (no manga_translator_work initially) publishes both output image and
+    #    project JSON after the preliminary snapshot — even if parent dir stat version does not change.
+    vol, out = tmp_path / "vol", tmp_path / "out"
+    p1 = _save_dummy_image(vol / "01.png")
+    p2 = _save_dummy_image(vol / "02.png")
+    published_json = vol / "manga_translator_work" / "json" / "01_translations.json"
+    published_out = out / "vol" / "01.png"
+
+    real_stat = os.stat
+    initial_vol_stat = real_stat(vol, follow_symlinks=False)
+    freeze_vol_stat = False
+
+    def coarse_stat(path, *args, **kwargs):
+        if freeze_vol_stat and os.path.normcase(os.path.abspath(path)) == os.path.normcase(str(vol)):
+            return initial_vol_stat
+        return real_stat(path, *args, **kwargs)
+
+    prelims = []
+
+    def on_prelim_publish(snap):
+        nonlocal freeze_vol_stat
+        prelims.append(snap)
+        published_json.parent.mkdir(parents=True, exist_ok=True)
+        published_json.write_text(json.dumps({p1: {"regions": []}}), encoding="utf-8")
+        _save_dummy_image(published_out, "green")
+        freeze_vol_stat = True
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "stat", coarse_stat)
+        final_snap = build_file_catalog_snapshot(
+            [str(vol)],
+            generation=11,
+            output_folder=str(out),
+            on_preliminary=on_prelim_publish,
+        )
+    assert len(prelims) == 1
+    assert final_snap.output_verified is True
+    assert final_snap.json_by_file.get(p1) == str(published_json)
+    assert final_snap.roots[0].children[0].output_path == str(published_out)
+    assert final_snap.roots[0].children[0].json_path == str(published_json)
+    assert p2 not in final_snap.json_by_file
+
+    # 2. Existing empty manga_translator_work (negative JSON cache before preliminary) publishes
+    #    a by_filename sidecar after the preliminary snapshot.
+    vol_empty_work = tmp_path / "vol_empty_work"
+    p_empty = _save_dummy_image(vol_empty_work / "page.jpg")
+    (vol_empty_work / "manga_translator_work").mkdir(parents=True)
+    published_by_fn = vol_empty_work / "manga_translator_work" / "json" / "by_filename" / "page.jpg_translations.json"
+
+    def on_prelim_empty_work(_snap):
+        published_by_fn.parent.mkdir(parents=True, exist_ok=True)
+        published_by_fn.write_text(json.dumps({p_empty: {"regions": []}}), encoding="utf-8")
+
+    snap_empty_work = build_file_catalog_snapshot(
+        [str(vol_empty_work)],
+        generation=12,
+        output_folder=str(out),
+        on_preliminary=on_prelim_empty_work,
+    )
+    assert snap_empty_work.json_by_file.get(p_empty) == str(published_by_fn)
+
+    # 3. Clean folder with no work dir receives a legacy *_translations.json after preliminary.
+    vol_legacy = tmp_path / "vol_legacy"
+    p_legacy = _save_dummy_image(vol_legacy / "01.png")
+    legacy_json = vol_legacy / "01_translations.json"
+
+    def on_prelim_legacy(_snap):
+        legacy_json.write_text(json.dumps({p_legacy: {"regions": []}}), encoding="utf-8")
+
+    snap_legacy = build_file_catalog_snapshot(
+        [str(vol_legacy)],
+        generation=13,
+        output_folder=str(out),
+        on_preliminary=on_prelim_legacy,
+    )
+    assert snap_legacy.json_by_file.get(p_legacy) == str(legacy_json)
+
+    # 4. Unchanged clean folder still skips per-page json_path_candidates during final validation.
+    clean = tmp_path / "clean_final"
+    for i in range(6):
+        _save_dummy_image(clean / f"{i}.png")
+    clean_prelims = []
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            file_list_data_service,
+            "json_path_candidates",
+            lambda _: pytest.fail("unchanged clean folder should still skip per-page json_path_candidates"),
+        )
+        snap_clean = build_file_catalog_snapshot(
+            [str(clean)],
+            generation=14,
+            output_folder=str(out),
+            on_preliminary=clean_prelims.append,
+        )
+    assert len(clean_prelims) == 1
+    assert snap_clean.roots[0].file_count == 6 and not snap_clean.json_by_file
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q"]))

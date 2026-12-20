@@ -705,6 +705,156 @@ def test_write_json_document_preserves_existing_backup_when_write_protection_rej
             assert handle.read() == "previous-undo-backup"
 
 
+def test_write_json_document_preserves_existing_backup_when_replace_fails():
+    with tempfile.TemporaryDirectory() as directory:
+        json_path = os.path.join(directory, "page_translations.json")
+        backup_path = json_path + ".bak"
+        original_json = json.dumps({"page.png": {"regions": [{"text": "v2"}]}})
+        with open(json_path, "w", encoding="utf-8") as handle:
+            handle.write(original_json)
+        with open(backup_path, "w", encoding="utf-8") as handle:
+            handle.write("v1-undo-backup")
+
+        real_replace = os.replace
+
+        def fail_target_replace(src: str, dst: str) -> None:
+            if os.path.abspath(dst) == os.path.abspath(json_path):
+                raise PermissionError(13, "Access is denied", dst)
+            real_replace(src, dst)
+
+        engine.os.replace = fail_target_replace
+        try:
+            try:
+                engine.write_json_document(json_path, {"page.png": {"regions": [{"text": "v3"}]}}, backup=True)
+            except PermissionError:
+                pass
+            else:
+                raise AssertionError("expected PermissionError when os.replace fails")
+        finally:
+            engine.os.replace = real_replace
+
+        with open(backup_path, "r", encoding="utf-8") as handle:
+            assert handle.read() == "v1-undo-backup"
+        with open(json_path, "r", encoding="utf-8") as handle:
+            assert handle.read() == original_json
+        leftovers = [name for name in os.listdir(directory) if name.startswith(".batch_edit_")]
+        assert leftovers == []
+
+
+def test_write_json_document_preserves_existing_backup_for_readonly_target():
+    import stat as stat_mod
+
+    with tempfile.TemporaryDirectory() as directory:
+        json_path = os.path.join(directory, "page_translations.json")
+        backup_path = json_path + ".bak"
+        original_json = json.dumps({"page.png": {"regions": [{"text": "v2"}]}})
+        with open(json_path, "w", encoding="utf-8") as handle:
+            handle.write(original_json)
+        with open(backup_path, "w", encoding="utf-8") as handle:
+            handle.write("v1-undo-backup")
+
+        os.chmod(json_path, stat_mod.S_IREAD)
+        try:
+            if os.name == "posix" and os.access(json_path, os.W_OK):
+                return
+            try:
+                engine.write_json_document(json_path, {"page.png": {"regions": [{"text": "v3"}]}}, backup=True)
+            except PermissionError:
+                pass
+            else:
+                raise AssertionError("expected PermissionError for read-only json_path")
+        finally:
+            os.chmod(json_path, stat_mod.S_IREAD | stat_mod.S_IWRITE)
+
+        with open(backup_path, "r", encoding="utf-8") as handle:
+            assert handle.read() == "v1-undo-backup"
+        with open(json_path, "r", encoding="utf-8") as handle:
+            assert handle.read() == original_json
+        leftovers = [name for name in os.listdir(directory) if name.startswith(".batch_edit_")]
+        assert leftovers == []
+
+
+def test_write_json_document_rolls_back_target_when_backup_install_fails():
+    with tempfile.TemporaryDirectory() as directory:
+        json_path = os.path.join(directory, "page_translations.json")
+        backup_path = json_path + ".bak"
+        original_json = json.dumps({"page.png": {"regions": [{"text": "v2"}]}})
+        with open(json_path, "w", encoding="utf-8") as handle:
+            handle.write(original_json)
+        with open(backup_path, "w", encoding="utf-8") as handle:
+            handle.write("v1-undo-backup")
+
+        real_replace = os.replace
+
+        def fail_backup_replace(src: str, dst: str) -> None:
+            if os.path.abspath(dst) == os.path.abspath(backup_path):
+                raise PermissionError(13, "Backup locked", dst)
+            real_replace(src, dst)
+
+        engine.os.replace = fail_backup_replace
+        try:
+            try:
+                engine.write_json_document(json_path, {"page.png": {"regions": [{"text": "v3"}]}}, backup=True)
+            except PermissionError:
+                pass
+            else:
+                raise AssertionError("expected PermissionError when installing .bak fails")
+        finally:
+            engine.os.replace = real_replace
+
+        with open(backup_path, "r", encoding="utf-8") as handle:
+            assert handle.read() == "v1-undo-backup"
+        with open(json_path, "r", encoding="utf-8") as handle:
+            assert handle.read() == original_json
+        leftovers = [name for name in os.listdir(directory) if name.startswith(".batch_edit_")]
+        assert leftovers == []
+
+
+def test_write_json_document_rejects_readonly_or_dir_backup_without_touching_target():
+    import stat as stat_mod
+
+    with tempfile.TemporaryDirectory() as directory:
+        json_path = os.path.join(directory, "page_translations.json")
+        backup_path = json_path + ".bak"
+        original_json = json.dumps({"page.png": {"regions": [{"text": "v2"}]}})
+        with open(json_path, "w", encoding="utf-8") as handle:
+            handle.write(original_json)
+
+        # Case 1: .bak is a directory
+        os.mkdir(backup_path)
+        try:
+            engine.write_json_document(json_path, {"page.png": {"regions": [{"text": "v3"}]}}, backup=True)
+        except OSError:
+            pass
+        else:
+            raise AssertionError("expected OSError when .bak is a directory")
+        with open(json_path, "r", encoding="utf-8") as handle:
+            assert handle.read() == original_json
+        os.rmdir(backup_path)
+
+        # Case 2: .bak is a read-only file
+        with open(backup_path, "w", encoding="utf-8") as handle:
+            handle.write("v1-undo-backup")
+        os.chmod(backup_path, stat_mod.S_IREAD)
+        try:
+            if not (os.name == "posix" and os.access(backup_path, os.W_OK)):
+                try:
+                    engine.write_json_document(json_path, {"page.png": {"regions": [{"text": "v3"}]}}, backup=True)
+                except PermissionError:
+                    pass
+                else:
+                    raise AssertionError("expected PermissionError when .bak is read-only")
+                with open(backup_path, "r", encoding="utf-8") as handle:
+                    assert handle.read() == "v1-undo-backup"
+                with open(json_path, "r", encoding="utf-8") as handle:
+                    assert handle.read() == original_json
+        finally:
+            os.chmod(backup_path, stat_mod.S_IREAD | stat_mod.S_IWRITE)
+
+        leftovers = [name for name in os.listdir(directory) if name.startswith(".batch_edit_")]
+        assert leftovers == []
+
+
 def main() -> int:
     failures = []
     for name, func in sorted(globals().items()):

@@ -19,15 +19,26 @@
 from __future__ import annotations
 
 import copy
+import errno
 import json
 import math
 import os
 import re
 import shutil
+import stat
 import tempfile
 import threading
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Optional, Sequence
+
+from manga_translator.output_lock import publication_lock
+from manga_translator.output_paths import file_version
+from manga_translator.output_publication import (
+    preserve_output_mode,
+    require_complete_project,
+)
+from manga_translator.rendering.rich_text import ensure_rich_text_document
+from manga_translator.rendering.rich_text_sync import document_has_styling
 
 from editor.rich_text_editing import (
     apply_ruby_to_range,
@@ -43,15 +54,6 @@ from editor.rich_text_editing import (
 )
 from editor.rich_text_presets import normalize_rich_text_preset
 from utils.json_encoder import CustomJSONEncoder
-
-from manga_translator.output_lock import publication_lock
-from manga_translator.output_paths import file_version
-from manga_translator.output_publication import (
-    preserve_output_mode,
-    require_complete_project,
-)
-from manga_translator.rendering.rich_text import ensure_rich_text_document
-from manga_translator.rendering.rich_text_sync import document_has_styling
 
 from .batch_edit_schemes import (
     ACTION_REPLACE_TEXT,
@@ -910,6 +912,8 @@ def write_json_document(
     所以默认自带 ``.bak``。
     """
     backup_path = None
+    staged_backup = None
+    replaced = False
 
     directory = os.path.dirname(os.path.abspath(json_path)) or "."
     handle_fd, temp_path = tempfile.mkstemp(dir=directory, prefix=".batch_edit_", suffix=".tmp")
@@ -927,13 +931,48 @@ def write_json_document(
                 backup_path = json_path + ".bak"
                 if os.path.islink(backup_path):
                     raise OSError("Refusing to overwrite a linked project backup")
-                shutil.copy2(json_path, backup_path)
+                if os.path.exists(backup_path) and not os.path.isfile(backup_path):
+                    raise OSError(f"Project backup is not a regular file: {backup_path}")
+                if os.path.exists(backup_path) and not os.access(backup_path, os.W_OK):
+                    raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), backup_path)
+                # Stage the backup before replacing json_path so a failed replace never
+                # clobbers an existing .bak undo backup.
+                backup_fd, staged_backup = tempfile.mkstemp(
+                    dir=directory, prefix=".batch_edit_bak_", suffix=".tmp",
+                )
+                with os.fdopen(backup_fd, "wb") as dst:
+                    with open(json_path, "rb") as src:
+                        shutil.copyfileobj(src, dst)
+                    dst.flush()
+                    os.fsync(dst.fileno())
+                if os.name != "nt":
+                    mode_source = backup_path if os.path.exists(backup_path) else json_path
+                    os.chmod(staged_backup, stat.S_IMODE(os.stat(mode_source).st_mode) & 0o777)
             os.replace(temp_path, json_path)
+            replaced = True
+            if staged_backup is not None and backup_path is not None:
+                try:
+                    os.replace(staged_backup, backup_path)
+                    staged_backup = None
+                except BaseException:
+                    try:
+                        preserve_output_mode(staged_backup, json_path)
+                        os.replace(staged_backup, json_path)
+                        staged_backup = None
+                    except OSError:
+                        pass
+                    raise
     except BaseException:
-        try:
-            os.unlink(temp_path)
-        except OSError:
-            pass
+        if not replaced:
+            try:
+                os.unlink(temp_path)
+            except OSError:
+                pass
+        if staged_backup is not None:
+            try:
+                os.unlink(staged_backup)
+            except OSError:
+                pass
         raise
     return backup_path
 

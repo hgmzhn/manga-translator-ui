@@ -1431,3 +1431,50 @@ def test_atomic_write_and_paired_project_save_respect_read_only_targets(tmp_path
     finally:
         project.chmod(0o644)
         text_export.chmod(0o644)
+
+
+@pytest.mark.parametrize("snapshot_cache", [False, True])
+def test_output_owners_checks_symlinks_created_after_directory_indexed(tmp_path, snapshot_cache):
+    from manga_translator.output_paths import OutputFileIndex, OutputLayout
+    from manga_translator.utils.batch_skip import _skip_decision
+
+    input_dir = tmp_path / "input"
+    input_dir.mkdir()
+    src_a = input_dir / "target.png"
+    src_b = input_dir / "alias.png"
+    _saved_image(src_a)
+    _saved_image(src_b)
+
+    out = tmp_path / "out"
+    out.mkdir()
+    target = out / "target.png"
+    _saved_image(target)
+    mapping = out / "translation_map.json"
+    mapping.write_text(json.dumps({str(target): str(src_a)}), encoding="utf-8")
+
+    # Populate OutputOwners before any symlink exists in out/.
+    index = OutputFileIndex(snapshot_cache=snapshot_cache)
+    layout = OutputLayout([], [str(src_a), str(src_b)])
+    save_info = dict(_save_info(out), overwrite=False, output_layout=layout)
+    backend = _translator()
+    skip_a = _skip_decision(backend, str(src_a), _config(), save_info, index)
+    assert skip_a is not None and skip_a.reason == "existing_output"
+    assert index.belongs_to(str(target), str(src_a))
+    assert not index.belongs_to(str(target), str(src_b))
+
+    # Create a new symlink alias.png -> target.png without modifying translation_map.json.
+    alias = out / "alias.png"
+    try:
+        alias.symlink_to(target)
+    except OSError as exc:
+        pytest.skip(f"Symbolic links unavailable: {exc}")
+
+    # Cached OutputOwners must still resolve alias.png -> target.png ownership:
+    # reject another source (src_b) while continuing to allow the same source (src_a).
+    assert not index.belongs_to(str(alias), str(src_b))
+    assert not index.belongs_to(str(alias), str(src_b), verify_fresh=True)
+    assert _skip_decision(backend, str(src_b), _config(), save_info, index) is None
+    assert index.belongs_to(str(alias), str(src_a))
+    assert index.belongs_to(str(alias), str(src_a), verify_fresh=True)
+    if not snapshot_cache:
+        assert index.find(str(alias), source=str(src_a)) == str(alias)
