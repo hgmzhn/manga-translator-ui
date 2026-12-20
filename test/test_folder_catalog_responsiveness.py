@@ -1664,6 +1664,7 @@ def test_editor_reload_from_disk_never_autosaves_and_panel_prompts_unsaved_chang
     saved: list[str] = []
     doc_service = SimpleNamespace(
         _is_shutdown=False,
+        _loading_source_path=None,
         _pending_prefetch_paths=[img],
         model=SimpleNamespace(get_source_image_path=lambda: img),
         controller=SimpleNamespace(
@@ -1675,6 +1676,14 @@ def test_editor_reload_from_disk_never_autosaves_and_panel_prompts_unsaved_chang
         invalidate_prefetched_document=invalidated.append,
         do_load_image=loaded.append,
     )
+    assert EditorControllerDocumentService.current_or_loading_image_path(doc_service) == img
+    # While a load is in flight (model cleared, _loading_source_path set), conflict detection
+    # must still see the loading image path so stale in-flight loads get superseded.
+    doc_service._loading_source_path = img
+    doc_service.model = SimpleNamespace(get_source_image_path=lambda: None)
+    assert EditorControllerDocumentService.current_or_loading_image_path(doc_service) == img
+    doc_service._loading_source_path = None
+    doc_service.model = SimpleNamespace(get_source_image_path=lambda: img)
     EditorControllerDocumentService.reload_image_from_disk(doc_service, img)
     assert saved == []
     assert img in invalidated
@@ -1794,6 +1803,19 @@ def test_editor_reload_from_disk_never_autosaves_and_panel_prompts_unsaved_chang
         )
         assert len(prompts) == 4
         assert reloads == [img]
+
+        # If _editor_reload raises, re-mark external conflict so stale editor memory cannot
+        # silently overwrite disk on a later switch.
+        marked_conflicts.clear()
+        orig_reload = panel._editor_reload
+        panel._editor_reload = lambda _p: (_ for _ in ()).throw(RuntimeError("reload boom"))
+        try:
+            BatchEditPanel._reload_conflicting_editor_if_touched(
+                panel, [json_p], channel=CHANNEL_APPLY, generation=8
+            )
+        finally:
+            panel._editor_reload = orig_reload
+        assert marked_conflicts == [img]
 
     # 3b. EditorControllerDocumentService.invalidate_all_prefetched_documents evicts all
     #     cached & desired neighbor prefetches and bumps generation + key versions.

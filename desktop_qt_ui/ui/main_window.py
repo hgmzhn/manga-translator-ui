@@ -336,7 +336,7 @@ class MainWindow(FluentWindow):
             # 编辑器把 region 常驻内存且不监听文件变化，批量写回后必须直接从磁盘
             # 重载，绝不能先自动保存旧内存快照覆盖批量修改。
             self.main_view.batch_edit_panel.set_editor_context(
-                self.editor_model.get_source_image_path,
+                self.editor_controller.document_service.current_or_loading_image_path,
                 self.editor_controller.document_service.reload_image_from_disk,
                 has_unsaved_getter=self.editor_controller.document_service.has_unsaved_editor_changes,
                 edit_token_getter=self.editor_controller.document_service.editor_edit_token,

@@ -944,7 +944,7 @@ class BatchEditPanel(CardWidget):
         try:
             self._editor_reload(conflict)
         except Exception:
-            pass
+            self._mark_editor_external_conflict(conflict)
 
     def _record_confirmed_discard(
         self,

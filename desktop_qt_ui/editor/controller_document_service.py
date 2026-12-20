@@ -384,6 +384,12 @@ class EditorControllerDocumentService:
                     return
         self.do_load_image(image_path)
 
+    def current_or_loading_image_path(self) -> Optional[str]:
+        """返回当前已加载或正在后台加载的源图路径，供批量改盘冲突检测使用。"""
+        if self._is_shutdown:
+            return None
+        return self._loading_source_path or self.model.get_source_image_path()
+
     def has_unsaved_editor_changes(self) -> bool:
         """提交挂起的视图草稿后检查当前编辑器工程是否有未保存修改。"""
         if self._is_shutdown:
