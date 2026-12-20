@@ -20,6 +20,8 @@ from .output_lock import publication_lock
 SUPPORTED_ARCHIVE_EXTENSIONS = frozenset({".pdf", ".epub", ".cbz", ".cbr", ".zip"})
 _MISSING_MAP = object()
 _READABLE_IMAGE_CACHE_SIZE = 65536
+_PARALLEL_DECODE_BUDGET_BYTES = 128 * 1024 * 1024
+_MAX_PARALLEL_DECODE_IMAGE_BYTES = 32 * 1024 * 1024
 
 
 class _CacheInfo(NamedTuple):
@@ -464,14 +466,37 @@ def check_image(path: str) -> bool:
 _readable_image = _ImageReadableCache(_READABLE_IMAGE_CACHE_SIZE)
 
 
+def _estimated_decoded_bytes(path: str) -> int | None:
+    """Estimate uncompressed pixel memory from the image header without decoding pixels."""
+    from PIL import Image
+
+    try:
+        with open(path, "rb") as stream:
+            with Image.open(stream) as image:
+                width, height = image.size
+                if width <= 0 or height <= 0:
+                    return None
+                # Pillow allocates 1 byte/px for L/1/P and 4 bytes/px for RGB/RGBA/CMYK/I/F.
+                bpp = 1 if image.mode in {"1", "L", "P"} else 4
+                return width * height * bpp
+    except Exception:
+        return None
+
+
 def prefetch_readable_images(
     paths: Iterable[str],
     *,
     cancel_event: threading.Event | None = None,
     max_workers: int | None = None,
+    memory_budget_bytes: int = _PARALLEL_DECODE_BUDGET_BYTES,
+    max_parallel_image_bytes: int = _MAX_PARALLEL_DECODE_IMAGE_BYTES,
 ) -> None:
-    """Warm `_readable_image` in parallel using GIL-free Pillow C decoders."""
-    targets: list[tuple[str, tuple[int, ...]]] = []
+    """Warm `_readable_image` in parallel under a decoded-pixel memory budget.
+
+    Oversized images (such as long-strip webtoons) are excluded from parallel prefetch
+    so they remain decoded one at a time on the caller path without spiking RAM.
+    """
+    candidates: list[tuple[str, tuple[int, ...]]] = []
     seen: set[tuple[str, tuple[int, ...]]] = set()
     for path in paths:
         if cancel_event is not None and cancel_event.is_set():
@@ -489,16 +514,9 @@ def prefetch_readable_images(
         if key in seen or _readable_image.contains(path, version):
             continue
         seen.add(key)
-        targets.append(key)
+        candidates.append(key)
 
-    if not targets:
-        return
-    if len(targets) == 1:
-        if cancel_event is None or not cancel_event.is_set():
-            try:
-                _readable_image(*targets[0])
-            except (OSError, ValueError):
-                pass
+    if not candidates:
         return
 
     from PIL import Image
@@ -506,20 +524,57 @@ def prefetch_readable_images(
     # Initialize Pillow plugin registries once before worker threads decode concurrently.
     Image.init()
 
-    workers = min(len(targets), max_workers or min(8, max(2, os.cpu_count() or 4)))
-
-    def _probe(item: tuple[str, tuple[int, ...]]) -> None:
+    parallel_targets: list[tuple[str, tuple[int, ...], int]] = []
+    for path, version in candidates:
         if cancel_event is not None and cancel_event.is_set():
             return
+        est_bytes = _estimated_decoded_bytes(path)
+        if est_bytes is None or est_bytes > max_parallel_image_bytes:
+            # Leave oversized or unreadable-header images to serial validation.
+            continue
+        parallel_targets.append((path, version, est_bytes))
+
+    if not parallel_targets:
+        return
+    if len(parallel_targets) == 1:
+        if cancel_event is None or not cancel_event.is_set():
+            try:
+                _readable_image(parallel_targets[0][0], parallel_targets[0][1])
+            except (OSError, ValueError):
+                pass
+        return
+
+    workers = min(len(parallel_targets), max_workers or min(8, max(2, os.cpu_count() or 4)))
+    budget = max(1, int(memory_budget_bytes))
+    budget_cond = threading.Condition()
+    in_flight_bytes = 0
+
+    def _probe(item: tuple[str, tuple[int, ...], int]) -> None:
+        nonlocal in_flight_bytes
+        path, version, est_bytes = item
+        with budget_cond:
+            while (
+                in_flight_bytes > 0
+                and in_flight_bytes + est_bytes > budget
+                and (cancel_event is None or not cancel_event.is_set())
+            ):
+                budget_cond.wait(timeout=0.05)
+            if cancel_event is not None and cancel_event.is_set():
+                return
+            in_flight_bytes += est_bytes
         try:
-            _readable_image(item[0], item[1])
+            _readable_image(path, version)
         except (OSError, ValueError):
             pass
+        finally:
+            with budget_cond:
+                in_flight_bytes -= est_bytes
+                budget_cond.notify_all()
 
     executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="image_check")
     futures = []
     try:
-        for item in targets:
+        for item in parallel_targets:
             if cancel_event is not None and cancel_event.is_set():
                 break
             futures.append(executor.submit(_probe, item))
@@ -527,9 +582,13 @@ def prefetch_readable_images(
             if cancel_event is not None and cancel_event.is_set():
                 for pending in futures:
                     pending.cancel()
+                with budget_cond:
+                    budget_cond.notify_all()
                 break
             future.result()
     finally:
+        with budget_cond:
+            budget_cond.notify_all()
         # Cancel unstarted futures and wait for the bounded in-flight decodes so
         # no stray thread holds an open handle after cancellation.
         executor.shutdown(wait=True, cancel_futures=True)
@@ -788,10 +847,10 @@ class OutputFileIndex:
                 return False
         return os.path.isfile(path)
 
-    def _mapped_sources(self, path: str) -> set[str]:
+    def _mapped_sources(self, path: str, *, verify_fresh: bool = False) -> set[str]:
         directory = os.path.dirname(path)
         dir_key = self._dir_key(directory)
-        if self._snapshot_cache:
+        if self._snapshot_cache and not verify_fresh:
             cached = self._sources.get(dir_key)
             if cached is _MISSING_MAP:
                 return set()
@@ -812,7 +871,11 @@ class OutputFileIndex:
                     if self._snapshot_cache:
                         self._sources[dir_key] = _MISSING_MAP
                     return set()
-                symlinks = self._dir_symlinks.get(dir_key) if self._snapshot_cache else None
+                symlinks = (
+                    self._dir_symlinks.get(dir_key)
+                    if (self._snapshot_cache and not verify_fresh)
+                    else None
+                )
                 self._sources[dir_key] = version, OutputOwners(directory, raw, symlinks=symlinks)
             return self._sources[dir_key][1].sources(path)
         except (FileNotFoundError, NotADirectoryError, ValueError):
@@ -826,8 +889,10 @@ class OutputFileIndex:
         owners = self._mapped_sources(path)
         return next(iter(owners)) if len(owners) == 1 else None
 
-    def belongs_to(self, output: str, source: str, *, require_map: bool = False) -> bool:
-        owners = self._mapped_sources(output)
+    def belongs_to(
+        self, output: str, source: str, *, require_map: bool = False, verify_fresh: bool = False,
+    ) -> bool:
+        owners = self._mapped_sources(output, verify_fresh=verify_fresh)
         return all(same_path(owner, source) for owner in owners) if owners else not require_map
 
     def _scan(self, directory: str) -> dict[str, list[str]]:
@@ -924,8 +989,14 @@ class OutputFileIndex:
     ) -> str | None:
         def valid_exact():
             # A different page may claim this name after planning, even with a fixed format.
-            return (source is None or self.belongs_to(expected, source)) and valid_output(
-                expected, min_mtime_ns, layout=layout
+            if source is not None and not self.belongs_to(expected, source):
+                return False
+            if not valid_output(expected, min_mtime_ns, layout=layout):
+                return False
+            # Re-check translation_map.json version on final acceptance so a concurrent
+            # writer claiming this filename for another page cannot be attributed here.
+            return source is None or not self._snapshot_cache or self.belongs_to(
+                expected, source, verify_fresh=True
             )
 
         directory, name = self._split_abs(expected)
@@ -961,6 +1032,14 @@ class OutputFileIndex:
             # output appeared. An exact path also works in a search-only directory.
             if valid_exact():
                 return expected
-        if len(fallback) == 1 and self.belongs_to(fallback[0], source, require_map=True):
-            return fallback[0] if valid_output(fallback[0], min_mtime_ns, layout=layout) else None
+        if (
+            len(fallback) == 1
+            and self.belongs_to(fallback[0], source, require_map=True)
+            and valid_output(fallback[0], min_mtime_ns, layout=layout)
+            and (
+                not self._snapshot_cache
+                or self.belongs_to(fallback[0], source, require_map=True, verify_fresh=True)
+            )
+        ):
+            return fallback[0]
         return None

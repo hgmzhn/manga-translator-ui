@@ -667,7 +667,9 @@ def test_snapshot_index_skips_missing_output_dir_stats_but_preserves_search_only
     assert snap_secret.roots[0].translated_count == 1
     assert snap_secret.roots[0].children[0].output_path == target
 
-    # Negative-cached translation_map.json in snapshot_cache=True skips repeated stats.
+    # Cached candidate lookup skips translation_map.json stats when directory scan saw none,
+    # while final output acceptance re-checks translation_map.json so concurrent ownership
+    # changes cannot attribute another source's image to this page.
     present_out = tmp_path / "present_out"
     present_targets = [_save_dummy_image(present_out / f"{i}.png") for i in range(5)]
     map_stats: list[str] = []
@@ -681,8 +683,68 @@ def test_snapshot_index_skips_missing_output_dir_stats_but_preserves_search_only
     with monkeypatch.context() as patch:
         patch.setattr(os, "stat", record_map_stat)
         for src, dst in zip(pages, present_targets):
-            assert index.find(dst, source=src) == dst
+            assert index.candidate_image_for_find(dst, source=src) == dst
     assert not map_stats
+
+    # Mid-scan creation of translation_map.json assigning an output to another page
+    # must be detected on final find() acceptance even after negative caching.
+    foreign_source = _save_dummy_image(tmp_path / "other" / "0.png")
+    (present_out / "translation_map.json").write_text(
+        __import__("json").dumps({present_targets[0]: foreign_source}),
+        encoding="utf-8",
+    )
+    assert index.find(present_targets[0], source=pages[0]) is None
+    assert index.find(present_targets[0], source=foreign_source) == present_targets[0]
+    assert index.find(present_targets[1], source=pages[1]) == present_targets[1]
+
+
+def test_prefetch_serializes_oversized_images_and_respects_memory_budget(tmp_path, monkeypatch):
+    import threading
+    import time
+
+    from manga_translator import output_paths
+
+    # Four 100x100 RGB images => ~40,000 bytes each when decoded.
+    images = []
+    for i in range(4):
+        path = tmp_path / f"big_{i}.png"
+        Image.new("RGB", (100, 100), "white").save(path)
+        images.append(str(path))
+
+    # Oversized images (> max_parallel_image_bytes) are skipped from parallel prefetch.
+    output_paths._readable_image.cache_clear()
+    with monkeypatch.context() as patch:
+        patch.setattr(output_paths, "check_image", lambda _: pytest.fail("oversized image should not prefetch in parallel"))
+        output_paths.prefetch_readable_images(images, max_parallel_image_bytes=1024)
+
+    # Under a tight memory budget (allowing at most 2 images concurrently), peak concurrency <= 2.
+    output_paths._readable_image.cache_clear()
+    active = 0
+    peak = 0
+    lock = threading.Lock()
+    real_check = output_paths.check_image
+
+    def slow_check(path: str) -> bool:
+        nonlocal active, peak
+        with lock:
+            active += 1
+            peak = max(peak, active)
+        try:
+            time.sleep(0.03)
+            return real_check(path)
+        finally:
+            with lock:
+                active -= 1
+
+    with monkeypatch.context() as patch:
+        patch.setattr(output_paths, "check_image", slow_check)
+        output_paths.prefetch_readable_images(
+            images,
+            max_workers=4,
+            memory_budget_bytes=85_000,
+            max_parallel_image_bytes=100_000,
+        )
+    assert 1 <= peak <= 2
 
 
 def test_folder_json_precheck_skips_clean_folders_and_handles_by_filename_and_permission_denied(tmp_path, monkeypatch):
@@ -863,6 +925,36 @@ def test_preliminary_snapshot_preserves_early_and_invalidated_completions_until_
     assert model.item_for_path(p_kept).is_translated is True
     assert model.item_for_path(p_vanished).is_translated is False
     assert model.snapshot.roots[0].translated_count == 1
+
+
+def test_file_list_view_accepts_preliminary_after_loading_placeholder_and_rejects_late_one(tmp_path, request):
+    from ui.widgets.file_list_view import FileListView
+
+    folder, out = tmp_path / "vol", tmp_path / "out"
+    page = _save_dummy_image(folder / "01.png")
+    _save_dummy_image(out / "vol" / "01.png", "green")
+    prelim_box = []
+    final_snap = build_file_catalog_snapshot(
+        [str(folder)], generation=1, output_folder=str(out), on_preliminary=prelim_box.append,
+    )
+    assert len(prelim_box) == 1
+    prelim = prelim_box[0]
+
+    view = managed_widget(request, FileListView())
+    channel = view._channel
+    # First request (0 -> 1): set_loading() creates an empty placeholder with generation=1,
+    # output_verified=True; this placeholder must NOT block request 1's preliminary snapshot.
+    view._on_catalog_loading(channel, 1)
+    assert view.catalog_model.snapshot.generation == 1
+    view._on_catalog_preliminary(channel, 1, prelim)
+    assert view.catalog_model.image_paths() == (page,)
+    assert view.catalog_model.item_for_path(page).is_translated is False
+
+    # After the final snapshot for generation 1 is applied, a late preliminary is ignored.
+    view._on_catalog_ready(channel, 1, final_snap)
+    assert view.catalog_model.item_for_path(page).is_translated is True
+    view._on_catalog_preliminary(channel, 1, prelim)
+    assert view.catalog_model.item_for_path(page).is_translated is True
 
 
 if __name__ == "__main__":
