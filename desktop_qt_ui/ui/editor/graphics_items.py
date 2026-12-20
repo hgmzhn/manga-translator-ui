@@ -411,15 +411,17 @@ class RegionTextItem(QGraphicsItemGroup):
     def update_text_pixmap(
         self, pixmap, pos, rotation=0.0, pivot_point=None, render_center=None
     ):
-        """更新文字 pixmap 位置。
+        """更新文字 pixmap 位置，并返回最终可见文字图的世界四角坐标。
 
         当区域启用透视白框时，把矩形文字图透视变换到局部四边形；
         否则沿用白框中心锚点居中放置（父 item 已带旋转）。
+        返回 ``(1, 4, 2)`` float32 四角（左上、右上、右下、左下），
+        空图或无法定位时返回 None；调用方可据此同步白框/持久化几何。
         """
         if pixmap is None or pixmap.isNull():
             self.text_item.setPixmap(QPixmap())
             self._text_source_pixmap = None
-            return
+            return None
 
         # 缓存未变换的文字图：拖动透视角点时从这里重新透视，避免等到
         # 下一次渲染结果才更新预览。
@@ -431,7 +433,7 @@ class RegionTextItem(QGraphicsItemGroup):
             self.text_item.setPixmap(warped)
             self.text_item.setPos(top_left)
             self.text_item.setRotation(0)
-            return
+            return self._text_item_scene_corners()
 
         if render_center is not None:
             # 以白框中心为锚点定位
@@ -458,6 +460,28 @@ class RegionTextItem(QGraphicsItemGroup):
         self.text_item.setPos(self._clamp_pixmap_pos_to_page(local_pos, pixmap))
         self.text_item.setTransformOriginPoint(self.text_item.boundingRect().center())
         self.text_item.setRotation(0)  # 父 item 已旋转
+        return self._text_item_scene_corners()
+
+    def _text_item_scene_corners(self):
+        """返回当前 text_item pixmap 的世界四角坐标（TL, TR, BR, BL）。"""
+        if self.text_item is None:
+            return None
+        pixmap = self.text_item.pixmap()
+        if pixmap is None or pixmap.isNull():
+            return None
+        w = float(pixmap.width())
+        h = float(pixmap.height())
+        corners = [
+            QPointF(0.0, 0.0),
+            QPointF(w, 0.0),
+            QPointF(w, h),
+            QPointF(0.0, h),
+        ]
+        scene_points = [self.text_item.mapToScene(corner) for corner in corners]
+        return np.array(
+            [[[float(p.x()), float(p.y())] for p in scene_points]],
+            dtype=np.float32,
+        )
 
     def _get_page_rect(self):
         """返回编辑器当前图片页面的场景矩形；取不到时返回 None。"""

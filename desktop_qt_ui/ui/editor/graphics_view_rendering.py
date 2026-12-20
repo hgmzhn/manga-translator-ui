@@ -401,16 +401,18 @@ class GraphicsViewRenderingMixin:
             else:
                 pixmap, pos = render_result
                 actual_dst_points = dst_points
-            item.set_dst_points(actual_dst_points)
-            if index not in getattr(self, "_font_preview_overrides", {}):
-                self._persist_single_render_box(index, actual_dst_points)
-            item.update_text_pixmap(
+            final_dst_points = item.update_text_pixmap(
                 pixmap,
                 pos,
                 0,
                 None,
                 render_center=snapshot.render_center,
             )
+            if final_dst_points is None:
+                final_dst_points = actual_dst_points
+            item.set_dst_points(final_dst_points)
+            if index not in getattr(self, "_font_preview_overrides", {}):
+                self._persist_single_render_box(index, final_dst_points)
         else:
             clear_region_text(item)
 

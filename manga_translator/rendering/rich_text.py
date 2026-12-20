@@ -548,6 +548,44 @@ def ensure_rich_text_document(value: Any) -> RichTextDocument:
     )
 
 
+def scale_rich_text_metrics(value: Any, scale: float) -> Any:
+    """按比例缩放富文本中的绝对像素样式（fontSize、blurMotionDistance）。
+
+    其余样式（描边/模糊宽度比例、kerning 等）是相对字号或无量纲值，不随字号缩放。
+    返回与输入同类型的新值；scale 无效或为 1 时返回 None。
+    """
+    if value is None or isinstance(scale, bool) or not isinstance(scale, (int, float)):
+        return None
+    scale = float(scale)
+    if not math.isfinite(scale) or scale <= 0.0 or scale == 1.0:
+        return None
+    document = ensure_rich_text_document(value)
+    for paragraph in document.blocks:
+        for inline in paragraph.inlines:
+            if isinstance(inline, TextRun):
+                runs = [inline]
+            elif isinstance(inline, RubyRun):
+                runs = [*inline.base, *inline.text]
+            elif isinstance(inline, TcyRun):
+                runs = list(inline.content)
+            else:
+                continue
+            for run in runs:
+                style = run.style
+                if isinstance(style.font_size, (int, float)) and style.font_size > 0:
+                    style.font_size = max(1.0, float(style.font_size) * scale)
+                if (
+                    isinstance(style.blur_motion_distance, (int, float))
+                    and style.blur_motion_distance > 0
+                ):
+                    style.blur_motion_distance = (
+                        float(style.blur_motion_distance) * scale
+                    )
+        if hasattr(paragraph, "_spans"):
+            del paragraph._spans
+    return document.to_dict() if isinstance(value, dict) else document
+
+
 def _expect_dict(value: Any, context: str) -> dict:
     if not isinstance(value, dict):
         raise TypeError(f"{context} must be a dict")

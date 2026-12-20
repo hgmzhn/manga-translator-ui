@@ -46,6 +46,7 @@ from .rich_text import (
     is_rich_text_document,
     plain_equivalent_text,
     plain_text_of,
+    scale_rich_text_metrics,
 )
 
 logger = get_logger('render')
@@ -2918,6 +2919,16 @@ def render(
         current_font_size = getattr(region, "font_size", None)
         if isinstance(current_font_size, (int, float)) and current_font_size > 0:
             region.font_size = max(1, int(round(current_font_size * scale)))
+        rich_value = getattr(region, "translation_rich", None)
+        if rich_value is not None:
+            try:
+                scaled_rich = scale_rich_text_metrics(rich_value, scale)
+                if scaled_rich is not None:
+                    region.translation_rich = scaled_rich
+            except Exception as exc:
+                logger.warning(
+                    "[RENDER FIT] failed to scale rich text metrics: %s", exc
+                )
         logger.debug(
             "[RENDER FIT] text layer larger than image, scaled to fit: "
             "scale=%.4f, native_size=(%s, %s), image_size=(%s, %s)",

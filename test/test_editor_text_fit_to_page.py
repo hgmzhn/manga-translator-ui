@@ -10,6 +10,8 @@ for path in (ROOT, ROOT / "desktop_qt_ui"):
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+import numpy as np  # noqa: E402
+
 try:
     import torch  # noqa: F401
 except ImportError:
@@ -48,6 +50,13 @@ def _make_item(angle: float = 0.0) -> RegionTextItem:
     SCENE.addItem(item)
     item.set_image_item(PAGE_ITEM)
     return item
+
+
+def _visible_pixmap_scene_corners(item: RegionTextItem) -> np.ndarray:
+    pix = item.text_item.pixmap()
+    corners = [(0, 0), (pix.width(), 0), (pix.width(), pix.height()), (0, pix.height())]
+    pts = [item.text_item.mapToScene(QPointF(x, y)) for x, y in corners]
+    return np.array([[p.x(), p.y()] for p in pts], dtype=np.float32)
 
 
 def _scene_bbox(item: RegionTextItem):
@@ -112,11 +121,39 @@ def test_fitting_pixmap_is_not_resized() -> None:
     assert y2 <= PAGE_H + 0.51
 
 
+def test_update_text_pixmap_returns_fitted_quad_matching_geometry() -> None:
+    for angle in (0.0, 35.0):
+        item = _make_item(angle=angle)
+        pix = QPixmap(1500, 500)
+        pix.fill(QColor(255, 0, 0))
+        returned = item.update_text_pixmap(
+            pix, QPointF(0, 0), rotation=0.0, render_center=(300.0, 230.0)
+        )
+        assert returned is not None
+        assert returned.shape == (1, 4, 2)
+        visible = _visible_pixmap_scene_corners(item)
+        assert np.allclose(returned.reshape(4, 2), visible, atol=1e-3)
+
+        item.set_dst_points(returned)
+        fitted = item.text_item.pixmap()
+        local_pos = item.text_item.pos()
+        expected_box = [
+            local_pos.x(),
+            local_pos.y(),
+            local_pos.x() + fitted.width(),
+            local_pos.y() + fitted.height(),
+        ]
+        assert item.geo.render_box_quad_local is None
+        assert np.allclose(item.geo.render_box_local, expected_box, atol=1e-3)
+        assert fitted.width() <= PAGE_W and fitted.height() <= PAGE_H
+
+
 def main() -> int:
     test_oversized_unrotated_pixmap_fits_page()
     test_oversized_rotated_pixmap_fits_page()
     test_fitting_pixmap_is_not_resized()
-    print("editor text fit: 3 passed")
+    test_update_text_pixmap_returns_fitted_quad_matching_geometry()
+    print("editor text fit: 4 passed")
     return 0
 
 
