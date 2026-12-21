@@ -223,6 +223,14 @@ class EditorLogic(QObject):
             self._load_resolved_image(self.file_model.files[0].path)
         self._load_first_after_snapshot = False
 
+    @staticmethod
+    def _same_optional_path(left: str | None, right: str | None) -> bool:
+        if left == right:
+            return True
+        if not left or not right:
+            return False
+        return canonical_path_key(left) == canonical_path_key(right)
+
     def on_files_translated(self, infos: list[dict]) -> None:
         """批量同步已翻译状态、编辑器文件列表以及文档预取缓存。"""
         if not infos:
@@ -231,7 +239,7 @@ class EditorLogic(QObject):
         snapshot = self._snapshot
         snapshot_has_files = bool(snapshot.files)
         file_model_has_files = bool(self.file_model.files)
-        resolved_sources: list[str] = []
+        doc_refresh_sources: list[str] = []
         resolved_entries: list[dict] = []
         snapshot_updates: list[tuple[str, str | None, str | None, object]] = []
 
@@ -248,50 +256,61 @@ class EditorLogic(QObject):
             output_path = info.get("output_path")
             json_path = info.get("json_path")
             output_check = info.get("output_check")
-            resolved_sources.append(resolved_source)
-            if not (snapshot_has_files or file_model_has_files):
-                continue
+            is_skipped = bool(info.get("skipped", False))
 
+            discovered_new_json = False
             if json_path and file_model_has_files:
+                existing_item = self.file_model.get_file_item(resolved_source)
+                if existing_item is not None and not self._same_optional_path(
+                    existing_item.json_path, json_path
+                ):
+                    discovered_new_json = True
                 self.file_model.mark_file_translated(resolved_source, json_path)
 
-            if snapshot_has_files:
-                norm_output = os.path.abspath(output_path) if output_path else None
-                norm_json = os.path.abspath(json_path) if json_path else None
-                is_skipped = bool(info.get("skipped", False))
-                node = snapshot._direct_node(resolved_source) if is_skipped else None
-                already_matching = (
-                    is_skipped
-                    and node is not None
-                    and not node.failed
-                    and node.translated_count == 1
-                    and (not norm_output or node.output_path == norm_output)
-                    and (not norm_json or node.json_path == norm_json)
-                    and output_check is not None
-                    and node.output_check is not None
-                    and node.output_check.version == output_check.version
-                    and (not norm_output or node.output_mtime_ns == output_check.output_mtime_ns)
-                )
-                if not already_matching:
-                    snapshot_updates.append((resolved_source, output_path, json_path, output_check))
-                    resolved_entries.append({
-                        "source_path": resolved_source,
-                        "output_path": output_path,
-                        "json_path": json_path,
-                        "output_check": output_check,
-                        "skipped": is_skipped,
-                    })
+            if not is_skipped or discovered_new_json:
+                doc_refresh_sources.append(resolved_source)
+
+            if not snapshot_has_files:
+                continue
+
+            norm_output = os.path.abspath(output_path) if output_path else None
+            norm_json = os.path.abspath(json_path) if json_path else None
+            node = snapshot._direct_node(resolved_source) if is_skipped else None
+            already_matching = (
+                is_skipped
+                and node is not None
+                and not node.failed
+                and node.translated_count == 1
+                and (not norm_output or self._same_optional_path(node.output_path, norm_output))
+                and (not norm_json or self._same_optional_path(node.json_path, norm_json))
+                and output_check is not None
+                and node.output_check is not None
+                and node.output_check.version == output_check.version
+                and (not norm_output or node.output_mtime_ns == output_check.output_mtime_ns)
+            )
+            if not already_matching:
+                snapshot_updates.append((resolved_source, output_path, json_path, output_check))
+                resolved_entries.append({
+                    "source_path": resolved_source,
+                    "output_path": output_path,
+                    "json_path": json_path,
+                    "output_check": output_check,
+                    "skipped": is_skipped,
+                })
 
         if snapshot_updates:
-            self._snapshot = snapshot.with_files_translated(snapshot_updates)
+            self._snapshot = snapshot.with_files_translated(
+                snapshot_updates,
+                skip_output_check=True,
+            )
             self.files_items_translated.emit(resolved_entries)
 
-        if resolved_sources and getattr(self.controller, "document_service", None) is not None:
+        if doc_refresh_sources and getattr(self.controller, "document_service", None) is not None:
             doc_service = self.controller.document_service
             if hasattr(doc_service, "on_files_translated"):
-                doc_service.on_files_translated(resolved_sources)
+                doc_service.on_files_translated(doc_refresh_sources)
             else:
-                for resolved_source in resolved_sources:
+                for resolved_source in doc_refresh_sources:
                     doc_service.on_file_translated(resolved_source)
 
     def on_file_translated(

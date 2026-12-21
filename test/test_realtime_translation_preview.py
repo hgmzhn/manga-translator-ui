@@ -525,9 +525,11 @@ def test_large_skip_worker_batching_progress_priority_and_stop_safety(tmp_path):
     assert all(ctx.json_path == jsons[i] and getattr(ctx, "_json_path_verified", False) for i, ctx in enumerate(completed_ctxs))
 
     # 2. TranslationRunnable coalesces burst file_completed events into bounded batches,
-    #    flushes trailing tail items via its loop timer, and preserves trailing-edge progress.
+    #    delivers skipped progress strictly BEFORE queued file_completed batches, flushes
+    #    trailing tail items via its loop timer, and handles concurrent emitters + stop() safely.
     received_batches = []
     received_progress = []
+    delivery_order = []
 
     async def exercise_runnable():
         runnable = TranslationRunnable(
@@ -538,9 +540,15 @@ def test_large_skip_worker_batching_progress_priority_and_stop_safety(tmp_path):
             file_to_folder_map=dict.fromkeys(pages, str(src_dir)),
             finished_callback=None,
             error_callback=None,
-            progress_callback=lambda c, t, m: received_progress.append((c, t, m)),
+            progress_callback=lambda c, t, m: (
+                received_progress.append((c, t, m)),
+                delivery_order.append(("progress", c, t)),
+            ),
             file_completed_callback=None,
-            files_completed_callback=lambda batch: received_batches.append(batch),
+            files_completed_callback=lambda batch: (
+                received_batches.append(batch),
+                delivery_order.append(("files", len(batch))),
+            ),
             output_layout=layout,
             audit_options={"workflow_mode": "normal"},
         )
@@ -549,12 +557,12 @@ def test_large_skip_worker_batching_progress_priority_and_stop_safety(tmp_path):
         runnable._COMPLETED_BATCH_INTERVAL_SEC = 0.03
         runnable._PROGRESS_EMIT_INTERVAL_SEC = 0.03
 
-        # Burst progress: 0/40 immediately, then 40-1=39/40 within throttle window -> trailing flush delivers 39/40.
+        # Burst progress: 0/40 immediately, then 20/40 and 39/40 jump -> must reach Qt queue BEFORE files_completed.
         runnable._emit_progress(0, 40, "start")
         runnable._emit_progress(20, 40, "mid")
         runnable._emit_progress(39, 40, "skipped")
 
-        # Burst 40 file completions immediately -> coalesced into <= 4 batches (not 40 events).
+        # Burst 40 file completions immediately -> coalesced into <= 5 batches (not 40 events).
         for src, out, jsn in zip(pages, outputs, jsons):
             runnable._emit_file_completed(
                 {"source_path": src, "output_path": out, "json_path": jsn, "skipped": True}
@@ -562,7 +570,42 @@ def test_large_skip_worker_batching_progress_priority_and_stop_safety(tmp_path):
         await asyncio.sleep(0.08)
         _app.processEvents()
 
-        # Verify stop() clears queued buffers and suppresses further emissions.
+        # Verify small throttled progress (step < 16) is still flushed ahead of a subsequent files_completed batch.
+        small_order = []
+        runnable_small = TranslationRunnable(
+            files=pages,
+            config_dict={"cli": {"overwrite": False}},
+            output_folder=str(out_dir),
+            root_dir=str(tmp_path),
+            file_to_folder_map=dict.fromkeys(pages, str(src_dir)),
+            finished_callback=None,
+            error_callback=None,
+            progress_callback=lambda c, t, m: small_order.append(("progress", c)),
+            file_completed_callback=None,
+            files_completed_callback=lambda batch: small_order.append(("files", len(batch))),
+            output_layout=layout,
+            audit_options={"workflow_mode": "normal"},
+        )
+        runnable_small._loop = asyncio.get_running_loop()
+        runnable_small._COMPLETED_BATCH_SIZE = 4
+        runnable_small._PROGRESS_EMIT_INTERVAL_SEC = 0.5
+        runnable_small._emit_progress(0, 40, "start")
+        runnable_small._emit_progress(1, 40, "first")
+        runnable_small._emit_progress(2, 40, "throttled_step")
+        for src, out, jsn in zip(pages[:4], outputs[:4], jsons[:4]):
+            runnable_small._emit_file_completed(
+                {"source_path": src, "output_path": out, "json_path": jsn, "skipped": False}
+            )
+        await asyncio.sleep(0.02)
+        _app.processEvents()
+        # Progress 2 must arrive before the files batch that triggered flush.
+        assert ("progress", 2) in small_order
+        assert small_order.index(("progress", 2)) < next(
+            i for i, item in enumerate(small_order) if item[0] == "files"
+        )
+        runnable_small.stop()
+
+        # Verify stop() clears queued buffers, cancels timer handles, and stays safe under concurrent threads.
         runnable._last_completed_flush_at = time.monotonic()
         runnable._emit_file_completed(
             {"source_path": pages[0], "output_path": outputs[0], "json_path": jsons[0], "skipped": True}
@@ -575,6 +618,48 @@ def test_large_skip_worker_batching_progress_priority_and_stop_safety(tmp_path):
         await asyncio.sleep(0.05)
         _app.processEvents()
 
+        # Multi-threaded emitter stress + mid-flight stop() (ConcurrentPipeline render threads).
+        import concurrent.futures
+
+        mt_batches = []
+        mt_runnable = TranslationRunnable(
+            files=pages,
+            config_dict={"cli": {"overwrite": False}},
+            output_folder=str(out_dir),
+            root_dir=str(tmp_path),
+            file_to_folder_map=dict.fromkeys(pages, str(src_dir)),
+            finished_callback=None,
+            error_callback=None,
+            progress_callback=lambda *_a: None,
+            file_completed_callback=None,
+            files_completed_callback=mt_batches.append,
+            output_layout=layout,
+            audit_options={"workflow_mode": "normal"},
+        )
+        mt_runnable._loop = asyncio.get_running_loop()
+        mt_runnable._COMPLETED_BATCH_SIZE = 8
+        mt_runnable._COMPLETED_BATCH_INTERVAL_SEC = 0.01
+
+        def worker_emit(indices):
+            for idx in indices:
+                mt_runnable._emit_file_completed(
+                    {"source_path": pages[idx], "output_path": outputs[idx], "json_path": jsons[idx], "skipped": True}
+                )
+                mt_runnable._emit_progress(idx + 1, 40, "mt")
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            futs = [pool.submit(worker_emit, range(k, 40, 4)) for k in range(4)]
+            await asyncio.sleep(0.005)
+            mt_runnable.stop()
+            for fut in futs:
+                fut.result()
+        await asyncio.sleep(0.03)
+        _app.processEvents()
+        assert mt_runnable._pending_completed == []
+        assert mt_runnable._pending_progress is None
+        assert mt_runnable._completed_flush_handle is None
+        assert mt_runnable._progress_flush_handle is None
+
     asyncio.run(exercise_runnable())
     assert 1 <= len(received_batches) <= 5
     flattened = [item for batch in received_batches for item in batch]
@@ -582,6 +667,12 @@ def test_large_skip_worker_batching_progress_priority_and_stop_safety(tmp_path):
     assert all(isinstance(item.get("output_check"), CheckedOutput) for item in flattened)
     assert received_progress[0][:2] == (0, 40)
     assert received_progress[-1][:2] == (39, 40)
+    first_files_idx = next(i for i, item in enumerate(delivery_order) if item[0] == "files")
+    assert delivery_order[:first_files_idx] == [
+        ("progress", 0, 40),
+        ("progress", 20, 40),
+        ("progress", 39, 40),
+    ]
 
     # 3. MainAppLogic.on_files_completed filters stale task_id and batches active task events.
     app_logic = SimpleNamespace(

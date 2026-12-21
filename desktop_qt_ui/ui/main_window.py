@@ -977,8 +977,9 @@ class MainWindow(FluentWindow):
                     updated_paths_list.extend(updated)
             updated_paths = tuple(updated_paths_list)
 
+        model = getattr(file_list, "catalog_model", None)
+        updated_keys: set[str] = set()
         if updated_paths:
-            model = getattr(file_list, "catalog_model", None)
             updated_keys = {path_key(path) for path in updated_paths}
             if model is not None:
                 for path in updated_paths:
@@ -1010,21 +1011,42 @@ class MainWindow(FluentWindow):
                 ]
                 if accepted_entries:
                     self._file_catalog_snapshot = (
-                        self._file_catalog_snapshot.with_files_translated(accepted_entries)
+                        self._file_catalog_snapshot.with_files_translated(
+                            accepted_entries,
+                            skip_output_check=True,
+                        )
                     )
 
-        # The editor may have opened an extracted page independently of the archive row.
+        # The editor may have opened an extracted page independently of the archive row,
+        # but outputs explicitly rejected by the main catalog must not leak to editor state.
         editor_logic = getattr(self, "editor_logic", None)
         if editor_logic is not None:
-            if hasattr(editor_logic, "on_files_translated"):
-                editor_logic.on_files_translated(valid_infos)
-            else:
+            editor_infos = valid_infos
+            if model is not None and hasattr(model, "_matching_items"):
+                filtered_infos = []
                 for info in valid_infos:
-                    editor_logic.on_file_translated(
-                        info["source_path"],
-                        output_path=info.get("output_path"),
-                        json_path=info.get("json_path"),
-                    )
+                    src = info["source_path"]
+                    if path_key(src) in updated_keys:
+                        filtered_infos.append(info)
+                        continue
+                    matches = model._matching_items(src)
+                    if not matches:
+                        filtered_infos.append(info)
+                    elif info.get("skipped") and all(
+                        item.is_translated and not item.failed for item in matches
+                    ):
+                        filtered_infos.append(info)
+                editor_infos = filtered_infos
+            if editor_infos:
+                if hasattr(editor_logic, "on_files_translated"):
+                    editor_logic.on_files_translated(editor_infos)
+                else:
+                    for info in editor_infos:
+                        editor_logic.on_file_translated(
+                            info["source_path"],
+                            output_path=info.get("output_path"),
+                            json_path=info.get("json_path"),
+                        )
 
     @pyqtSlot(dict)
     def _on_file_failed(self, info: dict):
