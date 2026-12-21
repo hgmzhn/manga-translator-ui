@@ -280,7 +280,7 @@ class MainWindow(FluentWindow):
             self,
         )
         self.editor_view.setObjectName("editor_page")
-        self.addSubInterface(
+        self._main_navigation_items["editor"] = self.addSubInterface(
             self.editor_view,
             FIF.EDIT,
             self._t("Editor View"),
@@ -627,7 +627,7 @@ class MainWindow(FluentWindow):
     def _change_language(self, locale_code: str):
         """切换语言"""
         if self.i18n and self.i18n.set_locale(locale_code):
-            self._apply_qt_translator(locale_code)
+            self._apply_qt_translator(self.i18n.get_current_locale())
             # 保存语言设置到配置
             config = self.config_service.get_config()
             config.app.ui_language = locale_code
@@ -954,6 +954,7 @@ class MainWindow(FluentWindow):
             "replacements": self._t("Replacement Rules"),
             "rich_text_rules": self._t("Rich Text Rules"),
             "batch_edit": self._t("Batch Management"),
+            "editor": self._t("Editor View"),
         }
         for key, text in nav_labels.items():
             item = getattr(self, "_main_navigation_items", {}).get(key)
