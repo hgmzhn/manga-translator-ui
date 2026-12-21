@@ -145,6 +145,7 @@ def test_file_retry_count_config_defaults_bounds_settings_and_locales():
         "zh_CN": ("API重试次数", "文件失败重试次数"),
         "zh_TW": ("API重試次數", "檔案失敗重試次數"),
         "en_US": ("API Retry Attempts", "File Failure Retry Count"),
+        "fr_FR": ("Tentatives de réessai API", "Nombre de réessais en cas d'échec de fichier"),
         "ja_JP": ("API再試行回数", "ファイル失敗リトライ回数"),
         "ko_KR": ("API 재시도 횟수", "파일 실패 재시도 횟수"),
         "es_ES": ("Reintentos de API", "Reintentos de archivos fallidos"),
