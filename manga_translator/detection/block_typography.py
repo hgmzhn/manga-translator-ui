@@ -538,9 +538,24 @@ def estimate_mask_tilt(
         eff_breadth = max(est_f, 0.75 * across_px) if n_lines <= 1 else max(_TILT_MIN_SHIFT_PX, est_f)
         shift_px = along_px * abs(math.sin(math.radians(ang)))
 
-        # 单行/单列至少需要 2 段分离字符且长宽比 >= 2.2，防止单字斜笔画（如 メ/X/A）误旋
-        if n_lines <= 1 and (seg_cnt < 2 or along_px < 2.2 * across_px):
-            continue
+        # 单行/单列至少需要 2 段分离字符且长宽比 >= 2.2，防止单字斜笔画（如 メ/X/A）误旋；
+        # 同时校验摆正后跨轴分布确实收窄（标准差下降），避免正排单列中不同字符的错位笔画
+        # （如「ー / レ / !」）在伪角度上叠峰制造假倾斜（此时摆正反而会把跨轴宽度拉宽）。
+        if n_lines <= 1:
+            if seg_cnt < 2 or along_px < 2.2 * across_px:
+                continue
+            rad_a = math.radians(ang)
+            cos_a, sin_a = math.cos(rad_a), math.sin(rad_a)
+            if is_col:
+                c0 = x_all
+                c1 = x_all * cos_a + y_all * sin_a
+            else:
+                c0 = y_all
+                c1 = -x_all * sin_a + y_all * cos_a
+            std0 = float(np.std(c0, dtype=np.float64))
+            std1 = float(np.std(c1, dtype=np.float64))
+            if std0 <= 1e-6 or std1 >= 0.98 * std0:
+                continue
         if along_px < 2.0 * eff_breadth or shift_px < max(_TILT_MIN_SHIFT_PX, 0.25 * eff_breadth):
             continue
 
