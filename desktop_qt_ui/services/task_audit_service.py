@@ -150,6 +150,7 @@ class OutputDirectoryIndex(OutputFileIndex):
         workflow_mode: str = "normal",
         min_mtime_ns: int = 0,
         expected: Optional[str] = None,
+        fast_image_check: bool = False,
     ) -> CheckedOutput | None:
         """Associate the result with the exact version validated by this worker."""
         self.last_checked_ns = checked_ns
@@ -179,6 +180,7 @@ class OutputDirectoryIndex(OutputFileIndex):
         output = self.find(
             expected, source=source_path, allow_alternate=allow_alternate,
             layout=layout, min_mtime_ns=min_mtime_ns or 0,
+            fast_image_check=fast_image_check,
         )
         if output is None:
             cached_ns = self.dir_checked_ns(os.path.dirname(expected))
@@ -186,8 +188,12 @@ class OutputDirectoryIndex(OutputFileIndex):
                 self.last_checked_ns = min(checked_ns, cached_ns)
             return None
         checked = CheckedOutput.capture(output, checked_ns)
-        if checked and layout.verified_images.get(canonical_path_key(output)) == checked.version:
-            return checked
+        if checked:
+            out_key = canonical_path_key(output)
+            if layout.verified_images.get(out_key) == checked.version or (
+                fast_image_check and layout._verified_headers.get(out_key) == checked.version
+            ):
+                return checked
         return None
 
 

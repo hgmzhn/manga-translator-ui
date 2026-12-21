@@ -7,6 +7,7 @@
 
 import json
 import os
+import re
 from functools import lru_cache
 from typing import Optional, Tuple
 
@@ -15,6 +16,7 @@ from manga_translator.output_paths import (
     atomic_write_bytes,
     file_version,
     filename_bucket,
+    path_key,
     pending_project_path,
     project_page_key,
     same_path,
@@ -162,7 +164,7 @@ def get_legacy_inpainted_path(image_path: str, create_dir: bool = True) -> str:
     return os.path.join(inpainted_dir, f"{base_name}_inpainted{ext}")
 
 
-@lru_cache(maxsize=512)
+@lru_cache(maxsize=4096)
 def _directory_scanner(directory: str):
     """Keep one version per directory so a coarse timestamp only invalidates its own cache."""
     @lru_cache(maxsize=1)
@@ -220,18 +222,44 @@ def _shared_stem(source: str) -> bool:
     return False
 
 
-@lru_cache(maxsize=16384)
+_FIRST_JSON_KEY_RE = re.compile(r'^\s*\{\s*"((?:[^"\\]|\\.)*)"\s*:')
+
+
+@lru_cache(maxsize=131072)
+def _project_first_key(project: str, version: tuple[int, ...]) -> str | None:
+    """Read only the leading top-level JSON key without parsing regions or masks."""
+    del version
+    with open(project, "rb") as stream:
+        raw = stream.read(1024)
+    if raw.startswith(b"\xef\xbb\xbf"):
+        raw = raw[3:]
+    match = _FIRST_JSON_KEY_RE.match(raw.decode("utf-8", errors="ignore"))
+    if not match:
+        return None
+    try:
+        key = json.loads(f'"{match.group(1)}"')
+    except ValueError:
+        return None
+    return key if isinstance(key, str) else None
+
+
+@lru_cache(maxsize=131072)
 def _project_keys(project: str, version: tuple[int, ...]) -> tuple[str, ...]:
     # Do not retain potentially large masks, regions or overlay data in the catalog.
+    del version
     with open(project, encoding="utf-8-sig") as stream:
         data = json.load(stream)
     return tuple(data) if isinstance(data, dict) else ()
 
 
-def _project_owner(source: str, project: str) -> bool | None:
+def _project_owner(source: str, project: str, *, version: tuple[int, ...] | None = None) -> bool | None:
     """None means an old unlabelled or unreadable project, not a known different page."""
     try:
-        keys = _project_keys(project, file_version(os.stat(project)))
+        file_ver = version if version is not None else file_version(os.stat(project))
+        first_key = _project_first_key(project, file_ver)
+        if first_key and path_key(first_key) == path_key(source):
+            return True
+        keys = _project_keys(project, file_ver)
         if project_page_key(keys, source, sidecar=True) is not None:
             return True
         if any(os.path.splitext(key)[1].lower() in SUPPORTED_IMAGE_EXTENSIONS for key in keys):
