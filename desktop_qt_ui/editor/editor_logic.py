@@ -240,6 +240,7 @@ class EditorLogic(QObject):
         snapshot_has_files = bool(snapshot.files)
         file_model_has_files = bool(self.file_model.files)
         doc_refresh_sources: list[str] = []
+        stale_prefetch_sources: list[str] = []
         resolved_entries: list[dict] = []
         snapshot_updates: list[tuple[str, str | None, str | None, object]] = []
 
@@ -269,6 +270,8 @@ class EditorLogic(QObject):
 
             if not is_skipped or discovered_new_json:
                 doc_refresh_sources.append(resolved_source)
+            else:
+                stale_prefetch_sources.append(resolved_source)
 
             if not snapshot_has_files:
                 continue
@@ -305,13 +308,16 @@ class EditorLogic(QObject):
             )
             self.files_items_translated.emit(resolved_entries)
 
-        if doc_refresh_sources and getattr(self.controller, "document_service", None) is not None:
-            doc_service = self.controller.document_service
-            if hasattr(doc_service, "on_files_translated"):
-                doc_service.on_files_translated(doc_refresh_sources)
-            else:
-                for resolved_source in doc_refresh_sources:
-                    doc_service.on_file_translated(resolved_source)
+        doc_service = getattr(self.controller, "document_service", None)
+        if doc_service is not None:
+            if doc_refresh_sources:
+                if hasattr(doc_service, "on_files_translated"):
+                    doc_service.on_files_translated(doc_refresh_sources)
+                else:
+                    for resolved_source in doc_refresh_sources:
+                        doc_service.on_file_translated(resolved_source)
+            if stale_prefetch_sources and hasattr(doc_service, "invalidate_prefetched_if_present"):
+                doc_service.invalidate_prefetched_if_present(stale_prefetch_sources)
 
     def on_file_translated(
         self,

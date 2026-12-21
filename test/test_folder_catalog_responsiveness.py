@@ -1926,7 +1926,7 @@ def test_editor_reload_from_disk_never_autosaves_and_panel_prompts_unsaved_chang
     assert switch_events == ["ask:save", "save", "load:p2.png"]
     assert not switch_doc._external_conflict_paths
 
-    # 4. All 6 locales include the 4 new unsaved-editor discard/reload prompts.
+    # 4. All discovered locales include the 4 new unsaved-editor discard/reload prompts.
     import json
 
     locales_dir = Path(_bootstrap.ROOT) / "desktop_qt_ui" / "locales"
@@ -1941,10 +1941,12 @@ def test_editor_reload_from_disk_never_autosaves_and_panel_prompts_unsaved_chang
         "unsaved editor changes and reload the restored project from disk. Choose No if you want "
         "to keep your editor changes.",
     )
-    for locale_name in ("en_US", "zh_CN", "zh_TW", "ja_JP", "ko_KR", "es_ES"):
-        data = json.loads((locales_dir / f"{locale_name}.json").read_text(encoding="utf-8"))
+    locale_files = sorted(locales_dir.glob("*.json"))
+    assert len(locale_files) >= 7
+    for locale_path in locale_files:
+        data = json.loads(locale_path.read_text(encoding="utf-8"))
         for key in required_keys:
-            assert key in data and data[key], f"{locale_name}.json missing {key!r}"
+            assert key in data and data[key], f"{locale_path.name} missing {key!r}"
 
 
 def test_progressive_per_folder_and_nested_subfolder_scan_updates_in_place(tmp_path, request, monkeypatch):
@@ -2789,6 +2791,120 @@ def test_skip_edge_cases_case_insensitive_noop_editor_no_gui_decode_pending_json
     MainWindow._on_main_catalog_ready(prelim_window, "main", 5, final_snap)
     assert len(batch_pushes) == 1
     assert ws.catalog_model.item_for_path(str(src_dir)).translated_count == 2
+
+
+def test_review_alignment_legacy_fallback_case_stem_skip_prefetch_and_stop_drain(tmp_path, monkeypatch):
+    import json
+    import threading
+    from types import SimpleNamespace
+
+    from app_logic import MainAppLogic, TranslationRunnable
+    from editor.controller_document_service import EditorControllerDocumentService
+    from editor.editor_logic import EditorLogic
+    from editor.file_list_model import FileListModel
+    from PIL import Image
+    from services import file_list_data_service
+    from services.file_list_data_service import build_file_catalog_snapshot
+
+    def _save_tiny_image(path: Path) -> None:
+        Image.new("RGB", (4, 4), color=(255, 255, 255)).save(path)
+
+    # 1. Standard JSON owned by page.jpg must not block page.png from finding its legacy sidecar.
+    folder = tmp_path / "legacy_mix"
+    folder.mkdir()
+    jpg = folder / "page.jpg"
+    png = folder / "page.png"
+    _save_tiny_image(jpg)
+    _save_tiny_image(png)
+    std_dir = folder / "manga_translator_work" / "json"
+    std_dir.mkdir(parents=True)
+    std_json = std_dir / "page_translations.json"
+    std_json.write_text(json.dumps({str(jpg): {"regions": []}}), encoding="utf-8")
+    legacy_json = folder / "page_translations.json"
+    legacy_json.write_text(json.dumps({str(png): {"regions": []}}), encoding="utf-8")
+
+    snap = build_file_catalog_snapshot([str(folder)], generation=1)
+    assert Path(snap.json_by_file[str(jpg)]) == std_json
+    assert Path(snap.json_by_file[str(png)]) == legacy_json
+
+    # 2. Case-distinct stems on a case-sensitive filesystem are not treated as colliding.
+    cs_folder = tmp_path / "case_sensitive_sim"
+    cs_folder.mkdir()
+    upper_img = cs_folder / "Page.png"
+    lower_img = cs_folder / "other.jpg"
+    _save_tiny_image(upper_img)
+    _save_tiny_image(lower_img)
+    builder = file_list_data_service._CatalogBuilder(1, [str(cs_folder)], (), (), None)
+    folder_key = os.path.normcase(os.path.abspath(str(cs_folder)))
+    builder._folder_duplicate_stems[folder_key] = {"page": frozenset({"page"})}
+    monkeypatch.setattr(file_list_data_service.os.path, "samefile", lambda a, b: False)
+    assert builder._is_shared_stem_in_folder(str(upper_img), folder_key) is False
+    builder._folder_duplicate_stems[folder_key] = {"page": frozenset({"Page"})}
+    assert builder._is_shared_stem_in_folder(str(upper_img), folder_key) is True
+
+    # 3. Skipped notification without new JSON evicts stale prefetched cache without reprefetch/reload.
+    ds = EditorControllerDocumentService.__new__(EditorControllerDocumentService)
+    ds._is_shutdown = False
+    ds._prefetch_lock = threading.RLock()
+    ds._prefetch_generation = 1
+    k_png = ds._prefetch_key(str(png))
+    ds._prefetched_documents = {k_png: object()}
+    ds._prefetch_key_versions = {k_png: 1}
+    ds._prefetched_document_versions = {k_png: 1}
+    ds._desired_prefetch_keys = {k_png}
+    reprefetched: list = []
+    reloaded: list = []
+    ds._prefetch_executor = SimpleNamespace(submit=lambda *a, **kw: reprefetched.append(a))
+    ds.do_load_image = reloaded.append
+    ds.controller = SimpleNamespace(
+        model=SimpleNamespace(get_source_image_path=lambda: str(jpg), get_regions=lambda: []),
+        export_service=SimpleNamespace(has_unsaved_changes=lambda: False),
+    )
+    editor_logic = EditorLogic.__new__(EditorLogic)
+    editor_logic.controller = SimpleNamespace(document_service=ds)
+    editor_logic._snapshot = snap
+    editor_logic._source_by_key = {
+        os.path.normcase(os.path.abspath(k)): v for k, v in snap.source_by_file.items()
+    }
+    editor_logic.file_model = FileListModel()
+    editor_logic.files_items_translated = SimpleNamespace(emit=lambda *_: None)
+    editor_logic.on_files_translated([{"source_path": str(png), "output_path": str(png), "skipped": True}])
+    assert k_png not in ds._prefetched_documents
+    assert ds._prefetch_key_versions[k_png] == 2
+    assert reprefetched == []
+    assert reloaded == []
+
+    # 4. Stopping a task flushes already-verified buffered completions and still drops late signals.
+    delivered: list[tuple[list[dict], int]] = []
+    runnable = TranslationRunnable.__new__(TranslationRunnable)
+    runnable._is_running = True
+    runnable._completed_lock = threading.Lock()
+    runnable._pending_completed = [{"source_path": str(jpg), "output_path": str(jpg), "skipped": False}]
+    runnable._completed_flush_scheduled = True
+    runnable._progress_lock = threading.Lock()
+    runnable._pending_progress = None
+    runnable._progress_flush_scheduled = False
+    runnable._worker = None
+    runnable._current_task = None
+    runnable._loop = None
+
+    controller = MainAppLogic.__new__(MainAppLogic)
+    controller.current_worker = runnable
+    controller.current_task_id = 7
+    controller._scan_request_id = 3
+    controller._stop_requested = False
+    controller._shutdown_started = False
+    controller.state_manager = SimpleNamespace(set_status_message=lambda *_: None)
+    controller.main_view = SimpleNamespace(set_stopping_state=lambda: None)
+    controller._cleanup_stopped_task_when_idle = lambda: None
+    controller._ui_log = lambda *a, **kw: None
+    controller.on_files_completed = lambda batch, tid: delivered.append((batch, tid))
+
+    assert MainAppLogic.stop_task(controller) is True
+    assert delivered == [([{"source_path": str(jpg), "output_path": str(jpg), "skipped": False}], 7)]
+    assert controller.current_task_id == 8
+    assert runnable._is_running is False
+    assert runnable._pending_completed == []
 
 
 if __name__ == "__main__":

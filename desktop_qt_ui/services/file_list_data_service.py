@@ -469,7 +469,7 @@ class _CatalogBuilder:
         self.visited_folders: set[str] = set()
         self._folder_files: dict[str, list[str]] = {}
         self._scanned_folder_meta: dict[str, tuple[bool, bool, int, tuple[int, ...] | None]] = {}
-        self._folder_duplicate_stems: dict[str, frozenset[str]] = {}
+        self._folder_duplicate_stems: dict[str, dict[str, frozenset[str]]] = {}
         self._folder_json_candidates: dict[str, bool] = {}
         self._folder_meta_versions: dict[str, tuple[int, ...] | None] = {}
         self._json_dir_cache: dict[str, dict[str, Any]] = {}
@@ -640,8 +640,8 @@ class _CatalogBuilder:
 
         directories: list[str] = []
         files: list[str] = []
-        seen_image_stems: set[str] = set()
-        duplicate_image_stems: set[str] = set()
+        seen_image_stems: dict[str, set[str]] = {}
+        duplicate_image_stems: dict[str, set[str]] = {}
         has_work_dir = False
         has_legacy_json = False
         has_translation_map = False
@@ -680,10 +680,18 @@ class _CatalogBuilder:
                                 files.append(entry.path)
                                 if ext_lower in SUPPORTED_IMAGE_EXTENSIONS:
                                     stem_bucket = filename_bucket(stem)
-                                    if stem_bucket in seen_image_stems:
-                                        duplicate_image_stems.add(stem_bucket)
-                                    else:
-                                        seen_image_stems.add(stem_bucket)
+                                    prior_stems = seen_image_stems.setdefault(stem_bucket, set())
+                                    for prior in prior_stems:
+                                        try:
+                                            if stem == prior or os.path.samefile(
+                                                entry.path, os.path.join(normalized, prior + extension)
+                                            ):
+                                                duplicate_image_stems.setdefault(stem_bucket, set()).update(
+                                                    (stem, prior)
+                                                )
+                                        except OSError:
+                                            continue
+                                    prior_stems.add(stem)
                     except OSError as exc:
                         self.warnings.append(f"无法读取目录项 {entry.path}: {exc}")
         except OSError as exc:
@@ -697,7 +705,9 @@ class _CatalogBuilder:
                 folder_scanned_ns,
                 folder_version,
             )
-            self._folder_duplicate_stems[folder_key] = frozenset(duplicate_image_stems)
+            self._folder_duplicate_stems[folder_key] = {
+                bucket: frozenset(names) for bucket, names in duplicate_image_stems.items()
+            }
             if not has_translation_map:
                 self._translation_maps[folder_key] = {}
 
@@ -1439,8 +1449,20 @@ class _CatalogBuilder:
     def _is_shared_stem_in_folder(self, source: str, folder_key: str) -> bool:
         dup_stems = self._folder_duplicate_stems.get(folder_key)
         if dup_stems is not None:
-            stem = os.path.splitext(os.path.basename(source))[0]
-            return filename_bucket(stem) in dup_stems
+            folder, name = os.path.split(source)
+            stem, ext = os.path.splitext(name)
+            aliases = dup_stems.get(filename_bucket(stem))
+            if not aliases:
+                return False
+            for spelling in aliases:
+                try:
+                    if stem == spelling or os.path.samefile(
+                        source, os.path.join(folder, spelling + ext)
+                    ):
+                        return True
+                except OSError:
+                    continue
+            return False
         return _shared_stem(source)
 
     def _find_json_path_indexed(self, source_path: str) -> Optional[str]:
@@ -1463,6 +1485,17 @@ class _CatalogBuilder:
         distinct_bucket = filename_bucket(distinct_name)
 
         by_fn_dir = index["by_fn_dir"]
+        distinct_pending_bucket = filename_bucket(distinct_name + ".mt-pending")
+
+        def _has_distinct_pending() -> bool:
+            if not by_fn_dir:
+                return False
+            if distinct_pending_bucket in index["distinct_pending"]:
+                return True
+            if index["distinct_links"]:
+                return os.path.lexists(pending_project_path(os.path.join(by_fn_dir, distinct_name)))
+            return False
+
         distinct_entry = (
             self._select_indexed_json(index["distinct_files"].get(distinct_bucket), by_fn_dir, distinct_name)
             if by_fn_dir
@@ -1472,36 +1505,43 @@ class _CatalogBuilder:
             d_path, _, d_link = distinct_entry
             if (d_link or index["distinct_links"]) and os.path.lexists(pending_project_path(d_path)):
                 return None
-            if filename_bucket(distinct_name + ".mt-pending") in index["distinct_pending"]:
+            if distinct_pending_bucket in index["distinct_pending"]:
                 return None
             return d_path
 
+        folder_key = canonical_path_key(folder)
         std_pending_bucket = filename_bucket(std_name + ".mt-pending")
         std_entry = self._select_indexed_json(index["std_files"].get(std_bucket), index["json_dir"], std_name)
         if std_entry is not None:
             s_path, s_ver, s_link = std_entry
-            if (s_link or index["std_links"]) and os.path.lexists(pending_project_path(s_path)):
-                return None
-            if std_pending_bucket in index["std_pending"]:
-                return None
             owner = _project_owner(source, s_path, version=s_ver)
-            if owner is True:
+            owns_standard = owner is True or (
+                owner is None and not self._is_shared_stem_in_folder(source, folder_key)
+            )
+            if owns_standard:
+                if (s_link or index["std_links"]) and os.path.lexists(pending_project_path(s_path)):
+                    return None
+                if std_pending_bucket in index["std_pending"]:
+                    return None
                 return s_path
-            if owner is False:
+            # Standard project belongs to another page (or is ambiguous across shared stems);
+            # this page resolves its current project to by_filename, so block only on a
+            # by_filename pending checkpoint and otherwise continue checking the legacy sidecar.
+            if _has_distinct_pending():
                 return None
-            folder_key = canonical_path_key(folder)
-            if not self._is_shared_stem_in_folder(source, folder_key):
-                return s_path
-            return None
-
-        # Even when the standard project JSON does not exist, its .mt-pending checkpoint
-        # must still block falling back to an older root-level legacy JSON.
-        if std_pending_bucket in index["std_pending"]:
-            return None
-        if index["std_links"]:
-            std_path = os.path.join(index["json_dir"], std_name)
-            if os.path.lexists(pending_project_path(std_path)):
-                return None
+        else:
+            # Even when the standard project JSON does not exist, a pending checkpoint for
+            # this page's active sidecar must still block falling back to an older legacy JSON.
+            if self._is_shared_stem_in_folder(source, folder_key):
+                if _has_distinct_pending():
+                    return None
+            else:
+                if std_pending_bucket in index["std_pending"]:
+                    return None
+                if index["std_links"]:
+                    std_path = os.path.join(index["json_dir"], std_name)
+                    if os.path.lexists(pending_project_path(std_path)):
+                        return None
 
         legacy_entry = self._select_indexed_json(index["legacy_files"].get(std_bucket), folder, std_name)
         if legacy_entry is None:

@@ -1511,6 +1511,7 @@ class FileListView(TreeView):
         if self._state == "empty":
             self.empty_hint_label.setText(self._empty_state_text())
         self._sync_empty_state_overlay()
+        self.viewport().update()
 
     def _capture_view_state(self) -> None:
         self._expanded_keys = set()

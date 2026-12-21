@@ -677,6 +677,25 @@ class EditorControllerDocumentService:
                     self._prefetched_documents[key] = result
                     doc_versions[key] = key_version
 
+    def invalidate_prefetched_if_present(self, source_paths: Iterable[str]) -> None:
+        """作废已存在于预取缓存/目标集合中的条目，不触发重预取或当前页重载。"""
+        if self._is_shutdown or not source_paths:
+            return
+        with self._prefetch_lock:
+            key_versions, doc_versions = self._ensure_prefetch_version_maps()
+            desired = self._desired_prefetch_keys
+            prefetched = self._prefetched_documents
+            if not prefetched and not desired and not key_versions:
+                return
+            for source_path in source_paths:
+                if not source_path:
+                    continue
+                key = self._prefetch_key(source_path)
+                if key in prefetched or key in desired or key in key_versions:
+                    key_versions[key] = key_versions.get(key, 0) + 1
+                    prefetched.pop(key, None)
+                    doc_versions.pop(key, None)
+
     def on_files_translated(self, source_paths: Iterable[str]) -> None:
         """批量驱逐受影响的邻页预取缓存，并在安全条件下最多重载一次当前页。"""
         if self._is_shutdown or not source_paths:
