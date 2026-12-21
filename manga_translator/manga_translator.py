@@ -4053,14 +4053,16 @@ class MangaTranslator:
         self._prepare_resume_context(plan)
 
         if skipped_count:
-            for skipped_ctx in plan.skipped_contexts:
-                if getattr(skipped_ctx, 'skip_reason', None) == 'missing_required_original_text':
-                    continue
-                self._notify_file_completed(skipped_ctx)
+            # Publish skipped progress first so large incremental skips update the
+            # progress bar immediately instead of waiting behind thousands of file callbacks.
             completed = min(processing_offset, display_total)
             await self._report_progress(
                 f"batch:{completed}:{completed}:{display_total}:0:{skipped_count}"
             )
+            for skipped_ctx in plan.skipped_contexts:
+                if getattr(skipped_ctx, 'skip_reason', None) == 'missing_required_original_text':
+                    continue
+                self._notify_file_completed(skipped_ctx)
         if not images_with_configs:
             return plan.merge_results([])
 

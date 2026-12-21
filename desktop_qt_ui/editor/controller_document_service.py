@@ -3,7 +3,7 @@ from __future__ import annotations
 import concurrent.futures
 import os
 import threading
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Iterable, Optional
 
 from manga_translator.utils.path_manager import (
     find_json_path,
@@ -677,42 +677,71 @@ class EditorControllerDocumentService:
                     self._prefetched_documents[key] = result
                     doc_versions[key] = key_version
 
-    def on_file_translated(self, source_path: str) -> None:
-        """当后台某张原图翻译完成并落盘时，驱逐邻页预取缓存中的旧未翻译快照，并在安全条件下自动重载当前页。"""
-        if self._is_shutdown or not source_path:
+    def on_files_translated(self, source_paths: Iterable[str]) -> None:
+        """批量驱逐受影响的邻页预取缓存，并在安全条件下最多重载一次当前页。"""
+        if self._is_shutdown or not source_paths:
             return
-        key = self._prefetch_key(source_path)
+        current_source = self.model.get_source_image_path()
+        loading_source = getattr(self, "_loading_source_path", None)
         with self._prefetch_lock:
             key_versions, doc_versions = self._ensure_prefetch_version_maps()
-            key_versions[key] = key_versions.get(key, 0) + 1
-            self._prefetched_documents.pop(key, None)
-            doc_versions.pop(key, None)
-            should_reprefetch = key in self._desired_prefetch_keys
-            generation = self._prefetch_generation
+            has_prefetch_state = bool(
+                self._prefetched_documents
+                or self._desired_prefetch_keys
+                or key_versions
+            )
+            if not has_prefetch_state and not current_source and not loading_source:
+                return
 
-        if should_reprefetch:
+        keys_by_path: list[tuple[str, str]] = []
+        seen_keys: set[str] = set()
+        for source_path in source_paths:
+            if not source_path:
+                continue
+            key = self._prefetch_key(source_path)
+            if key not in seen_keys:
+                seen_keys.add(key)
+                keys_by_path.append((key, source_path))
+        if not keys_by_path:
+            return
+
+        reprefetch: list[tuple[str, str]] = []
+        with self._prefetch_lock:
+            key_versions, doc_versions = self._ensure_prefetch_version_maps()
+            desired = self._desired_prefetch_keys
+            prefetched = self._prefetched_documents
+            generation = self._prefetch_generation
+            for key, source_path in keys_by_path:
+                if key in prefetched or key in desired or key in key_versions:
+                    key_versions[key] = key_versions.get(key, 0) + 1
+                    prefetched.pop(key, None)
+                    doc_versions.pop(key, None)
+                    if key in desired:
+                        reprefetch.append((key, source_path))
+
+        if reprefetch:
             self._prefetch_executor.submit(
                 self._prefetch_documents_worker,
-                [(key, source_path)],
+                reprefetch,
                 generation,
                 force=True,
             )
 
-        current_source = self.model.get_source_image_path()
-        loading_source = getattr(self, "_loading_source_path", None)
-        if (
-            current_source
-            and self._prefetch_key(current_source) == key
-            and not self.model.get_regions()
-            and not self.controller.export_service.has_unsaved_changes()
-        ):
-            self.do_load_image(current_source)
-        elif (
-            not current_source
-            and loading_source
-            and self._prefetch_key(loading_source) == key
-        ):
+        if current_source:
+            if (
+                self._prefetch_key(current_source) in seen_keys
+                and not self.model.get_regions()
+                and not self.controller.export_service.has_unsaved_changes()
+            ):
+                self.do_load_image(current_source)
+        elif loading_source and self._prefetch_key(loading_source) in seen_keys:
             self.do_load_image(loading_source)
+
+    def on_file_translated(self, source_path: str) -> None:
+        """当后台某张原图翻译完成并落盘时，驱逐邻页预取缓存中的旧未翻译快照，并在安全条件下自动重载当前页。"""
+        if not source_path:
+            return
+        self.on_files_translated((source_path,))
 
     def handle_load_error(self, error_msg: str) -> None:
         loading_toast = getattr(self.controller, "_loading_toast", None)

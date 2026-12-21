@@ -110,6 +110,23 @@ class FileCatalogSnapshot:
     _node_coords_by_key: Optional[dict[str, tuple[tuple[int, ...], ...]]] = field(
         default=None, init=False, repr=False, compare=False
     )
+    _unique_json_count: Optional[int] = field(
+        default=None, init=False, repr=False, compare=False
+    )
+
+    @property
+    def unique_json_count(self) -> int:
+        """Return lexically deduplicated project JSON count without disk syscalls."""
+        cached = self._unique_json_count
+        if cached is not None:
+            return cached
+        raw_values = {path for path in self.json_by_file.values() if path}
+        if not raw_values:
+            count = 0
+        else:
+            count = len({os.path.normcase(os.path.normpath(path)) for path in raw_values})
+        object.__setattr__(self, "_unique_json_count", count)
+        return count
 
     def _get_node_coords_by_key(self) -> dict[str, tuple[tuple[int, ...], ...]]:
         """惰性构建并缓存规范化源路径到目录树节点坐标的映射索引。"""
@@ -194,7 +211,14 @@ class FileCatalogSnapshot:
         return node
 
     def _with_changes(
-        self, changes, *, polling: bool = False, clearing: bool = False, checks=None, verified: bool = False,
+        self,
+        changes,
+        *,
+        polling: bool = False,
+        clearing: bool = False,
+        checks=None,
+        verified: bool = False,
+        skip_output_check: bool = False,
     ) -> "FileCatalogSnapshot":
         """Group edits by tree coordinates so each affected folder is rebuilt only once."""
         index = self._get_node_coords_by_key()
@@ -243,12 +267,14 @@ class FileCatalogSnapshot:
                     if polling and node.failed:
                         continue
                     if node.kind == KIND_IMAGE and node.requires_output and failure is None and not clearing and (
-                        not output_path or (not verified and not valid_output(output_path, text_output=True))
+                        not output_path
+                        or (not verified and not skip_output_check and not valid_output(output_path, text_output=True))
                     ):
                         continue
                     if json_path:
-                        new_json[node.path] = json_path
-                        if node.source_path:
+                        if self.json_by_file.get(node.path) != json_path:
+                            new_json[node.path] = json_path
+                        if node.source_path and self.json_by_file.get(node.source_path) != json_path:
                             new_json[node.source_path] = json_path
                     failed = failure is not None
                     translated = not failed
@@ -275,16 +301,42 @@ class FileCatalogSnapshot:
             return self
         result = replace(self, roots=roots, json_by_file=self.json_by_file | new_json if new_json else self.json_by_file)
         object.__setattr__(result, "_node_coords_by_key", index)
+        if not new_json:
+            object.__setattr__(result, "_unique_json_count", self._unique_json_count)
         return result
+
+    def with_files_translated(
+        self,
+        entries: Iterable[tuple[str, Optional[str], Optional[str], CheckedOutput | None]],
+        *,
+        skip_output_check: bool = False,
+    ) -> "FileCatalogSnapshot":
+        """Apply a batch of translated-file updates in a single tree and dict pass."""
+        changes = []
+        checks = {}
+        for source_path, output_path, json_path, output_check in entries:
+            if not source_path:
+                continue
+            output = os.path.abspath(output_path) if output_path else None
+            metadata = os.path.abspath(json_path) if json_path else None
+            changes.append((source_path, (output, metadata, None)))
+            if output_check is not None:
+                key_path = output or metadata
+                if key_path:
+                    checks[key_path] = output_check
+        if not changes:
+            return self
+        return self._with_changes(
+            changes,
+            checks=checks or None,
+            skip_output_check=skip_output_check,
+        )
 
     def with_file_translated(
         self, source_path: str, *, json_path: Optional[str] = None, output_path: Optional[str] = None,
         output_check: CheckedOutput | None = None,
     ) -> "FileCatalogSnapshot":
-        output = os.path.abspath(output_path) if output_path else None
-        metadata = os.path.abspath(json_path) if json_path else None
-        checks = {output: output_check} if output_check else None
-        return self._with_changes([(source_path, (output, metadata, None))], checks=checks)
+        return self.with_files_translated(((source_path, output_path, json_path, output_check),))
 
     def with_file_failed(
         self, source_path: str, *, error_message: Optional[str] = None

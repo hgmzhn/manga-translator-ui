@@ -12,39 +12,10 @@ import logging
 import os
 import re
 import textwrap
+import threading
 import time
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
-
-from PIL import Image
-from PyQt6.QtCore import (
-    QObject,
-    QRunnable,
-    Qt,
-    QTimer,
-    pyqtSignal,
-    pyqtSlot,
-)
-from PyQt6.QtWidgets import QFileDialog
-from services import (
-    get_config_service,
-    get_file_service,
-    get_i18n_manager,
-    get_logger,
-    get_preset_service,
-    get_state_manager,
-    get_translation_service,
-)
-from services.state_manager import AppStateKey
-from services.task_audit_service import (
-    OutputDirectoryIndex,
-    build_task_audit_report,
-    capture_output_versions,
-    partition_files_for_folder_execution,
-)
-from services.workflow_pipeline_service import resolve_workflow_mode_key
-from utils.asyncio_cleanup import shutdown_event_loop
-from utils.font_list import fonts_directory
 
 from manga_translator.config import (
     Alignment,
@@ -60,6 +31,7 @@ from manga_translator.config import (
 )
 from manga_translator.image_formats import (
     OUTPUT_IMAGE_FORMATS,
+    SUPPORTED_IMAGE_EXTENSIONS,
 )
 from manga_translator.output_paths import (
     OutputLayout,
@@ -80,6 +52,37 @@ from manga_translator.utils.system_proxy import (
     openai_http_client_kwargs,
     system_proxy_request_kwargs,
 )
+from PIL import Image
+from PyQt6.QtCore import (
+    QObject,
+    QRunnable,
+    Qt,
+    QTimer,
+    pyqtSignal,
+    pyqtSlot,
+)
+from PyQt6.QtWidgets import QFileDialog
+
+from services import (
+    get_config_service,
+    get_file_service,
+    get_i18n_manager,
+    get_logger,
+    get_preset_service,
+    get_state_manager,
+    get_translation_service,
+)
+from services.state_manager import AppStateKey
+from services.task_audit_service import (
+    CheckedOutput,
+    OutputDirectoryIndex,
+    build_task_audit_report,
+    capture_output_versions,
+    partition_files_for_folder_execution,
+)
+from services.workflow_pipeline_service import resolve_workflow_mode_key
+from utils.asyncio_cleanup import shutdown_event_loop
+from utils.font_list import fonts_directory
 
 
 @dataclass
@@ -107,6 +110,7 @@ class MainAppLogic(QObject):
     task_started = pyqtSignal(dict)
     task_report_ready = pyqtSignal(object)
     file_translated = pyqtSignal(dict)
+    files_translated = pyqtSignal(list)
     file_failed = pyqtSignal(dict)
     error_dialog_requested = pyqtSignal(str)
     warning_dialog_requested = pyqtSignal(str)
@@ -1885,6 +1889,9 @@ class MainAppLogic(QObject):
             file_completed_callback=lambda info: self.on_file_completed(
                 info, task_id
             ),
+            files_completed_callback=lambda infos: self.on_files_completed(
+                infos, task_id
+            ),
             file_failed_callback=lambda info: self.on_file_failed(
                 info, task_id
             ),
@@ -2215,6 +2222,25 @@ class MainAppLogic(QObject):
                 source_path
             )
         self.file_translated.emit(dict(info))
+
+    def on_files_completed(self, infos: list, task_id: int):
+        """批量处理后端图片翻译完成/跳过的实时通知，避免大批量跳过时逐张冲击 GUI 事件循环。"""
+        if task_id != self.current_task_id or self._shutdown_started or not infos:
+            return
+        batch = []
+        for info in infos:
+            if not isinstance(info, dict):
+                continue
+            source_path = info.get("source_path")
+            output_path = info.get("output_path")
+            if output_path and source_path:
+                normalized_output = os.path.normpath(output_path)
+                self.completed_output_sources[self._path_key(normalized_output)] = os.path.normpath(
+                    source_path
+                )
+            batch.append(dict(info))
+        if batch:
+            self.files_translated.emit(batch)
 
     def on_file_failed(self, info: dict, task_id: int):
         """处理后端单张图片失败的实时通知。"""
@@ -3583,6 +3609,7 @@ class WorkerSignals(QObject):
     progress = pyqtSignal(str)
     translation_progress = pyqtSignal(int, int, str)
     file_completed = pyqtSignal(object)
+    files_completed = pyqtSignal(object)
     file_failed = pyqtSignal(object)
 
 
@@ -3831,11 +3858,15 @@ class FileScannerRunnable(QRunnable):
 
 class TranslationRunnable(QRunnable):
     """翻译任务（线程池版本）"""
-    
+
+    _COMPLETED_BATCH_SIZE = 256
+    _COMPLETED_BATCH_INTERVAL_SEC = 0.05
+    _PROGRESS_EMIT_INTERVAL_SEC = 0.05
+
     def __init__(self, files, config_dict, output_folder, root_dir, file_to_folder_map,
                  finished_callback, error_callback, progress_callback,
                  file_completed_callback=None, file_failed_callback=None, output_layout=None,
-                 audit_options=None):
+                 audit_options=None, files_completed_callback=None):
         super().__init__()
         self.files = files
         self.config_dict = config_dict
@@ -3849,12 +3880,22 @@ class TranslationRunnable(QRunnable):
 
         self.progress_callback = progress_callback # Keep reference just in case
         self.file_completed_callback = file_completed_callback
+        self.files_completed_callback = files_completed_callback
         self.file_failed_callback = file_failed_callback
         self._is_running = True
         self._current_task = None
         self._loop = None
         self._worker = None
         self._last_progress_emit_at = 0.0
+        self._progress_lock = threading.Lock()
+        self._pending_progress = None
+        self._progress_flush_handle = None
+        self._progress_flush_scheduled = False
+        self._completed_lock = threading.Lock()
+        self._pending_completed: list[dict] = []
+        self._last_completed_flush_at = 0.0
+        self._completed_flush_handle = None
+        self._completed_flush_scheduled = False
         self.logger = get_logger(__name__)
         self.file_service = get_file_service()
         self.setAutoDelete(True)
@@ -3870,12 +3911,20 @@ class TranslationRunnable(QRunnable):
             self.signals.translation_progress.connect(progress_callback, type=Qt.ConnectionType.QueuedConnection)
         if file_completed_callback:
             self.signals.file_completed.connect(file_completed_callback, type=Qt.ConnectionType.QueuedConnection)
+        if files_completed_callback:
+            self.signals.files_completed.connect(files_completed_callback, type=Qt.ConnectionType.QueuedConnection)
         if file_failed_callback:
             self.signals.file_failed.connect(file_failed_callback, type=Qt.ConnectionType.QueuedConnection)
     
     def stop(self):
         """停止任务"""
         self._is_running = False
+        with self._completed_lock:
+            self._pending_completed.clear()
+            self._completed_flush_scheduled = False
+        with self._progress_lock:
+            self._pending_progress = None
+            self._progress_flush_scheduled = False
         if self._worker is not None:
             self._worker._is_running = False
         task = self._current_task
@@ -3966,16 +4015,88 @@ class TranslationRunnable(QRunnable):
             self.logger.error(error_msg)
             self._emit_error(error_msg)
         finally:
+            if self._completed_flush_handle is not None:
+                self._completed_flush_handle.cancel()
+                self._completed_flush_handle = None
+            if self._progress_flush_handle is not None:
+                self._progress_flush_handle.cancel()
+                self._progress_flush_handle = None
             if loop:
                 shutdown_event_loop(loop, logger=self.logger, label="threadpool worker loop")
             self._worker = None
             self._current_task = None
             self._loop = None
-    
+
+    def _schedule_completed_flush_on_loop(self):
+        loop = self._loop
+        if not self._is_running or loop is None or loop.is_closed():
+            with self._completed_lock:
+                self._completed_flush_scheduled = False
+            return
+        if self._completed_flush_handle is None:
+            self._completed_flush_handle = loop.call_later(
+                self._COMPLETED_BATCH_INTERVAL_SEC,
+                self._on_completed_flush_timer,
+            )
+
+    def _on_completed_flush_timer(self):
+        self._completed_flush_handle = None
+        self._flush_completed_batch(force=True)
+
+    def _flush_completed_batch(self, *, force: bool = False):
+        if not self.files_completed_callback:
+            return
+        now = time.monotonic()
+        with self._completed_lock:
+            if not self._pending_completed:
+                self._completed_flush_scheduled = False
+                return
+            if not force and (
+                len(self._pending_completed) < self._COMPLETED_BATCH_SIZE
+                and now - self._last_completed_flush_at < self._COMPLETED_BATCH_INTERVAL_SEC
+            ):
+                return
+            batch = self._pending_completed
+            self._pending_completed = []
+            self._last_completed_flush_at = now
+            self._completed_flush_scheduled = False
+        if self._is_running and batch:
+            self.signals.files_completed.emit(batch)
+
+    def _schedule_progress_flush_on_loop(self, delay: float):
+        loop = self._loop
+        if not self._is_running or loop is None or loop.is_closed():
+            with self._progress_lock:
+                self._progress_flush_scheduled = False
+            return
+        if self._progress_flush_handle is None:
+            self._progress_flush_handle = loop.call_later(
+                max(0.0, delay),
+                self._on_progress_flush_timer,
+            )
+
+    def _on_progress_flush_timer(self):
+        self._progress_flush_handle = None
+        self._flush_pending_progress()
+
+    def _flush_pending_progress(self):
+        with self._progress_lock:
+            pending = self._pending_progress
+            self._pending_progress = None
+            self._progress_flush_scheduled = False
+            if pending is None or not self._is_running:
+                return
+            self._last_progress_emit_at = time.monotonic()
+        self.signals.translation_progress.emit(*pending)
+
     def _emit_finished(self, results):
         """线程安全地发送完成信号"""
         if not self._is_running:
             return
+        if hasattr(self, "_progress_lock"):
+            TranslationRunnable._flush_pending_progress(self)
+        if getattr(self, "files_completed_callback", None) and hasattr(self, "_completed_lock"):
+            TranslationRunnable._flush_completed_batch(self, force=True)
         args = (results,)
         if self.audit_options is not None:
             # Pixel verification and directory scans must finish off the GUI thread.
@@ -3987,18 +4108,96 @@ class TranslationRunnable(QRunnable):
     def _emit_error(self, msg):
         """线程安全地发送错误信号"""
         if self._is_running:
+            if hasattr(self, "_progress_lock"):
+                TranslationRunnable._flush_pending_progress(self)
+            if getattr(self, "files_completed_callback", None) and hasattr(self, "_completed_lock"):
+                TranslationRunnable._flush_completed_batch(self, force=True)
             self.signals.error.emit(msg)
 
     def _emit_file_completed(self, info):
-        """线程安全地发送单文件完成信号"""
-        if not self._is_running:
+        """线程安全地验证并合批发送文件完成/跳过信号"""
+        if not self._is_running or not isinstance(info, dict):
             return
         output = info.get("output_path")
+        json_path = info.get("json_path")
         mode = (self.audit_options or {}).get("workflow_mode")
         text_output = mode in {"export_original", "export_translation"}
-        if output and not valid_output(output, text_output=text_output, layout=self.output_layout):
+        is_json_only = mode == "translate_json_only"
+        use_batch = bool(getattr(self, "files_completed_callback", None))
+        checked = None
+        if output:
+            if not valid_output(output, text_output=text_output, layout=self.output_layout):
+                return
+            if use_batch:
+                norm_output = os.path.abspath(output)
+                norm_json = os.path.abspath(json_path) if json_path else None
+                checked = CheckedOutput.capture(
+                    norm_output,
+                    time.perf_counter_ns(),
+                    json_path=norm_json,
+                    project=is_json_only,
+                )
+                if not checked:
+                    return
+                is_image_output = (
+                    not text_output
+                    and os.path.splitext(norm_output)[1].lower() in SUPPORTED_IMAGE_EXTENSIONS
+                )
+                if is_image_output and self.output_layout is not None:
+                    if self.output_layout.verified_images.get(path_key(norm_output)) != checked.version:
+                        return
+                elif not checked.still_current():
+                    return
+        elif use_batch and json_path:
+            norm_json = os.path.abspath(json_path)
+            checked = CheckedOutput.capture(
+                None,
+                time.perf_counter_ns(),
+                json_path=norm_json,
+                project=True,
+            )
+            if not checked or not checked.still_current():
+                return
+
+        if not use_batch:
+            self.signals.file_completed.emit(info)
             return
-        self.signals.file_completed.emit(info)
+
+        payload = dict(info)
+        if checked is not None:
+            payload["output_check"] = checked
+
+        now = time.monotonic()
+        batch = None
+        schedule_timer = False
+        with self._completed_lock:
+            if not self._is_running:
+                return
+            self._pending_completed.append(payload)
+            if (
+                len(self._pending_completed) >= self._COMPLETED_BATCH_SIZE
+                or now - self._last_completed_flush_at >= self._COMPLETED_BATCH_INTERVAL_SEC
+            ):
+                batch = self._pending_completed
+                self._pending_completed = []
+                self._last_completed_flush_at = now
+                self._completed_flush_scheduled = False
+            elif not self._completed_flush_scheduled:
+                self._completed_flush_scheduled = True
+                schedule_timer = True
+
+        if batch is not None:
+            if self._is_running:
+                self.signals.files_completed.emit(batch)
+        elif schedule_timer:
+            loop = self._loop
+            if loop is not None and not loop.is_closed():
+                try:
+                    loop.call_soon_threadsafe(self._schedule_completed_flush_on_loop)
+                except RuntimeError:
+                    self._flush_completed_batch(force=True)
+            else:
+                self._flush_completed_batch(force=True)
 
     def _emit_file_failed(self, info):
         """线程安全地发送单文件失败信号"""
@@ -4006,12 +4205,37 @@ class TranslationRunnable(QRunnable):
             self.signals.file_failed.emit(info)
     
     def _emit_progress(self, current, total, message):
-        """线程安全地发送进度信号"""
+        """线程安全地发送进度信号（尾沿节流，不丢失跳变后的最新进度）"""
         if not self._is_running:
             return
         now = time.monotonic()
         is_terminal = total > 0 and current >= total
-        if not is_terminal and now - self._last_progress_emit_at < 0.05:
-            return
-        self._last_progress_emit_at = now
-        self.signals.translation_progress.emit(current, total, message)
+        emit_now = False
+        schedule_delay = None
+        with self._progress_lock:
+            if not self._is_running:
+                return
+            elapsed = now - self._last_progress_emit_at
+            if is_terminal or current <= 0 or elapsed >= self._PROGRESS_EMIT_INTERVAL_SEC:
+                self._pending_progress = None
+                self._progress_flush_scheduled = False
+                self._last_progress_emit_at = now
+                emit_now = True
+            else:
+                self._pending_progress = (current, total, message)
+                if not self._progress_flush_scheduled:
+                    self._progress_flush_scheduled = True
+                    schedule_delay = max(0.0, self._PROGRESS_EMIT_INTERVAL_SEC - elapsed)
+        if emit_now:
+            self.signals.translation_progress.emit(current, total, message)
+            if is_terminal:
+                self._flush_completed_batch(force=True)
+        elif schedule_delay is not None:
+            loop = self._loop
+            if loop is not None and not loop.is_closed():
+                try:
+                    loop.call_soon_threadsafe(self._schedule_progress_flush_on_loop, schedule_delay)
+                except RuntimeError:
+                    self._flush_pending_progress()
+            else:
+                self._flush_pending_progress()

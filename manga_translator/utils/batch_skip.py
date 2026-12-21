@@ -34,6 +34,8 @@ class SkipDecision:
     output_path: str | None
     context_eligible: bool = False
     resume_entries: list[dict] | None = None
+    json_path: str | None = None
+    project_verified: bool = False
 
 
 @dataclass
@@ -172,10 +174,13 @@ def _skip_decision(
     needs_project = not direct_paste and (translator.load_text or translator.save_text or custom_json)
     resume = context_eligible and int(getattr(translator, "context_size", 0) or 0) > 0
     regions = None
+    project = None
+    project_verified = False
     if needs_project or resume:
         project = custom_json or find_json_path(image_path)
         if project:
             regions = read_project_regions(project, image_path, sidecar=not custom_json)
+            project_verified = regions is not None
         if needs_project and regions is None:
             return SkipDecision(
                 "existing_output_without_project",
@@ -189,6 +194,8 @@ def _skip_decision(
         output_path=output_path,
         context_eligible=context_eligible,
         resume_entries=_resume_entries(regions) if resume and regions else None,
+        json_path=project if project_verified else None,
+        project_verified=project_verified,
     )
 
 
@@ -257,6 +264,8 @@ def plan_batch_inputs(
             skip_message=decision.message,
             output_path=decision.output_path,
             context_eligible=decision.context_eligible,
+            json_path=decision.json_path,
+            _json_path_verified=decision.project_verified,
         )
         skipped_contexts.append(ctx)
         skipped_orders.add(positions[index])

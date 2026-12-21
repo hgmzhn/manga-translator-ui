@@ -478,6 +478,9 @@ class MainWindow(FluentWindow):
         self.app_logic.file_translated.connect(
             self._on_file_translated, type=Qt.ConnectionType.QueuedConnection
         )
+        self.app_logic.files_translated.connect(
+            self._on_files_translated, type=Qt.ConnectionType.QueuedConnection
+        )
         self.app_logic.file_failed.connect(
             self._on_file_failed, type=Qt.ConnectionType.QueuedConnection
         )
@@ -945,37 +948,83 @@ class MainWindow(FluentWindow):
     @pyqtSlot(dict)
     def _on_file_translated(self, info: dict):
         """单张图片翻译落盘后实时刷新主页、批量管理及编辑器的已翻译状态与缩略图。"""
-        if not isinstance(info, dict):
+        MainWindow._on_files_translated(self, [info])
+
+    @pyqtSlot(list)
+    def _on_files_translated(self, infos: list):
+        """批量刷新翻译落盘/跳过图片的主页状态、批量管理范围与编辑器缓存。"""
+        if not infos:
             return
-        source_path = info.get("source_path")
-        output_path = info.get("output_path")
-        json_path = info.get("json_path")
-        if not source_path:
+        valid_infos = [
+            info for info in infos
+            if isinstance(info, dict) and info.get("source_path")
+        ]
+        if not valid_infos:
             return
-        if self.main_view.file_list.mark_file_translated(
-            source_path, output_path=output_path, json_path=json_path
-        ):
-            self._pending_task_failure_markers.pop(path_key(source_path), None)
-            model_snapshot = self.main_view.file_list.catalog_model.snapshot
-            if getattr(model_snapshot, "output_verified", True):
+
+        file_list = self.main_view.file_list
+        if hasattr(file_list, "mark_files_translated"):
+            updated_paths = file_list.mark_files_translated(valid_infos)
+        else:
+            updated_paths_list = []
+            for info in valid_infos:
+                updated = file_list.mark_file_translated(
+                    info.get("source_path"),
+                    output_path=info.get("output_path"),
+                    json_path=info.get("json_path"),
+                )
+                if updated:
+                    updated_paths_list.extend(updated)
+            updated_paths = tuple(updated_paths_list)
+
+        if updated_paths:
+            model = getattr(file_list, "catalog_model", None)
+            updated_keys = {path_key(path) for path in updated_paths}
+            if model is not None:
+                for path in updated_paths:
+                    item = model.item_for_path(path)
+                    if item is not None and item.source_path:
+                        updated_keys.add(path_key(item.source_path))
+            pending_failures = getattr(self, "_pending_task_failure_markers", None)
+            if pending_failures:
+                for key in updated_keys:
+                    pending_failures.pop(key, None)
+
+            model_snapshot = getattr(model, "snapshot", None)
+            if model_snapshot is not None and getattr(model_snapshot, "output_verified", True):
                 self._file_catalog_snapshot = model_snapshot
                 if hasattr(self.main_view, "batch_edit_panel"):
                     self.main_view.batch_edit_panel.set_catalog_snapshot(
                         self._file_catalog_snapshot
                     )
-            else:
-                self._file_catalog_snapshot = self._file_catalog_snapshot.with_file_translated(
-                    source_path,
-                    output_path=output_path,
-                    json_path=json_path,
-                )
+            elif hasattr(self, "_file_catalog_snapshot"):
+                accepted_entries = [
+                    (
+                        info.get("source_path"),
+                        info.get("output_path"),
+                        info.get("json_path"),
+                        info.get("output_check"),
+                    )
+                    for info in valid_infos
+                    if path_key(info["source_path"]) in updated_keys
+                ]
+                if accepted_entries:
+                    self._file_catalog_snapshot = (
+                        self._file_catalog_snapshot.with_files_translated(accepted_entries)
+                    )
+
         # The editor may have opened an extracted page independently of the archive row.
-        if self.editor_logic is not None:
-            self.editor_logic.on_file_translated(
-                source_path,
-                output_path=output_path,
-                json_path=json_path,
-            )
+        editor_logic = getattr(self, "editor_logic", None)
+        if editor_logic is not None:
+            if hasattr(editor_logic, "on_files_translated"):
+                editor_logic.on_files_translated(valid_infos)
+            else:
+                for info in valid_infos:
+                    editor_logic.on_file_translated(
+                        info["source_path"],
+                        output_path=info.get("output_path"),
+                        json_path=info.get("json_path"),
+                    )
 
     @pyqtSlot(dict)
     def _on_file_failed(self, info: dict):

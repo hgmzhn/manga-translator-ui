@@ -1,9 +1,11 @@
 import os
 from typing import List
 
-from editor.file_list_model import FileListModel, FileType
+from manga_translator.image_formats import IMAGE_FILE_DIALOG_FILTER
 from PyQt6.QtCore import QObject, Qt, pyqtSignal, pyqtSlot
 from PyQt6.QtWidgets import QFileDialog
+
+from editor.file_list_model import FileListModel, FileType
 from services import get_config_service, get_logger
 from services.file_list_data_service import (
     KIND_FOLDER,
@@ -13,8 +15,6 @@ from services.file_list_data_service import (
 )
 from ui.secondary_pages.folder_dialog import select_folders
 
-from manga_translator.image_formats import IMAGE_FILE_DIALOG_FILTER
-
 
 class EditorLogic(QObject):
     """File catalog coordination and editor document navigation."""
@@ -22,6 +22,7 @@ class EditorLogic(QObject):
     PREFETCH_RADIUS = 2
     file_snapshot_changed = pyqtSignal(object)
     file_item_translated = pyqtSignal(str, object, object)
+    files_items_translated = pyqtSignal(list)
     file_list_loading = pyqtSignal(str)
     file_list_error = pyqtSignal(str)
 
@@ -221,6 +222,77 @@ class EditorLogic(QObject):
         elif self._load_first_after_snapshot and self.file_model.files:
             self._load_resolved_image(self.file_model.files[0].path)
         self._load_first_after_snapshot = False
+
+    def on_files_translated(self, infos: list[dict]) -> None:
+        """批量同步已翻译状态、编辑器文件列表以及文档预取缓存。"""
+        if not infos:
+            return
+        source_by_key = self._source_by_key
+        snapshot = self._snapshot
+        snapshot_has_files = bool(snapshot.files)
+        file_model_has_files = bool(self.file_model.files)
+        resolved_sources: list[str] = []
+        resolved_entries: list[dict] = []
+        snapshot_updates: list[tuple[str, str | None, str | None, object]] = []
+
+        for info in infos:
+            if not isinstance(info, dict):
+                continue
+            source_path = info.get("source_path")
+            if not source_path:
+                continue
+            key = canonical_path_key(source_path)
+            resolved_source = source_by_key.get(key)
+            if resolved_source is None:
+                resolved_source = os.path.abspath(os.path.normpath(source_path))
+            output_path = info.get("output_path")
+            json_path = info.get("json_path")
+            output_check = info.get("output_check")
+            resolved_sources.append(resolved_source)
+            if not (snapshot_has_files or file_model_has_files):
+                continue
+
+            if json_path and file_model_has_files:
+                self.file_model.mark_file_translated(resolved_source, json_path)
+
+            if snapshot_has_files:
+                norm_output = os.path.abspath(output_path) if output_path else None
+                norm_json = os.path.abspath(json_path) if json_path else None
+                is_skipped = bool(info.get("skipped", False))
+                node = snapshot._direct_node(resolved_source) if is_skipped else None
+                already_matching = (
+                    is_skipped
+                    and node is not None
+                    and not node.failed
+                    and node.translated_count == 1
+                    and (not norm_output or node.output_path == norm_output)
+                    and (not norm_json or node.json_path == norm_json)
+                    and output_check is not None
+                    and node.output_check is not None
+                    and node.output_check.version == output_check.version
+                    and (not norm_output or node.output_mtime_ns == output_check.output_mtime_ns)
+                )
+                if not already_matching:
+                    snapshot_updates.append((resolved_source, output_path, json_path, output_check))
+                    resolved_entries.append({
+                        "source_path": resolved_source,
+                        "output_path": output_path,
+                        "json_path": json_path,
+                        "output_check": output_check,
+                        "skipped": is_skipped,
+                    })
+
+        if snapshot_updates:
+            self._snapshot = snapshot.with_files_translated(snapshot_updates)
+            self.files_items_translated.emit(resolved_entries)
+
+        if resolved_sources and getattr(self.controller, "document_service", None) is not None:
+            doc_service = self.controller.document_service
+            if hasattr(doc_service, "on_files_translated"):
+                doc_service.on_files_translated(resolved_sources)
+            else:
+                for resolved_source in resolved_sources:
+                    doc_service.on_file_translated(resolved_source)
 
     def on_file_translated(
         self,

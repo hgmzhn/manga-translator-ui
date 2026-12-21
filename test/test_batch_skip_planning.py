@@ -806,3 +806,36 @@ def test_replacement_inpaint_is_published_only_with_a_matching_result(tmp_path, 
     assert bool(ctx.success) is (outcome != "failed")
     assert bool(ctx.skipped) is (outcome == "skipped")
     assert saved == ([(source, ctx.img_inpainted)] if outcome == "success" else [])
+
+
+def test_batch_skip_populates_verified_json_path_and_skips_unpaired_project_lookup(tmp_path):
+    from manga_translator.utils.batch_skip import plan_batch_inputs
+    from manga_translator.utils.path_manager import get_json_path
+
+    src_ok_path = tmp_path / "ok.png"
+    src_orphan_path = tmp_path / "orphan.png"
+    _saved_image(src_ok_path)
+    _saved_image(src_orphan_path)
+    src_ok = str(src_ok_path)
+    src_orphan = str(src_orphan_path)
+    out = tmp_path / "out"
+    out.mkdir()
+    _saved_image(out / "ok.png")
+    _saved_image(out / "orphan.png")
+    ok_json = Path(get_json_path(src_ok))
+    ok_json.write_text(json.dumps({src_ok: {"regions": []}}), encoding="utf-8")
+
+    translator = _translator(save_text=True)
+    plan = plan_batch_inputs(
+        translator,
+        [(src_ok, _config()), (src_orphan, _config())],
+        _save_info(out),
+    )
+    assert plan.skipped_count == 2
+    by_name = {ctx.image_name: ctx for ctx in plan.skipped_contexts}
+    assert by_name[src_ok].skip_reason == "existing_output"
+    assert by_name[src_ok].json_path == str(ok_json)
+    assert getattr(by_name[src_ok], "_json_path_verified", False) is True
+    assert by_name[src_orphan].skip_reason == "existing_output_without_project"
+    assert by_name[src_orphan].json_path is None
+    assert getattr(by_name[src_orphan], "_json_path_verified", False) is False

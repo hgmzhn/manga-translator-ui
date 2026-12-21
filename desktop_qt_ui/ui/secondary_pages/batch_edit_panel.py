@@ -47,6 +47,7 @@ from services.batch_edit_service import (
     CHANNEL_SCAN,
     BatchEditService,
 )
+from services.file_list_data_service import FileCatalogSnapshot
 from ui.secondary_pages.batch_edit_condition_widgets import (
     ConditionRow,
     ReplaceTextActionCard,
@@ -224,6 +225,8 @@ class BatchEditPanel(CardWidget):
         self._current_index = -1
         self._loading = False
         self._json_by_file: dict[str, str] = {}
+        self._json_by_file_source: object = None
+        self._scope_count_cached: Optional[int] = None
         self._matches: list = []
         self._editor_image_getter: Optional[Callable[[], Optional[str]]] = None
         self._editor_reload: Optional[Callable[[str], None]] = None
@@ -486,7 +489,22 @@ class BatchEditPanel(CardWidget):
 
     def set_catalog_snapshot(self, snapshot) -> None:
         """由 MainWindow 在主页文件列表快照就绪时推入。"""
-        self._json_by_file = dict(getattr(snapshot, "json_by_file", {}) or {})
+        raw_json_by_file = getattr(snapshot, "json_by_file", None)
+        is_immutable_snapshot = isinstance(snapshot, FileCatalogSnapshot)
+        if (
+            is_immutable_snapshot
+            and raw_json_by_file is getattr(self, "_json_by_file_source", None)
+            and getattr(self, "_scope_count_cached", None) is not None
+        ):
+            return
+        self._json_by_file_source = raw_json_by_file if is_immutable_snapshot else None
+        if is_immutable_snapshot and isinstance(raw_json_by_file, dict):
+            # FileCatalogSnapshot never mutates json_by_file in place; avoid copying 10k+ items.
+            self._json_by_file = raw_json_by_file
+            self._scope_count_cached = snapshot.unique_json_count
+        else:
+            self._json_by_file = dict(raw_json_by_file or {})
+            self._scope_count_cached = None
         self._update_scope_label()
 
     def set_editor_context(
@@ -506,19 +524,60 @@ class BatchEditPanel(CardWidget):
         self._editor_mark_conflict = mark_conflict_callback
         self._editor_invalidate_prefetch = invalidate_prefetch_callback
 
+    def _scope_file_count(self) -> int:
+        """Fast lexical count for the scope label without per-entry realpath syscalls."""
+        cached = getattr(self, "_scope_count_cached", None)
+        if cached is not None:
+            return cached
+        raw_values = {
+            path
+            for path in (getattr(self, "_json_by_file", None) or {}).values()
+            if path
+        }
+        if not raw_values:
+            count = 0
+        else:
+            count = len({os.path.normcase(os.path.normpath(path)) for path in raw_values})
+        if hasattr(self, "_scope_count_cached"):
+            self._scope_count_cached = count
+        return count
+
     def _json_paths(self) -> list[str]:
         seen: dict[str, str] = {}
+        seen_raw: set[str] = set()
+        dir_real_cache: dict[str, str] = {}
         for json_path in self._json_by_file.values():
-            if json_path:
-                key = os.path.normcase(os.path.realpath(json_path))
-                seen.setdefault(key, os.path.abspath(json_path))
+            if not json_path or json_path in seen_raw:
+                continue
+            seen_raw.add(json_path)
+            abs_path = os.path.abspath(json_path)
+            parent, name = os.path.split(abs_path)
+            parent_key = os.path.normcase(parent)
+            real_parent = dir_real_cache.get(parent_key)
+            if real_parent is None:
+                real_parent = os.path.realpath(parent)
+                dir_real_cache[parent_key] = real_parent
+            if not name:
+                resolved = real_parent
+            else:
+                candidate = os.path.join(real_parent, name)
+                try:
+                    resolved = (
+                        os.path.realpath(candidate)
+                        if ("~" in name or os.path.islink(candidate))
+                        else candidate
+                    )
+                except OSError:
+                    resolved = os.path.realpath(abs_path)
+            key = os.path.normcase(resolved)
+            seen.setdefault(key, abs_path)
         return list(seen.values())
 
     def _update_scope_label(self) -> None:
         self.scope_label.setText(
             self._t(
                 "Scope: {count} translated files from the main file list",
-                count=len(self._json_paths()),
+                count=self._scope_file_count(),
             )
         )
 

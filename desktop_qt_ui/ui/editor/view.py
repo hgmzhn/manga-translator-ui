@@ -922,6 +922,12 @@ class EditorView(QWidget):
                     src, out, jsn, snapshot=self.logic._snapshot
                 ),
             ),
+            (
+                self.logic.files_items_translated,
+                lambda entries: self.file_list.mark_files_translated(
+                    entries, snapshot=self.logic._snapshot
+                ),
+            ),
             (self.logic.file_list_error, self.file_list.set_error),
         ):
             signal.connect(slot)
