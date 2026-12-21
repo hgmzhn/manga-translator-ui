@@ -133,11 +133,25 @@ class _WorkspaceModel(QAbstractListModel):
             parent_path = parent.data(PATH_ROLE)
             if isinstance(parent_path, str) and canonical_path_key(parent_path) not in self.expanded:
                 return
+        changed_rows = []
         for row in range(top.row(), bottom.row() + 1):
             path = self.source.index(row, 0, parent).data(PATH_ROLE)
-            index = self.index_for_path(path)
-            if index.isValid():
-                self.dataChanged.emit(index, index, roles)
+            mapped = self._rows.get(canonical_path_key(path)) if path else None
+            if mapped is not None:
+                changed_rows.append(mapped)
+        if not changed_rows:
+            return
+        changed_rows.sort()
+        run_start = run_end = changed_rows[0]
+        for mapped_row in changed_rows[1:]:
+            if mapped_row == run_end:
+                continue
+            if mapped_row == run_end + 1:
+                run_end = mapped_row
+                continue
+            self.dataChanged.emit(self.index(run_start, 0), self.index(run_end, 0), roles)
+            run_start = run_end = mapped_row
+        self.dataChanged.emit(self.index(run_start, 0), self.index(run_end, 0), roles)
 
 
 class _WorkspaceDelegate(QStyledItemDelegate):
@@ -708,6 +722,14 @@ class FileWorkspace(QWidget):
     def refresh_empty_state_text(self):
         self.tree.refresh_empty_state_text()
         self.view.viewport().update()
+
+    def mark_files_translated(self, entries, *, snapshot=None):
+        """批量将指定源图片标记为已翻译状态并一次性触发缩略图与视图刷新。"""
+        updated = self.tree.mark_files_translated(entries, snapshot=snapshot)
+        if updated:
+            self.view._schedule_thumbnails()
+            self.view.viewport().update()
+        return updated
 
     def mark_file_translated(self, source_path, output_path=None, json_path=None, *, snapshot=None):
         """实时将指定源图片标记为已翻译状态并触发缩略图与视图刷新。"""

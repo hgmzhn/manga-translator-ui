@@ -2190,5 +2190,343 @@ def test_fast_header_and_first_json_key_validation_edge_cases(tmp_path, monkeypa
     assert snap.json_by_file.get(p2) == str(j2)
 
 
+def _build_synthetic_20k_catalog(
+    root: Path,
+    *,
+    folder_count: int = 17,
+    total_images: int = 20_653,
+    translated_images: int = 8_249,
+    json_entries: int = 10_700,
+    shared_output_path: str | None = None,
+    shared_output_check=None,
+):
+    from services.file_list_data_service import (
+        KIND_FOLDER,
+        KIND_IMAGE,
+        FileCatalogNode,
+        FileCatalogSnapshot,
+    )
+
+    base_per_folder, remainder = divmod(total_images, folder_count)
+    roots = []
+    all_files = []
+    file_to_folder = {}
+    source_by_file = {}
+    json_by_file = {}
+    translated_sources = []
+    idx = 0
+    for f_idx in range(folder_count):
+        folder_path = str(root / f"vol_{f_idx:02d}")
+        count = base_per_folder + (1 if f_idx < remainder else 0)
+        children = []
+        folder_translated = 0
+        for p_idx in range(count):
+            img_path = str(root / f"vol_{f_idx:02d}" / f"{p_idx:04d}.png")
+            has_json = idx < json_entries
+            json_path = (
+                str(root / f"vol_{f_idx:02d}" / "manga_translator_work" / "json" / f"{p_idx:04d}_translations.json")
+                if has_json
+                else None
+            )
+            is_translated = idx < translated_images
+            out_path = (
+                shared_output_path
+                if (is_translated and shared_output_path is not None)
+                else (str(root / "out" / f"vol_{f_idx:02d}" / f"{p_idx:04d}.png") if is_translated else None)
+            )
+            check = shared_output_check if is_translated else None
+            mtime_ns = check.output_mtime_ns if check is not None else 0
+            node = FileCatalogNode(
+                path=img_path,
+                kind=KIND_IMAGE,
+                file_count=1,
+                source_path=img_path,
+                json_path=json_path,
+                source_root=folder_path,
+                output_path=out_path,
+                translated_count=1 if is_translated else 0,
+                output_mtime_ns=mtime_ns,
+                output_check=check,
+            )
+            children.append(node)
+            all_files.append(img_path)
+            file_to_folder[img_path] = folder_path
+            source_by_file[img_path] = img_path
+            if json_path:
+                json_by_file[img_path] = json_path
+            if is_translated:
+                folder_translated += 1
+                translated_sources.append((img_path, out_path, json_path))
+            idx += 1
+        roots.append(
+            FileCatalogNode(
+                path=folder_path,
+                kind=KIND_FOLDER,
+                children=tuple(children),
+                file_count=count,
+                source_root=folder_path,
+                translated_count=folder_translated,
+            )
+        )
+    files_tuple = tuple(all_files)
+    snapshot = FileCatalogSnapshot(
+        generation=1,
+        sources=tuple(node.path for node in roots),
+        roots=tuple(roots),
+        files=files_tuple,
+        image_files=files_tuple,
+        editor_files=files_tuple,
+        file_to_folder=file_to_folder,
+        source_by_file=source_by_file,
+        json_by_file=json_by_file,
+        output_verified=True,
+    )
+    return snapshot, translated_sources
+
+
+def test_batch_edit_panel_20k_snapshot_avoids_realpath_and_preserves_symlink_dedup(
+    tmp_path, request, monkeypatch
+):
+    import time
+
+    from ui.secondary_pages.batch_edit_panel import BatchEditPanel
+
+    snapshot, _ = _build_synthetic_20k_catalog(
+        tmp_path,
+        folder_count=17,
+        total_images=20_653,
+        translated_images=8_249,
+        json_entries=10_700,
+    )
+    panel = managed_widget(request, BatchEditPanel(t_func=lambda s, **kw: s.format(**kw) if kw else s))
+
+    realpath_calls = 0
+    orig_realpath = os.path.realpath
+
+    def counting_realpath(path, *args, **kwargs):
+        nonlocal realpath_calls
+        realpath_calls += 1
+        return orig_realpath(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os.path, "realpath", counting_realpath)
+        t0 = time.perf_counter()
+        panel.set_catalog_snapshot(snapshot)
+        assert "10700" in panel.scope_label.text()
+        # Repeated pushes with unchanged json_by_file (e.g. incremental skips) are O(1).
+        for _ in range(500):
+            panel.set_catalog_snapshot(snapshot)
+        # Incremental JSON additions also never call os.path.realpath on the UI thread.
+        cur = snapshot
+        for i in range(10_700, 10_750):
+            src = snapshot.files[i]
+            new_json = str(tmp_path / f"added_{i}_translations.json")
+            cur = cur.with_file_translated(src, json_path=new_json)
+            panel.set_catalog_snapshot(cur)
+        elapsed = time.perf_counter() - t0
+
+    assert realpath_calls == 0
+    assert "10750" in panel.scope_label.text()
+    assert elapsed < 2.0
+
+    # When batch edit actually runs (_json_paths), symlink aliases (dir + file) still deduplicate accurately.
+    real_dir = tmp_path / "real_dir"
+    link_dir = tmp_path / "link_dir"
+    real_dir.mkdir()
+    j1 = real_dir / "01_translations.json"
+    j2 = real_dir / "02_translations.json"
+    j1.write_text("{}", encoding="utf-8")
+    j2.write_text("{}", encoding="utf-8")
+    try:
+        link_dir.symlink_to(real_dir, target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"Directory symlinks unavailable: {exc}")
+
+    entries = {
+        str(real_dir / "01.png"): str(j1),
+        str(link_dir / "01.png"): str(link_dir / "01_translations.json"),
+        str(real_dir / "02.png"): str(j2),
+        str(link_dir / "02.png"): str(link_dir / "02_translations.json"),
+    }
+    file_link = real_dir / "alias_01_translations.json"
+    try:
+        file_link.symlink_to(j1)
+        entries[str(real_dir / "alias_01.png")] = str(file_link)
+    except OSError:
+        pass
+
+    symlink_panel = SimpleNamespace(_json_by_file=entries)
+    realpath_calls = 0
+    with monkeypatch.context() as patch:
+        patch.setattr(os.path, "realpath", counting_realpath)
+        deduped = BatchEditPanel._json_paths(symlink_panel)
+    assert len(deduped) == 2
+    # Directory realpath caching keeps realpath calls proportional to directories + actual file symlinks.
+    assert realpath_calls <= 3
+
+
+def test_20k_large_skip_main_thread_responsiveness_and_batching(tmp_path, request, monkeypatch):
+    import threading
+    import time
+
+    from editor.controller_document_service import EditorControllerDocumentService
+    from editor.editor_logic import EditorLogic
+    from editor.file_list_model import FileListModel
+    from services.task_audit_service import CheckedOutput
+    from ui.main_window import MainWindow
+    from ui.secondary_pages.batch_edit_panel import BatchEditPanel
+
+    from manga_translator.output_paths import OutputLayout, valid_output
+
+    # Create a real shared output PNG so CheckedOutput / valid_output exercise real stat & version checks.
+    shared_out = _save_dummy_image(tmp_path / "shared_out.png", "green")
+    layout = OutputLayout()
+    assert valid_output(shared_out, layout=layout)
+    shared_check = CheckedOutput.capture(shared_out, time.perf_counter_ns())
+    assert shared_check is not None
+
+    snapshot, translated_sources = _build_synthetic_20k_catalog(
+        tmp_path,
+        folder_count=17,
+        total_images=20_653,
+        translated_images=8_249,
+        json_entries=10_700,
+        shared_output_path=shared_out,
+        shared_output_check=shared_check,
+    )
+    assert len(translated_sources) == 8_249
+
+    workspace = managed_widget(request, FileWorkspace())
+    workspace.set_snapshot(snapshot)
+    workspace.prepare_for_task_run(
+        list(snapshot.files), overwrite=False, output_layout=layout, workflow_mode="normal"
+    )
+    panel = managed_widget(request, BatchEditPanel(t_func=lambda s, **kw: s.format(**kw) if kw else s))
+    panel.set_catalog_snapshot(snapshot)
+
+    # Wire a realistic EditorLogic loaded with the full 20k snapshot and idle document service.
+    doc_service = EditorControllerDocumentService.__new__(EditorControllerDocumentService)
+    doc_service._is_shutdown = False
+    doc_service._prefetch_lock = threading.RLock()
+    doc_service._prefetch_generation = 1
+    doc_service._prefetched_documents = {}
+    doc_service._prefetch_key_versions = {}
+    doc_service._prefetched_document_versions = {}
+    doc_service._desired_prefetch_keys = set()
+    doc_service.controller = SimpleNamespace(
+        model=SimpleNamespace(get_source_image_path=lambda: None, get_regions=lambda: []),
+        export_service=SimpleNamespace(has_unsaved_changes=lambda: False),
+    )
+    editor_emits = []
+    editor_logic = EditorLogic.__new__(EditorLogic)
+    editor_logic.controller = SimpleNamespace(document_service=doc_service)
+    editor_logic._snapshot = snapshot
+    editor_logic._source_by_key = dict(snapshot.source_by_file)
+    editor_logic.file_model = FileListModel()
+    editor_logic.files_items_translated = SimpleNamespace(emit=editor_emits.append)
+
+    panel_calls = []
+    orig_set_snap = panel.set_catalog_snapshot
+
+    def tracked_set_snap(snap):
+        panel_calls.append(snap)
+        orig_set_snap(snap)
+
+    panel.set_catalog_snapshot = tracked_set_snap
+    window = SimpleNamespace(
+        main_view=SimpleNamespace(file_list=workspace, batch_edit_panel=panel),
+        _file_catalog_snapshot=snapshot,
+        _pending_task_failure_markers={},
+        editor_logic=editor_logic,
+    )
+
+    # Case A: 8,249 incremental skip notifications for already-verified catalog items (33 batches of 256).
+    skip_events = [
+        {
+            "source_path": src,
+            "output_path": out,
+            "json_path": jsn,
+            "output_check": shared_check,
+            "skipped": True,
+        }
+        for src, out, jsn in translated_sources
+    ]
+    data_changed_count = 0
+    workspace.catalog_model.dataChanged.connect(lambda *_: None)
+
+    def count_data_changed(*_args):
+        nonlocal data_changed_count
+        data_changed_count += 1
+
+    workspace.catalog_model.dataChanged.connect(count_data_changed)
+
+    realpath_calls = 0
+    stat_calls = 0
+    orig_realpath = os.path.realpath
+    orig_stat = os.stat
+
+    def counting_realpath(path, *args, **kwargs):
+        nonlocal realpath_calls
+        realpath_calls += 1
+        return orig_realpath(path, *args, **kwargs)
+
+    def counting_stat(path, *args, **kwargs):
+        nonlocal stat_calls
+        stat_calls += 1
+        return orig_stat(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os.path, "realpath", counting_realpath)
+        patch.setattr(os, "stat", counting_stat)
+        t0 = time.perf_counter()
+        for start in range(0, len(skip_events), 256):
+            MainWindow._on_files_translated(window, skip_events[start : start + 256])
+        elapsed_noop = time.perf_counter() - t0
+
+    assert realpath_calls == 0
+    assert stat_calls == 0
+    assert data_changed_count == 0
+    assert len(panel_calls) == 0
+    assert editor_emits == []
+    assert editor_logic._snapshot is snapshot
+    assert elapsed_noop < 1.0
+
+    # Case B: Worst-case 8,249 newly-discovered translated pages arriving in 33 batches against an
+    # unverified/untranslated 20k catalog. Must coalesce dataChanged, never call realpath, and stay fast.
+    untranslated_snapshot, _ = _build_synthetic_20k_catalog(
+        tmp_path,
+        folder_count=17,
+        total_images=20_653,
+        translated_images=0,
+        json_entries=0,
+    )
+    workspace.set_snapshot(untranslated_snapshot)
+    workspace.prepare_for_task_run(
+        list(untranslated_snapshot.files), overwrite=False, output_layout=layout, workflow_mode="normal"
+    )
+    panel.set_catalog_snapshot(untranslated_snapshot)
+    panel_calls.clear()
+    window._file_catalog_snapshot = untranslated_snapshot
+    editor_logic._snapshot = untranslated_snapshot
+    editor_emits.clear()
+    data_changed_count = 0
+    realpath_calls = 0
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os.path, "realpath", counting_realpath)
+        t1 = time.perf_counter()
+        for start in range(0, len(skip_events), 256):
+            MainWindow._on_files_translated(window, skip_events[start : start + 256])
+        elapsed_apply = time.perf_counter() - t1
+
+    assert realpath_calls == 0
+    assert len(panel_calls) == 33
+    # Contiguous row coalescing keeps dataChanged signals tiny instead of 8,249+ individual emits.
+    assert 0 < data_changed_count < 200
+    assert sum(root.translated_count for root in workspace.catalog_model.snapshot.roots) == 8_249
+    assert "8249" in panel.scope_label.text()
+    assert elapsed_apply < 3.0
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q"]))

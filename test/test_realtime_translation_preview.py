@@ -454,3 +454,182 @@ def test_editor_keeps_image_only_completion_separate_from_project_metadata(tmp_p
     logic.on_file_translated(source, output_path=output, json_path=project)
     logic.on_file_translated(source, output_path=output)
     assert item.json_path == project and item.file_type == FileType.SOURCE
+
+
+def test_large_skip_worker_batching_progress_priority_and_stop_safety(tmp_path):
+    import asyncio
+    import time
+
+    from desktop_qt_ui.app_logic import MainAppLogic, TranslationRunnable
+    from manga_translator.config import Config
+    from manga_translator.output_paths import OutputLayout
+    from PyQt6.QtWidgets import QApplication
+    from services.task_audit_service import CheckedOutput
+    from ui.main_window import MainWindow
+    from ui.widgets.file_list_view import FileCatalogModel
+
+    _app = QApplication.instance() or QApplication([])
+
+    # 1. translate_batch reports skipped progress BEFORE firing per-file completion hooks.
+    src_dir = tmp_path / "vol"
+    out_dir = tmp_path / "out"
+    src_dir.mkdir()
+    out_dir.mkdir()
+    pages = []
+    outputs = []
+    jsons = []
+    json_dir = src_dir / "manga_translator_work" / "json"
+    json_dir.mkdir(parents=True)
+    for i in range(40):
+        src = src_dir / f"{i:03d}.png"
+        out = out_dir / "vol" / f"{i:03d}.png"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (8, 8), "white").save(src)
+        Image.new("RGB", (8, 8), "green").save(out)
+        jsn = json_dir / f"{i:03d}_translations.json"
+        jsn.write_text(json.dumps({str(src): {"regions": []}}), encoding="utf-8")
+        pages.append(str(src))
+        outputs.append(str(out))
+        jsons.append(str(jsn))
+
+    translator = MangaTranslator(params={"use_gpu": False, "save_text": True})
+    timeline = []
+
+    async def progress_hook(state, _finished):
+        if state.startswith("batch:"):
+            timeline.append(("progress", state))
+
+    completed_ctxs = []
+
+    def completed_hook(ctx):
+        timeline.append(("file", ctx.image_name))
+        completed_ctxs.append(ctx)
+
+    translator.add_progress_hook(progress_hook)
+    translator.add_file_completed_hook(completed_hook)
+    layout = OutputLayout([str(src_dir)], ())
+    save_info = {
+        "output_folder": str(out_dir),
+        "overwrite": False,
+        "input_folders": {str(src_dir)},
+        "output_layout": layout,
+        "save_to_source_dir": False,
+    }
+    config = Config()
+    results = asyncio.run(
+        translator.translate_batch([(p, config) for p in pages], save_info=save_info)
+    )
+    assert len(results) == 40
+    assert timeline[0] == ("progress", "batch:40:40:40:0:40")
+    assert len(completed_ctxs) == 40
+    assert all(ctx.json_path == jsons[i] and getattr(ctx, "_json_path_verified", False) for i, ctx in enumerate(completed_ctxs))
+
+    # 2. TranslationRunnable coalesces burst file_completed events into bounded batches,
+    #    flushes trailing tail items via its loop timer, and preserves trailing-edge progress.
+    received_batches = []
+    received_progress = []
+
+    async def exercise_runnable():
+        runnable = TranslationRunnable(
+            files=pages,
+            config_dict={"cli": {"overwrite": False}},
+            output_folder=str(out_dir),
+            root_dir=str(tmp_path),
+            file_to_folder_map=dict.fromkeys(pages, str(src_dir)),
+            finished_callback=None,
+            error_callback=None,
+            progress_callback=lambda c, t, m: received_progress.append((c, t, m)),
+            file_completed_callback=None,
+            files_completed_callback=lambda batch: received_batches.append(batch),
+            output_layout=layout,
+            audit_options={"workflow_mode": "normal"},
+        )
+        runnable._loop = asyncio.get_running_loop()
+        runnable._COMPLETED_BATCH_SIZE = 16
+        runnable._COMPLETED_BATCH_INTERVAL_SEC = 0.03
+        runnable._PROGRESS_EMIT_INTERVAL_SEC = 0.03
+
+        # Burst progress: 0/40 immediately, then 40-1=39/40 within throttle window -> trailing flush delivers 39/40.
+        runnable._emit_progress(0, 40, "start")
+        runnable._emit_progress(20, 40, "mid")
+        runnable._emit_progress(39, 40, "skipped")
+
+        # Burst 40 file completions immediately -> coalesced into <= 4 batches (not 40 events).
+        for src, out, jsn in zip(pages, outputs, jsons):
+            runnable._emit_file_completed(
+                {"source_path": src, "output_path": out, "json_path": jsn, "skipped": True}
+            )
+        await asyncio.sleep(0.08)
+        _app.processEvents()
+
+        # Verify stop() clears queued buffers and suppresses further emissions.
+        runnable._last_completed_flush_at = time.monotonic()
+        runnable._emit_file_completed(
+            {"source_path": pages[0], "output_path": outputs[0], "json_path": jsons[0], "skipped": True}
+        )
+        runnable.stop()
+        assert runnable._pending_completed == []
+        assert runnable._pending_progress is None
+        runnable._flush_completed_batch(force=True)
+        runnable._flush_pending_progress()
+        await asyncio.sleep(0.05)
+        _app.processEvents()
+
+    asyncio.run(exercise_runnable())
+    assert 1 <= len(received_batches) <= 5
+    flattened = [item for batch in received_batches for item in batch]
+    assert len(flattened) == 40
+    assert all(isinstance(item.get("output_check"), CheckedOutput) for item in flattened)
+    assert received_progress[0][:2] == (0, 40)
+    assert received_progress[-1][:2] == (39, 40)
+
+    # 3. MainAppLogic.on_files_completed filters stale task_id and batches active task events.
+    app_logic = SimpleNamespace(
+        current_task_id=7,
+        _shutdown_started=False,
+        completed_output_sources={},
+        files_translated=_SignalRecorder(),
+        _path_key=MainAppLogic._path_key,
+    )
+    MainAppLogic.on_files_completed(app_logic, flattened[:3], task_id=6)
+    assert app_logic.files_translated.values == []
+    MainAppLogic.on_files_completed(app_logic, flattened[:3], task_id=7)
+    assert len(app_logic.files_translated.values) == 1
+    assert len(app_logic.files_translated.values[0][0]) == 3
+
+    # 4. Mixed batch with one valid and one rejected output clears only the accepted failure marker.
+    bad_out = out_dir / "vol" / "corrupt.png"
+    bad_out.write_bytes(b"corrupt")
+    from services.file_list_data_service import build_file_catalog_snapshot
+
+    snap = build_file_catalog_snapshot([str(src_dir)], output_folder=None)
+    model = FileCatalogModel()
+    model.set_snapshot(snap)
+    model.mark_file_failed(pages[0], "err0")
+    model.mark_file_failed(pages[1], "err1")
+    fake_file_list = SimpleNamespace(
+        catalog_model=model,
+        mark_files_translated=model.mark_files_translated,
+    )
+    from manga_translator.output_paths import path_key
+
+    window = SimpleNamespace(
+        main_view=SimpleNamespace(file_list=fake_file_list),
+        _file_catalog_snapshot=snap,
+        _pending_task_failure_markers={
+            path_key(pages[0]): "err0",
+            path_key(pages[1]): "err1",
+        },
+        editor_logic=None,
+    )
+    MainWindow._on_files_translated(
+        window,
+        [
+            {"source_path": pages[0], "output_path": outputs[0], "json_path": jsons[0]},
+            {"source_path": pages[1], "output_path": str(bad_out), "json_path": None},
+        ],
+    )
+    assert path_key(pages[0]) not in window._pending_task_failure_markers
+    assert path_key(pages[1]) in window._pending_task_failure_markers
+    assert model.item_for_path(pages[0]).failed is False
+    assert model.item_for_path(pages[1]).failed is True
