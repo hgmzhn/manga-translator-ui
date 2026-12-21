@@ -2259,15 +2259,22 @@ class MainAppLogic(QObject):
             if hasattr(self, 'main_view') and self.main_view:
                 self.main_view.set_stopping_state()
             
+            worker = self.current_worker
+            active_task_id = self.current_task_id
+            self.current_worker = None
+            pending_completed = []
+            try:
+                stopped_result = worker.stop()
+                if isinstance(stopped_result, list):
+                    pending_completed = stopped_result
+            except Exception as exc:
+                self._ui_log(f"Error stopping task: {exc}", "WARNING")
+            if pending_completed and not self._shutdown_started:
+                self.on_files_completed(pending_completed, active_task_id)
+
             # 使扫描和翻译的晚到回调全部失效。
             self._scan_request_id += 1
             self.current_task_id += 1
-            worker = self.current_worker
-            self.current_worker = None
-            try:
-                worker.stop()
-            except Exception as exc:
-                self._ui_log(f"Error stopping task: {exc}", "WARNING")
 
             QTimer.singleShot(0, self._cleanup_stopped_task_when_idle)
             return True
@@ -3940,10 +3947,11 @@ class TranslationRunnable(QRunnable):
             self.signals.file_failed.connect(file_failed_callback, type=Qt.ConnectionType.QueuedConnection)
     
     def stop(self):
-        """停止任务"""
-        self._is_running = False
+        """停止任务，并返回合批缓冲中已通过输出校验但尚未发出的完成记录。"""
         with self._completed_lock:
-            self._pending_completed.clear()
+            self._is_running = False
+            pending_completed = self._pending_completed
+            self._pending_completed = []
             self._completed_flush_scheduled = False
         with self._progress_lock:
             self._pending_progress = None
@@ -3962,6 +3970,7 @@ class TranslationRunnable(QRunnable):
                     loop.call_soon_threadsafe(task.cancel)
                 except RuntimeError:
                     pass
+        return pending_completed
     
     def run(self):
         """在线程池中执行"""

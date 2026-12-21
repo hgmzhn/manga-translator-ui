@@ -40,6 +40,87 @@ from .textblock import TextBlock
 logger = logging.getLogger(__name__)
 
 
+async def _prepare_replace_inpaint_mask(translator, config, raw_ctx, is_none_inpainter: bool) -> None:
+    """
+    Prepare raw_ctx.mask for replace-translation inpainting.
+    - inpainter=none uses the dedicated CTD refinement path (which does not consume
+      mask_dilation_offset), so apply a single safe elliptical dilation when offset > 0.
+    - Normal inpainters run _run_mask_refinement, which already applies
+      mask_dilation_offset and kernel_size, so do not dilate a second time.
+    """
+    if is_none_inpainter:
+        # 修复模型为 none，使用替换翻译专用的检测模块
+        # 重新获取原始蒙版并用 REFINEMASK_INPAINT 精炼（和 win.py 一致）
+        logger.info("    [Inpainting model=none] Using the detection module for translation replacement...")
+
+        target_shape = raw_ctx.img_rgb.shape[:2] if getattr(raw_ctx, 'img_rgb', None) is not None else None
+        try:
+            from ..config import Detector
+            from ..detection import get_detector
+            from .ctd_replace import detect_for_replace_translation
+
+            # 获取 CTD 检测器实例
+            detector = get_detector(Detector.ctd)
+            if not detector.is_loaded():
+                await detector.load(translator.device)
+
+            # 使用新模块重新检测，获取原始蒙版和 REFINEMASK_INPAINT 精炼后的蒙版
+            _, mask_raw, mask_refined = await detect_for_replace_translation(
+                detector,
+                raw_ctx.img_rgb,
+                detect_size=config.detector.detection_size if hasattr(config, 'detector') and hasattr(config.detector, 'detection_size') else 1536,
+                verbose=translator.verbose
+            )
+
+            raw_ctx.mask_raw = mask_raw  # 更新为真正的原始蒙版
+            raw_ctx.mask = mask_refined   # 使用 REFINEMASK_INPAINT 精炼后的蒙版
+            logger.info(f"    Detection completed, original mask pixels: {np.count_nonzero(mask_raw)}, refined mask pixels: {np.count_nonzero(mask_refined) if mask_refined is not None else 0}")
+
+        except Exception as e:
+            logger.warning(f"    [Warning] Detection for translation replacement failed: {e}, falling back to simple dilation")
+            # 回退方案：简单膨胀
+            if raw_ctx.mask_raw is not None:
+                from ..mask_refinement import dilate_mask_simple
+
+                raw_ctx.mask = dilate_mask_simple(
+                    raw_ctx.mask_raw,
+                    dilation_offset=0,
+                    kernel_size=5,
+                    target_shape=target_shape,
+                    apply_kernel=True,
+                )
+            else:
+                raw_ctx.mask = None
+
+        # 仅 inpainter=none 分支未经过 _run_mask_refinement，需要按 mask_dilation_offset 补一次安全膨胀
+        if raw_ctx.mask is not None:
+            mask_dilation_offset = getattr(config, 'mask_dilation_offset', 0) or 0
+            if mask_dilation_offset > 0:
+                from ..mask_refinement import dilate_mask_simple
+
+                raw_ctx.mask = dilate_mask_simple(
+                    raw_ctx.mask,
+                    dilation_offset=mask_dilation_offset,
+                    target_shape=target_shape,
+                    apply_kernel=False,
+                )
+                logger.info(f"    Additional mask dilation (inpainter=none): offset={mask_dilation_offset}")
+            else:
+                logger.info(f"    Skipping additional mask dilation (offset={mask_dilation_offset})")
+
+        raw_ctx.mask_is_refined = True  # 标记为已精炼
+    else:
+        # 正常流程：生成优化蒙版（内部已按 mask_dilation_offset 和 kernel_size 膨胀，不再重复膨胀）
+        logger.info("    Generating mask for inpainting...")
+        raw_ctx.mask = await translator._run_mask_refinement(config, raw_ctx)
+
+        # 保存优化后的蒙版到 mask_raw（用于后续加载时跳过优化）
+        raw_ctx.mask_raw = raw_ctx.mask
+
+        # 标记蒙版已优化，保存JSON时会设置 mask_is_refined=True
+        raw_ctx.mask_is_refined = True
+
+
 def get_text_to_img_solid_ink(mask_final, cn_text_img, origin_img, mengban=8, pan=150):
     """
     超清锐利版文字合成函数
@@ -410,69 +491,7 @@ async def translate_batch_replace_translation(translator, images_with_configs: L
                                     (hasattr(inpainter_model, 'value') and inpainter_model.value == 'none') or
                                     (inpainter_model is not None and str(inpainter_model) == 'none'))
                 
-                if is_none_inpainter:
-                    # 修复模型为 none，使用替换翻译专用的检测模块
-                    # 重新获取原始蒙版并用 REFINEMASK_INPAINT 精炼（和 win.py 一致）
-                    logger.info("    [Inpainting model=none] Using the detection module for translation replacement...")
-                    
-                    try:
-                        from ..config import Detector
-                        from ..detection import get_detector
-                        from .ctd_replace import detect_for_replace_translation
-                        
-                        # 获取 CTD 检测器实例
-                        detector = get_detector(Detector.ctd)
-                        if not detector.is_loaded():
-                            await detector.load(translator.device)
-                        
-                        # 使用新模块重新检测，获取原始蒙版和 REFINEMASK_INPAINT 精炼后的蒙版
-                        _, mask_raw, mask_refined = await detect_for_replace_translation(
-                            detector,
-                            raw_ctx.img_rgb,
-                            detect_size=config.detector.detection_size if hasattr(config.detector, 'detection_size') else 1536,
-                            verbose=translator.verbose
-                        )
-                        
-                        raw_ctx.mask_raw = mask_raw  # 更新为真正的原始蒙版
-                        raw_ctx.mask = mask_refined   # 使用 REFINEMASK_INPAINT 精炼后的蒙版
-                        logger.info(f"    Detection completed, original mask pixels: {np.count_nonzero(mask_raw)}, refined mask pixels: {np.count_nonzero(mask_refined) if mask_refined is not None else 0}")
-                        
-                    except Exception as e:
-                        logger.warning(f"    [Warning] Detection for translation replacement failed: {e}, falling back to simple dilation")
-                        # 回退方案：简单膨胀
-                        if raw_ctx.mask_raw is not None:
-                            kernel = np.ones((5, 5), np.uint8)
-                            raw_ctx.mask = cv2.dilate(raw_ctx.mask_raw, kernel, iterations=1)
-                            raw_ctx.mask[raw_ctx.mask > 0] = 255
-                        else:
-                            raw_ctx.mask = None
-                    
-                    raw_ctx.mask_is_refined = True  # 标记为已精炼
-                else:
-                    # 正常流程：生成优化蒙版
-                    logger.info("    Generating mask for inpainting...")
-                    raw_ctx.mask = await translator._run_mask_refinement(config, raw_ctx)
-                    
-                    # 保存优化后的蒙版到 mask_raw（用于后续加载时跳过优化）
-                    raw_ctx.mask_raw = raw_ctx.mask
-                    
-                    # 标记蒙版已优化，保存JSON时会设置 mask_is_refined=True
-                    raw_ctx.mask_is_refined = True
-                
-                # 蒙版修复后的额外膨胀（使用配置参数）
-                if raw_ctx.mask is not None:
-                    kernel_size = config.kernel_size if hasattr(config, 'kernel_size') else 5
-                    mask_dilation_offset = config.mask_dilation_offset if hasattr(config, 'mask_dilation_offset') else 0
-                    
-                    if mask_dilation_offset > 0:
-                        # 根据像素数计算迭代次数：offset / (kernel_size - 1)
-                        # 例如：offset=10, kernel_size=5 -> iterations=10/4=2.5 -> 3次
-                        iterations = max(int(mask_dilation_offset / (kernel_size - 1) + 0.5), 1)
-                        kernel = np.ones((kernel_size, kernel_size), np.uint8)
-                        raw_ctx.mask = cv2.dilate(raw_ctx.mask, kernel, iterations=iterations)
-                        logger.info(f"    Additional mask dilation: kernel_size={kernel_size}, offset={mask_dilation_offset} pixels, iterations={iterations}")
-                    else:
-                        logger.info(f"    Skipping additional mask dilation (offset={mask_dilation_offset})")
+                await _prepare_replace_inpaint_mask(translator, config, raw_ctx, is_none_inpainter)
                 
                 # 根据修复模型配置决定是否执行修复
                 if is_none_inpainter:

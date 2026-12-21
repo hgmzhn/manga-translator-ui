@@ -143,9 +143,9 @@ gpu = [
     "triton-rocm==3.7.1; sys_platform == 'linux' and platform_machine == 'x86_64'",
 ]
 metal = [
-    # 使用默认 PyPI 源，自动安装 MPS 版本
-    "torch==2.13.0",
-    "torchvision==0.28.0",
+    # 使用默认 PyPI 源，自动安装 MPS 版本（>=2.15.0 修复 MetalShaderLibrary 多线程竞态闪退）
+    "torch==2.15.0",
+    "torchvision==0.29.2",
     # macOS 不支持 GPU 版 onnxruntime
     "onnxruntime==1.28.0",
     "ctranslate2==4.8.1",

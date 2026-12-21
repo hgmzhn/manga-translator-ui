@@ -29,20 +29,20 @@ def _translator_for_inpainting():
     return translator
 
 
-def _per_block_config(*, solid_fill=False):
+def _per_block_config(*, solid_fill=False, inpainting_size=2048, inpainter="none"):
     return SimpleNamespace(
         ocr=SimpleNamespace(model_bubble_overlap_threshold=0.1),
         inpainter=SimpleNamespace(
-            inpainter="none",
+            inpainter=inpainter,
             inpainting_precision="fp32",
-            inpainting_size=2048,
+            inpainting_size=inpainting_size,
             solid_fill_pure_bubbles=solid_fill,
             per_block_inpainting=True,
-        )
+        ),
     )
 
 
-def test_per_block_inpainting_uses_refined_mask_and_square_crop(monkeypatch):
+def test_per_block_inpainting_uses_refined_mask_and_native_rect_crop(monkeypatch):
     image = np.zeros((8, 10, 3), dtype=np.uint8)
     refined_mask = np.zeros((8, 10), dtype=np.uint8)
     refined_mask[2, 2:5] = 255
@@ -53,12 +53,6 @@ def test_per_block_inpainting_uses_refined_mask_and_square_crop(monkeypatch):
         mask=refined_mask,
         mask_raw=raw_mask,
         text_regions=[],
-    )
-
-    monkeypatch.setattr(
-        ballon_fill,
-        "enlarge_window",
-        lambda xyxy, im_w, im_h, ratio: list(xyxy),
     )
 
     captured = {}
@@ -74,56 +68,51 @@ def test_per_block_inpainting_uses_refined_mask_and_square_crop(monkeypatch):
         _translator_for_inpainting()._run_inpainting(_per_block_config(), ctx)
     )
 
-    refined_crop = refined_mask[2:4, 2:8]
-    expected_mask = cv2.copyMakeBorder(
-        refined_crop,
-        0,
-        4,
-        0,
-        0,
-        cv2.BORDER_REFLECT,
-    )
-    raw_crop = raw_mask[2:4, 2:8]
-    raw_padded = cv2.copyMakeBorder(raw_crop, 0, 4, 0, 0, cv2.BORDER_REFLECT)
-
     assert result.shape == image.shape
-    # 非 ROCm（CUDA/MPS/CPU）保持自然正方形，不强塞固定大桶，避免小块多倍镜像和算力浪费
-    assert captured["crop"].shape[:2] == (6, 6)
-    np.testing.assert_array_equal(captured["mask"], expected_mask)
-    assert not np.array_equal(captured["mask"], raw_padded)
+    # 非 ROCm（CUDA/MPS/CPU）保持自然矩形裁窗，不强行反射补方
+    assert captured["crop"].shape[:2] == (8, 10)
+    np.testing.assert_array_equal(captured["mask"], refined_mask)
+    assert not np.array_equal(captured["mask"], raw_mask)
 
 
-def test_per_block_inpainting_isolates_refined_mask_components(monkeypatch):
-    image = np.zeros((8, 14, 3), dtype=np.uint8)
-    remaining_mask = np.zeros((8, 14), dtype=np.uint8)
-    remaining_mask[2:4, 2:4] = 255
-    remaining_mask[2:4, 9:11] = 255
-    windows = []
-    captured_masks = []
+def test_per_block_inpainting_masks_neighbor_unpainted_text_and_writes_back_only_own():
+    """两个不可合并的块（分属略微重叠的不同分镜框）：
+    第一个窗看到第二个块时必须把第二个块一并打码（防抄隔壁原文），
+    但只回写第一组像素、保留第二组待其专属窗口精修。"""
+    image = np.zeros((600, 1200, 3), dtype=np.uint8)
+    image[:, :] = (40, 40, 40)
+    remaining_mask = np.zeros((600, 1200), dtype=np.uint8)
+    remaining_mask[200:400, 350:470] = 255
+    remaining_mask[200:400, 510:630] = 255
 
-    def fake_enlarge_window(xyxy, im_w, im_h, ratio):
-        windows.append((list(xyxy), ratio))
-        return [0, 0, im_w, im_h]
+    panels = [
+        (0, 0, 540, 600),
+        (490, 0, 1200, 600),
+    ]
+    captured = []
 
     async def fake_inpaint(crop, mask):
-        captured_masks.append(mask.copy())
-        return crop.copy()
-
-    monkeypatch.setattr(ballon_fill, "enlarge_window", fake_enlarge_window)
+        captured.append((crop.shape[:2], mask.copy()))
+        val = 111 if len(captured) == 1 else 222
+        return np.full_like(crop, val)
 
     result, count = asyncio.run(
-        ballon_fill.inpaint_regions_per_block(image, remaining_mask, fake_inpaint)
+        ballon_fill.inpaint_regions_per_block(
+            image, remaining_mask, fake_inpaint, size_limit=2048, panels=panels
+        )
     )
 
     assert count == 2
-    assert windows == [([2, 2, 4, 4], 2.0), ([9, 2, 11, 4], 2.0)]
-    assert [np.count_nonzero(mask[:8, :14]) for mask in captured_masks] == [4, 4]
-    assert captured_masks[0][2:4, 2:4].all()
-    assert not captured_masks[0][2:4, 9:11].any()
-    assert captured_masks[1][2:4, 9:11].all()
-    assert not captured_masks[1][2:4, 2:4].any()
     assert not remaining_mask.any()
-    np.testing.assert_array_equal(result, image)
+    ctx1 = ballon_fill._default_block_context_px(120, 200)
+    win1_x0 = 350 - ctx1
+    win1_y0 = 200 - ctx1
+    _, mask_win1 = captured[0]
+    assert mask_win1[200 - win1_y0:400 - win1_y0, 350 - win1_x0:470 - win1_x0].all()
+    assert mask_win1[200 - win1_y0:400 - win1_y0, 510 - win1_x0:540 - win1_x0].all()
+    assert (result[200:400, 350:470] == 111).all()
+    assert (result[200:400, 510:630] == 222).all()
+    assert (result[10, 10] == 40).all()
 
 
 def test_raw_mask_is_reserved_for_solid_fill(monkeypatch):
@@ -137,12 +126,6 @@ def test_raw_mask_is_reserved_for_solid_fill(monkeypatch):
         mask=refined_mask,
         mask_raw=raw_mask,
         text_regions=[_Region()],
-    )
-
-    monkeypatch.setattr(
-        ballon_fill,
-        "enlarge_window",
-        lambda xyxy, im_w, im_h, ratio: list(xyxy),
     )
 
     captured = {}
@@ -209,11 +192,9 @@ def test_raw_mask_is_reserved_for_solid_fill(monkeypatch):
     assert captured["build_erode_ratio"] == 0.0
     assert captured["bubble_erode_ratio"] == 0.02
     assert captured["overlap_threshold"] == 0.1
-    # 修复模型拿到的是精修蒙版，且在 CPU 下保持自然正方形
-    assert captured["inpaint_mask"].shape == (6, 6)
-    np.testing.assert_array_equal(
-        captured["inpaint_mask"][:2, :6], refined_mask[2:4, 2:8]
-    )
+    # 修复模型拿到的是精修蒙版，且在 CPU 下保持自然矩形
+    assert captured["inpaint_mask"].shape == (8, 10)
+    np.testing.assert_array_equal(captured["inpaint_mask"], refined_mask)
 
 
 def test_solid_fill_limits_fill_to_refined_mask_and_excludes_raw_text():
@@ -330,22 +311,22 @@ def test_sparse_region_components_stay_separate():
 
 
 def test_group_components_skips_merge_when_forcing_downscale():
-    """单块都在 size_limit 内、但合并后扩窗超出 size_limit 时，保持拆分避免被迫缩图。"""
+    """单块都在 size_limit 内、但合并后本体超出 size_limit 强迫缩图时，保持拆分避免被迫缩图。"""
     labels = np.zeros((1800, 1800), dtype=np.int32)
-    labels[400:1180, 400:680] = 1
-    labels[400:1180, 780:1060] = 2
+    labels[400:1180, 200:680] = 1
+    labels[400:1180, 780:1260] = 2
     stats = np.array([
         [0, 0, 1800, 1800, 0],
-        [400, 400, 280, 780, 280 * 780],
-        [780, 400, 280, 780, 280 * 780],
+        [200, 400, 480, 780, 480 * 780],
+        [780, 400, 480, 780, 480 * 780],
     ], dtype=np.int64)
-    regions = [SimpleNamespace(xyxy=(390, 390, 1070, 1190))]
+    regions = [SimpleNamespace(xyxy=(190, 390, 1270, 1190))]
 
-    # size_limit=1024：单块扩窗约 960 <= 1024，合并后扩窗约 1080 > 1024 -> 不合并
+    # size_limit=1024：单块 480×780 扩窗 <=1024；合并后宽 1060 > 1024 -> 不合并
     assert ballon_fill._group_components_by_region(
         labels, stats, regions, im_w=1800, im_h=1800, size_limit=1024
     ) == {}
-    # size_limit=2048：合并后 1080 <= 2048，不会缩图 -> 正常合并
+    # size_limit=2048：合并后 1060+2*ctx <= 2048，不会缩图 -> 正常合并
     assert ballon_fill._group_components_by_region(
         labels, stats, regions, im_w=1800, im_h=1800, size_limit=2048
     ) == {2: 1}
@@ -381,10 +362,10 @@ def test_per_block_inpainting_bucket_mode_respects_size_limit():
     assert shapes == [(512, 512)]
 
 
-def test_per_block_inpainting_non_bucket_mode_keeps_native_square():
-    image = np.zeros((1200, 1200, 3), dtype=np.uint8)
-    mask = np.zeros((1200, 1200), dtype=np.uint8)
-    mask[400:500, 400:460] = 255
+def test_per_block_inpainting_non_bucket_mode_keeps_native_rect_and_respects_size_limit():
+    image = np.zeros((2400, 1200, 3), dtype=np.uint8)
+    mask = np.zeros((2400, 1200), dtype=np.uint8)
+    mask[100:2200, 500:580] = 255
     shapes = []
 
     async def fake_inpaint(crop, crop_mask):
@@ -393,12 +374,146 @@ def test_per_block_inpainting_non_bucket_mode_keeps_native_square():
 
     asyncio.run(
         ballon_fill.inpaint_regions_per_block(
-            image, mask, fake_inpaint, size_limit=2048, use_canvas_buckets=False)
+            image, mask, fake_inpaint, size_limit=1024, use_canvas_buckets=False)
     )
 
     assert len(shapes) == 1
-    assert shapes[0][0] == shapes[0][1]
-    assert shapes[0][0] < 256
+    h, w = shapes[0]
+    assert max(h, w) == 1024
+    # 自然矩形，不强行补成正方形
+    assert w < h
+
+
+def test_per_block_inpainting_merges_overlapping_windows_within_same_panel_only():
+    """同分镜内重叠裁窗合并为 1 次推理；跨分镜绝不合并且各自钳在所属分镜内。"""
+    image = np.zeros((1000, 1200, 3), dtype=np.uint8)
+    mask = np.zeros((1000, 1200), dtype=np.uint8)
+    mask[200:400, 180:280] = 255
+    mask[200:400, 340:440] = 255
+    mask[200:400, 520:620] = 255
+
+    panels = [
+        (0, 0, 500, 1000),
+        (500, 0, 1200, 1000),
+    ]
+    shapes = []
+
+    async def fake_inpaint(crop, crop_mask):
+        shapes.append(crop.shape[:2])
+        return crop.copy()
+
+    _, count = asyncio.run(
+        ballon_fill.inpaint_regions_per_block(
+            image, mask, fake_inpaint, size_limit=2048, panels=panels
+        )
+    )
+
+    assert count == 2
+    ctx = ballon_fill._default_block_context_px(100, 200)
+    expected_h = 200 + 2 * ctx
+    w1 = min(500, 440 + ctx) - (180 - ctx)
+    w2 = (620 + ctx) - 500
+    assert sorted(shapes) == sorted([(expected_h, w1), (expected_h, w2)])
+
+
+def test_expand_block_window_does_not_symmetrically_clip_near_edge():
+    """贴近左边缘的细长竖排文字，右侧仍应获得完整自适应上下文而非被对称砍短。"""
+    bw, bh = 26, 248
+    expected_ctx = ballon_fill._default_block_context_px(bw, bh)
+    ex1, ey1, ex2, ey2 = ballon_fill._expand_block_window(
+        (5, 300, 5 + bw, 300 + bh),
+        im_w=1000,
+        im_h=1400,
+        limit_rect=(0, 0, 1000, 1400),
+        size_limit=2048,
+    )
+    assert ex1 == 0
+    assert ex2 == 5 + bw + expected_ctx
+    assert ey1 == 300 - expected_ctx
+    assert ey2 == 300 + bh + expected_ctx
+
+
+def test_cross_panel_straddling_sfx_and_invalid_panels_fallback():
+    """跨分镜 50/50 骑缝大字及含 NaN/退化坐标的分镜框能安全回退至整页边界。"""
+    norm = ballon_fill._normalize_panels(
+        [(0, 0, 500, 1000), (500, 0, 1000, 1000), (float("nan"), 0, 100, 100), (10, 10, 10, 20)],
+        1000,
+        1000,
+    )
+    assert norm == [(0, 0, 500, 1000), (500, 0, 1000, 1000)]
+    sfx_bbox = (350, 300, 650, 500)
+    assert ballon_fill._assign_panel(sfx_bbox, norm) is None
+    win = ballon_fill._expand_block_window(sfx_bbox, 1000, 1000, limit_rect=None, size_limit=2048)
+    assert win[0] < 350 and win[2] > 650
+
+
+def test_no_panel_lowres_page_does_not_collapse_distant_blocks():
+    """无分镜框时，相距较远的块不会因扩窗串联而退化成整页修复。"""
+    image = np.zeros((1000, 700, 3), dtype=np.uint8)
+    mask = np.zeros((1000, 700), dtype=np.uint8)
+    mask[80:160, 80:130] = 255
+    mask[750:830, 520:570] = 255
+    shapes = []
+
+    async def fake_inpaint(crop, crop_mask):
+        shapes.append(crop.shape[:2])
+        return crop.copy()
+
+    _, count = asyncio.run(
+        ballon_fill.inpaint_regions_per_block(
+            image, mask, fake_inpaint, size_limit=2048, panels=None
+        )
+    )
+    assert count == 2
+    assert all(h < 1000 and w < 700 for h, w in shapes)
+
+
+def test_translator_passes_detected_panels_and_caps_cnn_per_block_size(monkeypatch):
+    """验证管线透传 detected_panels，且对 LaMa/AOT 施加 768 单边上限同时尊重更小用户上限与生成式修复器。"""
+    from manga_translator.config import Inpainter
+
+    image = np.zeros((2000, 2000, 3), dtype=np.uint8)
+    mask = np.zeros((2000, 2000), dtype=np.uint8)
+    mask[300:1500, 700:1100] = 255
+
+    async def run_for(inpainter_key, inpainting_size, panels=None):
+        shapes = []
+
+        async def fake_dispatch(inpainter, crop, msk, config, req_size, device, verbose):
+            shapes.append((crop.shape[:2], req_size))
+            return crop.copy()
+
+        monkeypatch.setattr(translator_module, "dispatch_inpainting", fake_dispatch)
+        ctx = Context(
+            img_rgb=image,
+            mask=mask.copy(),
+            mask_raw=mask.copy(),
+            text_regions=[],
+            detected_panels=panels,
+        )
+        await _translator_for_inpainting()._run_inpainting(
+            _per_block_config(inpainting_size=inpainting_size, inpainter=inpainter_key),
+            ctx,
+        )
+        return shapes
+
+    lama_2048 = asyncio.run(run_for(Inpainter.lama_large, 2048))
+    assert max(lama_2048[0][0]) == ballon_fill.PER_BLOCK_CNN_MAX_SIDE
+    assert lama_2048[0][1] == ballon_fill.PER_BLOCK_CNN_MAX_SIDE
+
+    lama_512 = asyncio.run(run_for(Inpainter.lama_large, 512))
+    assert max(lama_512[0][0]) == 512
+    assert lama_512[0][1] == 512
+
+    flux_1024 = asyncio.run(run_for(Inpainter.flux2_klein, 1024))
+    assert max(flux_1024[0][0]) == 1024
+    assert flux_1024[0][1] == 1024
+
+    # 分镜钳制生效：单块宽 400 在 500 宽分镜内被严格钳制
+    clamped = asyncio.run(
+        run_for(Inpainter.flux2_klein, 2048, panels=[(650.0, 200.0, 1150.0, 1700.0)])
+    )
+    assert clamped[0][0][1] <= 500
 
 
 def test_should_use_per_block_canvas_buckets_only_on_rocm_by_default(monkeypatch):
@@ -466,6 +581,10 @@ def test_pad_to_square_keeps_single_pixel_when_downscaling():
     crop = np.zeros((2048, 2048, 3), dtype=np.uint8)
     msk = np.zeros((2048, 2048), dtype=np.uint8)
     msk[1000, 1000] = 255
+
+    _crop_s, msk_s = ballon_fill._downscale_crop_and_mask(crop, msk, 64)
+    assert msk_s.shape == (64, 64)
+    assert np.count_nonzero(msk_s) == 1
 
     _crop_sq, msk_sq, ch, cw = ballon_fill._pad_to_square(crop, msk, 64)
 

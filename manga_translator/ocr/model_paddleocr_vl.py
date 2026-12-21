@@ -15,7 +15,7 @@ import torch
 from PIL import Image
 
 from ..config import OcrConfig
-from ..utils import Quadrilateral
+from ..utils import Quadrilateral, ensure_serial_mps_loading, is_mps_device
 from ..utils.generic import AvgMeter
 from ..utils.image_modes import normalize_rgb_image
 from .common import OfflineOCR
@@ -214,6 +214,8 @@ class ModelPaddleOCRVL(OfflineOCR):
             tokenizer=tokenizer,
             chat_template=getattr(tokenizer, "chat_template", None),
         )
+        ensure_serial_mps_loading(self.device)
+        use_direct_device_map = self.device != 'cpu' and not is_mps_device(self.device)
         self.model = PaddleOCRVLForConditionalGeneration.from_pretrained(
             model_path,
             key_mapping={
@@ -222,11 +224,11 @@ class ModelPaddleOCRVL(OfflineOCR):
                 r"^model\.(?!visual\.|projector\.|language_model\.)": r"model.language_model.",
             },
             dtype=model_dtype,
-            device_map=self.device if self.device != 'cpu' else None,
+            device_map=self.device if use_direct_device_map else None,
             local_files_only=True,
         )
 
-        if self.device == 'cpu':
+        if not use_direct_device_map:
             self.model = self.model.to(self.device)
 
         self.model.eval()

@@ -57,13 +57,30 @@ class GraphicsViewInputMixin:
         self._emit_view_state_changed()
 
     def wheelEvent(self, event):
-        delta_y = int(event.angleDelta().y())
+        angle_delta = event.angleDelta()
+        delta_y = int(angle_delta.y())
+        delta_x = int(angle_delta.x())
+        if delta_y == 0 and delta_x == 0 and hasattr(event, "pixelDelta"):
+            pixel_delta = event.pixelDelta()
+            pixel_y = int(pixel_delta.y())
+            pixel_x = int(pixel_delta.x())
+            if pixel_y != 0 and abs(pixel_y) >= abs(pixel_x):
+                delta_y = pixel_y
+
         if delta_y == 0:
             # 横向滚轮/触摸板：不是缩放手势，交回默认处理
             super().wheelEvent(event)
             return
+
+        if hasattr(event, "phase") and event.phase() == Qt.ScrollPhase.ScrollMomentum:
+            # 忽略 macOS 触控板抬手后的惯性阶段，避免缩放继续滑飞
+            event.accept()
+            return
+
         zoom_in_factor = 1.15
-        self._apply_zoom(zoom_in_factor if delta_y > 0 else 1.0 / zoom_in_factor)
+        steps = max(-1.0, min(1.0, delta_y / 120.0))
+        self._apply_zoom(zoom_in_factor ** steps)
+        event.accept()
 
     # ------------------------- 统一交互终结 -------------------------
 
