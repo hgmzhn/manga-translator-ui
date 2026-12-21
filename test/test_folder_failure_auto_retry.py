@@ -1541,3 +1541,50 @@ def test_checkpoint_retirement_failure_survives_incremental_retry_and_final_audi
     audit = build_task_audit_report([source], {source: None}, results, output_folder=str(output))
     assert audit.failed_count == 1 and audit.succeeded_count == audit.skipped_count == 0
     assert "checkpoint busy" in audit.all_issue_entries[0].error
+
+
+def test_folder_retry_completion_event_reuses_verified_skip_json_without_reread(tmp_path, monkeypatch):
+    from manga_translator.utils.path_manager import get_json_path
+
+    source = _create_image(tmp_path / "vol" / "001.png")
+    out = tmp_path / "out"
+    target = _create_image(out / "vol" / "001.png", (0, 200, 0))
+    project = Path(get_json_path(source))
+    project.write_text(json.dumps({source: {"regions": []}}), encoding="utf-8")
+
+    # Pre-verified incremental skip entry must not re-read project JSON or call find_json_path again.
+    reread_calls = []
+    monkeypatch.setattr(
+        app_logic_mod,
+        "read_project_regions",
+        lambda *a, **k: reread_calls.append(("read", a)) or [],
+    )
+    monkeypatch.setattr(
+        app_logic_mod,
+        "find_json_path",
+        lambda *a, **k: reread_calls.append(("find", a)) or str(project),
+    )
+    verified_event = TranslationWorker._completion_event(
+        {
+            "original_path": source,
+            "output_path": target,
+            "json_path": str(project),
+            "json_verified": True,
+            "skipped": True,
+        }
+    )
+    assert verified_event["json_path"] == os.path.abspath(str(project))
+    assert verified_event["skipped"] is True
+    assert reread_calls == []
+
+    # Unverified entries (e.g. retries / silent saves) must still validate via read_project_regions.
+    unverified_event = TranslationWorker._completion_event(
+        {
+            "original_path": source,
+            "output_path": target,
+            "json_path": str(project),
+            "skipped": False,
+        }
+    )
+    assert unverified_event["json_path"] == os.path.abspath(str(project))
+    assert [kind for kind, _ in reread_calls] == ["find", "read"]

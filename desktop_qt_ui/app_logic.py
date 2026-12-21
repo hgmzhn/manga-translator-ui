@@ -2638,12 +2638,18 @@ class TranslationWorker(QObject):
         output = entry.get("output_path")
         project = None
         if entry.get("skip_reason") != "existing_output_without_project":
-            sidecar = find_json_path(source)
-            candidate = entry.get("json_path") or sidecar
-            if candidate and read_project_regions(
-                candidate, source, sidecar=bool(sidecar and path_key(candidate) == path_key(sidecar)),
-            ) is not None:
+            candidate = entry.get("json_path")
+            if candidate and entry.get("json_verified"):
+                # Already validated against this exact page by batch_skip.plan_batch_inputs;
+                # avoid re-opening and re-parsing thousands of JSON files on large skips.
                 project = os.path.abspath(candidate)
+            else:
+                sidecar = find_json_path(source)
+                candidate = candidate or sidecar
+                if candidate and read_project_regions(
+                    candidate, source, sidecar=bool(sidecar and path_key(candidate) == path_key(sidecar)),
+                ) is not None:
+                    project = os.path.abspath(candidate)
         return {
             "source_path": os.path.abspath(source),
             "output_path": os.path.abspath(output) if output else None,
@@ -3276,6 +3282,11 @@ class TranslationWorker(QObject):
                         "success": True, "original_path": source_path, "output_path": output_path,
                         "skipped": skipped, "skip_reason": self._get_context_value(ctx, "skip_reason"),
                         "json_path": self._get_context_value(ctx, "json_path"),
+                        "json_verified": bool(
+                            skipped
+                            and not progress_context["in_retry"]
+                            and self._get_context_value(ctx, "_json_path_verified", False)
+                        ),
                     }
                     progress_context["round_hooks"][key] = event
                     if progress_context["in_retry"]:
