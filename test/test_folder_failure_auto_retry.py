@@ -1577,6 +1577,21 @@ def test_folder_retry_completion_event_reuses_verified_skip_json_without_reread(
     assert verified_event["skipped"] is True
     assert reread_calls == []
 
+    # Initial incremental skip without save_text/resume sets skip_project_lookup so thousands of
+    # pre-existing JSON sidecars are never opened or parsed during large skips.
+    skip_no_project_event = TranslationWorker._completion_event(
+        {
+            "original_path": source,
+            "output_path": target,
+            "json_path": None,
+            "skipped": True,
+            "skip_project_lookup": True,
+        }
+    )
+    assert skip_no_project_event["json_path"] is None
+    assert skip_no_project_event["skipped"] is True
+    assert reread_calls == []
+
     # Unverified entries (e.g. retries / silent saves) must still validate via read_project_regions.
     unverified_event = TranslationWorker._completion_event(
         {
@@ -1588,3 +1603,68 @@ def test_folder_retry_completion_event_reuses_verified_skip_json_without_reread(
     )
     assert unverified_event["json_path"] == os.path.abspath(str(project))
     assert [kind for kind, _ in reread_calls] == ["find", "read"]
+
+
+def test_folder_skip_without_save_text_avoids_project_json_rereads_end_to_end(tmp_path, monkeypatch):
+    from manga_translator.utils.path_manager import get_json_path
+
+    vol = tmp_path / "vol"
+    out = tmp_path / "out"
+    pages = [_create_image(vol / f"{i:03d}.png") for i in range(10)]
+    for i, src in enumerate(pages):
+        _create_image(out / "vol" / f"{i:03d}.png", (0, 200, 0))
+        project = Path(get_json_path(src))
+        project.write_text(json.dumps({src: {"regions": []}}), encoding="utf-8")
+
+    reread_calls = []
+    monkeypatch.setattr(
+        app_logic_mod,
+        "read_project_regions",
+        lambda *a, **k: reread_calls.append(("read", a)) or [],
+    )
+    monkeypatch.setattr(
+        app_logic_mod,
+        "find_json_path",
+        lambda *a, **k: reread_calls.append(("find", a)) or None,
+    )
+
+    config_dict = {
+        "cli": {
+            "overwrite": False,
+            "save_text": False,
+            "load_text": False,
+            "batch_size": 4,
+            "file_retry_count": 1,
+            "use_gpu": False,
+        },
+        "render": {},
+        "upscale": {},
+        "translator": {"translator": "none"},
+        "detector": {},
+        "colorizer": {},
+        "inpainter": {},
+        "ocr": {},
+    }
+    worker = TranslationWorker(
+        pages,
+        config_dict,
+        str(out),
+        REPO_ROOT,
+        file_to_folder_map=dict.fromkeys(pages, str(vol)),
+    )
+    completed_events = []
+    finished_results = []
+    errors = []
+    worker.file_completed.connect(completed_events.append)
+    worker.finished.connect(finished_results.append)
+    worker.error.connect(errors.append)
+
+    asyncio.run(worker._do_processing())
+
+    assert not errors
+    assert len(finished_results) == 1
+    assert len(finished_results[0]) == 10
+    assert all(entry.get("skipped") for entry in finished_results[0])
+    assert len(completed_events) == 10
+    assert all(ev.get("skipped") is True and ev.get("json_path") is None for ev in completed_events)
+    assert reread_calls == []

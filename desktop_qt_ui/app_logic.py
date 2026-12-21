@@ -2643,6 +2643,10 @@ class TranslationWorker(QObject):
                 # Already validated against this exact page by batch_skip.plan_batch_inputs;
                 # avoid re-opening and re-parsing thousands of JSON files on large skips.
                 project = os.path.abspath(candidate)
+            elif entry.get("skip_project_lookup"):
+                # Initial incremental skip with save_text/load_text/context disabled:
+                # no project JSON was created or modified; avoid reading thousands of sidecars.
+                project = None
             else:
                 sidecar = find_json_path(source)
                 candidate = candidate or sidecar
@@ -3278,14 +3282,20 @@ class TranslationWorker(QObject):
                         output_path, source_path, workflow_mode_key, 0 if skipped else progress_context["round_minimum"],
                     ):
                         return
+                    json_path = self._get_context_value(ctx, "json_path")
                     event = {
                         "success": True, "original_path": source_path, "output_path": output_path,
                         "skipped": skipped, "skip_reason": self._get_context_value(ctx, "skip_reason"),
-                        "json_path": self._get_context_value(ctx, "json_path"),
+                        "json_path": json_path,
                         "json_verified": bool(
                             skipped
                             and not progress_context["in_retry"]
                             and self._get_context_value(ctx, "_json_path_verified", False)
+                        ),
+                        "skip_project_lookup": bool(
+                            skipped
+                            and not progress_context["in_retry"]
+                            and not json_path
                         ),
                     }
                     progress_context["round_hooks"][key] = event
