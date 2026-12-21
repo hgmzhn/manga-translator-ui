@@ -110,23 +110,22 @@ class FileCatalogSnapshot:
     _node_coords_by_key: Optional[dict[str, tuple[tuple[int, ...], ...]]] = field(
         default=None, init=False, repr=False, compare=False
     )
-    _unique_json_count: Optional[int] = field(
+    _unique_json_counts: Optional[dict[str, int]] = field(
         default=None, init=False, repr=False, compare=False
     )
 
     @property
     def unique_json_count(self) -> int:
         """Return lexically deduplicated project JSON count without disk syscalls."""
-        cached = self._unique_json_count
-        if cached is not None:
-            return cached
-        raw_values = {path for path in self.json_by_file.values() if path}
-        if not raw_values:
-            count = 0
-        else:
-            count = len({os.path.normcase(os.path.normpath(path)) for path in raw_values})
-        object.__setattr__(self, "_unique_json_count", count)
-        return count
+        counts = self._unique_json_counts
+        if counts is None:
+            counts = {}
+            for path in self.json_by_file.values():
+                if path:
+                    key = canonical_path_key(path)
+                    counts[key] = counts.get(key, 0) + 1
+            object.__setattr__(self, "_unique_json_counts", counts)
+        return len(counts)
 
     def _get_node_coords_by_key(self) -> dict[str, tuple[tuple[int, ...], ...]]:
         """惰性构建并缓存规范化源路径到目录树节点坐标的映射索引。"""
@@ -302,7 +301,22 @@ class FileCatalogSnapshot:
         result = replace(self, roots=roots, json_by_file=self.json_by_file | new_json if new_json else self.json_by_file)
         object.__setattr__(result, "_node_coords_by_key", index)
         if not new_json:
-            object.__setattr__(result, "_unique_json_count", self._unique_json_count)
+            object.__setattr__(result, "_unique_json_counts", self._unique_json_counts)
+        elif self._unique_json_counts is not None:
+            counts = self._unique_json_counts.copy()
+            for file_key, new_path in new_json.items():
+                old_path = self.json_by_file.get(file_key)
+                if old_path:
+                    old_key = canonical_path_key(old_path)
+                    remaining = counts.get(old_key, 0) - 1
+                    if remaining > 0:
+                        counts[old_key] = remaining
+                    else:
+                        counts.pop(old_key, None)
+                if new_path:
+                    new_key = canonical_path_key(new_path)
+                    counts[new_key] = counts.get(new_key, 0) + 1
+            object.__setattr__(result, "_unique_json_counts", counts)
         return result
 
     def with_files_translated(

@@ -537,10 +537,32 @@ class BatchEditPanel(CardWidget):
         if not raw_values:
             count = 0
         else:
-            count = len({os.path.normcase(os.path.normpath(path)) for path in raw_values})
+            count = len({os.path.normcase(os.path.abspath(path)) for path in raw_values})
         if hasattr(self, "_scope_count_cached"):
             self._scope_count_cached = count
         return count
+
+    @staticmethod
+    def _fast_realpath(path: str, dir_real_cache: dict[str, str]) -> str:
+        """Resolve realpath using a per-directory cache; only stat leaf symlinks or 8.3 names."""
+        abs_path = os.path.abspath(path)
+        parent, name = os.path.split(abs_path)
+        parent_key = os.path.normcase(parent)
+        real_parent = dir_real_cache.get(parent_key)
+        if real_parent is None:
+            real_parent = os.path.realpath(parent)
+            dir_real_cache[parent_key] = real_parent
+        if not name:
+            return real_parent
+        candidate = os.path.join(real_parent, name)
+        try:
+            return (
+                os.path.realpath(candidate)
+                if ("~" in name or os.path.islink(candidate))
+                else candidate
+            )
+        except OSError:
+            return os.path.realpath(abs_path)
 
     def _json_paths(self) -> list[str]:
         seen: dict[str, str] = {}
@@ -551,24 +573,7 @@ class BatchEditPanel(CardWidget):
                 continue
             seen_raw.add(json_path)
             abs_path = os.path.abspath(json_path)
-            parent, name = os.path.split(abs_path)
-            parent_key = os.path.normcase(parent)
-            real_parent = dir_real_cache.get(parent_key)
-            if real_parent is None:
-                real_parent = os.path.realpath(parent)
-                dir_real_cache[parent_key] = real_parent
-            if not name:
-                resolved = real_parent
-            else:
-                candidate = os.path.join(real_parent, name)
-                try:
-                    resolved = (
-                        os.path.realpath(candidate)
-                        if ("~" in name or os.path.islink(candidate))
-                        else candidate
-                    )
-                except OSError:
-                    resolved = os.path.realpath(abs_path)
+            resolved = BatchEditPanel._fast_realpath(abs_path, dir_real_cache)
             key = os.path.normcase(resolved)
             seen.setdefault(key, abs_path)
         return list(seen.values())
@@ -889,8 +894,20 @@ class BatchEditPanel(CardWidget):
         )
         if not current_json:
             return None
-        target_keys = {os.path.normcase(os.path.realpath(path)) for path in target_paths if path}
-        return current if os.path.normcase(os.path.realpath(current_json)) in target_keys else None
+        dir_real_cache: dict[str, str] = {}
+        current_key = os.path.normcase(
+            BatchEditPanel._fast_realpath(current_json, dir_real_cache)
+        )
+        for path in target_paths:
+            if (
+                path
+                and os.path.normcase(
+                    BatchEditPanel._fast_realpath(path, dir_real_cache)
+                )
+                == current_key
+            ):
+                return current
+        return None
 
     def _translate_fallback(self, key: str, **kwargs) -> str:
         t_func = getattr(self, "_t", None)

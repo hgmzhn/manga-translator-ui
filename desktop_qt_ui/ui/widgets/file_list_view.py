@@ -9,7 +9,7 @@ from collections import OrderedDict
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Optional
 
-from manga_translator.output_paths import OutputLayout, valid_output
+from manga_translator.output_paths import OutputLayout, _readable_image, valid_output
 from PyQt6.QtCore import (
     QAbstractItemModel,
     QEvent,
@@ -689,6 +689,14 @@ class FileCatalogModel(QAbstractItemModel):
             matches.append(direct)
         return matches
 
+    @staticmethod
+    def _same_optional_path(left: Optional[str], right: Optional[str]) -> bool:
+        if left == right:
+            return True
+        if not left or not right:
+            return False
+        return canonical_path_key(left) == canonical_path_key(right)
+
     def _is_already_matching_translated(
         self,
         item: _CatalogItem,
@@ -699,13 +707,18 @@ class FileCatalogModel(QAbstractItemModel):
         checked: CheckedOutput | None,
     ) -> bool:
         """Return True when applying this completion would be a strict no-op."""
-        if item.failed or item.task_status == "pending" or item_key in self._pending_overwrites:
+        if (
+            item.failed
+            or item.outputs_checking
+            or item.task_status == "pending"
+            or item_key in self._pending_overwrites
+        ):
             return False
         if not item.is_translated or item.translated_count != 1:
             return False
-        if norm_output and item.output_path != norm_output:
+        if norm_output and not self._same_optional_path(item.output_path, norm_output):
             return False
-        if norm_json and item.json_path != norm_json:
+        if norm_json and not self._same_optional_path(item.json_path, norm_json):
             return False
         if checked is None or item.output_check is None:
             return False
@@ -720,6 +733,7 @@ class FileCatalogModel(QAbstractItemModel):
         entries: list[dict],
         *,
         snapshot: Optional[FileCatalogSnapshot] = None,
+        evicted_thumbnail_keys: Optional[list[tuple]] = None,
     ) -> tuple[str, ...]:
         """批量增量更新匹配图片的已翻译路径、输出时间戳及父文件夹进度。"""
         if not entries:
@@ -749,14 +763,25 @@ class FileCatalogModel(QAbstractItemModel):
                 continue
 
             is_skipped = bool(entry.get("skipped"))
+            check_matches_paths = (
+                isinstance(provided_check, CheckedOutput)
+                and self._same_optional_path(provided_check.output_path, norm_output)
+                and (
+                    self._same_optional_path(provided_check.json_path, norm_json)
+                    if not norm_output
+                    else (
+                        provided_check.json_path is None
+                        or self._same_optional_path(provided_check.json_path, norm_json)
+                    )
+                )
+            )
             # Memory-only no-op shortcut for incremental-skip notifications when worker
             # already captured a versioned CheckedOutput and every catalog item already
             # matches that exact translated state.
             if (
                 is_skipped
                 and candidates
-                and isinstance(provided_check, CheckedOutput)
-                and provided_check.output_path == norm_output
+                and check_matches_paths
                 and all(
                     self._is_already_matching_translated(
                         item,
@@ -770,20 +795,56 @@ class FileCatalogModel(QAbstractItemModel):
             ):
                 continue
 
-            if (
+            has_usable_check = (
                 isinstance(provided_check, CheckedOutput)
-                and provided_check.output_path == norm_output
-                and provided_check.json_path == norm_json
-                and provided_check.project == (is_json_only or not norm_output)
-            ):
+                and self._same_optional_path(provided_check.output_path, norm_output)
+                and self._same_optional_path(provided_check.json_path, norm_json)
+                and (
+                    provided_check.project == (is_json_only or not norm_output)
+                    if self._task_active
+                    else (provided_check.project if not norm_output else True)
+                )
+            )
+            if has_usable_check:
                 checked = provided_check
-                if norm_output and not valid_output(
-                    norm_output,
-                    text_output=text_export or (not self._task_active and requires_output),
-                    layout=self._task_layout,
-                    verified_only=self._task_layout is not None,
-                ):
-                    continue
+                if norm_output:
+                    effective_text = (
+                        text_export
+                        or checked.project
+                        or (not self._task_active and requires_output)
+                    )
+                    is_image_output = (
+                        not effective_text
+                        and os.path.splitext(norm_output)[1].lower() in SUPPORTED_IMAGE_EXTENSIONS
+                    )
+                    if self._task_layout is not None:
+                        if is_image_output:
+                            if self._task_layout.verified_images.get(canonical_path_key(norm_output)) != checked.version:
+                                if not valid_output(
+                                    norm_output,
+                                    text_output=False,
+                                    layout=self._task_layout,
+                                    verified_only=True,
+                                ):
+                                    continue
+                        elif getattr(self._task_layout, "_before", None):
+                            if not valid_output(
+                                norm_output,
+                                text_output=effective_text,
+                                layout=self._task_layout,
+                                verified_only=True,
+                            ):
+                                continue
+                    elif is_image_output:
+                        cached_ok = _readable_image.peek(norm_output, checked.version)
+                        if cached_ok is False:
+                            continue
+                        if cached_ok is None and not valid_output(
+                            norm_output,
+                            text_output=False,
+                            fast_image_check=True,
+                        ):
+                            continue
                 if not checked.still_current():
                     continue
             else:
@@ -835,6 +896,8 @@ class FileCatalogModel(QAbstractItemModel):
                     checked=checked,
                 ):
                     continue
+                if evicted_thumbnail_keys is not None:
+                    evicted_thumbnail_keys.append(item.thumbnail_key)
                 if norm_json:
                     item.json_path = norm_json
                 if norm_output:
@@ -1821,26 +1884,19 @@ class FileListView(TreeView):
         """批量将对应源图片标记为已翻译，并在确实发生变更时一次性刷新缩略图与视图。"""
         if not entries:
             return ()
-        old_cache_keys: dict[str, tuple] = {}
-        thumb_size = self._thumbnail_size
-        for entry in entries:
-            source_path = entry.get("source_path") if isinstance(entry, dict) else None
-            if not source_path:
-                continue
-            for existing_item in self.catalog_model._matching_items(source_path):
-                old_cache_keys.setdefault(
-                    existing_item.path,
-                    (*existing_item.thumbnail_key, thumb_size),
-                )
+        track_evictions = bool(self._thumbnail_cache or self._thumbnail_pending)
+        evicted_thumb_keys: list[tuple] | None = [] if track_evictions else None
         updated_paths = self.catalog_model.mark_files_translated(
             entries,
             snapshot=snapshot,
+            evicted_thumbnail_keys=evicted_thumb_keys,
         )
         if not updated_paths:
             return ()
-        for path in updated_paths:
-            old_cache_key = old_cache_keys.get(path)
-            if old_cache_key is not None:
+        if evicted_thumb_keys:
+            thumb_size = self._thumbnail_size
+            for old_thumb_key in evicted_thumb_keys:
+                old_cache_key = (*old_thumb_key, thumb_size)
                 self._thumbnail_pending.discard((self._view_generation, old_cache_key))
                 self._thumbnail_cache.pop(old_cache_key, None)
         self._schedule_visible_thumbnail_loads()

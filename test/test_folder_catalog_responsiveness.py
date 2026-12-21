@@ -2316,20 +2316,40 @@ def test_batch_edit_panel_20k_snapshot_avoids_realpath_and_preserves_symlink_ded
         # Repeated pushes with unchanged json_by_file (e.g. incremental skips) are O(1).
         for _ in range(500):
             panel.set_catalog_snapshot(snapshot)
-        # Incremental JSON additions also never call os.path.realpath on the UI thread.
+        # Incremental JSON additions also never call os.path.realpath on the UI thread,
+        # and incremental unique_json_count tracking keeps 200 sequential additions fast.
         cur = snapshot
-        for i in range(10_700, 10_750):
+        for i in range(10_700, 10_900):
             src = snapshot.files[i]
             new_json = str(tmp_path / f"added_{i}_translations.json")
             cur = cur.with_file_translated(src, json_path=new_json)
             panel.set_catalog_snapshot(cur)
+        # Reassigning an existing entry to a shared JSON decrements the replaced count accurately.
+        shared_json = str(tmp_path / "added_10700_translations.json")
+        cur_shared = cur.with_file_translated(snapshot.files[10_701], json_path=shared_json)
+        assert cur_shared.unique_json_count == 10_899
+        # Original snapshot retains its immutable count.
+        assert cur.unique_json_count == 10_900
         elapsed = time.perf_counter() - t0
 
     assert realpath_calls == 0
-    assert "10750" in panel.scope_label.text()
+    assert "10900" in panel.scope_label.text()
     assert elapsed < 2.0
 
-    # When batch edit actually runs (_json_paths), symlink aliases (dir + file) still deduplicate accurately.
+    # Relative and absolute spellings of the same JSON file must deduplicate to 1.
+    from services.file_list_data_service import FileCatalogSnapshot
+
+    rel_sample = os.path.join("subdir", "rel_sample_translations.json")
+    abs_sample = os.path.abspath(rel_sample)
+    rel_snapshot = FileCatalogSnapshot(
+        1, (), (), (), (), (), {}, {}, {"a": abs_sample, "b": rel_sample}
+    )
+    assert rel_snapshot.unique_json_count == 1
+    panel.set_catalog_snapshot(SimpleNamespace(json_by_file={"a": abs_sample, "b": rel_sample}))
+    assert "1" in panel.scope_label.text()
+
+    # When batch edit actually runs (_json_paths / _conflicting_editor_image),
+    # directory aliases (symlink or NTFS junction) and file symlinks deduplicate accurately.
     real_dir = tmp_path / "real_dir"
     link_dir = tmp_path / "link_dir"
     real_dir.mkdir()
@@ -2337,32 +2357,56 @@ def test_batch_edit_panel_20k_snapshot_avoids_realpath_and_preserves_symlink_ded
     j2 = real_dir / "02_translations.json"
     j1.write_text("{}", encoding="utf-8")
     j2.write_text("{}", encoding="utf-8")
+    alias_created = False
     try:
         link_dir.symlink_to(real_dir, target_is_directory=True)
-    except OSError as exc:
-        pytest.skip(f"Directory symlinks unavailable: {exc}")
-
-    entries = {
-        str(real_dir / "01.png"): str(j1),
-        str(link_dir / "01.png"): str(link_dir / "01_translations.json"),
-        str(real_dir / "02.png"): str(j2),
-        str(link_dir / "02.png"): str(link_dir / "02_translations.json"),
-    }
-    file_link = real_dir / "alias_01_translations.json"
-    try:
-        file_link.symlink_to(j1)
-        entries[str(real_dir / "alias_01.png")] = str(file_link)
+        alias_created = True
     except OSError:
-        pass
+        if os.name == "nt":
+            import subprocess
 
-    symlink_panel = SimpleNamespace(_json_by_file=entries)
-    realpath_calls = 0
-    with monkeypatch.context() as patch:
-        patch.setattr(os.path, "realpath", counting_realpath)
-        deduped = BatchEditPanel._json_paths(symlink_panel)
-    assert len(deduped) == 2
-    # Directory realpath caching keeps realpath calls proportional to directories + actual file symlinks.
-    assert realpath_calls <= 3
+            res = subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(link_dir), str(real_dir)],
+                capture_output=True,
+                check=False,
+            )
+            alias_created = res.returncode == 0 and link_dir.exists()
+
+    if alias_created:
+        entries = {
+            str(real_dir / "01.png"): str(j1),
+            str(link_dir / "01.png"): str(link_dir / "01_translations.json"),
+            str(real_dir / "02.png"): str(j2),
+            str(link_dir / "02.png"): str(link_dir / "02_translations.json"),
+        }
+        file_link = real_dir / "alias_01_translations.json"
+        try:
+            file_link.symlink_to(j1)
+            entries[str(real_dir / "alias_01.png")] = str(file_link)
+        except OSError:
+            pass
+
+        symlink_panel = SimpleNamespace(
+            _json_by_file=entries,
+            _editor_image_getter=lambda: str(real_dir / "01.png"),
+        )
+        realpath_calls = 0
+        with monkeypatch.context() as patch:
+            patch.setattr(os.path, "realpath", counting_realpath)
+            deduped = BatchEditPanel._json_paths(symlink_panel)
+        assert len(deduped) == 2
+        # Directory realpath caching keeps realpath calls proportional to directories + actual file symlinks.
+        assert realpath_calls <= 3
+
+        # Conflict check over 1,000 targets must also use directory realpath caching and catch aliases.
+        many_targets = [str(real_dir / f"bulk_{i:04d}_translations.json") for i in range(1000)]
+        many_targets.append(str(link_dir / "01_translations.json"))
+        realpath_calls = 0
+        with monkeypatch.context() as patch:
+            patch.setattr(os.path, "realpath", counting_realpath)
+            conflict = BatchEditPanel._conflicting_editor_image(symlink_panel, many_targets)
+        assert conflict == str(real_dir / "01.png")
+        assert realpath_calls <= 3
 
 
 def test_20k_large_skip_main_thread_responsiveness_and_batching(tmp_path, request, monkeypatch):
@@ -2526,6 +2570,225 @@ def test_20k_large_skip_main_thread_responsiveness_and_batching(tmp_path, reques
     assert sum(root.translated_count for root in workspace.catalog_model.snapshot.roots) == 8_249
     assert "8249" in panel.scope_label.text()
     assert elapsed_apply < 3.0
+
+
+def test_skip_edge_cases_case_insensitive_noop_editor_no_gui_decode_pending_json_and_preliminary(
+    tmp_path, request, monkeypatch
+):
+    import json
+    import threading
+    import time
+
+    from editor.controller_document_service import EditorControllerDocumentService
+    from editor.editor_logic import EditorLogic
+    from editor.file_list_model import FileListModel
+    from services.task_audit_service import CheckedOutput
+    from ui.main_window import MainWindow
+    from ui.widgets.file_list_view import FileCatalogModel
+
+    from manga_translator import output_paths
+    from manga_translator.output_paths import OutputLayout, valid_output
+
+    src_dir = tmp_path / "vol"
+    out_dir = tmp_path / "out"
+    src_dir.mkdir()
+    out_dir.mkdir()
+    p0 = _save_dummy_image(src_dir / "000.png", "white")
+    p1 = _save_dummy_image(src_dir / "001.png", "white")
+    p2 = _save_dummy_image(src_dir / "002.png", "white")
+    out0 = _save_dummy_image(out_dir / "vol" / "000.png", "green")
+    out1 = _save_dummy_image(out_dir / "vol" / "001.png", "green")
+    bad_out = out_dir / "vol" / "002.png"
+    bad_out.write_bytes(b"corrupt")
+
+    layout = OutputLayout([str(src_dir)], ())
+    assert valid_output(out0, layout=layout)
+    assert valid_output(out1, layout=layout)
+    chk0 = CheckedOutput.capture(out0, time.perf_counter_ns())
+    chk1 = CheckedOutput.capture(out1, time.perf_counter_ns())
+    assert chk0 is not None and chk1 is not None
+
+    # 1. Case-insensitive path spelling (e.g. Windows drive letter case) still hits zero-stat no-op.
+    snap_verified = build_file_catalog_snapshot([str(src_dir)], output_folder=str(out_dir))
+    model = FileCatalogModel()
+    model.set_snapshot(snap_verified)
+    model.prepare_for_task_run([p0, p1, p2], overwrite=False, output_layout=layout)
+    if os.name == "nt":
+        flipped_out0 = out0[0].swapcase() + out0[1:]
+        flipped_chk0 = CheckedOutput(
+            flipped_out0, chk0.output_mtime_ns, chk0.completed_ns, chk0.version, None, False
+        )
+        stat_calls = []
+        orig_stat = os.stat
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "stat", lambda p, *a, **k: (stat_calls.append(p), orig_stat(p, *a, **k))[1])
+            updated = model.mark_files_translated(
+                [{"source_path": p0, "output_path": flipped_out0, "output_check": flipped_chk0, "skipped": True}]
+            )
+        assert updated == ()
+        assert stat_calls == []
+
+    # 2. Newly applied worker-verified output performs only 1 os.stat on the GUI thread (no duplicate stat).
+    snap_clean = build_file_catalog_snapshot([str(src_dir)], output_folder=None)
+    m_stat = FileCatalogModel()
+    m_stat.set_snapshot(snap_clean)
+    m_stat.prepare_for_task_run([p0, p1, p2], overwrite=False, output_layout=layout)
+    stat_calls = []
+    orig_stat = os.stat
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "stat", lambda p, *a, **k: (stat_calls.append(p), orig_stat(p, *a, **k))[1])
+        updated = m_stat.mark_files_translated(
+            [{"source_path": p0, "output_path": out0, "output_check": chk0, "skipped": True}]
+        )
+    assert updated == (p0,)
+    assert len(stat_calls) == 1
+
+    # 3. EditorView (layout=None, workflow=normal) never full-decodes PIL pixels on GUI thread
+    #    and still honors CheckedOutput(project=True) to reject .mt-pending JSON outputs.
+    editor_model = FileCatalogModel()
+    editor_model.set_snapshot(snap_clean)
+    output_paths._readable_image.cache_clear()
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            output_paths,
+            "check_image",
+            lambda _p: pytest.fail("EditorView GUI thread must not full-decode images"),
+        )
+        assert editor_model.mark_files_translated(
+            [{"source_path": p0, "output_path": out0, "output_check": chk0, "skipped": True}]
+        ) == (p0,)
+
+    pending_json = src_dir / "001_translations.json"
+    pending_json.write_text(json.dumps({p1: {"regions": []}}), encoding="utf-8")
+    (src_dir / "001_translations.json.mt-pending").write_text("pending", encoding="utf-8")
+    chk_pending_proj = CheckedOutput.capture(
+        str(pending_json), time.perf_counter_ns(), json_path=str(pending_json), project=True
+    )
+    assert chk_pending_proj is not None
+    assert editor_model.mark_files_translated(
+        [
+            {
+                "source_path": p1,
+                "output_path": str(pending_json),
+                "json_path": str(pending_json),
+                "output_check": chk_pending_proj,
+            }
+        ]
+    ) == ()
+
+    # 4. MainWindow._on_files_translated does not leak rejected corrupt outputs to editor_logic,
+    #    while still forwarding extracted pages absent from the main catalog; and skipped=True
+    #    without new JSON never triggers spurious prefetch eviction or page reloads.
+    main_model = FileCatalogModel()
+    main_model.set_snapshot(snap_clean)
+    ds = EditorControllerDocumentService.__new__(EditorControllerDocumentService)
+    ds._is_shutdown = False
+    ds._prefetch_lock = threading.RLock()
+    ds._prefetch_generation = 1
+    k1 = ds._prefetch_key(p1)
+    ds._prefetched_documents = {k1: object()}
+    ds._prefetch_key_versions = {k1: 1}
+    ds._prefetched_document_versions = {k1: 1}
+    ds._desired_prefetch_keys = {k1}
+    reprefetched: list = []
+    reloaded: list = []
+    ds._prefetch_executor = SimpleNamespace(submit=lambda fn, docs, gen, **kw: reprefetched.append(docs))
+    ds.do_load_image = reloaded.append
+    ds.controller = SimpleNamespace(
+        model=SimpleNamespace(get_source_image_path=lambda: p0, get_regions=lambda: []),
+        export_service=SimpleNamespace(has_unsaved_changes=lambda: False),
+    )
+    editor_emits: list = []
+    editor_logic = EditorLogic.__new__(EditorLogic)
+    editor_logic.controller = SimpleNamespace(document_service=ds)
+    editor_logic._snapshot = snap_clean
+    editor_logic._source_by_key = {
+        os.path.normcase(os.path.abspath(k)): v for k, v in snap_clean.source_by_file.items()
+    }
+    editor_logic.file_model = FileListModel()
+    editor_logic.files_items_translated = SimpleNamespace(emit=editor_emits.append)
+
+    extracted_page = str(tmp_path / "unpacked" / "ext.png")
+    window = SimpleNamespace(
+        main_view=SimpleNamespace(
+            file_list=SimpleNamespace(
+                catalog_model=main_model,
+                mark_files_translated=main_model.mark_files_translated,
+            )
+        ),
+        _file_catalog_snapshot=snap_clean,
+        _pending_task_failure_markers={},
+        editor_logic=editor_logic,
+    )
+    MainWindow._on_files_translated(
+        window,
+        [
+            {"source_path": p0, "output_path": out0, "output_check": chk0, "skipped": True},
+            {"source_path": p1, "output_path": out1, "output_check": chk1, "skipped": True},
+            {"source_path": p2, "output_path": str(bad_out), "json_path": None, "skipped": False},
+            {"source_path": extracted_page, "output_path": out0, "output_check": chk0, "skipped": False},
+        ],
+    )
+    assert main_model.item_for_path(p2).is_translated is False
+    assert editor_logic._snapshot._direct_node(p2).translated_count == 0
+    # Only the non-skipped extracted page may notify document_service; skipped p0/p1 must not.
+    assert reprefetched == []
+    assert reloaded == []
+    # Non-skipped write for p1 still evicts prefetch and schedules reprefetch.
+    MainWindow._on_files_translated(
+        window,
+        [{"source_path": p1, "output_path": out1, "output_check": chk1, "skipped": False}],
+    )
+    assert len(reprefetched) == 1
+
+    # 5. Phase-1 preliminary scan interleaving: apply_scan_progress + live skipped completions + final_snap.
+    prelims = []
+    progress_updates = []
+    final_snap = build_file_catalog_snapshot(
+        [str(src_dir)],
+        generation=5,
+        output_folder=str(out_dir),
+        on_preliminary=prelims.append,
+        on_progress=progress_updates.append,
+    )
+    assert len(prelims) == 1 and progress_updates
+    ws = managed_widget(request, FileWorkspace())
+    batch_pushes = []
+    prelim_window = SimpleNamespace(
+        main_view=SimpleNamespace(
+            file_list=ws,
+            batch_edit_panel=SimpleNamespace(set_catalog_snapshot=batch_pushes.append),
+        ),
+        _main_catalog_generation=5,
+        _main_catalog_loading=True,
+        _file_catalog_snapshot=snap_clean,
+        _archive_results={},
+        _pending_task_failure_markers={},
+        _pending_editor_open=None,
+        editor_view=None,
+        editor_logic=None,
+        logger=SimpleNamespace(warning=lambda *_: None),
+    )
+    MainWindow._on_main_preliminary_ready(prelim_window, "main", 5, prelims[0])
+    ws.prepare_for_task_run([p0, p1, p2], overwrite=False, output_layout=layout, workflow_mode="normal")
+    # Live skip arrives while item.outputs_checking is True -> must update cleanly without pushing prelim to batch_edit_panel.
+    MainWindow._on_files_translated(
+        prelim_window,
+        [{"source_path": p0, "output_path": out0, "output_check": chk0, "skipped": True}],
+    )
+    assert batch_pushes == []
+    assert ws.catalog_model.item_for_path(p0).is_translated is True
+    # Interleaved scan progress arrives -> counts remain exact.
+    for upd in progress_updates:
+        MainWindow._on_main_progress_ready(prelim_window, "main", 5, upd)
+    folder_item = ws.catalog_model.item_for_path(str(src_dir))
+    assert folder_item.outputs_checking is False
+    assert folder_item.translated_count == 2
+    assert folder_item.scanned_count == 3
+    # Final verified snapshot reconciles cleanly and pushes once to batch_edit_panel.
+    MainWindow._on_main_catalog_ready(prelim_window, "main", 5, final_snap)
+    assert len(batch_pushes) == 1
+    assert ws.catalog_model.item_for_path(str(src_dir)).translated_count == 2
 
 
 if __name__ == "__main__":

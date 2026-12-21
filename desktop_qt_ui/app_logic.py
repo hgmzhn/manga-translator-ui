@@ -2974,15 +2974,16 @@ class TranslationWorker(QObject):
                         return
                     output_path = self._get_context_value(ctx, 'output_path')
                     json_path = self._get_context_value(ctx, 'json_path')
+                    skipped = bool(self._get_context_value(ctx, 'skipped', False))
                     skip_reason = self._get_context_value(ctx, 'skip_reason')
-                    if not json_path and skip_reason != 'existing_output_without_project':
+                    if not json_path and not skipped and skip_reason != 'existing_output_without_project':
                         from manga_translator.utils.path_manager import find_json_path
                         json_path = find_json_path(source_path)
                     file_completed_signal.emit({
                         'source_path': os.path.abspath(os.path.normpath(source_path)),
                         'output_path': os.path.abspath(os.path.normpath(output_path)) if output_path else None,
                         'json_path': os.path.abspath(os.path.normpath(json_path)) if json_path else None,
-                        'skipped': bool(self._get_context_value(ctx, 'skipped', False)),
+                        'skipped': skipped,
                     })
                 except Exception:
                     pass
@@ -3578,6 +3579,7 @@ class TranslationRunnable(QRunnable):
     _COMPLETED_BATCH_SIZE = 256
     _COMPLETED_BATCH_INTERVAL_SEC = 0.05
     _PROGRESS_EMIT_INTERVAL_SEC = 0.05
+    _PROGRESS_JUMP_IMMEDIATE_THRESHOLD = 16
 
     def __init__(self, files, config_dict, output_folder, root_dir, file_to_folder_map,
                  finished_callback, error_callback, progress_callback,
@@ -3603,6 +3605,7 @@ class TranslationRunnable(QRunnable):
         self._loop = None
         self._worker = None
         self._last_progress_emit_at = 0.0
+        self._last_emitted_progress_current: Optional[int] = None
         self._progress_lock = threading.Lock()
         self._pending_progress = None
         self._progress_flush_handle = None
@@ -3645,11 +3648,16 @@ class TranslationRunnable(QRunnable):
             self._worker._is_running = False
         task = self._current_task
         loop = self._loop
-        if loop is not None and task is not None and not task.done():
+        if loop is not None and not loop.is_closed():
             try:
-                loop.call_soon_threadsafe(task.cancel)
+                loop.call_soon_threadsafe(self._cancel_flush_handles_on_loop)
             except RuntimeError:
                 pass
+            if task is not None and not task.done():
+                try:
+                    loop.call_soon_threadsafe(task.cancel)
+                except RuntimeError:
+                    pass
     
     def run(self):
         """在线程池中执行"""
@@ -3743,6 +3751,14 @@ class TranslationRunnable(QRunnable):
             self._current_task = None
             self._loop = None
 
+    def _cancel_flush_handles_on_loop(self):
+        if self._completed_flush_handle is not None:
+            self._completed_flush_handle.cancel()
+            self._completed_flush_handle = None
+        if self._progress_flush_handle is not None:
+            self._progress_flush_handle.cancel()
+            self._progress_flush_handle = None
+
     def _schedule_completed_flush_on_loop(self):
         loop = self._loop
         if not self._is_running or loop is None or loop.is_closed():
@@ -3777,7 +3793,10 @@ class TranslationRunnable(QRunnable):
             self._last_completed_flush_at = now
             self._completed_flush_scheduled = False
         if self._is_running and batch:
-            self.signals.files_completed.emit(batch)
+            # Ensure any coalesced progress jump reaches the GUI ahead of file updates.
+            self._flush_pending_progress()
+            if self._is_running:
+                self.signals.files_completed.emit(batch)
 
     def _schedule_progress_flush_on_loop(self, delay: float):
         loop = self._loop
@@ -3803,7 +3822,9 @@ class TranslationRunnable(QRunnable):
             if pending is None or not self._is_running:
                 return
             self._last_progress_emit_at = time.monotonic()
-        self.signals.translation_progress.emit(*pending)
+            self._last_emitted_progress_current = pending[0]
+        if self._is_running:
+            self.signals.translation_progress.emit(*pending)
 
     def _emit_finished(self, results):
         """线程安全地发送完成信号"""
@@ -3904,7 +3925,10 @@ class TranslationRunnable(QRunnable):
 
         if batch is not None:
             if self._is_running:
-                self.signals.files_completed.emit(batch)
+                # Publish any pending progress jump before queued file-completion batches.
+                self._flush_pending_progress()
+                if self._is_running:
+                    self.signals.files_completed.emit(batch)
         elif schedule_timer:
             loop = self._loop
             if loop is not None and not loop.is_closed():
@@ -3932,10 +3956,23 @@ class TranslationRunnable(QRunnable):
             if not self._is_running:
                 return
             elapsed = now - self._last_progress_emit_at
-            if is_terminal or current <= 0 or elapsed >= self._PROGRESS_EMIT_INTERVAL_SEC:
+            last_current = getattr(self, "_last_emitted_progress_current", None)
+            first_nonzero = last_current is not None and last_current <= 0 and current > 0
+            large_jump = (
+                last_current is not None
+                and current - last_current >= self._PROGRESS_JUMP_IMMEDIATE_THRESHOLD
+            )
+            if (
+                is_terminal
+                or current <= 0
+                or elapsed >= self._PROGRESS_EMIT_INTERVAL_SEC
+                or first_nonzero
+                or large_jump
+            ):
                 self._pending_progress = None
                 self._progress_flush_scheduled = False
                 self._last_progress_emit_at = now
+                self._last_emitted_progress_current = current
                 emit_now = True
             else:
                 self._pending_progress = (current, total, message)
@@ -3943,9 +3980,10 @@ class TranslationRunnable(QRunnable):
                     self._progress_flush_scheduled = True
                     schedule_delay = max(0.0, self._PROGRESS_EMIT_INTERVAL_SEC - elapsed)
         if emit_now:
-            self.signals.translation_progress.emit(current, total, message)
-            if is_terminal:
-                self._flush_completed_batch(force=True)
+            if self._is_running:
+                self.signals.translation_progress.emit(current, total, message)
+                if is_terminal:
+                    self._flush_completed_batch(force=True)
         elif schedule_delay is not None:
             loop = self._loop
             if loop is not None and not loop.is_closed():
