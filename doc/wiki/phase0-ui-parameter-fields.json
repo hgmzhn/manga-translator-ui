@@ -14,11 +14,11 @@
     ]
   },
   "baseline_comparison": {
-    "requested_baseline": 112,
-    "layout_parameter_entries": 112,
-    "visible_parameter_fields": 111,
+    "requested_baseline": 113,
+    "layout_parameter_entries": 113,
+    "visible_parameter_fields": 112,
     "difference_from_requested_baseline": -1,
-    "difference_explanation": "The layout has 112 string entries, matching the updated baseline. Its render.font_color entry has a null release default and no None widget branch, leaving 111 visible settings rows (one below 112)."
+    "difference_explanation": "The layout has 113 string entries, matching the updated baseline. Its render.font_color entry has a null release default and no None widget branch, leaving 112 visible settings rows (one below 113)."
   },
   "visible_fields": [
     {
@@ -86,6 +86,12 @@
       "page": "General",
       "control": "int-input",
       "default_source": "config/config-example.json (release) -> desktop_qt_ui/core/config_models.py#CliSettings.attempts"
+    },
+    {
+      "key": "cli.file_retry_count",
+      "page": "General",
+      "control": "int-input",
+      "default_source": "config/config-example.json (release) -> desktop_qt_ui/core/config_models.py#CliSettings.file_retry_count"
     },
     {
       "key": "cli.batch_size",
@@ -700,6 +706,6 @@
   ],
   "reproduction": {
     "command": "uv run --no-sync python doc/wiki/verify_phase0_ui_parameter_fields.py",
-      "expected_result": "PASS: layout=112, fixed-actions=3, visible=111, baseline-delta=-1, excluded=render.font_color"
+      "expected_result": "PASS: layout=113, fixed-actions=3, visible=112, baseline-delta=-1, excluded=render.font_color"
   }
 }

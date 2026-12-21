@@ -9,6 +9,7 @@ generation + ``threading.Event`` 取消；纯逻辑全在 ``batch_edit_engine`` 
 from __future__ import annotations
 
 import threading
+from concurrent.futures import CancelledError as FutureCancelledError
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Iterable, Optional, Sequence
 
@@ -35,6 +36,7 @@ class BatchEditService(QObject):
     scan_ready = pyqtSignal(int, object)        # generation, ScanResult
     apply_ready = pyqtSignal(int, object)       # generation, ApplyReport
     restore_ready = pyqtSignal(int, object)     # generation, RestoreReport
+    cancelled = pyqtSignal(str, int, object)    # channel, generation, partial report or None
     progress = pyqtSignal(str, int, int, int)   # channel, generation, done, total
     error = pyqtSignal(str, int, str)           # channel, generation, message
 
@@ -133,7 +135,21 @@ class BatchEditService(QObject):
     def _on_done(self, channel: str, generation: int, future: Future) -> None:
         try:
             result = future.result()
-        except BatchEditCancelled:
+        except FutureCancelledError:
+            with self._lock:
+                if self._futures.get(channel) is future:
+                    self._futures.pop(channel, None)
+            return
+        except BatchEditCancelled as exc:
+            with self._lock:
+                shutdown = self._shutdown
+                if self._futures.get(channel) is future:
+                    self._futures.pop(channel, None)
+            if not shutdown and channel in (CHANNEL_APPLY, CHANNEL_RESTORE) and exc.report is not None:
+                try:
+                    self.cancelled.emit(channel, generation, exc.report)
+                except RuntimeError:
+                    pass
             return
         except Exception as exc:  # noqa: BLE001 - 后台异常必须回到 UI，不能吞
             if self._is_active(channel, generation):
@@ -144,10 +160,16 @@ class BatchEditService(QObject):
             return
 
         with self._lock:
-            active = not self._shutdown and self._generations.get(channel) == generation
+            shutdown = self._shutdown
+            active = not shutdown and self._generations.get(channel) == generation
             if self._futures.get(channel) is future:
                 self._futures.pop(channel, None)
         if not active:
+            if not shutdown and isinstance(result, (ApplyReport, RestoreReport)):
+                try:
+                    self.cancelled.emit(channel, generation, result)
+                except RuntimeError:
+                    pass
             return
         try:
             if isinstance(result, ScanResult):

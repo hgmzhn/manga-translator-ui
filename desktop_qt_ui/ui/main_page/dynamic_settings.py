@@ -20,12 +20,12 @@ from qfluentwidgets import (
 )
 from qfluentwidgets import LineEdit as FluentLineEdit
 from qfluentwidgets import PushButton as QPushButton
+from utils.font_list import FontComboBox, set_system_fonts_enabled
 
 from ui.widgets.hover_hint import set_hover_hint
 from ui.widgets.toggle_switch import ToggleSwitch
 from ui.widgets.wheel_filter import NoWheelComboBox as QComboBox
 from ui.widgets.widget_cleanup import clear_layout
-from utils.font_list import FontComboBox, set_system_fonts_enabled
 
 
 class IntRangeValidator(QIntValidator):
@@ -261,6 +261,27 @@ def _drop_cached_settings_widget_refs(view):
         if hasattr(view, attr):
             delattr(view, attr)
     view._highlighted_rows = []
+    view._settings_rows_by_key = {}
+    view._settings_tab_by_key = {}
+
+
+def _register_setting_row(view, full_key: str, row: QWidget, parent_layout) -> None:
+    if not full_key:
+        return
+    rows_by_key = getattr(view, "_settings_rows_by_key", None)
+    if not isinstance(rows_by_key, dict):
+        rows_by_key = {}
+        view._settings_rows_by_key = rows_by_key
+    rows_by_key[full_key] = row
+
+    tab_by_key = getattr(view, "_settings_tab_by_key", None)
+    if not isinstance(tab_by_key, dict):
+        tab_by_key = {}
+        view._settings_tab_by_key = tab_by_key
+    for tab_id, panel in getattr(view, "tab_frames", {}).items():
+        if panel is not None and panel.layout() is parent_layout:
+            tab_by_key[full_key] = tab_id
+            break
 
 
 def _clear_layout_widgets(layout, *, restore_stretch: bool = False):
@@ -270,7 +291,6 @@ def _clear_layout_widgets(layout, *, restore_stretch: bool = False):
 
 def _env_group_structure_signature(active_api_groups: dict, current_env_values: dict) -> str:
     from manga_translator.api_key_rotation import get_rotation_slot_count
-
     from ui.main_page.env_management import API_ROTATION_UI_MAX_SLOTS
 
     slot_counts = {}
@@ -551,6 +571,7 @@ def _create_fixed_prompt_editor_row(self, parent_layout, full_key: str):
         edit_button.clicked.connect(self._open_ai_renderer_prompt_editor)
 
     row = _ClickableRow(self, full_key, label_text, [edit_button])
+    _register_setting_row(self, full_key, row, parent_layout)
     _append_settings_row(parent_layout, row)
     return True
 
@@ -707,6 +728,10 @@ def set_parameters(self, config: dict):
         _refresh_env_api_groups(self)
         self._refresh_api_feature_selectors()
         self._refresh_prompt_manager()
+        if hasattr(self, "_sync_skip_existing_from_config"):
+            self._sync_skip_existing_from_config()
+        if hasattr(self, "refresh_workflow_pipeline"):
+            self.refresh_workflow_pipeline()
         return
 
     self._settings_ui_ready = False
@@ -898,6 +923,7 @@ def _finalize_settings_ui(self, build_seq: int | None = None):
                 label_text,
                 unload_models_checkbox,
             )
+            _register_setting_row(self, "app.unload_models_after_translation", row, cli_layout)
             
             # 插入到最上面（索引0）
             _insert_settings_row(cli_layout, 0, row)
@@ -974,6 +1000,15 @@ def _finalize_settings_ui(self, build_seq: int | None = None):
         None,
     )
     self._settings_ui_ready = True
+    if hasattr(self, "_sync_skip_existing_from_config"):
+        self._sync_skip_existing_from_config()
+    if hasattr(self, "refresh_workflow_pipeline"):
+        self.refresh_workflow_pipeline()
+    pending_nav = getattr(self, "_pending_setting_navigation", None)
+    if pending_nav is not None and hasattr(self, "navigate_to_setting"):
+        self._pending_setting_navigation = None
+        target_key, target_tab = pending_nav
+        self.navigate_to_setting(target_key, target_tab)
 
 def _create_dynamic_settings(self):
     """读取配置文件并动态创建所有设置控件"""
@@ -1000,6 +1035,10 @@ def _on_setting_changed(self, value, full_key, display_map=None):
         set_system_fonts_enabled(not bool(final_value))
     
     self.setting_changed.emit(full_key, final_value)
+    if full_key == "cli.overwrite" and hasattr(self, "_sync_skip_existing_from_config"):
+        QTimer.singleShot(0, self._sync_skip_existing_from_config)
+    if hasattr(self, "refresh_workflow_pipeline"):
+        QTimer.singleShot(0, self.refresh_workflow_pipeline)
     if full_key in {
         "translator.translator",
         "ocr.ocr",
@@ -1058,32 +1097,39 @@ def _on_upscale_ratio_changed(self, text, full_key):
                 self.setting_changed.emit(full_key, ratio)
             except ValueError:
                 self.setting_changed.emit(full_key, None)
+    if hasattr(self, "refresh_workflow_pipeline"):
+        QTimer.singleShot(0, self.refresh_workflow_pipeline)
 
 def _on_numeric_input_changed(self, text, full_key, value_type, widget=None):
     """统一处理数值类型输入框的变化（支持 int 和 float）"""
+    bounded_int_specs = {
+        "inpainter.blur_radius": ("inpainter", "blur_radius", 0, 200, 0),
+        "cli.file_retry_count": ("cli", "file_retry_count", 0, 10, 1),
+    }
     if not text or not text.strip():
-        if full_key == "inpainter.blur_radius":
-            # 模糊半径空输入重置为默认值 0（自适应）
-            self.setting_changed.emit(full_key, 0)
+        if full_key in bounded_int_specs:
+            _, _, _, _, default_val = bounded_int_specs[full_key]
+            self.setting_changed.emit(full_key, default_val)
             target_widget = widget
             if target_widget is None:
                 binding = getattr(self, "_settings_value_bindings", {}).get(full_key)
                 if binding:
                     target_widget = binding[0]
             if target_widget is not None:
-                target_widget.setText("0")
+                target_widget.setText(str(default_val))
             return
         # 空值 = 使用默认值 (None)
         self.setting_changed.emit(full_key, None)
     else:
         try:
             value = value_type(text)
-            if full_key == "inpainter.blur_radius":
-                if value < 0 or value > 200:
+            if full_key in bounded_int_specs:
+                section_name, field_name, min_val, max_val, default_val = bounded_int_specs[full_key]
+                if value < min_val or value > max_val:
                     current_val = getattr(
-                        getattr(self.config_service.get_config(), "inpainter", None),
-                        "blur_radius",
-                        0,
+                        getattr(self.config_service.get_config(), section_name, None),
+                        field_name,
+                        default_val,
                     )
                     target_widget = widget
                     if target_widget is None:
@@ -1091,12 +1137,14 @@ def _on_numeric_input_changed(self, text, full_key, value_type, widget=None):
                         if binding:
                             target_widget = binding[0]
                     if target_widget is not None:
-                        target_widget.setText(str(current_val if current_val is not None else 0))
+                        target_widget.setText(str(current_val if current_val is not None else default_val))
                     return
             self.setting_changed.emit(full_key, value)
         except ValueError:
             # 无效输入 = 使用默认值
             self.setting_changed.emit(full_key, None)
+    if hasattr(self, "refresh_workflow_pipeline"):
+        QTimer.singleShot(0, self.refresh_workflow_pipeline)
 
 def _update_upscale_ratio_options(self, upscaler):
     """当 upscaler 变化时，更新 upscale_ratio 下拉框的选项"""
@@ -1341,6 +1389,9 @@ def _create_param_widgets(self, data, parent_layout, prefix=""):
             if full_key == "inpainter.blur_radius":
                 widget.setValidator(IntRangeValidator(0, 200, widget, default_val=0))
                 widget.setPlaceholderText("0~200")
+            elif full_key == "cli.file_retry_count":
+                widget.setValidator(IntRangeValidator(0, 10, widget, default_val=1))
+                widget.setPlaceholderText("0~10")
             widget.editingFinished.connect(lambda k=full_key, w=widget: self._on_numeric_input_changed(w.text(), k, float if isinstance(value, float) else int, w))
 
         elif value is None and key in _OPTIONAL_INPUT_KEYS:
@@ -1407,6 +1458,7 @@ def _create_param_widgets(self, data, parent_layout, prefix=""):
             row = _ClickableRow(self, full_key, label_text, widget)
             value_widget = widget[0] if isinstance(widget, (list, tuple)) else widget
             self._settings_value_bindings[full_key] = (value_widget, dict(display_map or {}))
+            _register_setting_row(self, full_key, row, parent_layout)
             _append_settings_row(parent_layout, row)
             added_rows += 1
 

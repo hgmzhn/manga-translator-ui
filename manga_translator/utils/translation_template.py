@@ -1,9 +1,12 @@
-import os
+import io
+import json
 import logging
+import os
 import re
+import zipfile
 from typing import Optional, Tuple
 
-from manga_translator.runtime_paths import get_config_path
+from manga_translator.runtime_paths import get_application_dir, get_config_path
 
 logger = logging.getLogger(__name__)
 
@@ -53,11 +56,21 @@ def parse_translation_template_config(template_string: str) -> Tuple[str, str]:
     return output_format, template_content
 
 
+def resolve_translation_template(custom_path: Optional[str] = None) -> str:
+    """Match the editor's explicit, environment and default template precedence."""
+    for candidate in (custom_path, os.getenv("MANGA_TEMPLATE_PATH")):
+        if candidate:
+            path = candidate if os.path.isabs(candidate) else os.path.join(get_application_dir(), candidate)
+            if os.path.isfile(path):
+                return path
+    return _DEFAULT_TEMPLATE_PATH
+
+
 def get_translation_output_format(template_path: Optional[str] = None) -> str:
     """读取模板配置的导出扩展名；文件缺失或无参数时默认 JSON。"""
-    final_path = template_path or _DEFAULT_TEMPLATE_PATH
+    final_path = template_path or resolve_translation_template()
     try:
-        with open(final_path, 'r', encoding='utf-8') as f:
+        with open(final_path, 'r', encoding='utf-8-sig') as f:
             template_string = f.read()
         output_format, _ = parse_translation_template_config(template_string)
         return output_format
@@ -89,3 +102,71 @@ def ensure_translation_template_exists() -> str:
         logger.error(f"Failed to create translation template file: {e}")
         
     return _DEFAULT_TEMPLATE_PATH
+
+
+def parse_template(template_string: str) -> tuple[str, str, str, str]:
+    """Split a template into wrapper, repeated item, separator and suffix."""
+    _, body = parse_translation_template_config(template_string)
+    return _parse_template_body(body)
+
+
+def _parse_template_body(body: str) -> tuple[str, str, str, str]:
+    # Keep the surrounding quotes, indentation and line endings exactly as written.
+    items = list(re.finditer(r"<original>(?:[^\r\n]*?<translated>)?", body))
+    if not items:
+        raise ValueError("Template must contain at least one '<original>' placeholder.")
+    first = items[0]
+    separator = body[first.end():items[1].start()] if len(items) > 1 else ""
+    return body[:first.start()], first.group(), separator, body[items[-1].end():]
+
+
+def _load_template_definition(template_path: str | None = None):
+    """统一加载输出格式与占位符模板；所有扩展名共用同一套解析逻辑。"""
+    path = template_path or resolve_translation_template()
+    if not path or not os.path.isfile(path):
+        return DEFAULT_TRANSLATION_OUTPUT_FORMAT, None
+    with open(path, encoding="utf-8-sig") as stream:
+        output_format, body = parse_translation_template_config(stream.read())
+    return output_format, _parse_template_body(body)
+
+
+def _render_template_items(items, template_parts, fallback_field: str) -> str:
+    if template_parts is None:
+        return '\n'.join(item[fallback_field] for item in items)
+
+    prefix, item_template, separator, suffix = template_parts
+    if not items:
+        return prefix + suffix
+
+    # Expand the template once. Text inserted from a page may itself contain a placeholder.
+    fields = re.compile(r"<(original|translated)>")
+    formatted_items = [fields.sub(lambda match: item[match[1]], item_template) for item in items]
+    return prefix + separator.join(formatted_items) + suffix
+
+
+def render_page_text(regions: list, template_path: str | None, *, original: bool) -> tuple[str, str]:
+    """Render the same template and extension for desktop files and Web archives."""
+    output_format, template_parts = _load_template_definition(template_path)
+    items = []
+    for region in regions:
+        text = region.get("text", "").replace("[BR]", "")
+        translation = (region.get("translation") or "").replace("[BR]", "")
+        if text.strip():
+            items.append({
+                "original": text,
+                "translated": text if original and not translation else translation,
+            })
+    field = "original" if original else "translated"
+    return output_format, _render_template_items(items, template_parts, fallback_field=field)
+
+
+def build_text_export_archive(page: dict, template_path: str, *, original: bool) -> io.BytesIO:
+    """Keep transient Web downloads out of the desktop file publication protocol."""
+    output_format, content = render_page_text(page["regions"], template_path, original=original)
+    kind = "original" if original else "translated"
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("translation.json", json.dumps({"temp_image": page}, ensure_ascii=False, indent=4))
+        archive.writestr(f"{kind}.{output_format}", content)
+    buffer.seek(0)
+    return buffer

@@ -406,6 +406,8 @@ class CliConfig(BaseModel):
     """CLI-specific configuration options"""
     attempts: int = -1
     """Number of retry attempts for translation. -1 means unlimited retries"""
+    file_retry_count: int = Field(default=1, ge=0, le=10)
+    """Extra rounds for failed pages, scheduled by the desktop folder worker."""
     verbose: bool = False
     """Enable verbose logging"""
     use_gpu: bool = True

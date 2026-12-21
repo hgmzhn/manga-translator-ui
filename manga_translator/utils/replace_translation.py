@@ -28,7 +28,12 @@ import cv2
 import numpy as np
 
 from ..image_formats import SUPPORTED_IMAGE_EXTENSIONS
-from .generic import Context, dump_image, imwrite_unicode, open_pil_image, save_pil_image
+from .generic import (
+    Context,
+    dump_image,
+    imwrite_unicode,
+    open_pil_image,
+)
 from .path_manager import TRANSLATED_IMAGES_SUBDIR, get_work_dir
 from .textblock import TextBlock
 
@@ -256,6 +261,8 @@ async def translate_batch_replace_translation(translator, images_with_configs: L
                 ctx.success = False
                 ctx.translation_error = str(e)
                 results.append(ctx)
+                if hasattr(translator, '_notify_file_failed'):
+                    translator._notify_file_failed(ctx)
                 failed_count += 1
                 await translator._report_progress(f"batch:{global_idx}:{global_idx}:{display_total}:{failed_count}")
                 continue
@@ -285,7 +292,10 @@ async def translate_batch_replace_translation(translator, images_with_configs: L
                 ctx.image_name = image_name
                 ctx.text_regions = []
                 ctx.success = False
+                ctx.translation_error = f"No corresponding translated image found: {os.path.basename(image_name)}"
                 results.append(ctx)
+                if hasattr(translator, '_notify_file_failed'):
+                    translator._notify_file_failed(ctx)
                 failed_count += 1
                 await translator._report_progress(f"batch:{global_idx}:{global_idx}:{display_total}:{failed_count}")
                 continue
@@ -597,8 +607,14 @@ async def translate_batch_replace_translation(translator, images_with_configs: L
                     # 更新 context 的 text_regions 为匹配后的区域
                     raw_ctx.text_regions = matched_regions
                 
-                    # 执行渲染
-                    img_rendered = await translator._run_text_rendering(config, raw_ctx)
+                    # Rendering releases its input buffers. Keep the clean base
+                    # through publication only when this job saves a project.
+                    base = raw_ctx.img_inpainted if save_info and translator.save_text else None
+                    try:
+                        img_rendered = await translator._run_text_rendering(config, raw_ctx)
+                    finally:
+                        raw_ctx.img_inpainted = base
+                        del base
                 
                     # 使用 dump_image 将渲染后的 numpy 数组转换为 PIL Image
                     raw_ctx.result = dump_image(
@@ -612,67 +628,12 @@ async def translate_batch_replace_translation(translator, images_with_configs: L
             # === 步骤6: 保存结果 ===
             if save_info:
                 try:
-                    # 使用 translator._calculate_output_path 计算输出路径
-                    final_output_path = translator._calculate_output_path(image_name, save_info)
-                    final_output_dir = os.path.dirname(final_output_path)
-                    
-                    if hasattr(raw_ctx, 'result') and raw_ctx.result is not None:
-                        os.makedirs(final_output_dir, exist_ok=True)
-                        
-                        save_pil_image(
-                            raw_ctx.result,
-                            final_output_path,
-                            source_image=raw_ctx.input,
-                            quality=translator.save_quality,
-                        )
-                        logger.info(f"  -> Saved: {os.path.basename(final_output_path)}")
-                        
-                        # 标记成功
-                        raw_ctx.success = True
-                        raw_ctx.output_path = final_output_path
-                        raw_ctx.final_output_dir = final_output_dir
-                        
-                        # ✅ 保存后清理result以释放内存
-                        raw_ctx.result = None
-                        
-                        # 只有在非直接粘贴模式下才保存 inpainted 和 JSON
-                        if not config.render.enable_template_alignment:
-                            # 保存修复后的图片（inpainted）到新目录结构
-                            # 与正常翻译流程保持一致
-                            if translator.save_text and hasattr(raw_ctx, 'img_inpainted') and raw_ctx.img_inpainted is not None:
-                                translator._save_inpainted_image(image_name, raw_ctx.img_inpainted)
-                            
-                            # 保存翻译数据JSON
-                            if translator.save_text:
-                                translator._save_text_to_file(image_name, raw_ctx, config)
-                        else:
-                            logger.info("  -> [Direct paste mode] Skipping JSON and inpainted image saving")
-                        
-                        # 导出可编辑PSD（如果启用）
-                        if hasattr(config, 'cli') and hasattr(config.cli, 'export_editable_psd') and config.cli.export_editable_psd:
-                            # 直接粘贴模式下也不导出 PSD（因为没有文本区域数据）
-                            if not config.render.enable_template_alignment:
-                                try:
-                                    from .photoshop_export import (
-                                        get_psd_output_path,
-                                        photoshop_export,
-                                        resolve_photoshop_font,
-                                    )
-                                    psd_path = get_psd_output_path(image_name)
-                                    cli_cfg = getattr(config, 'cli', None)
-                                    default_font = resolve_photoshop_font(config)
-                                    line_spacing = getattr(config.render, 'line_spacing', None) if hasattr(config, 'render') else None
-                                    script_only = getattr(cli_cfg, 'psd_script_only', False)
-                                    photoshop_export(psd_path, raw_ctx, default_font, image_name, translator.verbose, translator._result_path, line_spacing, script_only)
-                                    logger.info(f"  -> ✅ [PSD] Exported editable PSD: {os.path.basename(psd_path)}")
-                                except Exception as psd_err:
-                                    logger.error(f"  PSD export failed: {psd_err}")
-                            else:
-                                logger.info("  -> [Direct paste mode] Skipping PSD export")
-                        
+                    if raw_ctx.result is None:
+                        raise OSError("Replacement did not produce an image")
+                    translator._save_and_cleanup_context(raw_ctx, save_info, config, "REPLACE")
                 except Exception as save_err:
                     logger.error(f"  Save failed: {save_err}")
-                    raw_ctx.success = False
+                    translator._mark_context_failure(raw_ctx, save_err, stage="saving")
             else:
                 # 没有 save_info 也标记成功（可能是预览模式）
                 raw_ctx.success = True
@@ -681,6 +642,8 @@ async def translate_batch_replace_translation(translator, images_with_configs: L
             if getattr(raw_ctx, 'success', False) and hasattr(translator, '_notify_file_completed'):
                 translator._notify_file_completed(raw_ctx)
             if not getattr(raw_ctx, 'success', False):
+                if hasattr(translator, '_notify_file_failed'):
+                    translator._notify_file_failed(raw_ctx)
                 failed_count += 1
             await translator._report_progress(f"batch:{global_idx}:{global_idx}:{display_total}:{failed_count}")
             
@@ -694,12 +657,11 @@ async def translate_batch_replace_translation(translator, images_with_configs: L
         except Exception as e:
             logger.error(f"  Processing failed: {e}")
             traceback.print_exc()
-            ctx = Context()
-            ctx.input = image
+            ctx = translator._build_stage_error_context(image, e, config, stage="replacement")
             ctx.image_name = image_name
-            ctx.text_regions = []
-            ctx.success = False
             results.append(ctx)
+            if hasattr(translator, '_notify_file_failed'):
+                translator._notify_file_failed(ctx)
             failed_count += 1
             await translator._report_progress(f"batch:{global_idx}:{global_idx}:{display_total}:{failed_count}")
         finally:

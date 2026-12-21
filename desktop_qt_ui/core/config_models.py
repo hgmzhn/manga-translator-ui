@@ -1,10 +1,10 @@
 from typing import Any, Dict, List, Optional, Union
 
-from manga_translator.custom_api_params import migrate_legacy_custom_api_params_config
 from pydantic import BaseModel, ConfigDict, Field, model_validator
-
 from theme_registry import VALID_THEME_PREFERENCES as REGISTERED_THEME_PREFERENCES
 from theme_registry import VALID_THEMES as REGISTERED_THEMES
+
+from manga_translator.custom_api_params import migrate_legacy_custom_api_params_config
 
 VALID_LAYOUT_MODES = {"smart_scaling", "strict", "balloon_fill"}
 
@@ -152,6 +152,7 @@ class ColorizerSettings(BaseModel):
 class CliSettings(BaseModel):
     verbose: bool = False  # 默认关闭详细日志
     attempts: int = -1
+    file_retry_count: int = Field(default=1, ge=0, le=10)
     ignore_errors: bool = False
     use_gpu: bool = True
     disable_onnx_gpu: bool = False  # 禁用 ONNX Runtime GPU 加速（强制 ONNX 走 CPU）

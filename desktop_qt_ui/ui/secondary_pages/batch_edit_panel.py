@@ -13,6 +13,7 @@ from __future__ import annotations
 import os
 from typing import Callable, Optional
 
+from manga_translator.utils.path_manager import find_json_path
 from PyQt6.QtCore import QAbstractTableModel, QModelIndex, Qt, QTimer, pyqtSignal
 from PyQt6.QtWidgets import (
     QAbstractItemView,
@@ -46,6 +47,7 @@ from services.batch_edit_service import (
     CHANNEL_SCAN,
     BatchEditService,
 )
+from services.file_list_data_service import FileCatalogSnapshot
 from ui.secondary_pages.batch_edit_condition_widgets import (
     ConditionRow,
     ReplaceTextActionCard,
@@ -223,10 +225,16 @@ class BatchEditPanel(CardWidget):
         self._current_index = -1
         self._loading = False
         self._json_by_file: dict[str, str] = {}
+        self._json_by_file_source: object = None
+        self._scope_count_cached: Optional[int] = None
         self._matches: list = []
         self._editor_image_getter: Optional[Callable[[], Optional[str]]] = None
         self._editor_reload: Optional[Callable[[str], None]] = None
-        self._pending_editor_reload: Optional[str] = None
+        self._editor_has_unsaved: Optional[Callable[[], bool]] = None
+        self._editor_edit_token: Optional[Callable[[], object]] = None
+        self._editor_mark_conflict: Optional[Callable[[str], None]] = None
+        self._editor_invalidate_prefetch: Optional[Callable[[], None]] = None
+        self._confirmed_discard_by_run: dict[tuple[str, int], tuple[str, object]] = {}
         self._progress = None
 
         self._service = BatchEditService(self)
@@ -238,6 +246,9 @@ class BatchEditPanel(CardWidget):
         )
         self._service.restore_ready.connect(
             self._on_restore_ready, Qt.ConnectionType.QueuedConnection
+        )
+        self._service.cancelled.connect(
+            self._on_operation_cancelled, Qt.ConnectionType.QueuedConnection
         )
         self._service.progress.connect(
             self._on_progress, Qt.ConnectionType.QueuedConnection
@@ -478,30 +489,100 @@ class BatchEditPanel(CardWidget):
 
     def set_catalog_snapshot(self, snapshot) -> None:
         """由 MainWindow 在主页文件列表快照就绪时推入。"""
-        self._json_by_file = dict(getattr(snapshot, "json_by_file", {}) or {})
+        raw_json_by_file = getattr(snapshot, "json_by_file", None)
+        is_immutable_snapshot = isinstance(snapshot, FileCatalogSnapshot)
+        if (
+            is_immutable_snapshot
+            and raw_json_by_file is getattr(self, "_json_by_file_source", None)
+            and getattr(self, "_scope_count_cached", None) is not None
+        ):
+            return
+        self._json_by_file_source = raw_json_by_file if is_immutable_snapshot else None
+        if is_immutable_snapshot and isinstance(raw_json_by_file, dict):
+            # FileCatalogSnapshot never mutates json_by_file in place; avoid copying 10k+ items.
+            self._json_by_file = raw_json_by_file
+            self._scope_count_cached = snapshot.unique_json_count
+        else:
+            self._json_by_file = dict(raw_json_by_file or {})
+            self._scope_count_cached = None
         self._update_scope_label()
 
     def set_editor_context(
         self,
         current_image_getter: Optional[Callable[[], Optional[str]]] = None,
         reload_callback: Optional[Callable[[str], None]] = None,
+        has_unsaved_getter: Optional[Callable[[], bool]] = None,
+        edit_token_getter: Optional[Callable[[], object]] = None,
+        mark_conflict_callback: Optional[Callable[[str], None]] = None,
+        invalidate_prefetch_callback: Optional[Callable[[], None]] = None,
     ) -> None:
-        """编辑器当前图与重载入口 —— 用来处理内存覆盖盘上修改的风险。"""
+        """编辑器当前图与无自动保存重载入口 —— 用来处理内存覆盖盘上修改的风险。"""
         self._editor_image_getter = current_image_getter
         self._editor_reload = reload_callback
+        self._editor_has_unsaved = has_unsaved_getter
+        self._editor_edit_token = edit_token_getter
+        self._editor_mark_conflict = mark_conflict_callback
+        self._editor_invalidate_prefetch = invalidate_prefetch_callback
+
+    def _scope_file_count(self) -> int:
+        """Fast lexical count for the scope label without per-entry realpath syscalls."""
+        cached = getattr(self, "_scope_count_cached", None)
+        if cached is not None:
+            return cached
+        raw_values = {
+            path
+            for path in (getattr(self, "_json_by_file", None) or {}).values()
+            if path
+        }
+        if not raw_values:
+            count = 0
+        else:
+            count = len({os.path.normcase(os.path.abspath(path)) for path in raw_values})
+        if hasattr(self, "_scope_count_cached"):
+            self._scope_count_cached = count
+        return count
+
+    @staticmethod
+    def _fast_realpath(path: str, dir_real_cache: dict[str, str]) -> str:
+        """Resolve realpath using a per-directory cache; only stat leaf symlinks or 8.3 names."""
+        abs_path = os.path.abspath(path)
+        parent, name = os.path.split(abs_path)
+        parent_key = os.path.normcase(parent)
+        real_parent = dir_real_cache.get(parent_key)
+        if real_parent is None:
+            real_parent = os.path.realpath(parent)
+            dir_real_cache[parent_key] = real_parent
+        if not name:
+            return real_parent
+        candidate = os.path.join(real_parent, name)
+        try:
+            return (
+                os.path.realpath(candidate)
+                if ("~" in name or os.path.islink(candidate))
+                else candidate
+            )
+        except OSError:
+            return os.path.realpath(abs_path)
 
     def _json_paths(self) -> list[str]:
-        seen: dict[str, None] = {}
+        seen: dict[str, str] = {}
+        seen_raw: set[str] = set()
+        dir_real_cache: dict[str, str] = {}
         for json_path in self._json_by_file.values():
-            if json_path:
-                seen.setdefault(os.path.abspath(json_path), None)
-        return list(seen)
+            if not json_path or json_path in seen_raw:
+                continue
+            seen_raw.add(json_path)
+            abs_path = os.path.abspath(json_path)
+            resolved = BatchEditPanel._fast_realpath(abs_path, dir_real_cache)
+            key = os.path.normcase(resolved)
+            seen.setdefault(key, abs_path)
+        return list(seen.values())
 
     def _update_scope_label(self) -> None:
         self.scope_label.setText(
             self._t(
                 "Scope: {count} translated files from the main file list",
-                count=len(self._json_paths()),
+                count=self._scope_file_count(),
             )
         )
 
@@ -806,12 +887,154 @@ class BatchEditPanel(CardWidget):
             return None
         if not current:
             return None
-        current_json = self._json_by_file.get(
-            os.path.abspath(current)
-        ) or self._json_by_file.get(current)
+        current_json = (
+            self._json_by_file.get(os.path.abspath(current))
+            or self._json_by_file.get(current)
+            or find_json_path(current)
+        )
         if not current_json:
             return None
-        return current if os.path.abspath(current_json) in set(target_paths) else None
+        dir_real_cache: dict[str, str] = {}
+        current_key = os.path.normcase(
+            BatchEditPanel._fast_realpath(current_json, dir_real_cache)
+        )
+        for path in target_paths:
+            if (
+                path
+                and os.path.normcase(
+                    BatchEditPanel._fast_realpath(path, dir_real_cache)
+                )
+                == current_key
+            ):
+                return current
+        return None
+
+    def _translate_fallback(self, key: str, **kwargs) -> str:
+        t_func = getattr(self, "_t", None)
+        text = t_func(key, **kwargs) if callable(t_func) else key
+        if kwargs and text == key:
+            try:
+                return text.format(**kwargs)
+            except Exception:
+                return text
+        return text
+
+    def _editor_has_unsaved_changes(self) -> bool:
+        getter = getattr(self, "_editor_has_unsaved", None)
+        if getter is None:
+            return False
+        try:
+            return bool(getter())
+        except Exception:
+            return False
+
+    def _current_editor_edit_token(self) -> object:
+        getter = getattr(self, "_editor_edit_token", None)
+        if getter is None:
+            return None
+        try:
+            return getter()
+        except Exception:
+            return None
+
+    def _mark_editor_external_conflict(self, conflict: str) -> None:
+        marker = getattr(self, "_editor_mark_conflict", None)
+        if marker is None:
+            return
+        try:
+            marker(conflict)
+        except Exception:
+            pass
+
+    def _invalidate_editor_prefetches(self) -> None:
+        invalidator = getattr(self, "_editor_invalidate_prefetch", None)
+        if invalidator is None:
+            return
+        try:
+            invalidator()
+        except Exception:
+            pass
+
+    def _confirm_discard_unsaved_reload(self, conflict: str) -> bool:
+        return (
+            themed_question(
+                self,
+                self._translate_fallback("Reload from disk"),
+                self._translate_fallback(
+                    "'{name}' was updated on disk by the batch operation, but the editor has "
+                    "unsaved changes. Discard the unsaved editor changes and reload from disk?",
+                    name=os.path.basename(conflict),
+                ),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            == QMessageBox.StandardButton.Yes
+        )
+
+    def _reload_conflicting_editor_if_touched(
+        self,
+        touched_paths,
+        *,
+        channel: Optional[str] = None,
+        generation: Optional[int] = None,
+        after_cancel: bool = False,
+    ) -> None:
+        confirmed_map = getattr(self, "_confirmed_discard_by_run", None)
+        confirmed_entry = (
+            confirmed_map.pop((channel, generation), None)
+            if confirmed_map is not None and channel is not None and generation is not None
+            else None
+        )
+        if after_cancel:
+            confirmed_entry = None
+        if not touched_paths:
+            return
+        # 只要有任意工程落盘（含取消前已写入的邻页），先失效全部邻页预取快照，
+        # 避免切到邻页时安装批量写入前的旧内存副本。
+        self._invalidate_editor_prefetches()
+        if self._editor_reload is None:
+            return
+        conflict = self._conflicting_editor_image(touched_paths)
+        if not conflict:
+            return
+        if self._editor_has_unsaved_changes():
+            conflict_json = (
+                self._json_by_file.get(os.path.abspath(conflict))
+                or self._json_by_file.get(conflict)
+                or find_json_path(conflict)
+            )
+            conflict_key = (
+                os.path.normcase(os.path.realpath(conflict_json)) if conflict_json else None
+            )
+            current_token = self._current_editor_edit_token()
+            preconfirmed = (
+                confirmed_entry is not None
+                and confirmed_entry[0] == conflict_key
+                and confirmed_entry[1] is not None
+                and confirmed_entry[1] == current_token
+            )
+            if not preconfirmed:
+                if not self._confirm_discard_unsaved_reload(conflict):
+                    self._mark_editor_external_conflict(conflict)
+                    return
+        try:
+            self._editor_reload(conflict)
+        except Exception:
+            self._mark_editor_external_conflict(conflict)
+
+    def _record_confirmed_discard(
+        self,
+        channel: str,
+        generation: int,
+        project_key: Optional[str],
+        edit_token: object,
+    ) -> None:
+        if not project_key or edit_token is None:
+            return
+        if len(self._confirmed_discard_by_run) >= 8:
+            for oldest in list(self._confirmed_discard_by_run)[:4]:
+                self._confirmed_discard_by_run.pop(oldest, None)
+        self._confirmed_discard_by_run[(channel, generation)] = (project_key, edit_token)
 
     def _on_apply(self) -> None:
         selected = self._selected_matches()
@@ -828,12 +1051,30 @@ class BatchEditPanel(CardWidget):
             files=files,
         )
         conflict = self._conflicting_editor_image({item.json_path for item in selected})
+        confirm_discard_key: Optional[str] = None
+        confirm_edit_token: object = None
         if conflict:
-            message += "\n\n" + self._t(
-                "The editor currently has '{name}' open. Its in-memory copy will overwrite these "
-                "changes when you switch images. The editor will be reloaded after applying.",
-                name=os.path.basename(conflict),
-            )
+            if self._editor_has_unsaved_changes():
+                message += "\n\n" + self._translate_fallback(
+                    "The editor currently has unsaved changes for '{name}'. Continuing will "
+                    "discard those unsaved editor changes and reload the updated project from "
+                    "disk. Choose No if you want to save in the editor first.",
+                    name=os.path.basename(conflict),
+                )
+                conflict_json = (
+                    self._json_by_file.get(os.path.abspath(conflict))
+                    or self._json_by_file.get(conflict)
+                    or find_json_path(conflict)
+                )
+                if conflict_json:
+                    confirm_discard_key = os.path.normcase(os.path.realpath(conflict_json))
+                    confirm_edit_token = self._current_editor_edit_token()
+            else:
+                message += "\n\n" + self._t(
+                    "The editor currently has '{name}' open. Its in-memory copy will overwrite these "
+                    "changes when you switch images. The editor will be reloaded after applying.",
+                    name=os.path.basename(conflict),
+                )
         if not self.backup_box.isChecked():
             message += "\n\n" + self._t("Backups are disabled. This cannot be undone.")
 
@@ -849,17 +1090,19 @@ class BatchEditPanel(CardWidget):
         ):
             return
 
-        self._pending_editor_reload = conflict
         self._open_progress(
             self._t("Apply to selected"), self._t("Writing..."), files, CHANNEL_APPLY
         )
-        self._service.request_apply(
+        generation = self._service.request_apply(
             [item.key for item in selected],
             self._collect_scheme(),
             backup=self.backup_box.isChecked(),
         )
+        self._record_confirmed_discard(
+            CHANNEL_APPLY, generation, confirm_discard_key, confirm_edit_token
+        )
 
-    def _on_apply_ready(self, _generation: int, report) -> None:
+    def _on_apply_ready(self, generation: int, report) -> None:
         self._close_progress()
         self._set_status(
             self._t(
@@ -868,13 +1111,9 @@ class BatchEditPanel(CardWidget):
                 files=len(report.written_files),
             )
         )
-        reload_target = getattr(self, "_pending_editor_reload", None)
-        self._pending_editor_reload = None
-        if reload_target and self._editor_reload is not None:
-            try:
-                self._editor_reload(reload_target)
-            except Exception:
-                pass
+        self._reload_conflicting_editor_if_touched(
+            report.written_files, channel=CHANNEL_APPLY, generation=generation
+        )
         if report.errors:
             show_error_dialog(
                 self,
@@ -908,12 +1147,30 @@ class BatchEditPanel(CardWidget):
         conflict = self._conflicting_editor_image(
             os.path.abspath(path) for path in paths
         )
+        confirm_discard_key: Optional[str] = None
+        confirm_edit_token: object = None
         if conflict:
-            message += "\n\n" + self._t(
-                "The editor currently has '{name}' open. Its in-memory copy will overwrite these "
-                "changes when you switch images. The editor will be reloaded after applying.",
-                name=os.path.basename(conflict),
-            )
+            if self._editor_has_unsaved_changes():
+                message += "\n\n" + self._translate_fallback(
+                    "The editor currently has unsaved changes for '{name}'. Continuing will "
+                    "discard those unsaved editor changes and reload the restored project from "
+                    "disk. Choose No if you want to keep your editor changes.",
+                    name=os.path.basename(conflict),
+                )
+                conflict_json = (
+                    self._json_by_file.get(os.path.abspath(conflict))
+                    or self._json_by_file.get(conflict)
+                    or find_json_path(conflict)
+                )
+                if conflict_json:
+                    confirm_discard_key = os.path.normcase(os.path.realpath(conflict_json))
+                    confirm_edit_token = self._current_editor_edit_token()
+            else:
+                message += "\n\n" + self._t(
+                    "The editor currently has '{name}' open. Its in-memory copy will overwrite these "
+                    "changes when you switch images. The editor will be reloaded after applying.",
+                    name=os.path.basename(conflict),
+                )
         if (
             themed_question(
                 self,
@@ -926,27 +1183,25 @@ class BatchEditPanel(CardWidget):
         ):
             return
 
-        self._pending_editor_reload = conflict
         self._open_progress(
             self._t("Restore from backup"),
             self._t("Restoring..."),
             len(paths),
             CHANNEL_RESTORE,
         )
-        self._service.request_restore(paths)
+        generation = self._service.request_restore(paths)
+        self._record_confirmed_discard(
+            CHANNEL_RESTORE, generation, confirm_discard_key, confirm_edit_token
+        )
 
-    def _on_restore_ready(self, _generation: int, report) -> None:
+    def _on_restore_ready(self, generation: int, report) -> None:
         self._close_progress()
         self._set_status(
             self._t("Restored {files} files", files=len(report.restored_files))
         )
-        reload_target = getattr(self, "_pending_editor_reload", None)
-        self._pending_editor_reload = None
-        if reload_target and self._editor_reload is not None:
-            try:
-                self._editor_reload(reload_target)
-            except Exception:
-                pass
+        self._reload_conflicting_editor_if_touched(
+            report.restored_files, channel=CHANNEL_RESTORE, generation=generation
+        )
         if report.errors:
             show_error_dialog(
                 self,
@@ -968,8 +1223,37 @@ class BatchEditPanel(CardWidget):
     def _on_cancelled(self, channel: str) -> None:
         """取消后 worker 不再发结果信号，状态得在这里收尾。"""
         self._service.cancel(channel)
+        self._confirmed_discard_by_run = {
+            key: value
+            for key, value in self._confirmed_discard_by_run.items()
+            if key[0] != channel
+        }
         self._progress = None
         self._set_status(self._t("Cancelled"))
+
+    def _on_operation_cancelled(self, channel: str, generation: int, report) -> None:
+        """worker 彻底结束后，若取消前已有工程落盘，仅重载实际被修改的编辑器工程。"""
+        if report is None:
+            confirmed_map = getattr(self, "_confirmed_discard_by_run", None)
+            if confirmed_map is not None:
+                confirmed_map.pop((channel, generation), None)
+            return
+        if channel == CHANNEL_APPLY:
+            touched = getattr(report, "written_files", ())
+        elif channel == CHANNEL_RESTORE:
+            touched = getattr(report, "restored_files", ())
+        else:
+            return
+        self._reload_conflicting_editor_if_touched(
+            touched, channel=channel, generation=generation, after_cancel=True
+        )
+        if touched and self._matches:
+            touched_keys = {os.path.normcase(os.path.realpath(path)) for path in touched if path}
+            if any(
+                os.path.normcase(os.path.realpath(item.json_path)) in touched_keys
+                for item in self._matches
+            ):
+                self._clear_matches()
 
     def _on_progress(
         self, _channel: str, _generation: int, done: int, total: int
@@ -987,7 +1271,8 @@ class BatchEditPanel(CardWidget):
     def _set_status(self, text: str) -> None:
         self.status_label.setText(text)
 
-    def _on_error(self, channel: str, _generation: int, message: str) -> None:
+    def _on_error(self, channel: str, generation: int, message: str) -> None:
+        self._confirmed_discard_by_run.pop((channel, generation), None)
         self._close_progress()
         self._set_status(f"{self._t('Error')}: {message}")
         themed_warning(

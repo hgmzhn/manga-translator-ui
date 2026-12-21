@@ -3,7 +3,7 @@ from __future__ import annotations
 import concurrent.futures
 import os
 import threading
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Iterable, Optional
 
 from manga_translator.utils.path_manager import (
     find_json_path,
@@ -55,6 +55,7 @@ class EditorControllerDocumentService:
         self._is_shutdown = False
         self._pending_prefetch_paths: list[str] = []
         self._pending_auto_export = False
+        self._external_conflict_paths: set[str] = set()
 
     @property
     def model(self):
@@ -98,6 +99,14 @@ class EditorControllerDocumentService:
         self._cancel_pending_load()
         self._loading_source_path = None
         self._pending_auto_export = False
+        conflict_paths = getattr(self, "_external_conflict_paths", None)
+        if conflict_paths:
+            try:
+                current_source = self.model.get_source_image_path()
+            except AttributeError:
+                current_source = None
+            if current_source:
+                conflict_paths.discard(os.path.normcase(os.path.realpath(current_source)))
         self.model.clear_document()
 
         # Only cancellable editor work lives in AsyncService. Export jobs use a
@@ -196,6 +205,19 @@ class EditorControllerDocumentService:
             key_versions[key] = key_versions.get(key, 0) + 1
             self._prefetched_documents.pop(key, None)
             doc_versions.pop(key, None)
+
+    def invalidate_all_prefetched_documents(self) -> None:
+        """作废全部在途与已缓存的邻页预取快照，防止批量写盘后切图读到旧工程。"""
+        if self._is_shutdown:
+            return
+        self._cancel_pending_prefetch()
+        with self._prefetch_lock:
+            key_versions, doc_versions = self._ensure_prefetch_version_maps()
+            for key in set(self._prefetched_documents) | set(self._desired_prefetch_keys):
+                key_versions[key] = key_versions.get(key, 0) + 1
+            self._prefetched_documents.clear()
+            doc_versions.clear()
+            self._desired_prefetch_keys.clear()
 
     def clear_pending_auto_export(self) -> None:
         """清除当前文档的待重试自动导出状态（例如手动导出成功提交后）。"""
@@ -310,7 +332,31 @@ class EditorControllerDocumentService:
         self.controller.commit_pending_edits()
         has_unsaved = self.controller.export_service.has_unsaved_changes()
         pending_auto_export = bool(getattr(self, "_pending_auto_export", False))
-        if has_unsaved or pending_auto_export:
+        conflict_paths = getattr(self, "_external_conflict_paths", None)
+        conflict_key: Optional[str] = None
+        if conflict_paths:
+            try:
+                current_source = self.model.get_source_image_path()
+            except AttributeError:
+                current_source = None
+            if current_source:
+                conflict_key = os.path.normcase(os.path.realpath(current_source))
+        has_external_conflict = bool(
+            conflict_key and conflict_paths and conflict_key in conflict_paths
+        )
+        if has_external_conflict and (has_unsaved or pending_auto_export):
+            # 磁盘工程已被批量操作改写且用户先前拒绝重载：禁止静默自动保存/自动导出覆盖磁盘结果。
+            action = self._ask_unsaved_action()
+            if action == "cancel":
+                return
+            if action == "save" and not self.controller.save_editor_state():
+                self.logger.warning("Save request failed; image switch aborted")
+                return
+            self._pending_auto_export = False
+            conflict_paths.discard(conflict_key)
+        elif has_external_conflict:
+            conflict_paths.discard(conflict_key)
+        elif has_unsaved or pending_auto_export:
             auto_export = self._auto_export_on_switch_enabled()
             auto_save = self._auto_save_on_switch_enabled()
             if has_unsaved and auto_save and not self.controller.save_editor_state():
@@ -336,6 +382,52 @@ class EditorControllerDocumentService:
                 if action == "save" and not self.controller.save_editor_state():
                     self.logger.warning("Save request failed; image switch aborted")
                     return
+        self.do_load_image(image_path)
+
+    def current_or_loading_image_path(self) -> Optional[str]:
+        """返回当前已加载或正在后台加载的源图路径，供批量改盘冲突检测使用。"""
+        if self._is_shutdown:
+            return None
+        return self._loading_source_path or self.model.get_source_image_path()
+
+    def has_unsaved_editor_changes(self) -> bool:
+        """提交挂起的视图草稿后检查当前编辑器工程是否有未保存修改。"""
+        if self._is_shutdown:
+            return False
+        self.controller.commit_pending_edits()
+        return bool(self.controller.export_service.has_unsaved_changes())
+
+    def editor_edit_token(self) -> tuple[int, int]:
+        """提交挂起草稿后返回当前文档与编辑历史版本令牌，用来绑定丢弃确认。"""
+        if self._is_shutdown:
+            return (self._load_generation, 0)
+        self.controller.commit_pending_edits()
+        return (self._load_generation, self.history_service.current_revision())
+
+    def mark_external_project_conflict(self, image_path: str) -> None:
+        """标记某页磁盘工程已被外部批量改写且用户暂未重载，阻止切图静默回写。"""
+        if self._is_shutdown or not image_path:
+            return
+        conflict_paths = getattr(self, "_external_conflict_paths", None)
+        if conflict_paths is None:
+            conflict_paths = set()
+            self._external_conflict_paths = conflict_paths
+        conflict_paths.add(os.path.normcase(os.path.realpath(image_path)))
+
+    def reload_image_from_disk(self, image_path: str) -> None:
+        """不先回写旧内存快照，驱逐过时预取后直接从磁盘重载最新工程。"""
+        if self._is_shutdown:
+            return
+        self._pending_prefetch_paths = []
+        conflict_paths = getattr(self, "_external_conflict_paths", None)
+        current = self.model.get_source_image_path()
+        if current:
+            if conflict_paths:
+                conflict_paths.discard(os.path.normcase(os.path.realpath(current)))
+            self.invalidate_prefetched_document(current)
+        if conflict_paths and image_path:
+            conflict_paths.discard(os.path.normcase(os.path.realpath(image_path)))
+        self.invalidate_prefetched_document(image_path)
         self.do_load_image(image_path)
 
     def _auto_export_on_switch_enabled(self) -> bool:
@@ -585,42 +677,90 @@ class EditorControllerDocumentService:
                     self._prefetched_documents[key] = result
                     doc_versions[key] = key_version
 
-    def on_file_translated(self, source_path: str) -> None:
-        """当后台某张原图翻译完成并落盘时，驱逐邻页预取缓存中的旧未翻译快照，并在安全条件下自动重载当前页。"""
-        if self._is_shutdown or not source_path:
+    def invalidate_prefetched_if_present(self, source_paths: Iterable[str]) -> None:
+        """作废已存在于预取缓存/目标集合中的条目，不触发重预取或当前页重载。"""
+        if self._is_shutdown or not source_paths:
             return
-        key = self._prefetch_key(source_path)
         with self._prefetch_lock:
             key_versions, doc_versions = self._ensure_prefetch_version_maps()
-            key_versions[key] = key_versions.get(key, 0) + 1
-            self._prefetched_documents.pop(key, None)
-            doc_versions.pop(key, None)
-            should_reprefetch = key in self._desired_prefetch_keys
-            generation = self._prefetch_generation
+            desired = self._desired_prefetch_keys
+            prefetched = self._prefetched_documents
+            if not prefetched and not desired and not key_versions:
+                return
+            for source_path in source_paths:
+                if not source_path:
+                    continue
+                key = self._prefetch_key(source_path)
+                if key in prefetched or key in desired or key in key_versions:
+                    key_versions[key] = key_versions.get(key, 0) + 1
+                    prefetched.pop(key, None)
+                    doc_versions.pop(key, None)
 
-        if should_reprefetch:
+    def on_files_translated(self, source_paths: Iterable[str]) -> None:
+        """批量驱逐受影响的邻页预取缓存，并在安全条件下最多重载一次当前页。"""
+        if self._is_shutdown or not source_paths:
+            return
+        current_source = self.model.get_source_image_path()
+        loading_source = getattr(self, "_loading_source_path", None)
+        with self._prefetch_lock:
+            key_versions, doc_versions = self._ensure_prefetch_version_maps()
+            has_prefetch_state = bool(
+                self._prefetched_documents
+                or self._desired_prefetch_keys
+                or key_versions
+            )
+            if not has_prefetch_state and not current_source and not loading_source:
+                return
+
+        keys_by_path: list[tuple[str, str]] = []
+        seen_keys: set[str] = set()
+        for source_path in source_paths:
+            if not source_path:
+                continue
+            key = self._prefetch_key(source_path)
+            if key not in seen_keys:
+                seen_keys.add(key)
+                keys_by_path.append((key, source_path))
+        if not keys_by_path:
+            return
+
+        reprefetch: list[tuple[str, str]] = []
+        with self._prefetch_lock:
+            key_versions, doc_versions = self._ensure_prefetch_version_maps()
+            desired = self._desired_prefetch_keys
+            prefetched = self._prefetched_documents
+            generation = self._prefetch_generation
+            for key, source_path in keys_by_path:
+                if key in prefetched or key in desired or key in key_versions:
+                    key_versions[key] = key_versions.get(key, 0) + 1
+                    prefetched.pop(key, None)
+                    doc_versions.pop(key, None)
+                    if key in desired:
+                        reprefetch.append((key, source_path))
+
+        if reprefetch:
             self._prefetch_executor.submit(
                 self._prefetch_documents_worker,
-                [(key, source_path)],
+                reprefetch,
                 generation,
                 force=True,
             )
 
-        current_source = self.model.get_source_image_path()
-        loading_source = getattr(self, "_loading_source_path", None)
-        if (
-            current_source
-            and self._prefetch_key(current_source) == key
-            and not self.model.get_regions()
-            and not self.controller.export_service.has_unsaved_changes()
-        ):
-            self.do_load_image(current_source)
-        elif (
-            not current_source
-            and loading_source
-            and self._prefetch_key(loading_source) == key
-        ):
+        if current_source:
+            if (
+                self._prefetch_key(current_source) in seen_keys
+                and not self.model.get_regions()
+                and not self.controller.export_service.has_unsaved_changes()
+            ):
+                self.do_load_image(current_source)
+        elif loading_source and self._prefetch_key(loading_source) in seen_keys:
             self.do_load_image(loading_source)
+
+    def on_file_translated(self, source_path: str) -> None:
+        """当后台某张原图翻译完成并落盘时，驱逐邻页预取缓存中的旧未翻译快照，并在安全条件下自动重载当前页。"""
+        if not source_path:
+            return
+        self.on_files_translated((source_path,))
 
     def handle_load_error(self, error_msg: str) -> None:
         loading_toast = getattr(self.controller, "_loading_toast", None)
