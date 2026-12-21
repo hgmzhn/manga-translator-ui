@@ -280,7 +280,7 @@ class MainWindow(FluentWindow):
             self,
         )
         self.editor_view.setObjectName("editor_page")
-        self.addSubInterface(
+        self._main_navigation_items["editor"] = self.addSubInterface(
             self.editor_view,
             FIF.EDIT,
             self._t("Editor View"),
@@ -954,6 +954,7 @@ class MainWindow(FluentWindow):
             "replacements": self._t("Replacement Rules"),
             "rich_text_rules": self._t("Rich Text Rules"),
             "batch_edit": self._t("Batch Management"),
+            "editor": self._t("Editor View"),
         }
         for key, text in nav_labels.items():
             item = getattr(self, "_main_navigation_items", {}).get(key)

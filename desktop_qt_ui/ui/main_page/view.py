@@ -545,10 +545,21 @@ class MainView(QObject):
         self._settings_ui_ready = False
         self._settings_rendered_signature = None
         self._settings_pending_signature = None
+        self._settings_rendered_structure_signature = None
+        self._settings_pending_structure_signature = None
         self._env_api_groups_signature = None
+        self._env_api_groups_structure_signature = None
 
-        if hasattr(self, "env_group_container_layout"):
-            main_view_dynamic._clear_layout_widgets(self.env_group_container_layout)
+        for layout_attr in (
+            "env_preset_layout",
+            "env_group_container_layout",
+            "ocr_container_layout",
+            "color_container_layout",
+            "render_container_layout",
+        ):
+            layout = getattr(self, layout_attr, None)
+            if layout is not None:
+                main_view_dynamic._clear_layout_widgets(layout)
 
         for panel in getattr(self, "tab_frames", {}).values():
             if panel and panel.layout():

@@ -56,7 +56,11 @@ class I18nManager:
         self.available_locales: Dict[str, LocaleInfo] = {}
         self.logger = logging.getLogger(__name__)
         
-        os.makedirs(self.locale_dir, exist_ok=True)
+        if not os.path.isdir(self.locale_dir):
+            try:
+                os.makedirs(self.locale_dir, exist_ok=True)
+            except OSError as e:
+                self.logger.warning(f"Failed to create locale directory {self.locale_dir}: {e}")
         
         # 初始化支持的语言（自动扫描 locale_dir 下的 *.json）
         self._init_supported_locales()
@@ -131,6 +135,35 @@ class I18nManager:
         lower_map = {code.lower(): code for code in self.available_locales}
         if normalized.lower() in lower_map:
             return lower_map[normalized.lower()]
+
+        try:
+            from PyQt6.QtCore import QLocale
+
+            target_qlocale = QLocale(normalized)
+            if target_qlocale.language() not in (
+                QLocale.Language.AnyLanguage,
+                QLocale.Language.C,
+            ):
+                qt_name = target_qlocale.name()
+                if qt_name in self.available_locales:
+                    return qt_name
+                if qt_name.lower() in lower_map:
+                    return lower_map[qt_name.lower()]
+
+                target_script = target_qlocale.script()
+                if target_script != QLocale.Script.AnyScript:
+                    script_matches = [
+                        code
+                        for code in self.available_locales
+                        if QLocale(code).language() == target_qlocale.language()
+                        and QLocale(code).script() == target_script
+                    ]
+                    if script_matches:
+                        if self.fallback_locale in script_matches:
+                            return self.fallback_locale
+                        return script_matches[0]
+        except Exception:
+            pass
 
         lang = normalized.split("_", 1)[0].lower()
         if (

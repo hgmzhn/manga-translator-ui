@@ -499,6 +499,7 @@ def create_about_page(self) -> QWidget:
         FIF.SYNC,
     )
     self.about_update_card = update_card
+    self._about_update_status_state = ("Update Check Not Run", {})
     self.about_update_status = BodyLabel(self._t("Update Check Not Run"))
     self.about_update_status.setWordWrap(True)
     update_layout.addWidget(self.about_update_status)
@@ -676,9 +677,19 @@ def refresh_about_page_texts(self):
     _populate_about_language_combo(self)
     _populate_about_mirror_combo(self)
     _populate_about_branch_combo(self)
+    status_state = getattr(self, "_about_update_status_state", None)
+    if status_state and hasattr(self, "about_update_status"):
+        status_key, status_kwargs = status_state
+        render_kwargs = dict(status_kwargs)
+        if status_key == "Update Source Changed" and hasattr(self, "about_update_mirror_combo"):
+            render_kwargs["name"] = self.about_update_mirror_combo.currentText()
+        elif status_key == "Update Branch Changed" and hasattr(self, "about_update_branch_combo"):
+            render_kwargs["name"] = self.about_update_branch_combo.currentText()
+        self.about_update_status.setText(self._t(status_key, **render_kwargs))
 
 
 def set_about_update_status(self, key: str, **kwargs):
+    self._about_update_status_state = (key, dict(kwargs))
     if hasattr(self, "about_update_status"):
         self.about_update_status.setText(self._t(key, **kwargs))
 

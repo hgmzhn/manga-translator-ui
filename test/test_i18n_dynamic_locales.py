@@ -294,3 +294,163 @@ def test_frozen_pyinstaller_locale_resolution(tmp_path, monkeypatch):
     manager = container.services["i18n"]
     assert set(manager.get_available_locales().keys()) == {"fr_FR", "zh_CN"}
     assert manager.translate("Hello") == "Bonjour"
+
+
+def test_script_aware_chinese_locale_resolution(tmp_path):
+    (tmp_path / "zh_CN.json").write_text(
+        json.dumps({"Hello": "简体"}, ensure_ascii=False), encoding="utf-8"
+    )
+    (tmp_path / "zh_TW.json").write_text(
+        json.dumps({"Hello": "繁體"}, ensure_ascii=False), encoding="utf-8"
+    )
+
+    manager = I18nManager(
+        locale_dir=str(tmp_path),
+        fallback_locale="zh_CN",
+        config_language="zh_HK",
+    )
+
+    assert manager.get_current_locale() == "zh_TW"
+    assert manager.translate("Hello") == "繁體"
+    for trad_code in ("zh_HK", "zh_MO", "zh_Hant", "zh-Hant-TW"):
+        assert manager._resolve_locale(trad_code) == "zh_TW"
+    for simp_code in ("zh_CN", "zh_SG", "zh_Hans", "zh"):
+        assert manager._resolve_locale(simp_code) == "zh_CN"
+    assert manager._resolve_locale("xx_YY") is None
+
+
+def test_readonly_missing_locale_dir_does_not_crash(tmp_path, monkeypatch):
+    missing_dir = tmp_path / "readonly" / "locales"
+
+    def fail_makedirs(*_args, **_kwargs):
+        raise PermissionError("read-only filesystem")
+
+    monkeypatch.setattr(i18n_service.os, "makedirs", fail_makedirs)
+    manager = I18nManager(
+        locale_dir=str(missing_dir),
+        fallback_locale="zh_CN",
+        config_language="auto",
+    )
+    assert manager.get_current_locale() == "zh_CN"
+    assert manager.translate("Missing") == "Missing"
+
+
+def test_main_window_refresh_navigation_texts_includes_editor_item():
+    from ui.main_window import MainWindow
+
+    class _FakeNavItem:
+        def __init__(self):
+            self.text = ""
+            self.tooltip = ""
+
+        def setText(self, text):
+            self.text = text
+
+        def setToolTip(self, text):
+            self.tooltip = text
+
+    editor_item = _FakeNavItem()
+    settings_item = _FakeNavItem()
+    fake_window = SimpleNamespace(
+        _t=lambda key, **kw: f"FR:{key}",
+        _main_navigation_items={"settings": settings_item, "editor": editor_item},
+    )
+
+    MainWindow._refresh_navigation_texts(fake_window)
+
+    assert settings_item.text == "FR:Settings"
+    assert editor_item.text == "FR:Editor View"
+    assert editor_item.tooltip == "FR:Editor View"
+
+
+def test_about_update_status_refreshes_on_language_switch(monkeypatch):
+    from ui.main_page.pages import about_page
+
+    class _FakeLabel:
+        def __init__(self, text=""):
+            self.text = text
+
+        def setText(self, text):
+            self.text = text
+
+    class _FakeToggle:
+        def setOnText(self, _):
+            pass
+
+        def setOffText(self, _):
+            pass
+
+    class _FakeCombo:
+        def __init__(self, text):
+            self._text = text
+
+        def currentText(self):
+            return self._text
+
+    lang = {"cur": "zh"}
+    translations = {
+        "zh": {
+            "Already Latest Version": "已是最新版本：{version}",
+            "Update Source Changed": "已切换更新源：{name}",
+        },
+        "fr": {
+            "Already Latest Version": "Déjà à jour : {version}",
+            "Update Source Changed": "Source de mise à jour : {name}",
+        },
+    }
+
+    def fake_t(key, **kwargs):
+        template = translations[lang["cur"]].get(key, key)
+        return template.format(**kwargs) if kwargs else template
+
+    mirror_combo = _FakeCombo("GitHub 官方")
+    card = SimpleNamespace(
+        _about_title_label=_FakeLabel(),
+        _about_subtitle_label=_FakeLabel(),
+    )
+    fake_view = SimpleNamespace(
+        _t=fake_t,
+        app_version="1.0.0",
+        about_app_name=_FakeLabel(),
+        about_app_description=_FakeLabel(),
+        about_version_label=_FakeLabel(),
+        about_preference_rows=[],
+        about_auto_check_checkbox=_FakeToggle(),
+        about_system_proxy_checkbox=_FakeToggle(),
+        about_check_updates_button=_FakeLabel(),
+        about_open_release_button=_FakeLabel(),
+        about_update_source_label=_FakeLabel(),
+        about_update_branch_label=_FakeLabel(),
+        about_commit_label=_FakeLabel(),
+        about_preferences_card=card,
+        about_update_card=card,
+        about_directories_card=card,
+        about_links_card=card,
+        about_sponsor_card=card,
+        about_resource_rows=[],
+        about_link_buttons=[],
+        about_sponsor_button=_FakeLabel(),
+        about_update_status=_FakeLabel(),
+        about_update_mirror_combo=mirror_combo,
+        about_update_branch_combo=_FakeCombo("Main"),
+    )
+
+    monkeypatch.setattr(about_page, "_populate_about_theme_combo", lambda _self: None)
+    monkeypatch.setattr(about_page, "_populate_about_language_combo", lambda _self: None)
+    monkeypatch.setattr(
+        about_page,
+        "_populate_about_mirror_combo",
+        lambda self: setattr(self.about_update_mirror_combo, "_text", "GitHub Officiel"),
+    )
+    monkeypatch.setattr(about_page, "_populate_about_branch_combo", lambda _self: None)
+
+    about_page.set_about_update_status(fake_view, "Already Latest Version", version="1.0.0")
+    assert fake_view.about_update_status.text == "已是最新版本：1.0.0"
+
+    lang["cur"] = "fr"
+    about_page.refresh_about_page_texts(fake_view)
+    assert fake_view.about_update_status.text == "Déjà à jour : 1.0.0"
+
+    about_page.set_about_update_status(fake_view, "Update Source Changed", name="GitHub 官方")
+    about_page.refresh_about_page_texts(fake_view)
+    assert fake_view.about_update_status.text == "Source de mise à jour : GitHub Officiel"
