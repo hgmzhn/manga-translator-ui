@@ -21,10 +21,9 @@ from safetensors.torch import load_file
 
 from ..utils import (
     Quadrilateral,
-    build_det_rearrange_plan,
     calc_conjoined_bubble_seam_px,
-    det_rearrange_patch_array,
     get_page_resolution_scale,
+    imwrite_unicode,
 )
 from .block_typography import analyze_block_typography, analyze_mask_2d
 from .common import OfflineDetector
@@ -41,6 +40,7 @@ class _DetItem:
     ink_x: int = 0
     ink_y: int = 0
     ink_mask: Optional[np.ndarray] = None  # 未膨胀的原图字形墨迹掩码，供单字字号与列/行数精准投影
+    edge_clipped: bool = False  # 标记是否触及长图强制切分边界，防止残框在 NMS 中反杀完整框
 
 
 class KoharuLayoutHighresDetector(OfflineDetector):
@@ -103,8 +103,14 @@ class KoharuLayoutHighresDetector(OfflineDetector):
     _DEFAULT_ONOMATOPOEIA_MIN_CONF = 0.40
     _DEFAULT_BUBBLE_CONF = 0.40
     _DEFAULT_PANEL_CONF = 0.40
+    _DEFAULT_NMS_IOU = 0.50
     _NESTED_SUPPRESS_RATIO = 0.80
     _SFX_SHARED_GLYPHS_RATIO = 0.50
+    _STRIP_FLAT_STEP = 25
+    _STRIP_FLAT_MARGIN = 5
+    _STRIP_MIN_GUTTER = 30
+    _STRIP_ASPECT_THRESHOLD = 3.0
+    _STRIP_TAIL_MERGE_RATIO = 1.15
     _IN_BUBBLE_RATIO = 0.50  # 连体气泡归属判定阈值
     _SFX_EXEMPT_RAW_IN_BUBBLE_RATIO = 0.85  # 拟声词免过滤：原气泡掩码内字形掩码占比下限
     _SFX_EXEMPT_TOL_IN_BUBBLE_RATIO = 0.92  # 拟声词免过滤：边缘容差气泡掩码内字形掩码占比下限
@@ -326,6 +332,20 @@ class KoharuLayoutHighresDetector(OfflineDetector):
 
     def _get_rearrange_target_size(self, detect_size: int) -> int:
         return int(getattr(self, "input_size", detect_size))
+
+    def _should_rearrange_before_border(
+        self,
+        image: np.ndarray,
+        detect_size: int,
+        det_rearrange_min_effective_short_side: float = 341.0,
+    ) -> bool:
+        if image is None or getattr(image, "ndim", 0) < 2:
+            return False
+        return self._needs_long_strip_slicing(
+            int(image.shape[0]),
+            int(image.shape[1]),
+            det_rearrange_min_effective_short_side=det_rearrange_min_effective_short_side,
+        )
 
     # ------------------------------------------------------------------
     # 预处理与网络前向（白底左上角 Letterbox）
@@ -584,11 +604,16 @@ class KoharuLayoutHighresDetector(OfflineDetector):
     @classmethod
     def _suppress_duplicates(cls, items: List[_DetItem], iou_thr: float) -> List[_DetItem]:
         """同类 IoU >= iou_thr 抑制低分重复框；text 额外应用 nested >= 0.8 抑制；
+        非切边完整框始终优先于长图强制切边残框，避免半截残框反杀完整框；
         onomatopoeia 留给 _merge_onomatopoeia 按共享字形合并。
         """
         if len(items) <= 1:
             return items
-        ranked = sorted(range(len(items)), key=lambda i: items[i].score, reverse=True)
+        ranked = sorted(
+            range(len(items)),
+            key=lambda i: (0 if items[i].edge_clipped else 1, items[i].score),
+            reverse=True,
+        )
         kept: List[int] = []
         for idx in ranked:
             cand = items[idx]
@@ -2262,41 +2287,231 @@ class KoharuLayoutHighresDetector(OfflineDetector):
         return est_fs
 
     # ------------------------------------------------------------------
-    # 长图重排切片支持
+    # 长图空白缝隙切片与单页独立推理
     # ------------------------------------------------------------------
 
-    def _detect_rearranged(
+    def _needs_long_strip_slicing(
+        self,
+        orig_h: int,
+        orig_w: int,
+        det_rearrange_min_effective_short_side: float = 341.0,
+    ) -> bool:
+        if orig_h <= 0 or orig_w <= 0:
+            return False
+        long_len = max(orig_h, orig_w)
+        short_len = min(orig_h, orig_w)
+        asp_ratio = float(long_len) / float(max(short_len, 1))
+        if asp_ratio <= self._STRIP_ASPECT_THRESHOLD:
+            return False
+        target_len = max(256, int(getattr(self, "input_size", 1920)))
+        reach_len = 2 * target_len
+        if long_len > reach_len:
+            return True
+        if long_len <= target_len:
+            return False
+        eff_short = float(short_len) * float(target_len) / float(long_len)
+        min_eff_short = max(1.0, min(float(det_rearrange_min_effective_short_side), float(short_len)))
+        return eff_short < min_eff_short
+
+    @classmethod
+    def _find_flat_scanlines(
+        cls,
+        image: np.ndarray,
+        is_vertical: bool,
+        step: int,
+        margin: int,
+    ) -> np.ndarray:
+        """沿长轴逐行/逐列检测平滑纯色带（用于寻找长条漫空白切缝，避免拦腰切断气泡）。"""
+        arr = image if is_vertical else np.swapaxes(image, 0, 1)
+        long_len, short_len = arr.shape[0], arr.shape[1]
+        if short_len <= 1:
+            return np.ones((long_len,), dtype=bool)
+        if short_len > 2 * margin + 1:
+            inner = arr[:, margin : short_len - margin]
+        else:
+            inner = arr
+        if inner.shape[1] <= 1:
+            return np.ones((long_len,), dtype=bool)
+        if inner.ndim == 3 and inner.shape[2] > 3:
+            inner = inner[:, :, :3]
+        if inner.dtype != np.uint8:
+            inner = np.clip(inner, 0, 255).astype(np.uint8)
+        a = inner[:, :-1]
+        b = inner[:, 1:]
+        diff = np.maximum(a, b) - np.minimum(a, b)
+        reduce_axes = tuple(range(1, diff.ndim))
+        return np.all(diff <= int(step), axis=reduce_axes)
+
+    @staticmethod
+    def _find_best_gutter(
+        flat: np.ndarray,
+        after: int,
+        to: int,
+        min_gutter: int,
+    ) -> Optional[int]:
+        """在 (after, to] 区间内寻找最宽连续平滑缝隙的中点（等宽时优先更靠下的切点）。"""
+        n = int(flat.shape[0])
+        if n <= 0 or to <= after:
+            return None
+        padded = np.empty(n + 2, dtype=np.bool_)
+        padded[0] = False
+        padded[1:-1] = flat
+        padded[-1] = False
+        starts = np.flatnonzero(~padded[:-1] & padded[1:])
+        ends = np.flatnonzero(padded[:-1] & ~padded[1:])
+        best_span = 0
+        best_mid: Optional[int] = None
+        for s_raw, e_raw in zip(starts.tolist(), ends.tolist()):
+            if (e_raw - s_raw) < min_gutter:
+                continue
+            top = max(s_raw, after + 1)
+            bottom = min(e_raw, to + 1)
+            if top < bottom:
+                span = bottom - top
+                if span >= best_span:
+                    best_span = span
+                    best_mid = (top + bottom) // 2
+        return best_mid
+
+    def _plan_long_strip_slices(
         self,
         image: np.ndarray,
-        rearrange_plan: dict,
+        det_rearrange_min_effective_short_side: float = 341.0,
+    ) -> Optional[Tuple[bool, List[Tuple[int, int, bool, bool]]]]:
+        """规划长图单页切片：优先在空白缝隙切出 <= input_size 的完整单片；
+        仅当连续无空白跨度超过 2 * input_size 时才强制带重叠切分并标记切边。
+        返回 (is_vertical, [(start, end, forced_start, forced_end), ...]) 或 None。
+        """
+        orig_h, orig_w = image.shape[:2]
+        if not self._needs_long_strip_slicing(
+            orig_h,
+            orig_w,
+            det_rearrange_min_effective_short_side=det_rearrange_min_effective_short_side,
+        ):
+            return None
+
+        is_vertical = orig_h >= orig_w
+        long_len = orig_h if is_vertical else orig_w
+        short_len = orig_w if is_vertical else orig_h
+        target_len = max(256, int(getattr(self, "input_size", 1920)))
+        reach_len = 2 * target_len
+        half_target = target_len // 2
+        min_tail = min(256, target_len // 4)
+        tail_merge_limit = int(round(float(target_len) * self._STRIP_TAIL_MERGE_RATIO))
+        min_gutter = min(
+            max(self._STRIP_MIN_GUTTER, target_len // 8),
+            max(self._STRIP_MIN_GUTTER, int(round(float(short_len) * 0.04))),
+        )
+        margin = max(self._STRIP_FLAT_MARGIN, min(32, int(round(float(short_len) * 0.007))))
+        max_overlap = max(1, target_len // 4)
+        desired_overlap = max(256, min(512, int(round(float(short_len) * 0.5))))
+        forced_overlap = min(max_overlap, desired_overlap)
+
+        flat = self._find_flat_scanlines(image, is_vertical=is_vertical, step=self._STRIP_FLAT_STEP, margin=margin)
+
+        slices: List[Tuple[int, int, bool, bool]] = []
+        pos = 0
+        prev_forced = False
+        while pos < long_len:
+            rem = long_len - pos
+            if rem <= target_len:
+                slices.append((pos, long_len, prev_forced, False))
+                break
+
+            rem_flat = flat[pos:]
+            if rem <= tail_merge_limit:
+                # 剩余长度仅略超单页上限时，仅在能留下完整尾片的位置切分，否则整体并作一片避免碎条
+                upper = min(target_len, rem - min_tail)
+                cut = (
+                    self._find_best_gutter(rem_flat, half_target, upper, min_gutter)
+                    if upper > half_target
+                    else None
+                )
+                if cut is None:
+                    slices.append((pos, long_len, prev_forced, False))
+                    break
+                slices.append((pos, pos + cut, prev_forced, False))
+                pos += cut
+                prev_forced = False
+                continue
+
+            cut = self._find_best_gutter(rem_flat, half_target, target_len, min_gutter)
+            if cut is None:
+                cut = self._find_best_gutter(rem_flat, target_len, min(reach_len, rem), min_gutter)
+
+            if cut is not None:
+                if (rem - cut) < min_tail and rem <= reach_len + min_tail:
+                    slices.append((pos, long_len, prev_forced, False))
+                    break
+                slices.append((pos, pos + cut, prev_forced, False))
+                pos += cut
+                prev_forced = False
+                continue
+
+            # 连续超长画面内无任何可用空白缝隙：执行带重叠的强制切分，由重叠片完整检出边界气泡
+            end = min(long_len, pos + target_len)
+            if (long_len - end) < min_tail:
+                slices.append((pos, long_len, prev_forced, False))
+                break
+            slices.append((pos, end, prev_forced, True))
+            pos = max(pos + 1, end - forced_overlap)
+            prev_forced = True
+
+        if len(slices) <= 1:
+            return None
+        return is_vertical, slices
+
+    def _detect_long_strip(
+        self,
+        image: np.ndarray,
+        is_vertical: bool,
+        slices: List[Tuple[int, int, bool, bool]],
         text_thr: float,
         sfx_thr: float,
         bubble_thr: float,
         need_bubbles: bool,
         panel_thr: float = 0.40,
         need_panels: bool = False,
+        verbose: bool = False,
+        result_path_fn=None,
     ) -> List[_DetItem]:
         orig_h, orig_w = image.shape[:2]
-        transpose = rearrange_plan["transpose"]
-        h = rearrange_plan["h"]
-        w = rearrange_plan["w"]
-        pw_num = rearrange_plan["pw_num"]
-        rel_step_list = rearrange_plan["rel_step_list"]
-
+        axis_name = "vertical" if is_vertical else "horizontal"
+        forced_cnt = sum(1 for _, _, fs, fe in slices if fs or fe)
+        spans_preview = [(s, e) for s, e, _, _ in slices]
         self.logger.info(
-            f"Koharu Layout HighRes unified tiling: original={orig_h}x{orig_w}, "
-            f"pw_num={pw_num}, transpose={transpose}"
+            f"Koharu Layout HighRes long-strip slicing: original={orig_h}x{orig_w}, "
+            f"axis={axis_name}, slices={len(slices)}, forced_overlap_slices={forced_cnt}, spans={spans_preview}"
         )
 
-        patch_array = det_rearrange_patch_array(rearrange_plan)
         mapped_items: List[_DetItem] = []
 
-        for patch_idx, patch in enumerate(patch_array):
-            if patch.size == 0 or patch.shape[0] == 0 or patch.shape[1] == 0 or np.all(patch == 0):
+        for slice_idx, (start, end, forced_start, forced_end) in enumerate(slices):
+            slice_img = image[start:end, :] if is_vertical else image[:, start:end]
+            if slice_img.size == 0 or slice_img.shape[0] == 0 or slice_img.shape[1] == 0:
                 continue
 
-            patch_items = self._predict_patch_items(
-                patch,
+            if verbose:
+                try:
+                    debug_path = (
+                        result_path_fn(f"rearrange_{slice_idx}.png")
+                        if result_path_fn
+                        else f"result/rearrange_{slice_idx}.png"
+                    )
+                    parent_dir = os.path.dirname(debug_path)
+                    if parent_dir:
+                        os.makedirs(parent_dir, exist_ok=True)
+                    slice_bgr = (
+                        slice_img
+                        if slice_img.ndim == 2
+                        else cv2.cvtColor(slice_img[:, :, :3], cv2.COLOR_RGB2BGR)
+                    )
+                    imwrite_unicode(debug_path, slice_bgr, self.logger)
+                except Exception as exc:
+                    self.logger.warning(f"Failed to save long-strip debug slice {slice_idx}: {exc}")
+
+            slice_items = self._predict_patch_items(
+                slice_img,
                 text_thr=text_thr,
                 sfx_thr=sfx_thr,
                 bubble_thr=bubble_thr,
@@ -2304,96 +2519,79 @@ class KoharuLayoutHighresDetector(OfflineDetector):
                 panel_thr=panel_thr,
                 need_panels=need_panels,
             )
-            if not patch_items:
+            if not slice_items:
                 continue
 
-            patch_h, patch_w = patch.shape[:2]
-            _pw = patch_w // pw_num
-            if _pw <= 0:
-                continue
+            slice_len = float(end - start)
+            edge_tol = max(6.0, min(16.0, 0.01 * slice_len))
 
-            for item in patch_items:
-                x_min, y_min, x_max, y_max = [float(v) for v in item.bbox]
-                box_w = max(1.0, x_max - x_min)
-                jj_start = max(0, int(np.floor(x_min / _pw)))
-                jj_end = min(pw_num - 1, int(np.floor(max(x_max - 1e-6, x_min) / _pw)))
-                crosses_seam = jj_end > jj_start
-                total_mask_px = int(np.count_nonzero(item.mask)) if (crosses_seam and item.mask.size > 0) else 0
-
-                for jj in range(jj_start, jj_end + 1):
-                    pidx = patch_idx * pw_num + jj
-                    if pidx >= len(rel_step_list):
-                        continue
-                    stripe_l = jj * _pw
-                    stripe_r = (jj + 1) * _pw
-                    if x_max <= stripe_l or x_min >= stripe_r:
-                        continue
-
-                    t = int(round(float(rel_step_list[pidx]) * h))
-                    mx1 = max(0.0, min(float(w), max(x_min, float(stripe_l)) - stripe_l))
-                    mx2 = max(0.0, min(float(w), min(x_max, float(stripe_r)) - stripe_l))
-                    my1 = max(0.0, min(float(h), y_min + t))
-                    my2 = max(0.0, min(float(h), y_max + t))
-                    if mx2 - mx1 < 1.0 or my2 - my1 < 1.0:
-                        continue
-
-                    # 重排拼接的相邻条带来自长图不同纵段，跨缝溢出的窄边/空掩码残片不归属邻条带
-                    width_share = (mx2 - mx1) / box_w
-                    if crosses_seam and item.label == "panel" and width_share < 0.20:
-                        continue
-
-                    # 映射实例掩码到条带局部坐标
-                    ix0 = max(item.mask_x, stripe_l)
-                    ix1 = min(item.mask_x + item.mask.shape[1], stripe_r)
-                    iy0 = item.mask_y
-                    iy1 = item.mask_y + item.mask.shape[0]
-                    if ix1 > ix0 and iy1 > iy0:
-                        sub_m = item.mask[iy0 - item.mask_y : iy1 - item.mask_y, ix0 - item.mask_x : ix1 - item.mask_x]
-                        dst_x0 = ix0 - stripe_l
-                        dst_y0 = iy0 + t
-                        copy_h = min(sub_m.shape[0], h - dst_y0)
-                        copy_w = min(sub_m.shape[1], w - dst_x0)
-                        if copy_h > 0 and copy_w > 0:
-                            sub_m = sub_m[:copy_h, :copy_w].copy()
-                        else:
-                            sub_m = np.zeros((0, 0), dtype=np.uint8)
-                    else:
-                        dst_x0, dst_y0 = int(round(mx1)), int(round(my1))
-                        sub_m = np.zeros((0, 0), dtype=np.uint8)
-
-                    if crosses_seam and item.label != "panel":
-                        sub_px = int(np.count_nonzero(sub_m)) if sub_m.size > 0 else 0
-                        if sub_px == 0:
-                            continue
-                        if total_mask_px > 0 and width_share < 0.15 and float(sub_px) < 0.10 * float(total_mask_px):
-                            continue
-
-                    if transpose:
-                        mapped_bbox = np.array([my1, mx1, my2, mx2], dtype=np.float32)
-                        mapped_mask = sub_m.T.copy() if sub_m.size else sub_m
-                        mapped_mx, mapped_my = dst_y0, dst_x0
-                    else:
-                        mapped_bbox = np.array([mx1, my1, mx2, my2], dtype=np.float32)
-                        mapped_mask = sub_m
-                        mapped_mx, mapped_my = dst_x0, dst_y0
-
-                    mapped_bbox[0] = np.clip(mapped_bbox[0], 0.0, float(orig_w))
-                    mapped_bbox[1] = np.clip(mapped_bbox[1], 0.0, float(orig_h))
-                    mapped_bbox[2] = np.clip(mapped_bbox[2], 0.0, float(orig_w))
-                    mapped_bbox[3] = np.clip(mapped_bbox[3], 0.0, float(orig_h))
-                    if mapped_bbox[2] - mapped_bbox[0] < 1.0 or mapped_bbox[3] - mapped_bbox[1] < 1.0:
-                        continue
-
-                    mapped_items.append(
-                        _DetItem(
-                            label=item.label,
-                            score=item.score,
-                            bbox=mapped_bbox,
-                            mask_x=mapped_mx,
-                            mask_y=mapped_my,
-                            mask=mapped_mask,
+            for item in slice_items:
+                x1, y1, x2, y2 = [float(v) for v in item.bbox]
+                mh, mw = item.mask.shape[:2] if item.mask.size > 0 else (0, 0)
+                if is_vertical:
+                    edge_clipped = (
+                        (forced_start and (y1 <= edge_tol or (mh > 0 and float(item.mask_y) <= edge_tol)))
+                        or (
+                            forced_end
+                            and (y2 >= slice_len - edge_tol or (mh > 0 and float(item.mask_y + mh) >= slice_len - edge_tol))
                         )
                     )
+                    mapped_bbox = np.array(
+                        [
+                            np.clip(x1, 0.0, float(orig_w)),
+                            np.clip(y1 + float(start), 0.0, float(orig_h)),
+                            np.clip(x2, 0.0, float(orig_w)),
+                            np.clip(y2 + float(start), 0.0, float(orig_h)),
+                        ],
+                        dtype=np.float32,
+                    )
+                    mapped_mx = int(item.mask_x)
+                    mapped_my = int(item.mask_y) + int(start)
+                else:
+                    edge_clipped = (
+                        (forced_start and (x1 <= edge_tol or (mw > 0 and float(item.mask_x) <= edge_tol)))
+                        or (
+                            forced_end
+                            and (x2 >= slice_len - edge_tol or (mw > 0 and float(item.mask_x + mw) >= slice_len - edge_tol))
+                        )
+                    )
+                    mapped_bbox = np.array(
+                        [
+                            np.clip(x1 + float(start), 0.0, float(orig_w)),
+                            np.clip(y1, 0.0, float(orig_h)),
+                            np.clip(x2 + float(start), 0.0, float(orig_w)),
+                            np.clip(y2, 0.0, float(orig_h)),
+                        ],
+                        dtype=np.float32,
+                    )
+                    mapped_mx = int(item.mask_x) + int(start)
+                    mapped_my = int(item.mask_y)
+
+                if mapped_bbox[2] - mapped_bbox[0] < 1.0 or mapped_bbox[3] - mapped_bbox[1] < 1.0:
+                    continue
+
+                if item.mask.size > 0:
+                    copy_h = min(item.mask.shape[0], max(0, orig_h - mapped_my))
+                    copy_w = min(item.mask.shape[1], max(0, orig_w - mapped_mx))
+                    mapped_mask = (
+                        item.mask[:copy_h, :copy_w].copy()
+                        if (copy_h > 0 and copy_w > 0)
+                        else np.zeros((0, 0), dtype=np.uint8)
+                    )
+                else:
+                    mapped_mask = item.mask
+
+                mapped_items.append(
+                    _DetItem(
+                        label=item.label,
+                        score=item.score,
+                        bbox=mapped_bbox,
+                        mask_x=mapped_mx,
+                        mask_y=mapped_my,
+                        mask=mapped_mask,
+                        edge_clipped=edge_clipped,
+                    )
+                )
 
         return mapped_items
 
@@ -2449,16 +2647,16 @@ class KoharuLayoutHighresDetector(OfflineDetector):
         self._pending_want_bubble_mask = bool(want_bubble_mask)
         self._pending_want_panels = bool(want_panels)
         try:
-            result = await super().detect(
+            # 跳过 CommonDetector 为 <400px 小图添加纯黑边的逻辑，直接走本模型自身的白底 Letterbox 预处理
+            result = await self._detect(
                 image,
                 detect_size,
                 text_threshold,
                 box_threshold,
                 unclip_ratio,
-                verbose=verbose,
-                min_box_area_ratio=min_box_area_ratio,
-                result_path_fn=result_path_fn,
-                det_rearrange_min_effective_short_side=det_rearrange_min_effective_short_side,
+                verbose,
+                result_path_fn,
+                det_rearrange_min_effective_short_side,
             )
             # 若 CommonDetector 为 <400px 小图补了白/黑边，同步把 bubble_mask / panels 裁回原图尺寸
             if (
@@ -2518,25 +2716,30 @@ class KoharuLayoutHighresDetector(OfflineDetector):
         # onomatopoeia 置信度至少 0.40 起步；即使开启 use_sfx_filter 也先解码 onomatopoeia，
         # 避免强拟声词(如 sfx=0.62 / text=0.28)在 query 消歧阶段漏成弱 text 逃过拟声词过滤。
         sfx_thr = max(text_thr, self._DEFAULT_ONOMATOPOEIA_MIN_CONF)
-        nms_iou = float(max(0.10, min(box_threshold, 0.95)))
+        # 同类重复框 NMS IoU 固定使用 0.50，避免把 DBNet 的 box_threshold（如 0.7）错当成 IoU 放过重复框
+        nms_iou = self._DEFAULT_NMS_IOU
 
-        rearrange_plan = build_det_rearrange_plan(
+        strip_plan = self._plan_long_strip_slices(
             image,
-            tgt_size=self.input_size,
-            min_effective_short_side=det_rearrange_min_effective_short_side,
+            det_rearrange_min_effective_short_side=det_rearrange_min_effective_short_side,
         )
 
-        if rearrange_plan is not None:
-            items = self._detect_rearranged(
+        if strip_plan is not None:
+            is_vertical, slices = strip_plan
+            items = self._detect_long_strip(
                 image,
-                rearrange_plan=rearrange_plan,
+                is_vertical=is_vertical,
+                slices=slices,
                 text_thr=text_thr,
                 sfx_thr=sfx_thr,
                 bubble_thr=self._DEFAULT_BUBBLE_CONF,
                 need_bubbles=need_bubbles,
                 panel_thr=self._DEFAULT_PANEL_CONF,
                 need_panels=want_panels,
+                verbose=verbose,
+                result_path_fn=result_path_fn,
             )
+            infer_square = float(max(max(e - s for s, e, _, _ in slices), min(orig_h, orig_w)))
         else:
             items = self._predict_patch_items(
                 image,
@@ -2547,6 +2750,7 @@ class KoharuLayoutHighresDetector(OfflineDetector):
                 panel_thr=self._DEFAULT_PANEL_CONF,
                 need_panels=want_panels,
             )
+            infer_square = float(max(orig_h, orig_w))
 
         # 1. 同类 NMS + text 嵌套抑制（保留全量字块与拟声词 bbox 供气泡内自身掩码扩框避让邻框）
         items = self._suppress_duplicates(items, iou_thr=nms_iou)
@@ -2575,8 +2779,7 @@ class KoharuLayoutHighresDetector(OfflineDetector):
                         ext_bin,
                     )
 
-        # RF-DETR 480x480 掩码头的实际插值画布尺寸：重排切片时为单张 patch_size，非重排时为整图长边。
-        infer_square = float(rearrange_plan["patch_size"]) if rearrange_plan is not None else float(max(orig_h, orig_w))
+        # RF-DETR 480x480 掩码头的实际插值画布尺寸：长图切片时为最大单片长边，非切片时为整图长边。
         mask_head_scale = max(get_page_resolution_scale(orig_h, orig_w), infer_square / 1024.0)
 
         # 1.5 在裁切侧边掩码前，补回 RF-DETR 自身掩码头已分割但 bbox 漏框的气泡内紧邻侧列

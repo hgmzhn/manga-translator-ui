@@ -1,6 +1,6 @@
 import logging
 import math
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -467,8 +467,61 @@ def _complete_mask_core(
         x2, y2, w2, h2 = extend_rect(x1, y1, w1, h1, img.shape[1], img.shape[0], -(-dilate_size // 2))
         cc[y2:y2+h2, x2:x2+w2] = cv2.dilate(cc[y2:y2+h2, x2:x2+w2], kern)
         final_mask[y2:y2+h2, x2:x2+w2] = cv2.bitwise_or(final_mask[y2:y2+h2, x2:x2+w2], cc[y2:y2+h2, x2:x2+w2])
-    kern = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kernel_size, kernel_size))
-    return cv2.dilate(final_mask, kern)
+    if kernel_size and kernel_size > 1:
+        kern = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kernel_size, kernel_size))
+        return cv2.dilate(final_mask, kern)
+    return final_mask
+
+
+def dilate_mask_simple(
+    mask: Optional[np.ndarray],
+    dilation_offset: int = 0,
+    kernel_size: int = 3,
+    target_shape: Optional[Tuple[int, int]] = None,
+    apply_kernel: bool = True,
+) -> Optional[np.ndarray]:
+    """
+    Safe elliptical fallback / extra mask dilation matching the 0.3x diameter
+    scale of complete_mask without iterative square blow-up or invalid-parameter crashes.
+    """
+    if mask is None:
+        return None
+    out = np.asarray(mask)
+    if out.size == 0:
+        return out.copy()
+    if out.ndim == 3:
+        out = np.any(out > 0, axis=2)
+    out = np.where(out > 0, np.uint8(255), np.uint8(0))
+
+    if target_shape is not None:
+        th, tw = int(target_shape[0]), int(target_shape[1])
+        if th > 0 and tw > 0 and out.shape[:2] != (th, tw):
+            out = cv2.resize(out, (tw, th), interpolation=cv2.INTER_LINEAR)
+            out = np.where(out > 0, np.uint8(255), np.uint8(0))
+
+    if not np.any(out):
+        return out
+
+    try:
+        offset = int(dilation_offset)
+    except (TypeError, ValueError):
+        offset = 0
+    try:
+        ksize = int(kernel_size)
+    except (TypeError, ValueError):
+        ksize = 0
+
+    if offset > 0:
+        dilate_size = max((int(offset * 0.3) // 2) * 2 + 1, 3)
+        kern = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dilate_size, dilate_size))
+        out = cv2.dilate(out, kern)
+
+    if apply_kernel and ksize > 1:
+        k_odd = ksize if (ksize % 2 == 1) else (ksize + 1)
+        kern = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_odd, k_odd))
+        out = cv2.dilate(out, kern)
+
+    return out
 
 
 def complete_mask(img: np.ndarray, mask: np.ndarray, textlines: List[Quadrilateral], keep_threshold = 1e-2, dilation_offset = 0, kernel_size=3):

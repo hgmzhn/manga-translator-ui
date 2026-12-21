@@ -41,6 +41,8 @@ class InternalMangaOcr:
     """
     def __init__(self, pretrained_model_name_or_path="kha-white/manga-ocr-base", device="cpu", logger=None):
         self.logger = logger
+        from ..utils.inference import ensure_serial_mps_loading
+        ensure_serial_mps_loading(device)
 
         # 加载模型组件
         self.processor = ViTImageProcessor.from_pretrained(pretrained_model_name_or_path)

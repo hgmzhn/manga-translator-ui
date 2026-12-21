@@ -95,10 +95,11 @@ from .inpainting import prepare as prepare_inpainting
 from .inpainting import unload as unload_inpainting
 from .inpainting.ballon_fill import (
     MODEL_BUBBLE_SHRINK_RATIO,
+    PER_BLOCK_CNN_MAX_SIDE,
     inpaint_regions_per_block,
     solid_fill_pure_bubbles,
 )
-from .mask_refinement import dispatch as dispatch_mask_refinement
+from .mask_refinement import dilate_mask_simple, dispatch as dispatch_mask_refinement
 from .ocr import dispatch as dispatch_ocr
 from .ocr import prepare as prepare_ocr
 from .ocr import unload as unload_ocr
@@ -2032,7 +2033,13 @@ class MangaTranslator:
         want_native_panels = (
             not should_use_imported_labels_only
             and detector_supports_native_panels(config.detector.detector)
-            and not bool(getattr(config, 'force_simple_sort', False))
+            and (
+                not bool(getattr(config, 'force_simple_sort', False))
+                or (
+                    bool(getattr(config.inpainter, 'per_block_inpainting', False))
+                    and config.inpainter.inpainter != Inpainter.blur
+                )
+            )
         )
         if not detector_provides_bubble_mask:
             self._prime_bubble_detection_cache(config, ctx)
@@ -3559,6 +3566,21 @@ class MangaTranslator:
             bubble_mask=ctx.bubble_mask,
         )
 
+    def _fallback_simple_mask_dilation(self, config: Config, ctx: Context):
+        target_shape = ctx.img_rgb.shape[:2] if getattr(ctx, 'img_rgb', None) is not None else None
+        fallback_kernel_size = getattr(
+            config,
+            'kernel_size',
+            self.kernel_size if getattr(self, 'kernel_size', None) is not None else 3,
+        )
+        return dilate_mask_simple(
+            getattr(ctx, 'mask_raw', None),
+            dilation_offset=getattr(config, 'mask_dilation_offset', 0),
+            kernel_size=fallback_kernel_size,
+            target_shape=target_shape,
+            apply_kernel=True,
+        )
+
     async def _run_inpainting(self, config: Config, ctx: Context):
         # ✅ 检查停止标志
         await asyncio.sleep(0)
@@ -3579,7 +3601,7 @@ class MangaTranslator:
         
         # BT 式修复，两个独立开关：
         # solid_fill_pure_bubbles - 纯色气泡直接填背景色跳过模型
-        # per_block_inpainting - 按优化蒙版孤立连通块逐块裁窗修复；补方后不会进入长图切片流程
+        # per_block_inpainting - 按优化蒙版连通块规划分镜内局部裁窗逐块修复
         img_for_inpaint = ctx.img_rgb
         mask_for_inpaint = ctx.mask
         solid_fill = getattr(config.inpainter, 'solid_fill_pure_bubbles', False)
@@ -3625,6 +3647,18 @@ class MangaTranslator:
                     block_dispatch_time = 0.0
                     prev_block_shape = None
 
+                    per_block_size_limit = int(config.inpainter.inpainting_size or 0)
+                    if config.inpainter.inpainter in (
+                        Inpainter.lama_large,
+                        Inpainter.lama_mpe,
+                        Inpainter.default,
+                    ):
+                        per_block_size_limit = (
+                            min(per_block_size_limit, PER_BLOCK_CNN_MAX_SIDE)
+                            if per_block_size_limit > 0
+                            else PER_BLOCK_CNN_MAX_SIDE
+                        )
+
                     async def _inpaint_block(crop, msk):
                         nonlocal block_dispatch_time, prev_block_shape
                         self._check_cancelled()
@@ -3635,17 +3669,20 @@ class MangaTranslator:
                         try:
                             return await dispatch_inpainting(
                                 config.inpainter.inpainter, crop, msk, config.inpainter,
-                                config.inpainter.inpainting_size, self.device, self.verbose)
+                                per_block_size_limit or config.inpainter.inpainting_size,
+                                self.device, self.verbose)
                         finally:
                             prev_block_shape = block_shape
                             block_dispatch_time += time.perf_counter() - t0
 
                     use_canvas_buckets = _should_use_per_block_canvas_buckets(self.device)
+                    detected_panels = getattr(ctx, 'detected_panels', None)
                     try:
                         result, block_count = await inpaint_regions_per_block(
                             filled_img, remaining_mask, _inpaint_block, text_regions,
-                            config.inpainter.inpainting_size,
-                            use_canvas_buckets=use_canvas_buckets)
+                            per_block_size_limit,
+                            use_canvas_buckets=use_canvas_buckets,
+                            panels=detected_panels)
                     finally:
                         if prev_block_shape is not None:
                             _clear_cuda_per_block_caches(self.device)
@@ -5157,8 +5194,7 @@ class MangaTranslator:
                     logger.error(f"Error during mask refinement:\n{traceback.format_exc()}")
                     # 降级到简单膨胀
                     logger.warning("Falling back to simple mask dilation")
-                    kernel = np.ones((config.kernel_size, config.kernel_size), np.uint8)
-                    ctx.mask = cv2.dilate(ctx.mask_raw, kernel, iterations=config.mask_dilation_offset // config.kernel_size)
+                    ctx.mask = self._fallback_simple_mask_dilation(config, ctx)
                     mask_pixels = np.count_nonzero(ctx.mask) if ctx.mask is not None else 0
                     logger.info(f"Simple dilated mask has {mask_pixels} non-zero pixels")
             

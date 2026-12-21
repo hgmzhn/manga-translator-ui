@@ -89,6 +89,8 @@ class Flux2KleinInpainter(OfflineInpainter):
         )
 
         self.device = device
+        from ..utils.inference import ensure_serial_mps_loading
+        ensure_serial_mps_loading(device)
         dtype = torch.bfloat16
         model_root = self._get_file_path("flux2-klein")
         vae_root = self._get_file_path("flux2-klein/vae")
