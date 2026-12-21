@@ -18,10 +18,13 @@ from manga_translator.output_paths import (
     OutputFileIndex,
     OutputLayout,
     file_version,
-    prefetch_readable_images,
+    filename_bucket,
+    pending_project_path,
     valid_output,
 )
 from manga_translator.utils.path_manager import (
+    _project_owner,
+    _shared_stem,
     json_path_candidates,
     resolve_original_image_path,
 )
@@ -30,14 +33,16 @@ from PyQt6.QtCore import QObject, pyqtSignal
 from services.task_audit_service import (
     CheckedOutput,
     OutputDirectoryIndex,
-    resolve_expected_output_path,
 )
 
 SUPPORTED_LIST_EXTENSIONS = frozenset(SUPPORTED_IMAGE_EXTENSIONS) | SUPPORTED_ARCHIVE_EXTENSIONS
 KIND_FOLDER = "folder"
 KIND_IMAGE = "image"
 KIND_ARCHIVE = "archive"
-_VERIFY_CHUNK_SIZE = 2048
+_VERIFY_CHUNK_SIZE = 512
+_PROGRESS_EMIT_INTERVAL_SEC = 0.08
+_PROGRESS_EMIT_BATCH_SIZE = 128
+_DEFAULT_JSON_PATH_CANDIDATES = json_path_candidates
 _WORKFLOW_WORK_SUBDIRS = {
     "export_original": "originals",
     "export_translation": "translations",
@@ -343,6 +348,23 @@ class FileCatalogSnapshot:
         return self._with_changes(((path, (None, None, None)) for path in paths), clearing=True)
 
 
+@dataclass(frozen=True, slots=True)
+class CatalogPageUpdate:
+    path: str
+    json_path: Optional[str]
+    output_path: Optional[str]
+    output_mtime_ns: int
+    output_check: CheckedOutput | None
+    output_checked_ns: int
+    translated_count: int
+
+
+@dataclass(frozen=True, slots=True)
+class CatalogProgressUpdate:
+    generation: int
+    pages: tuple[CatalogPageUpdate, ...]
+
+
 class FileCatalogCancelled(RuntimeError):
     pass
 
@@ -381,8 +403,10 @@ class _CatalogBuilder:
         self.visited_folders: set[str] = set()
         self._folder_files: dict[str, list[str]] = {}
         self._scanned_folder_meta: dict[str, tuple[bool, bool, int, tuple[int, ...] | None]] = {}
+        self._folder_duplicate_stems: dict[str, frozenset[str]] = {}
         self._folder_json_candidates: dict[str, bool] = {}
         self._folder_meta_versions: dict[str, tuple[int, ...] | None] = {}
+        self._json_dir_cache: dict[str, dict[str, Any]] = {}
         self._skipped_json_folders: dict[str, str] = {}
         self._skipped_work_folders: dict[str, str] = {}
         self._work_subdir_missing: dict[tuple[str, str], int | None] = {}
@@ -498,6 +522,7 @@ class _CatalogBuilder:
         self,
         on_folders: Callable[[tuple[FileCatalogNode, ...]], None] | None = None,
         on_preliminary: Callable[[FileCatalogSnapshot], None] | None = None,
+        on_progress: Callable[[CatalogProgressUpdate], None] | None = None,
     ) -> FileCatalogSnapshot:
         directories: list[FileCatalogNode] = []
         folders, standalone_files = self._root_sources()
@@ -507,7 +532,7 @@ class _CatalogBuilder:
             node = self._scan_folder(folder, folder)
             if node is not None:
                 directories.append(node)
-        # Do not wait for per-page metadata or pixel decoding to show the tree.
+        # Do not wait for per-page metadata or output verification to show the tree.
         if on_folders and any(folder.children for folder in directories):
             self._check_cancelled()
             on_folders(tuple(directories))
@@ -536,7 +561,7 @@ class _CatalogBuilder:
                 self._make_snapshot(structure_roots, json_by_file={}, output_verified=False)
             )
 
-        verified_roots = self._verify_outputs_and_metadata(structure_roots)
+        verified_roots = self._verify_outputs_and_metadata(structure_roots, on_progress=on_progress)
         return self._make_snapshot(verified_roots, json_by_file=self.json_by_file, output_verified=True)
 
     def _scan_folder(self, folder_path: str, source_root: str) -> Optional[FileCatalogNode]:
@@ -549,6 +574,8 @@ class _CatalogBuilder:
 
         directories: list[str] = []
         files: list[str] = []
+        seen_image_stems: set[str] = set()
+        duplicate_image_stems: set[str] = set()
         has_work_dir = False
         has_legacy_json = False
         has_translation_map = False
@@ -581,9 +608,16 @@ class _CatalogBuilder:
                         if entry.is_dir(follow_symlinks=False):
                             directories.append(entry.path)
                         elif entry.is_file(follow_symlinks=False):
-                            extension = os.path.splitext(name)[1].lower()
-                            if extension in SUPPORTED_LIST_EXTENSIONS:
+                            stem, extension = os.path.splitext(name)
+                            ext_lower = extension.lower()
+                            if ext_lower in SUPPORTED_LIST_EXTENSIONS:
                                 files.append(entry.path)
+                                if ext_lower in SUPPORTED_IMAGE_EXTENSIONS:
+                                    stem_bucket = filename_bucket(stem)
+                                    if stem_bucket in seen_image_stems:
+                                        duplicate_image_stems.add(stem_bucket)
+                                    else:
+                                        seen_image_stems.add(stem_bucket)
                     except OSError as exc:
                         self.warnings.append(f"无法读取目录项 {entry.path}: {exc}")
         except OSError as exc:
@@ -597,6 +631,7 @@ class _CatalogBuilder:
                 folder_scanned_ns,
                 folder_version,
             )
+            self._folder_duplicate_stems[folder_key] = frozenset(duplicate_image_stems)
             if not has_translation_map:
                 self._translation_maps[folder_key] = {}
 
@@ -700,53 +735,66 @@ class _CatalogBuilder:
             translated_count=0,
         )
 
-    def _verify_outputs_and_metadata(
+    def _ordered_verification_entries(
         self, roots: tuple[FileCatalogNode, ...],
+    ) -> list[tuple[str, str, Optional[str], Optional[str]]]:
+        """Order verification in exact UI display order so top folders finish and paint first."""
+        by_path = {
+            normalized: (normalized, source_path, source_root)
+            for normalized, source_path, source_root in self._image_entries
+        }
+        ordered: list[tuple[str, str, Optional[str], Optional[str]]] = []
+
+        def collect(node: FileCatalogNode, top_root: Optional[str]) -> None:
+            if node.kind == KIND_IMAGE:
+                entry = by_path.get(node.path)
+                if entry is not None:
+                    ordered.append((*entry, top_root))
+            elif node.kind == KIND_FOLDER:
+                for child in node.children:
+                    collect(child, top_root)
+
+        for root in roots:
+            collect(root, root.path if root.kind == KIND_FOLDER else None)
+        return ordered
+
+    def _verify_outputs_and_metadata(
+        self,
+        roots: tuple[FileCatalogNode, ...],
+        *,
+        on_progress: Callable[[CatalogProgressUpdate], None] | None = None,
     ) -> tuple[FileCatalogNode, ...]:
         verified_by_path: dict[str, tuple[Optional[str], Optional[str], int, CheckedOutput | None, int, int]] = {}
         work_subdir = _WORKFLOW_WORK_SUBDIRS.get(self.workflow_mode)
         is_image_workflow = work_subdir is None
+        ordered_entries = self._ordered_verification_entries(roots)
+        pending_updates: list[CatalogPageUpdate] = []
+        last_emit = time.monotonic()
 
-        for offset in range(0, len(self._image_entries), _VERIFY_CHUNK_SIZE):
+        def flush_progress(*, force: bool = False) -> None:
+            nonlocal last_emit
+            if on_progress is None or not pending_updates:
+                return
+            now = time.monotonic()
+            if not force and (now - last_emit) < _PROGRESS_EMIT_INTERVAL_SEC:
+                return
             self._check_cancelled()
-            chunk = self._image_entries[offset : offset + _VERIFY_CHUNK_SIZE]
-            planned_expected: list[Optional[str]] | None = None
-            if self._output_index is not None and is_image_workflow:
-                planned_expected = []
-                candidates: list[str] = []
-                layout = self._output_index.layout
-                for normalized, _source_path, source_root in chunk:
-                    self._check_cancelled()
-                    expected = resolve_expected_output_path(
-                        normalized,
-                        source_root=source_root,
-                        output_folder=self.output_folder,
-                        output_format=self.output_format,
-                        save_to_source_dir=self.save_to_source_dir,
-                        workflow_mode=self.workflow_mode,
-                        layout=layout,
-                        owners=self._output_index,
-                    )
-                    planned_expected.append(expected)
-                    if expected:
-                        allow_alternate = (
-                            layout.allow_other_format(normalized, self.output_format)
-                            if layout else True
-                        )
-                        candidate = self._output_index.candidate_image_for_find(
-                            expected, source=normalized, allow_alternate=allow_alternate,
-                        )
-                        if candidate:
-                            candidates.append(candidate)
-                if candidates:
-                    prefetch_readable_images(candidates, cancel_event=self.cancel_event)
-                    self._check_cancelled()
+            batch = tuple(pending_updates)
+            pending_updates.clear()
+            last_emit = now
+            on_progress(CatalogProgressUpdate(generation=self.generation, pages=batch))
 
-            # Re-verify negative per-folder JSON and work-subdir caches before final verification
+        total_entries = len(ordered_entries)
+        for offset in range(0, total_entries, _VERIFY_CHUNK_SIZE):
+            self._check_cancelled()
+            chunk = ordered_entries[offset : offset + _VERIFY_CHUNK_SIZE]
+
+            # Re-verify negative per-folder JSON and work-subdir caches before verifying each chunk
             # so artifacts published after the preliminary snapshot are not missed.
             self._invalidate_negative_caches()
 
-            for idx, (normalized, source_path, source_root) in enumerate(chunk):
+            chunk_len = len(chunk)
+            for idx, (normalized, source_path, source_root, top_root) in enumerate(chunk):
                 self._check_cancelled()
                 json_path = self._find_json_path(source_path)
                 output_path: Optional[str] = None
@@ -765,7 +813,6 @@ class _CatalogBuilder:
                         # A scan can straddle many completions. Compare each page with
                         # the time this worker actually started its output check.
                         output_checked_ns = time.perf_counter_ns()
-                        expected = planned_expected[idx] if planned_expected is not None else None
                         output = self._output_index.checked_output(
                             normalized,
                             checked_ns=output_checked_ns,
@@ -774,7 +821,7 @@ class _CatalogBuilder:
                             output_format=self.output_format,
                             save_to_source_dir=self.save_to_source_dir,
                             workflow_mode=self.workflow_mode,
-                            expected=expected,
+                            fast_image_check=is_image_workflow,
                         )
                         if output:
                             output_path = output.output_path
@@ -797,10 +844,35 @@ class _CatalogBuilder:
                     output_checked_ns,
                     translated_count,
                 )
+                if on_progress is not None:
+                    pending_updates.append(
+                        CatalogPageUpdate(
+                            path=normalized,
+                            json_path=json_path,
+                            output_path=output_path,
+                            output_mtime_ns=output_mtime_ns,
+                            output_check=output,
+                            output_checked_ns=output_checked_ns,
+                            translated_count=translated_count,
+                        )
+                    )
+                    global_next = offset + idx + 1
+                    next_entry = (
+                        chunk[idx + 1]
+                        if idx + 1 < chunk_len
+                        else (ordered_entries[global_next] if global_next < total_entries else None)
+                    )
+                    root_changed = next_entry is None or next_entry[3] != top_root
+                    dir_changed = next_entry is None or os.path.dirname(next_entry[0]) != os.path.dirname(normalized)
+                    if root_changed:
+                        flush_progress(force=True)
+                    elif dir_changed or len(pending_updates) >= _PROGRESS_EMIT_BATCH_SIZE:
+                        flush_progress(force=False)
 
         # Backfill any folder where earlier chunks skipped JSON lookups: either it already turned
         # positive during a later chunk, or one final supplementary scandir catches coarse-mtime
         # same-tick legacy sidecars without O(N^2) re-enumeration across chunks.
+        backfill_updates: list[CatalogPageUpdate] = []
         if self._skipped_json_folders:
             backfill_json_folders: set[str] = set()
             for folder_key, folder_path in list(self._skipped_json_folders.items()):
@@ -810,6 +882,8 @@ class _CatalogBuilder:
                 ):
                     backfill_json_folders.add(folder_key)
             if backfill_json_folders:
+                for folder_key in backfill_json_folders:
+                    self._json_dir_cache.pop(folder_key, None)
                 for normalized, source_path, _source_root in self._image_entries:
                     self._check_cancelled()
                     if canonical_path_key(os.path.dirname(source_path)) not in backfill_json_folders:
@@ -833,6 +907,18 @@ class _CatalogBuilder:
                         output_checked_ns,
                         translated_count,
                     )
+                    if on_progress is not None:
+                        backfill_updates.append(
+                            CatalogPageUpdate(
+                                path=normalized,
+                                json_path=json_path,
+                                output_path=output_path,
+                                output_mtime_ns=output_mtime_ns,
+                                output_check=output,
+                                output_checked_ns=output_checked_ns,
+                                translated_count=translated_count,
+                            )
+                        )
 
         if work_subdir is not None and self._output_index is not None and self._skipped_work_folders:
             backfill_work_folders: set[str] = set()
@@ -880,6 +966,22 @@ class _CatalogBuilder:
                             output_checked_ns,
                             1,
                         )
+                        if on_progress is not None:
+                            backfill_updates.append(
+                                CatalogPageUpdate(
+                                    path=normalized,
+                                    json_path=json_path,
+                                    output_path=output.output_path,
+                                    output_mtime_ns=output.output_mtime_ns,
+                                    output_check=output,
+                                    output_checked_ns=output_checked_ns,
+                                    translated_count=1,
+                                )
+                            )
+
+        if backfill_updates and on_progress is not None:
+            pending_updates.extend(backfill_updates)
+            flush_progress(force=True)
 
         def apply_verified(node: FileCatalogNode) -> FileCatalogNode:
             if node.kind == KIND_FOLDER:
@@ -913,6 +1015,27 @@ class _CatalogBuilder:
         self._work_subdir_missing = {
             key: value for key, value in self._work_subdir_missing.items() if value is None
         }
+        # Refresh directory-level JSON indices whose directory versions changed mid-scan.
+        for folder_key, info in list(self._json_dir_cache.items()):
+            stale = False
+            for dir_field, ver_field in (
+                ("json_dir", "json_dir_version"),
+                ("by_fn_dir", "by_fn_version"),
+                ("folder_path", "folder_version"),
+            ):
+                target_dir = info.get(dir_field)
+                prev_ver = info.get(ver_field)
+                if target_dir is None or prev_ver is None:
+                    continue
+                try:
+                    if file_version(os.stat(target_dir)) != prev_ver:
+                        stale = True
+                        break
+                except OSError:
+                    stale = True
+                    break
+            if stale:
+                self._json_dir_cache.pop(folder_key, None)
 
     def _scan_work_json_dir(self, folder_path: str) -> bool:
         json_dir = os.path.join(folder_path, "manga_translator_work", "json")
@@ -1108,9 +1231,228 @@ class _CatalogBuilder:
             return image_path
         return os.path.abspath(resolve_original_image_path(image_path))
 
-    def _find_json_path(self, source_path: str) -> Optional[str]:
-        if not self._folder_has_json_candidates(os.path.dirname(source_path), revalidate=True):
+    @staticmethod
+    def _scan_json_subdir(
+        directory: str,
+    ) -> tuple[dict[str, list[tuple[str, str, tuple[int, ...] | None, bool]]], set[str], bool, bool, tuple[int, ...] | None, bool]:
+        """Enumerate non-empty *_translations.json and *.mt-pending entries in one scandir pass."""
+        files: dict[str, list[tuple[str, str, tuple[int, ...] | None, bool]]] = {}
+        pending: set[str] = set()
+        has_by_filename = False
+        has_symlinks = False
+        dir_ver: tuple[int, ...] | None = None
+        try:
+            dir_ver = file_version(os.stat(directory))
+        except (FileNotFoundError, NotADirectoryError):
+            return files, pending, False, False, None, True
+        except OSError:
+            return files, pending, False, True, None, False
+        try:
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    name = entry.name
+                    name_lower = name.lower()
+                    if name_lower == "by_filename":
+                        has_by_filename = True
+                        continue
+                    try:
+                        is_link = entry.is_symlink()
+                    except OSError:
+                        return files, pending, has_by_filename, True, dir_ver, False
+                    if is_link:
+                        has_symlinks = True
+                    if name_lower.endswith(".mt-pending"):
+                        pending.add(filename_bucket(name))
+                        continue
+                    if not name_lower.endswith("_translations.json"):
+                        continue
+                    try:
+                        info = os.stat(entry.path) if is_link else entry.stat()
+                    except FileNotFoundError:
+                        continue
+                    except OSError:
+                        return files, pending, has_by_filename, True, dir_ver, False
+                    if stat.S_ISREG(info.st_mode) and info.st_size > 0:
+                        ver = file_version(info) if (info.st_ino or os.name != "nt") else None
+                        files.setdefault(filename_bucket(name), []).append((name, entry.path, ver, is_link))
+        except (FileNotFoundError, NotADirectoryError):
+            return files, pending, False, False, None, True
+        except OSError:
+            return files, pending, has_by_filename, True, dir_ver, False
+        return files, pending, has_by_filename, has_symlinks, dir_ver, True
+
+    @staticmethod
+    def _select_indexed_json(
+        entries: list[tuple[str, str, tuple[int, ...] | None, bool]] | None,
+        directory: str,
+        target_name: str,
+    ) -> tuple[str, tuple[int, ...] | None, bool] | None:
+        if not entries:
             return None
+        for entry_name, entry_path, ver, is_link in entries:
+            if entry_name == target_name:
+                return entry_path, ver, is_link
+        if os.name == "nt" and len(entries) == 1:
+            _, entry_path, ver, is_link = entries[0]
+            return entry_path, ver, is_link
+        expected = os.path.join(directory, target_name)
+        for _entry_name, entry_path, ver, is_link in entries:
+            try:
+                if os.path.samefile(entry_path, expected):
+                    return entry_path, ver, is_link
+            except OSError:
+                continue
+        return None
+
+    def _get_json_dir_index(self, folder_path: str) -> dict[str, Any] | None:
+        folder_key = canonical_path_key(folder_path)
+        cached = self._json_dir_cache.get(folder_key)
+        if cached is not None:
+            return cached if cached.get("ok") else None
+
+        json_dir = os.path.join(folder_path, "manga_translator_work", "json")
+        std_files, std_pending, has_by_fn, std_links, json_ver, ok = self._scan_json_subdir(json_dir)
+        if not ok:
+            self._json_dir_cache[folder_key] = {"ok": False}
+            return None
+
+        by_fn_dir: str | None = None
+        by_fn_ver: tuple[int, ...] | None = None
+        distinct_files: dict[str, list[tuple[str, str, tuple[int, ...] | None, bool]]] = {}
+        distinct_pending: set[str] = set()
+        distinct_links = False
+        if has_by_fn:
+            by_fn_dir = os.path.join(json_dir, "by_filename")
+            distinct_files, distinct_pending, _, distinct_links, by_fn_ver, ok_fn = self._scan_json_subdir(by_fn_dir)
+            if not ok_fn:
+                self._json_dir_cache[folder_key] = {"ok": False}
+                return None
+
+        legacy_files: dict[str, list[tuple[str, str, tuple[int, ...] | None, bool]]] = {}
+        legacy_pending: set[str] = set()
+        legacy_links = False
+        folder_ver: tuple[int, ...] | None = None
+        meta = self._scanned_folder_meta.get(folder_key)
+        try:
+            folder_ver = file_version(os.stat(folder_path))
+        except OSError:
+            folder_ver = None
+        need_legacy_scan = (
+            meta is None
+            or bool(meta[1])
+            or bool(self._folder_meta_versions.get(folder_key))
+            or folder_ver != meta[3]
+        )
+        if need_legacy_scan:
+            legacy_files, legacy_pending, _, legacy_links, folder_ver, ok_leg = self._scan_json_subdir(folder_path)
+            if not ok_leg:
+                self._json_dir_cache[folder_key] = {"ok": False}
+                return None
+
+        index = {
+            "ok": True,
+            "folder_path": folder_path,
+            "folder_version": folder_ver,
+            "json_dir": json_dir,
+            "json_dir_version": json_ver,
+            "by_fn_dir": by_fn_dir,
+            "by_fn_version": by_fn_ver,
+            "std_files": std_files,
+            "std_pending": std_pending,
+            "std_links": std_links,
+            "distinct_files": distinct_files,
+            "distinct_pending": distinct_pending,
+            "distinct_links": distinct_links,
+            "legacy_files": legacy_files,
+            "legacy_pending": legacy_pending,
+            "legacy_links": legacy_links,
+        }
+        self._json_dir_cache[folder_key] = index
+        return index
+
+    def _is_shared_stem_in_folder(self, source: str, folder_key: str) -> bool:
+        dup_stems = self._folder_duplicate_stems.get(folder_key)
+        if dup_stems is not None:
+            stem = os.path.splitext(os.path.basename(source))[0]
+            return filename_bucket(stem) in dup_stems
+        return _shared_stem(source)
+
+    def _find_json_path_indexed(self, source_path: str) -> Optional[str]:
+        parent = os.path.dirname(source_path)
+        parent_name = os.path.basename(parent)
+        source = (
+            resolve_original_image_path(source_path)
+            if parent_name in {"editor_base", "manga_translator_work"}
+            else source_path
+        )
+        folder, filename = os.path.split(source)
+        index = self._get_json_dir_index(folder)
+        if index is None:
+            return self._find_json_path_fallback(source_path)
+
+        stem = os.path.splitext(filename)[0]
+        std_name = f"{stem}_translations.json"
+        distinct_name = f"{filename}_translations.json"
+        std_bucket = filename_bucket(std_name)
+        distinct_bucket = filename_bucket(distinct_name)
+
+        by_fn_dir = index["by_fn_dir"]
+        distinct_entry = (
+            self._select_indexed_json(index["distinct_files"].get(distinct_bucket), by_fn_dir, distinct_name)
+            if by_fn_dir
+            else None
+        )
+        if distinct_entry is not None:
+            d_path, _, d_link = distinct_entry
+            if (d_link or index["distinct_links"]) and os.path.lexists(pending_project_path(d_path)):
+                return None
+            if filename_bucket(distinct_name + ".mt-pending") in index["distinct_pending"]:
+                return None
+            return d_path
+
+        std_pending_bucket = filename_bucket(std_name + ".mt-pending")
+        std_entry = self._select_indexed_json(index["std_files"].get(std_bucket), index["json_dir"], std_name)
+        if std_entry is not None:
+            s_path, s_ver, s_link = std_entry
+            if (s_link or index["std_links"]) and os.path.lexists(pending_project_path(s_path)):
+                return None
+            if std_pending_bucket in index["std_pending"]:
+                return None
+            owner = _project_owner(source, s_path, version=s_ver)
+            if owner is True:
+                return s_path
+            if owner is False:
+                return None
+            folder_key = canonical_path_key(folder)
+            if not self._is_shared_stem_in_folder(source, folder_key):
+                return s_path
+            return None
+
+        # Even when the standard project JSON does not exist, its .mt-pending checkpoint
+        # must still block falling back to an older root-level legacy JSON.
+        if std_pending_bucket in index["std_pending"]:
+            return None
+        if index["std_links"]:
+            std_path = os.path.join(index["json_dir"], std_name)
+            if os.path.lexists(pending_project_path(std_path)):
+                return None
+
+        legacy_entry = self._select_indexed_json(index["legacy_files"].get(std_bucket), folder, std_name)
+        if legacy_entry is None:
+            return None
+        l_path, l_ver, l_link = legacy_entry
+        if (l_link or index["legacy_links"]) and os.path.lexists(pending_project_path(l_path)):
+            return None
+        if std_pending_bucket in index["legacy_pending"]:
+            return None
+        owner = _project_owner(source, l_path, version=l_ver)
+        if owner is True:
+            return l_path
+        if owner is None and not self._is_shared_stem_in_folder(source, canonical_path_key(folder)):
+            return l_path
+        return None
+
+    def _find_json_path_fallback(self, source_path: str) -> Optional[str]:
         for candidate in json_path_candidates(source_path):
             if path := self._json_index.find(candidate):
                 return path
@@ -1127,6 +1469,13 @@ class _CatalogBuilder:
                     return path
         return None
 
+    def _find_json_path(self, source_path: str) -> Optional[str]:
+        if not self._folder_has_json_candidates(os.path.dirname(source_path), revalidate=True):
+            return None
+        if json_path_candidates is _DEFAULT_JSON_PATH_CANDIDATES:
+            return self._find_json_path_indexed(source_path)
+        return self._find_json_path_fallback(source_path)
+
 
 def build_file_catalog_snapshot(
     sources: Iterable[str],
@@ -1141,6 +1490,7 @@ def build_file_catalog_snapshot(
     workflow_mode: str = "normal",
     on_folders: Callable[[tuple[FileCatalogNode, ...]], None] | None = None,
     on_preliminary: Callable[[FileCatalogSnapshot], None] | None = None,
+    on_progress: Callable[[CatalogProgressUpdate], None] | None = None,
 ) -> FileCatalogSnapshot:
     """同步构建函数，供后台线程和小型确定性测试共同使用。"""
     return _CatalogBuilder(
@@ -1153,7 +1503,7 @@ def build_file_catalog_snapshot(
         output_format=output_format,
         save_to_source_dir=save_to_source_dir,
         workflow_mode=workflow_mode,
-    ).build(on_folders, on_preliminary)
+    ).build(on_folders, on_preliminary, on_progress)
 
 
 class FileListDataService(QObject):
@@ -1162,6 +1512,7 @@ class FileListDataService(QObject):
     loading = pyqtSignal(str, int)
     folders_ready = pyqtSignal(str, int, object)
     preliminary_ready = pyqtSignal(str, int, object)
+    progress_ready = pyqtSignal(str, int, object)
     snapshot_ready = pyqtSignal(str, int, object)
     error = pyqtSignal(str, int, str)
 
@@ -1223,6 +1574,9 @@ class FileListDataService(QObject):
             ),
             on_preliminary=lambda snap, ch=channel, gen=generation: self._emit_if_active(
                 self.preliminary_ready, ch, gen, snap
+            ),
+            on_progress=lambda update, ch=channel, gen=generation: self._emit_if_active(
+                self.progress_ready, ch, gen, update
             ),
         )
         with self._lock:

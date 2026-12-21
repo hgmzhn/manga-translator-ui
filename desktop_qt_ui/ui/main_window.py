@@ -520,6 +520,10 @@ class MainWindow(FluentWindow):
             self._on_main_preliminary_ready,
             type=Qt.ConnectionType.QueuedConnection,
         )
+        self.file_list_data_service.progress_ready.connect(
+            self._on_main_progress_ready,
+            type=Qt.ConnectionType.QueuedConnection,
+        )
         self.file_list_data_service.snapshot_ready.connect(
             self._on_main_catalog_ready,
             type=Qt.ConnectionType.QueuedConnection,
@@ -649,6 +653,12 @@ class MainWindow(FluentWindow):
             if failures:
                 snapshot = snapshot.with_failures(failures)
         self.main_view.file_list.set_snapshot(snapshot)
+
+    @pyqtSlot(str, int, object)
+    def _on_main_progress_ready(self, channel: str, generation: int, update: object):
+        if channel != "main" or generation != self._main_catalog_generation or not self._main_catalog_loading:
+            return
+        self.main_view.file_list.apply_scan_progress(update)
 
     @pyqtSlot(str, int, object)
     def _on_main_catalog_ready(self, channel: str, generation: int, snapshot: object):

@@ -6,12 +6,13 @@ import errno
 import json
 import os
 import stat
+import struct
 import tempfile
 import threading
 import time
 import unicodedata
 from collections import Counter, OrderedDict, defaultdict
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import NamedTuple
 
@@ -22,6 +23,7 @@ SUPPORTED_ARCHIVE_EXTENSIONS = frozenset({".pdf", ".epub", ".cbz", ".cbr", ".zip
 _MISSING_MAP = object()
 _MISSING_DIR = object()
 _READABLE_IMAGE_CACHE_SIZE = 65536
+_READABLE_HEADER_CACHE_SIZE = 131072
 _PARALLEL_DECODE_BUDGET_BYTES = 128 * 1024 * 1024
 _MAX_PARALLEL_DECODE_IMAGE_BYTES = 32 * 1024 * 1024
 
@@ -36,8 +38,13 @@ class _CacheInfo(NamedTuple):
 class _ImageReadableCache:
     """Thread-safe bounded LRU cache that releases its lock during image decoding."""
 
-    def __init__(self, maxsize: int = _READABLE_IMAGE_CACHE_SIZE):
+    def __init__(
+        self,
+        maxsize: int = _READABLE_IMAGE_CACHE_SIZE,
+        checker: Callable[[str], bool] | None = None,
+    ):
         self._maxsize = maxsize
+        self._checker = checker
         self._cache: OrderedDict[tuple[str, tuple[int, ...]], bool] = OrderedDict()
         self._lock = threading.Lock()
         self._hits = 0
@@ -46,6 +53,10 @@ class _ImageReadableCache:
     def contains(self, path: str, version: tuple[int, ...]) -> bool:
         with self._lock:
             return (path, version) in self._cache
+
+    def peek(self, path: str, version: tuple[int, ...]) -> bool | None:
+        with self._lock:
+            return self._cache.get((path, version))
 
     def __call__(self, path: str, version: tuple[int, ...]) -> bool:
         key = (path, version)
@@ -57,7 +68,7 @@ class _ImageReadableCache:
                 return cached
             self._misses += 1
         # Only cache a definitive result for this exact version, never pixels or I/O errors.
-        result = check_image(path)
+        result = self._checker(path) if self._checker is not None else check_image(path)
         try:
             if file_version(os.stat(path)) != version:
                 return False
@@ -142,6 +153,7 @@ class OutputLayout:
         standalone = tuple(standalone)
         self.source_versions: dict[str, tuple[int, ...] | None] = {}
         self.verified_images: dict[str, tuple[int, ...]] = {}
+        self._verified_headers: dict[str, tuple[int, ...]] = {}
         self._before: dict[str, tuple[int, ...] | None] = {}
         self._name_conflicts: dict[str, str] = {}
         self._reserved_stems: set[str] = set()
@@ -486,7 +498,76 @@ def check_image(path: str) -> bool:
     return True
 
 
+def check_image_header(path: str) -> bool:
+    """Validate image container magic/dimensions without full pixel decompression.
+
+    Used only for large UI catalog previews; task execution, incremental skipping,
+    output publication and final audits still run full pixel decoding via `check_image`.
+    """
+    with open(path, "rb") as stream:
+        head = stream.read(64)
+        if not head:
+            return False
+        # PNG: 8-byte signature + IHDR chunk header + 4-byte width + 4-byte height.
+        if head.startswith(b"\x89PNG\r\n\x1a\n"):
+            if len(head) < 24 or head[12:16] != b"IHDR":
+                return False
+            width, height = struct.unpack(">II", head[16:24])
+            return width > 0 and height > 0
+        # JPEG: SOI (FF D8) + valid marker segment (FF C0..FE, excluding SOI/EOI).
+        if head.startswith(b"\xff\xd8\xff") and len(head) >= 12:
+            marker = head[3]
+            if 0xC0 <= marker <= 0xFE and marker not in (0xD8, 0xD9):
+                seg_len = (head[4] << 8) | head[5]
+                if seg_len >= 2:
+                    return True
+        # WebP: RIFF <size> WEBP <VP8 |VP8L|VP8X>.
+        if len(head) >= 24 and head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+            riff_size = struct.unpack("<I", head[4:8])[0]
+            if riff_size >= 12 and head[12:16] in (b"VP8 ", b"VP8L", b"VP8X"):
+                return True
+        # GIF: GIF87a / GIF89a + little-endian width/height.
+        if len(head) >= 13 and head[:6] in (b"GIF87a", b"GIF89a"):
+            width, height = struct.unpack("<HH", head[6:10])
+            return width > 0 and height > 0
+        # BMP: BM + DIB header size >= 12.
+        if len(head) >= 26 and head[:2] == b"BM":
+            dib_size = struct.unpack("<I", head[14:18])[0]
+            if dib_size >= 12:
+                return True
+        # TIFF: little-endian or big-endian magic.
+        if len(head) >= 8 and head[:4] in (b"II*\x00", b"MM\x00*"):
+            return True
+
+        # Fallback for HEIF/AVIF, exotic containers, or invalid/corrupt headers.
+        from PIL import Image, UnidentifiedImageError
+
+        stream.seek(0)
+        try:
+            with Image.open(stream) as image:
+                width, height = image.size
+                return width > 0 and height > 0
+        except UnidentifiedImageError:
+            ext = os.path.splitext(path)[1].lower()
+            if ext in SUPPORTED_IMAGE_EXTENSIONS and ext not in Image.registered_extensions():
+                raise
+            return False
+        except (SyntaxError, EOFError):
+            return False
+        except OSError as exc:
+            reason = str(exc).lower()
+            if exc.errno is None and ("truncated" in reason or "broken data stream" in reason):
+                return False
+            raise
+        except Image.DecompressionBombError as exc:
+            raise ValueError(str(exc)) from exc
+
+
 _readable_image = _ImageReadableCache(_READABLE_IMAGE_CACHE_SIZE)
+_readable_header = _ImageReadableCache(
+    _READABLE_HEADER_CACHE_SIZE,
+    checker=lambda path: check_image_header(path),
+)
 
 
 def _estimated_decoded_bytes(path: str) -> int | None:
@@ -620,6 +701,7 @@ def valid_output(
     path: str, min_mtime_ns: int = 0, *,
     text_output: bool = False, layout: OutputLayout | None = None,
     verified_only: bool = False,
+    fast_image_check: bool = False,
 ) -> bool:
     if not path:
         return False
@@ -631,14 +713,26 @@ def valid_output(
             # Template exports may use any safe extension, even an image suffix.
             if not text_output and os.path.splitext(path)[1].lower() in SUPPORTED_IMAGE_EXTENSIONS:
                 version = file_version(info)
-                if layout and layout.verified_images.get(path_key(path)) == version:
+                key = path_key(path)
+                if layout and layout.verified_images.get(key) == version:
+                    return True
+                if fast_image_check and not verified_only:
+                    if layout and layout._verified_headers.get(key) == version:
+                        return True
+                    strict_cached = _readable_image.peek(path, version)
+                    if strict_cached is False:
+                        return False
+                    if strict_cached is None and not _readable_header(path, version):
+                        return False
+                    if layout:
+                        layout._verified_headers[key] = version
                     return True
                 if verified_only or not _readable_image(path, version):
                     return False
                 if file_version(os.stat(path)) != version:
                     return False
                 if layout:
-                    layout.verified_images[path_key(path)] = version
+                    layout.verified_images[key] = version
                 return True
             return True
         if text_output:
@@ -818,6 +912,7 @@ class OutputFileIndex:
         self._dir_status: dict[str, str] = {}
         self._dir_checked_ns: dict[str, int] = {}
         self._dir_all_files: dict[str, set[str]] = {}
+        self._dir_exact_files: dict[str, set[str]] = {}
         self._dir_symlinks: dict[str, tuple[tuple[str, str], ...]] = {}
         self._dirs_with_map: set[str] = set()
         self._dir_key_cache: dict[str, str] = {}
@@ -828,6 +923,7 @@ class OutputFileIndex:
         self._dir_status.clear()
         self._dir_checked_ns.clear()
         self._dir_all_files.clear()
+        self._dir_exact_files.clear()
         self._dir_symlinks.clear()
         self._dirs_with_map.clear()
         self._dir_key_cache.clear()
@@ -839,6 +935,7 @@ class OutputFileIndex:
         self._dir_status.pop(dir_key, None)
         self._dir_checked_ns.pop(dir_key, None)
         self._dir_all_files.pop(dir_key, None)
+        self._dir_exact_files.pop(dir_key, None)
         self._dir_symlinks.pop(dir_key, None)
         self._dirs_with_map.discard(dir_key)
 
@@ -883,6 +980,10 @@ class OutputFileIndex:
         if status == "missing":
             return False
         if status == "scanned":
+            if os.name == "nt":
+                return filename_bucket(name) in self._dir_all_files[dir_key]
+            if name in self._dir_exact_files.get(dir_key, ()):
+                return True
             if filename_bucket(name) not in self._dir_all_files[dir_key]:
                 return False
         return os.path.isfile(path)
@@ -958,6 +1059,7 @@ class OutputFileIndex:
             return self._entries[dir_key]
         files = defaultdict(list)
         all_files: set[str] = set()
+        exact_files: set[str] = set()
         symlinks: list[tuple[str, str]] = []
         has_map = False
         stat_denied = False
@@ -983,6 +1085,7 @@ class OutputFileIndex:
                     if not stat.S_ISREG(info.st_mode):
                         continue
                     all_files.add(name_bucket)
+                    exact_files.add(entry.name)
                     if info.st_size <= 0:
                         continue
                     stem = os.path.splitext(entry.name)[0]
@@ -993,6 +1096,7 @@ class OutputFileIndex:
                 self._dir_status[dir_key] = "scanned"
                 self._dir_checked_ns[dir_key] = scanned_ns
                 self._dir_all_files[dir_key] = all_files
+                self._dir_exact_files[dir_key] = exact_files
                 self._dir_symlinks[dir_key] = tuple(symlinks)
                 if has_map:
                     self._dirs_with_map.add(dir_key)
@@ -1000,6 +1104,7 @@ class OutputFileIndex:
             self._dir_status[dir_key] = "missing"
             self._dir_checked_ns[dir_key] = scanned_ns
             self._dir_all_files[dir_key] = set()
+            self._dir_exact_files[dir_key] = set()
             self._dir_symlinks[dir_key] = ()
         except OSError:
             # Distinguish PermissionError / search-only directories from missing ones.
@@ -1043,8 +1148,15 @@ class OutputFileIndex:
     def find(
         self, expected: str, *, source: str | None = None, allow_alternate: bool = False, min_mtime_ns: int = 0,
         layout: OutputLayout | None = None,
+        fast_image_check: bool = False,
     ) -> str | None:
         def valid_exact():
+            if fast_image_check:
+                if not valid_output(expected, min_mtime_ns, layout=layout, fast_image_check=True):
+                    return False
+                return source is None or self.belongs_to(
+                    expected, source, verify_fresh=self._snapshot_cache,
+                )
             # A different page may claim this name after planning, even with a fixed format.
             if source is not None and not self.belongs_to(
                 expected, source, verify_fresh=self._snapshot_cache,
@@ -1076,8 +1188,12 @@ class OutputFileIndex:
                     # share that verified version with the filename returned by scandir.
                     if not valid_exact():
                         return None
-                    if layout and (version := layout.verified_images.get(path_key(expected))):
-                        layout.verified_images[path_key(path)] = version
+                    if layout:
+                        expected_key = path_key(expected)
+                        if version := layout.verified_images.get(expected_key):
+                            layout.verified_images[path_key(path)] = version
+                        elif version := layout._verified_headers.get(expected_key):
+                            layout._verified_headers[path_key(path)] = version
                     return path
                 if not allow_alternate or not source or ext.lower() not in SUPPORTED_IMAGE_EXTENSIONS:
                     continue
@@ -1093,10 +1209,11 @@ class OutputFileIndex:
                 return expected
         if (
             len(fallback) == 1
+            and valid_output(fallback[0], min_mtime_ns, layout=layout, fast_image_check=fast_image_check)
             and self.belongs_to(fallback[0], source, require_map=True, verify_fresh=self._snapshot_cache)
-            and valid_output(fallback[0], min_mtime_ns, layout=layout)
             and (
-                not self._snapshot_cache
+                fast_image_check
+                or not self._snapshot_cache
                 or self.belongs_to(fallback[0], source, require_map=True, verify_fresh=True)
             )
         ):

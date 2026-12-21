@@ -550,6 +550,7 @@ def test_parallel_image_prefetch_and_expanded_lru_cache_avoid_redecoding(tmp_pat
     from manga_translator import output_paths
 
     assert output_paths._readable_image.cache_info().maxsize == 65536
+    assert output_paths._readable_header.cache_info().maxsize == 131072
     folder, out = tmp_path / "book", tmp_path / "out"
     for i in range(6):
         _save_dummy_image(folder / f"{i:02d}.png")
@@ -557,6 +558,7 @@ def test_parallel_image_prefetch_and_expanded_lru_cache_avoid_redecoding(tmp_pat
     corrupt = out / "book" / "05.png"
     corrupt.write_bytes(b"not a valid png")
 
+    # 1. Execution/prefetch path still decodes in parallel via check_image and caches results.
     output_paths._readable_image.cache_clear()
     real_check = output_paths.check_image
     active = 0
@@ -583,14 +585,47 @@ def test_parallel_image_prefetch_and_expanded_lru_cache_avoid_redecoding(tmp_pat
 
     with monkeypatch.context() as patch:
         patch.setattr(output_paths, "check_image", tracked_check)
+        output_paths.prefetch_readable_images([*outputs, str(corrupt)])
+        assert all(output_paths.valid_output(p) for p in outputs)
+        assert not output_paths.valid_output(str(corrupt))
+
+    assert peak >= 2
+    assert set(calls) == {*outputs, str(corrupt)}
+    assert all(count == 1 for count in calls.values())
+
+    # 2. UI catalog preview uses fast header validation (no full pixel decode), rejects corrupt
+    #    files, caches across rescans, and respects prior strict check_image failures.
+    output_paths._readable_image.cache_clear()
+    output_paths._readable_header.cache_clear()
+    header_calls: dict[str, int] = {}
+    real_header = output_paths.check_image_header
+
+    def tracked_header(path: str) -> bool:
+        header_calls[path] = header_calls.get(path, 0) + 1
+        return real_header(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(output_paths, "check_image", lambda _: pytest.fail("catalog preview should not full-decode"))
+        patch.setattr(output_paths, "check_image_header", tracked_header)
         first = build_file_catalog_snapshot([str(folder)], output_folder=str(out))
         second = build_file_catalog_snapshot([str(folder)], output_folder=str(out))
 
     assert first.roots[0].translated_count == 5
     assert second.roots[0].translated_count == 5
-    assert peak >= 2
-    assert set(calls) == {*outputs, str(corrupt)}
-    assert all(count == 1 for count in calls.values())
+    assert set(header_calls) == {*outputs, str(corrupt)}
+    assert all(count == 1 for count in header_calls.values())
+
+    # If a strict check_image previously marked a file corrupt (e.g. valid header + corrupt IDAT),
+    # UI catalog preview must immediately respect that cached strict False result.
+    bad_stream = out / "book" / "00.png"
+    version = output_paths.file_version(os.stat(bad_stream))
+    output_paths._readable_header.cache_clear()
+    with monkeypatch.context() as patch:
+        patch.setattr(output_paths, "check_image", lambda _: False)
+        assert output_paths._readable_image(str(bad_stream), version) is False
+    snap_after_strict_fail = build_file_catalog_snapshot([str(folder)], output_folder=str(out))
+    assert snap_after_strict_fail.roots[0].translated_count == 4
+    output_paths._readable_image.cache_clear()
 
 
 def test_prefetch_does_not_cache_transient_io_errors_and_respects_cancel(tmp_path, monkeypatch):
@@ -813,6 +848,7 @@ def test_two_phase_preliminary_snapshot_and_thumbnail_retention(tmp_path, reques
     p_untranslated = _save_dummy_image(folder / "02.png", "white")
     out_translated = _save_dummy_image(out / "vol" / "01.png", "green")
     output_paths._readable_image.cache_clear()
+    output_paths._readable_header.cache_clear()
 
     workspace = managed_widget(request, FileWorkspace())
     window = SimpleNamespace(
@@ -829,11 +865,11 @@ def test_two_phase_preliminary_snapshot_and_thumbnail_retention(tmp_path, reques
 
     events: list[str] = []
     prelim_snapshots = []
-    real_check = output_paths.check_image
+    real_header = output_paths.check_image_header
 
-    def record_decode(path: str) -> bool:
-        events.append("decode")
-        return real_check(path)
+    def record_header_check(path: str) -> bool:
+        events.append("header_check")
+        return real_header(path)
 
     def on_prelim(snap):
         events.append("prelim")
@@ -844,13 +880,14 @@ def test_two_phase_preliminary_snapshot_and_thumbnail_retention(tmp_path, reques
         MainWindow._on_main_preliminary_ready(window, "main", 7, snap)
 
     with monkeypatch.context() as patch:
-        patch.setattr(output_paths, "check_image", record_decode)
+        patch.setattr(output_paths, "check_image", lambda _: pytest.fail("catalog preview should not full-decode"))
+        patch.setattr(output_paths, "check_image_header", record_header_check)
         final_snap = build_file_catalog_snapshot(
             [str(folder)], generation=7, output_folder=str(out), on_preliminary=on_prelim,
         )
 
-    # Preliminary snapshot arrived BEFORE any output pixel decoding.
-    assert events[0] == "prelim" and "decode" in events
+    # Preliminary snapshot arrived BEFORE any output header verification.
+    assert events[0] == "prelim" and "header_check" in events
     assert len(prelim_snapshots) == 1
     prelim = prelim_snapshots[0]
     assert prelim.output_verified is False
@@ -1908,6 +1945,249 @@ def test_editor_reload_from_disk_never_autosaves_and_panel_prompts_unsaved_chang
         data = json.loads((locales_dir / f"{locale_name}.json").read_text(encoding="utf-8"))
         for key in required_keys:
             assert key in data and data[key], f"{locale_name}.json missing {key!r}"
+
+
+def test_progressive_per_folder_and_nested_subfolder_scan_updates_in_place(tmp_path, request, monkeypatch):
+    from PyQt6.QtCore import QRect
+    from PyQt6.QtGui import QImage, QPainter
+    from PyQt6.QtWidgets import QStyleOptionViewItem
+    from services import file_list_data_service
+    from services.file_list_data_service import FileCatalogSnapshot
+    from ui.main_window import MainWindow
+
+    from manga_translator import output_paths
+
+    # Build a nested parent folder (series/ch1, series/ch2) plus two sibling root folders.
+    series = tmp_path / "01_series"
+    ch1 = series / "ch1"
+    ch2 = series / "ch2"
+    vol_b = tmp_path / "02_vol_b"
+    vol_c = tmp_path / "03_vol_c"
+    out = tmp_path / "out"
+
+    for i in range(3):
+        _save_dummy_image(ch1 / f"{i:02d}.png")
+    for i in range(2):
+        _save_dummy_image(out / "01_series" / "ch1" / f"{i:02d}.png", "green")
+    for i in range(2):
+        _save_dummy_image(ch2 / f"{i:02d}.png")
+    _save_dummy_image(out / "01_series" / "ch2" / "00.png", "green")
+    for i in range(4):
+        _save_dummy_image(vol_b / f"{i:02d}.png")
+        _save_dummy_image(out / "02_vol_b" / f"{i:02d}.png", "green")
+    for i in range(2):
+        _save_dummy_image(vol_c / f"{i:02d}.png")
+
+    output_paths._readable_header.cache_clear()
+    workspace = managed_widget(request, FileWorkspace())
+    batch_snapshots = []
+    window = SimpleNamespace(
+        main_view=SimpleNamespace(
+            file_list=workspace,
+            batch_edit_panel=SimpleNamespace(set_catalog_snapshot=batch_snapshots.append),
+        ),
+        _main_catalog_generation=12,
+        _main_catalog_loading=True,
+        _file_catalog_snapshot=FileCatalogSnapshot.empty(),
+        _archive_results={},
+        _pending_task_failure_markers={},
+        _pending_editor_open=None,
+        editor_view=None,
+        editor_logic=None,
+        logger=SimpleNamespace(warning=lambda *_: None),
+    )
+
+    reset_count = [0]
+    workspace.catalog_model.modelReset.connect(lambda: reset_count.__setitem__(0, reset_count[0] + 1))
+
+    observed_states = []
+
+    def on_prelim(snap):
+        MainWindow._on_main_preliminary_ready(window, "main", 12, snap)
+        workspace.view.workspace_model.toggle_folder(str(series))
+
+    def on_progress(update):
+        resets_before = reset_count[0]
+        MainWindow._on_main_progress_ready(window, "main", 12, update)
+        assert reset_count[0] == resets_before  # Pure in-place update, zero model resets!
+        s_item = workspace.catalog_model.item_for_path(str(series))
+        c1_item = workspace.catalog_model.item_for_path(str(ch1))
+        c2_item = workspace.catalog_model.item_for_path(str(ch2))
+        b_item = workspace.catalog_model.item_for_path(str(vol_b))
+        c_item = workspace.catalog_model.item_for_path(str(vol_c))
+        observed_states.append(
+            (
+                (s_item.scanned_count, s_item.translated_count, s_item.outputs_checking),
+                (c1_item.scanned_count, c1_item.translated_count, c1_item.outputs_checking),
+                (c2_item.scanned_count, c2_item.translated_count, c2_item.outputs_checking),
+                (b_item.scanned_count, b_item.translated_count, b_item.outputs_checking),
+                (c_item.scanned_count, c_item.translated_count, c_item.outputs_checking),
+            )
+        )
+        # Paint every visible row across wide and narrow widths during active scanning.
+        for width in (600, 180):
+            for row in range(workspace.view.workspace_model.rowCount()):
+                canvas = QImage(width, 44, QImage.Format.Format_ARGB32)
+                painter = QPainter(canvas)
+                try:
+                    opt = QStyleOptionViewItem()
+                    opt.rect = QRect(0, 0, width, 44)
+                    opt.font = workspace.view.font()
+                    workspace.view._delegate.paint(painter, opt, workspace.view.workspace_model.index(row, 0))
+                finally:
+                    painter.end()
+
+    with monkeypatch.context() as patch:
+        # Force every subfolder boundary to flush deterministically.
+        patch.setattr(file_list_data_service, "_PROGRESS_EMIT_INTERVAL_SEC", 0.0)
+        final_snap = build_file_catalog_snapshot(
+            [str(series), str(vol_b), str(vol_c)],
+            generation=12,
+            output_folder=str(out),
+            on_preliminary=on_prelim,
+            on_progress=on_progress,
+        )
+
+    # 1. ch1 finished FIRST while ch2, vol_b and vol_c were still scanning, and series rolled up 3/5!
+    assert len(observed_states) >= 4
+    first_state = observed_states[0]
+    assert first_state[1] == (3, 2, False)  # ch1 completed immediately!
+    assert first_state[0] == (3, 2, True)   # parent series live rolled-up 3/5 still checking!
+    assert first_state[2] == (0, 0, True)   # ch2 not scanned yet
+    assert first_state[3] == (0, 0, True)   # vol_b not scanned yet
+
+    # 2. series finished SECOND while vol_b and vol_c were still queued!
+    second_state = observed_states[1]
+    assert second_state[0] == (5, 3, False)  # series completed immediately!
+    assert second_state[2] == (2, 1, False)  # ch2 completed
+    assert second_state[3] == (0, 0, True)   # vol_b still waiting
+    assert second_state[4] == (0, 0, True)   # vol_c still waiting
+
+    # 3. vol_b finished THIRD while vol_c was still waiting!
+    third_state = observed_states[2]
+    assert third_state[3] == (4, 4, False)
+    assert third_state[4] == (0, 0, True)
+
+    # 4. Verified snapshot stayed isolated from batch_edit_panel until final snapshot_ready.
+    assert window._file_catalog_snapshot.output_verified is True
+    assert not batch_snapshots
+
+    MainWindow._on_main_catalog_ready(window, "main", 12, final_snap)
+    assert len(batch_snapshots) == 1
+    assert workspace.catalog_model.item_for_path(str(series)).translated_count == 3
+    assert workspace.catalog_model.item_for_path(str(vol_b)).translated_count == 4
+    assert workspace.catalog_model.item_for_path(str(vol_c)).translated_count == 0
+    assert workspace.catalog_model.item_for_path(str(series)).outputs_checking is False
+
+
+def test_progressive_scan_respects_live_task_state_mid_scan_removal_and_stale_generation(tmp_path):
+    from services.file_list_data_service import CatalogPageUpdate, CatalogProgressUpdate
+
+    vol_a = tmp_path / "a"
+    vol_b = tmp_path / "b"
+    out = tmp_path / "out"
+    p_a1 = _save_dummy_image(vol_a / "01.png")
+    p_a2 = _save_dummy_image(vol_a / "02.png")
+    p_b1 = _save_dummy_image(vol_b / "01.png")
+    out_a1 = _save_dummy_image(out / "a" / "01.png", "green")
+
+    prelims = []
+    final_snap = build_file_catalog_snapshot(
+        [str(vol_a), str(vol_b)],
+        generation=5,
+        output_folder=str(out),
+        on_preliminary=prelims.append,
+    )
+    assert len(prelims) == 1
+    model = FileCatalogModel()
+    model.set_snapshot(prelims[0])
+
+    # Stale generation update must be ignored.
+    stale_update = CatalogProgressUpdate(
+        generation=4,
+        pages=(CatalogPageUpdate(p_a1, None, out_a1, 1, None, 10, 1),),
+    )
+    assert model.apply_scan_progress(stale_update) is False
+    assert model.item_for_path(str(vol_a)).scanned_count == 0
+
+    # Mark p_a2 failed and remove vol_b mid-scan before progress arrives.
+    model.mark_file_failed(p_a2, "boom")
+    model.remove_path(str(vol_b))
+    assert model.item_for_path(p_b1) is None
+
+    # Apply progress covering p_a1, p_a2 (already failed), and removed p_b1.
+    live_update = CatalogProgressUpdate(
+        generation=5,
+        pages=(
+            CatalogPageUpdate(p_a1, None, out_a1, 1, None, 10, 1),
+            CatalogPageUpdate(p_a2, None, None, 0, None, 10, 1),
+            CatalogPageUpdate(p_b1, None, None, 0, None, 10, 1),
+        ),
+    )
+    assert model.apply_scan_progress(live_update) is True
+    assert model.item_for_path(p_a1).is_translated is True
+    assert model.item_for_path(p_a2).failed is True
+    assert model.item_for_path(p_a2).is_translated is False
+    assert model.item_for_path(str(vol_a)).outputs_checking is False
+    assert model.item_for_path(str(vol_a)).scanned_count == 2
+    assert model.item_for_path(str(vol_a)).translated_count == 1
+    assert model.item_for_path(str(vol_a)).failed_count == 1
+
+    # Post-final progress update must be ignored.
+    model.set_snapshot(final_snap)
+    assert model.apply_scan_progress(live_update) is False
+
+
+def test_fast_header_and_first_json_key_validation_edge_cases(tmp_path, monkeypatch):
+    import json
+
+    from manga_translator import output_paths
+    from manga_translator.utils import path_manager
+
+    # 1. check_image_header validates common image formats and rejects garbage / truncated headers.
+    for ext, fmt in (("a.png", "PNG"), ("b.jpg", "JPEG"), ("c.webp", "WEBP"), ("d.gif", "GIF"), ("e.bmp", "BMP")):
+        p = tmp_path / ext
+        Image.new("RGB", (16, 16), "blue").save(p, format=fmt)
+        assert output_paths.check_image_header(str(p)) is True
+
+    for name, data in (
+        ("empty.png", b""),
+        ("text.png", b"not a valid png"),
+        ("trunc_png.png", b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"),
+        ("zero_png.png", b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x00\x00\x00\x00\x10"),
+        ("trunc_jpg.jpg", b"\xff\xd8\xff"),
+        ("bad_jpg.jpg", b"\xff\xd8\xff\x00garbage"),
+    ):
+        p = tmp_path / name
+        p.write_bytes(data)
+        assert output_paths.check_image_header(str(p)) is False
+
+    # 2. _project_first_key fast-paths exact owners without full json.load() and falls back for
+    #    second-key / moved-folder / foreign-owner projects.
+    vol = tmp_path / "vol"
+    p1 = _save_dummy_image(vol / "01.png")
+    p2 = _save_dummy_image(vol / "02.png")
+    jdir = vol / "manga_translator_work" / "json"
+    jdir.mkdir(parents=True)
+    j1 = jdir / "01_translations.json"
+    j2 = jdir / "02_translations.json"
+    j1.write_text(json.dumps({p1: {"regions": [{"text": "a"}] * 20}}), encoding="utf-8")
+    j2.write_text(json.dumps({str(tmp_path / "other" / "99.png"): {"regions": []}, p2: {"regions": []}}), encoding="utf-8")
+
+    path_manager._project_first_key.cache_clear()
+    path_manager._project_keys.cache_clear()
+    assert path_manager._project_first_key.cache_info().maxsize == 131072
+    assert path_manager._project_keys.cache_info().maxsize == 131072
+
+    with monkeypatch.context() as patch:
+        patch.setattr(path_manager, "_project_keys", lambda *a, **k: pytest.fail("should hit fast first-key path"))
+        assert path_manager._project_owner(p1, str(j1)) is True
+
+    # Multi-key JSON where p2 is the 2nd key falls back seamlessly to _project_keys.
+    assert path_manager._project_owner(p2, str(j2)) is True
+    snap = build_file_catalog_snapshot([str(vol)])
+    assert snap.json_by_file.get(p1) == str(j1)
+    assert snap.json_by_file.get(p2) == str(j2)
 
 
 if __name__ == "__main__":

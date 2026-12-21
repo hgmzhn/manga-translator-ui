@@ -9,6 +9,7 @@ from collections import OrderedDict
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Optional
 
+from manga_translator.output_paths import OutputLayout, valid_output
 from PyQt6.QtCore import (
     QAbstractItemModel,
     QEvent,
@@ -44,11 +45,13 @@ from PyQt6.QtWidgets import (
 )
 from qfluentwidgets import FluentIcon as FIF
 from qfluentwidgets import StrongBodyLabel, TreeView, isDarkTheme, themeColor
+
 from services.file_list_data_service import (
     KIND_ARCHIVE,
     KIND_FOLDER,
     KIND_IMAGE,
     SUPPORTED_IMAGE_EXTENSIONS,
+    CatalogProgressUpdate,
     FileCatalogNode,
     FileCatalogSnapshot,
     FileListDataService,
@@ -56,8 +59,6 @@ from services.file_list_data_service import (
     natural_sort_key,
 )
 from services.task_audit_service import CheckedOutput
-
-from manga_translator.output_paths import OutputLayout, valid_output
 
 PATH_ROLE = int(Qt.ItemDataRole.UserRole)
 KIND_ROLE = PATH_ROLE + 1
@@ -220,6 +221,8 @@ class _CatalogItem:
         "task_status",
         "is_scanning",
         "outputs_checking",
+        "scanned_count",
+        "checking_count",
         "completed_ns",
         "source_path",
         "json_path",
@@ -259,7 +262,6 @@ class _CatalogItem:
         self.failed = bool(getattr(node, "failed", False))
         self.failure_message = getattr(node, "failure_message", None)
         self.is_scanning = scanning
-        self.outputs_checking = outputs_checking
         self.task_status = "failed" if self.failed else ""
         self.completed_ns = node.output_checked_ns
         self.parent = parent
@@ -271,12 +273,21 @@ class _CatalogItem:
         if self.kind == KIND_FOLDER:
             self.translated_count = sum(child.translated_count for child in self.children)
             self.failed_count = sum(child.failed_count for child in self.children)
+            self.scanned_count = sum(child.scanned_count for child in self.children)
+            self.checking_count = sum(child.checking_count for child in self.children)
+            self.outputs_checking = bool(outputs_checking) and self.checking_count > 0
         elif self.kind == KIND_IMAGE:
             self.failed_count = 1 if self.failed else 0
             self.translated_count = int(self.is_translated)
+            self.outputs_checking = bool(outputs_checking)
+            self.checking_count = 1 if self.outputs_checking else 0
+            self.scanned_count = 0 if self.outputs_checking else 1
         else:
             self.translated_count = node.translated_count
             self.failed_count = node.failed_count
+            self.outputs_checking = False
+            self.checking_count = 0
+            self.scanned_count = 1
 
     @property
     def is_translated(self) -> bool:
@@ -359,6 +370,10 @@ class FileCatalogModel(QAbstractItemModel):
             if item.kind == KIND_FOLDER:
                 if item.is_scanning:
                     return f"{name} · {self._translate('Scanning...')}"
+                if item.outputs_checking and item.file_count > 0:
+                    if item.scanned_count > 0:
+                        return f"{name} ({item.scanned_count}/{item.file_count} · {self._translate('Scanning...')})"
+                    return f"{name} ({item.file_count} {self._translate('web_files')} · {self._translate('Scanning...')})"
                 if item.translated_count > 0 or item.failed_count > 0:
                     return f"{name} ({item.translated_count}/{item.file_count})"
                 return f"{name} ({item.file_count} {self._translate('web_files')})"
@@ -367,6 +382,9 @@ class FileCatalogModel(QAbstractItemModel):
             if item.failed and item.failure_message:
                 return f"{item.path}\n{item.failure_message}"
             if item.kind == KIND_FOLDER and item.file_count > 0:
+                if item.outputs_checking:
+                    scan_label = self._translate("Scanning...").rstrip(".… ")
+                    return f"{item.path}\n{scan_label} {item.scanned_count}/{item.file_count} ({item.translated_count})"
                 summary = f"{item.path}\n{item.translated_count}/{item.file_count}"
                 if item.failed_count > 0:
                     summary += f" ({self._translate('Failed')}: {item.failed_count})"
@@ -485,6 +503,113 @@ class FileCatalogModel(QAbstractItemModel):
         self._thumbnails = retained_thumbnails
         self._thumbnail_keys = retained_keys
         self.endResetModel()
+
+    def apply_scan_progress(self, update: CatalogProgressUpdate) -> bool:
+        """Apply incremental per-folder/per-page scan results in place without resetting the model."""
+        if (
+            not isinstance(update, CatalogProgressUpdate)
+            or update.generation != self.snapshot.generation
+            or getattr(self.snapshot, "output_verified", True)
+            or not update.pages
+        ):
+            return False
+
+        roles = [
+            NODE_ROLE,
+            COUNT_ROLE,
+            THUMBNAIL_ROLE,
+            int(Qt.ItemDataRole.DisplayRole),
+            int(Qt.ItemDataRole.ToolTipRole),
+        ]
+        touched_ancestors: set[_CatalogItem] = set()
+        rows_by_parent: dict[_CatalogItem | None, list[int]] = {}
+        changed_any = False
+
+        for page in update.pages:
+            item = self._path_items.get(canonical_path_key(page.path))
+            if item is None or item.kind != KIND_IMAGE:
+                continue
+
+            was_checking = item.outputs_checking
+            old_translated = item.translated_count
+            item_changed = was_checking
+
+            item.outputs_checking = False
+            item.checking_count = 0
+            item.scanned_count = 1
+
+            preserve_live = (
+                item.failed
+                or item.task_status == "pending"
+                or (item.task_status == "translated" and item.completed_ns >= page.output_checked_ns)
+            )
+            if not preserve_live:
+                old_thumb_key = item.thumbnail_key
+                if (
+                    item.json_path != page.json_path
+                    or item.output_path != page.output_path
+                    or item.output_mtime_ns != page.output_mtime_ns
+                    or item.output_check != page.output_check
+                    or item.translated_count != page.translated_count
+                ):
+                    item_changed = True
+                item.json_path = page.json_path
+                item.output_path = page.output_path
+                item.output_mtime_ns = page.output_mtime_ns
+                item.output_check = page.output_check
+                item.completed_ns = max(item.completed_ns, page.output_checked_ns)
+                item.translated_count = page.translated_count
+                if item.thumbnail_key != old_thumb_key:
+                    item_key = canonical_path_key(item.path)
+                    self._thumbnails.pop(item_key, None)
+                    self._thumbnail_keys.pop(item_key, None)
+
+            if not item_changed:
+                continue
+
+            changed_any = True
+            rows_by_parent.setdefault(item.parent, []).append(item.row)
+
+            delta_trans = item.translated_count - old_translated
+            delta_check = -1 if was_checking else 0
+            delta_scan = 1 if was_checking else 0
+            if delta_trans or delta_check or delta_scan:
+                ancestor = item.parent
+                while ancestor is not None:
+                    ancestor.translated_count += delta_trans
+                    ancestor.checking_count = max(0, ancestor.checking_count + delta_check)
+                    ancestor.scanned_count = min(ancestor.file_count, ancestor.scanned_count + delta_scan)
+                    ancestor.outputs_checking = ancestor.checking_count > 0
+                    touched_ancestors.add(ancestor)
+                    ancestor = ancestor.parent
+
+        if not changed_any:
+            return False
+
+        for parent, rows in rows_by_parent.items():
+            rows.sort()
+            siblings = parent.children if parent is not None else self._roots
+            start = prev = rows[0]
+            for row in rows[1:]:
+                if row == prev + 1:
+                    prev = row
+                else:
+                    self.dataChanged.emit(
+                        self.createIndex(start, 0, siblings[start]),
+                        self.createIndex(prev, 0, siblings[prev]),
+                        roles,
+                    )
+                    start = prev = row
+            self.dataChanged.emit(
+                self.createIndex(start, 0, siblings[start]),
+                self.createIndex(prev, 0, siblings[prev]),
+                roles,
+            )
+
+        for folder in touched_ancestors:
+            index = self.createIndex(folder.row, 0, folder)
+            self.dataChanged.emit(index, index, roles)
+        return True
 
     def _recompute_all_folder_counts(self) -> None:
         def visit(item: _CatalogItem) -> tuple[int, int]:
@@ -880,6 +1005,9 @@ class FileCatalogModel(QAbstractItemModel):
             ancestor.file_count -= target.file_count
             ancestor.translated_count = sum(child.translated_count for child in ancestor.children)
             ancestor.failed_count = sum(child.failed_count for child in ancestor.children)
+            ancestor.scanned_count = sum(child.scanned_count for child in ancestor.children)
+            ancestor.checking_count = sum(child.checking_count for child in ancestor.children)
+            ancestor.outputs_checking = ancestor.checking_count > 0
             ancestor = ancestor.parent
         for removed_path in removed:
             removed_key = canonical_path_key(removed_path)
@@ -1118,6 +1246,10 @@ class FileListView(TreeView):
             self._on_catalog_preliminary,
             type=Qt.ConnectionType.QueuedConnection,
         )
+        self._data_service.progress_ready.connect(
+            self._on_catalog_progress,
+            type=Qt.ConnectionType.QueuedConnection,
+        )
         self._data_service.snapshot_ready.connect(
             self._on_catalog_ready,
             type=Qt.ConnectionType.QueuedConnection,
@@ -1271,6 +1403,13 @@ class FileListView(TreeView):
         self._expected_catalog_generation = generation
         self.set_loading()
 
+    def apply_scan_progress(self, update: object) -> bool:
+        if not self.catalog_model.apply_scan_progress(update):
+            return False
+        self._schedule_visible_thumbnail_loads()
+        self.viewport().update()
+        return True
+
     @pyqtSlot(str, int, object)
     def _on_catalog_preliminary(self, channel: str, generation: int, snapshot: object) -> None:
         if (
@@ -1279,6 +1418,15 @@ class FileListView(TreeView):
             and self._applied_final_generation != generation
         ):
             self.set_snapshot(snapshot)
+
+    @pyqtSlot(str, int, object)
+    def _on_catalog_progress(self, channel: str, generation: int, update: object) -> None:
+        if (
+            channel == self._channel
+            and generation == self._expected_catalog_generation
+            and self._applied_final_generation != generation
+        ):
+            self.apply_scan_progress(update)
 
     @pyqtSlot(str, int, object)
     def _on_catalog_ready(self, channel: str, generation: int, snapshot: object) -> None:

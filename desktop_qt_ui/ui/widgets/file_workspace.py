@@ -31,13 +31,13 @@ from PyQt6.QtWidgets import (
 )
 from qfluentwidgets import FluentIcon as FIF
 from qfluentwidgets import isDarkTheme, setFont, themeColor
+
 from services.file_list_data_service import (
     KIND_FOLDER,
     KIND_IMAGE,
     FileCatalogNode,
     canonical_path_key,
 )
-
 from ui.widgets.file_list_view import (
     KIND_ROLE,
     NODE_ROLE,
@@ -128,8 +128,13 @@ class _WorkspaceModel(QAbstractListModel):
         self.endRemoveRows()
 
     def _data_changed(self, top, bottom, roles):
+        parent = top.parent()
+        if parent.isValid():
+            parent_path = parent.data(PATH_ROLE)
+            if isinstance(parent_path, str) and canonical_path_key(parent_path) not in self.expanded:
+                return
         for row in range(top.row(), bottom.row() + 1):
-            path = self.source.index(row, 0, top.parent()).data(PATH_ROLE)
+            path = self.source.index(row, 0, parent).data(PATH_ROLE)
             index = self.index_for_path(path)
             if index.isValid():
                 self.dataChanged.emit(index, index, roles)
@@ -207,7 +212,9 @@ class _WorkspaceDelegate(QStyledItemDelegate):
                 folder_name = title
 
             right_reserved = 12
-            if total > 0 and getattr(node, "outputs_checking", False) and done == 0 and failed == 0:
+            checking = bool(getattr(node, "outputs_checking", False))
+            scanned = max(0, min(int(getattr(node, "scanned_count", 0) or 0), total)) if node else 0
+            if total > 0 and checking and scanned == 0 and done == 0 and failed == 0:
                 progress_text = f"{total} {self._t('web_files')} · {self._t('Scanning...')}"
                 prog_font = QFont(option.font)
                 if prog_font.pointSize() > 0:
@@ -232,6 +239,68 @@ class _WorkspaceDelegate(QStyledItemDelegate):
                     )
                     painter.restore()
                     right_reserved = (rect.right() - prog_rect.left()) + 12
+            elif total > 0 and checking and scanned > 0 and failed == 0:
+                scan_label = self._t("Scanning...").rstrip(".… ")
+                progress_text = f"{scan_label} {scanned}/{total}"
+                prog_font = QFont(option.font)
+                if prog_font.pointSize() > 0:
+                    prog_font.setPointSize(max(9, prog_font.pointSize() - 1))
+                elif prog_font.pixelSize() > 0:
+                    prog_font.setPixelSize(max(11, prog_font.pixelSize() - 1))
+                prog_metrics = QFontMetrics(prog_font)
+                prog_width = prog_metrics.horizontalAdvance(progress_text) + 4
+                bar_width = 88
+                bar_height = 6
+                min_title_left = icon_rect.right() + 12 + 48
+                if rect.right() - 12 - bar_width - 10 - prog_width >= min_title_left:
+                    bar_x = rect.right() - 12 - bar_width
+                    bar_y = rect.center().y() - bar_height // 2
+                    track_rect = QRect(bar_x, bar_y, bar_width, bar_height)
+                    painter.setPen(Qt.PenStyle.NoPen)
+                    painter.setBrush(QColor(127, 127, 127, 50))
+                    painter.drawRoundedRect(track_rect, 3, 3)
+
+                    scan_w = max(2, round(bar_width * scanned / total))
+                    scan_fill = QColor(themeColor())
+                    scan_fill.setAlpha(95)
+                    painter.setBrush(scan_fill)
+                    painter.drawRoundedRect(QRect(bar_x, bar_y, scan_w, bar_height), 3, 3)
+
+                    done_clamped = max(0, min(done, scanned))
+                    if done_clamped > 0:
+                        done_w = min(scan_w, max(2, round(bar_width * done_clamped / total)))
+                        painter.setBrush(themeColor())
+                        painter.drawRoundedRect(QRect(bar_x, bar_y, done_w, bar_height), 3, 3)
+
+                    prog_rect = QRect(bar_x - 10 - prog_width, rect.top(), prog_width, rect.height())
+                    painter.save()
+                    painter.setFont(prog_font)
+                    painter.setPen(QColor(140, 140, 140))
+                    painter.drawText(
+                        prog_rect,
+                        int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter),
+                        progress_text,
+                    )
+                    painter.restore()
+                    right_reserved = (rect.right() - prog_rect.left()) + 12
+                else:
+                    max_prog_width = max(0, rect.right() - 12 - min_title_left)
+                    if max_prog_width > 24:
+                        elided_progress = prog_metrics.elidedText(
+                            progress_text, Qt.TextElideMode.ElideRight, max_prog_width
+                        )
+                        elided_width = min(max_prog_width, prog_metrics.horizontalAdvance(elided_progress) + 4)
+                        prog_rect = QRect(rect.right() - 12 - elided_width, rect.top(), elided_width, rect.height())
+                        painter.save()
+                        painter.setFont(prog_font)
+                        painter.setPen(QColor(140, 140, 140))
+                        painter.drawText(
+                            prog_rect,
+                            int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter),
+                            elided_progress,
+                        )
+                        painter.restore()
+                        right_reserved = (rect.right() - prog_rect.left()) + 12
             elif total > 0:
                 bar_width = 88
                 bar_height = 6
@@ -602,6 +671,13 @@ class FileWorkspace(QWidget):
     def set_snapshot(self, snapshot):
         self.tree.set_snapshot(snapshot)
         self._update_content()
+
+    def apply_scan_progress(self, update):
+        if self.tree.apply_scan_progress(update):
+            self.view._schedule_thumbnails()
+            self.view.viewport().update()
+            return True
+        return False
 
     def set_loading(self, text=None, *, keep_items=False, folders=()):
         self.tree.set_loading(text, keep_items=keep_items)
