@@ -17,7 +17,7 @@ import regex as re
 import torch
 from PIL import Image, ImageFile
 
-from .config import Colorizer, Config, Inpainter, Ocr, Renderer, Translator
+from .config import Colorizer, Config, Inpainter, Ocr, Renderer, TextColorMode, Translator
 from .server_paths import normalize_server_resource_path
 from .utils import (
     BASE_PATH,
@@ -79,6 +79,10 @@ from .ocr import prepare as prepare_ocr
 from .ocr import unload as unload_ocr
 from .rendering import dispatch as dispatch_rendering
 from .rendering.rich_text import has_content, plain_text_of
+from .text_color import NATIVE_COLOR_OCR_ENGINES, normalize_text_color_mode
+from .text_color import dispatch as dispatch_text_color
+from .text_color import prepare as prepare_text_color
+from .text_color import unload as unload_text_color
 from .textline_merge import dispatch as dispatch_textline_merge
 from .translators import (
     dispatch as dispatch_translation,
@@ -2318,6 +2322,8 @@ class MangaTranslator:
                 await unload_inpainting(model)
             case 'ocr':
                 await unload_ocr(model)
+            case 'text_color':
+                await unload_text_color(model)
             case 'upscaling':
                 await unload_upscaling(model, **kwargs)
             case 'translation':
@@ -2582,6 +2588,7 @@ class MangaTranslator:
             "colorizing": "Colorization",
             "upscaling": "Upscaling",
             "detection": "Detection",
+            "text_color": "Text color estimation",
             "textline_merge": "Text line merging",
             "translation": "Translation",
             "mask-generation": "Mask generation",
@@ -2899,11 +2906,13 @@ class MangaTranslator:
                 parent_tl.bg_r = int(round(sum(int(getattr(s, 'bg_r', 255)) * w for s, w in zip(non_empty, weights)) / w_sum))
                 parent_tl.bg_g = int(round(sum(int(getattr(s, 'bg_g', 255)) * w for s, w in zip(non_empty, weights)) / w_sum))
                 parent_tl.bg_b = int(round(sum(int(getattr(s, 'bg_b', 255)) * w for s, w in zip(non_empty, weights)) / w_sum))
+                parent_tl._has_native_color = all(bool(getattr(s, '_has_native_color', False)) for s in non_empty)
                 prev_est = int(getattr(parent_tl, 'estimated_line_count', 1) or 1)
                 parent_tl.estimated_line_count = max(prev_est, len(non_empty))
             else:
                 parent_tl.text = ''
                 parent_tl.prob = max((float(getattr(s, 'prob', 0.0)) for s in sub_results), default=0.0)
+                parent_tl._has_native_color = False
             reassembled.append(parent_tl)
 
         return reassembled
@@ -3008,6 +3017,60 @@ class MangaTranslator:
                 del os.environ['MANGA_OCR_RESULT_DIR']
 
         return self._filter_ocr_textlines(config, textlines, ocr_prob_threshold)
+
+    @staticmethod
+    def _needs_standalone_48px_text_color(config: Config) -> bool:
+        mode = normalize_text_color_mode(getattr(config.ocr, 'text_color_mode', TextColorMode.image))
+        if mode != TextColorMode.ocr48px:
+            return False
+        if config.render.font_color_fg and config.render.font_color_bg:
+            return False
+        primary_native = config.ocr.ocr in NATIVE_COLOR_OCR_ENGINES
+        secondary_native = (not config.ocr.use_hybrid_ocr) or (
+            config.ocr.secondary_ocr in NATIVE_COLOR_OCR_ENGINES
+        )
+        return not (primary_native and secondary_native)
+
+    async def _run_text_color(self, config: Config, ctx: Context):
+        await asyncio.sleep(0)
+        self._check_cancelled()
+
+        if not ctx.textlines:
+            return ctx.textlines
+
+        forced_fg = config.render.font_color_fg
+        forced_bg = config.render.font_color_bg
+        if forced_fg and forced_bg:
+            for textline in ctx.textlines:
+                textline.fg_r, textline.fg_g, textline.fg_b = forced_fg
+                textline.bg_r, textline.bg_g, textline.bg_b = forced_bg
+            return ctx.textlines
+
+        mode = normalize_text_color_mode(getattr(config.ocr, 'text_color_mode', TextColorMode.image))
+        if mode == TextColorMode.ocr48px and any(
+            not getattr(tl, '_has_native_color', False) for tl in ctx.textlines
+        ):
+            self._model_usage_timestamps[("text_color", TextColorMode.ocr48px)] = time.time()
+
+        textlines = await dispatch_text_color(
+            mode,
+            ctx.img_rgb,
+            ctx.textlines,
+            device=self.device,
+            mask_raw=getattr(ctx, 'mask_raw', None),
+            bubble_mask=getattr(ctx, 'bubble_mask', None),
+            skip_native_colored=(mode == TextColorMode.ocr48px),
+            verbose=self.verbose,
+        )
+
+        if forced_fg or forced_bg:
+            for textline in textlines:
+                if forced_fg:
+                    textline.fg_r, textline.fg_g, textline.fg_b = forced_fg
+                if forced_bg:
+                    textline.bg_r, textline.bg_g, textline.bg_b = forced_bg
+
+        return textlines
 
     async def _run_textline_merge(self, config: Config, ctx: Context):
         current_time = time.time()
@@ -4952,6 +5015,8 @@ class MangaTranslator:
             await prepare_detection(config.detector.detector)
             
             await prepare_ocr(config.ocr.ocr, self.device)
+            if self._needs_standalone_48px_text_color(config):
+                await prepare_text_color(TextColorMode.ocr48px, self.device)
             
             await prepare_inpainting(config.inpainter.inpainter, self.device)
             
@@ -5254,6 +5319,15 @@ class MangaTranslator:
             ctx.result = ctx.upscaled
             ctx.text_regions = []  # 设置为空列表，以便保存空的JSON
             return await self._revert_upscale(config, ctx)
+
+        # -- Text Color
+        try:
+            ctx.textlines = await self._run_text_color(config, ctx)
+        except Exception as e:
+            logger.error(f"Error during text_color:\n{traceback.format_exc()}")
+            if not self.ignore_errors:
+                raise
+            raise FileTranslationFailure("text_color", e) from e
 
         # -- Textline merge
         await self._report_progress('textline_merge')

@@ -11,14 +11,12 @@ import math
 import os
 from typing import Any, ClassVar, List
 
-import einops
 import numpy as np
 import torch
 from PIL import Image
 
 from ..config import OcrConfig
-from ..utils import Quadrilateral, chunks, ensure_serial_mps_loading, is_mps_device
-from ..utils.generic import AvgMeter
+from ..utils import Quadrilateral, ensure_serial_mps_loading, is_mps_device
 from ..utils.image_modes import normalize_rgb_image
 from .model_paddleocr_vl import ModelPaddleOCRVL
 
@@ -74,11 +72,10 @@ def _ensure_offline_vision_config(config: Any) -> Any:
 
 
 class ModelHayaiOCR(ModelPaddleOCRVL):
-    """Hayai OCR v2.7 Supernova with batched page OCR and batched 48px color estimation."""
+    """Hayai OCR v2.7 Supernova with batched page OCR."""
 
     MODEL_DIR_NAME = _HAYAI_MODEL_DIR_NAME
     OCR_BATCH_SIZE = 16
-    COLOR_BATCH_SIZE = 16
     MAX_NEW_TOKENS = 128
     LARGE_BLOCK_MIN_SUBLINES = 6
     CHUNK_TARGET_CHARS = 70.0
@@ -125,9 +122,6 @@ class ModelHayaiOCR(ModelPaddleOCRVL):
             "tokenizer_config.json",
             "6fb6c69afaedf1275872d3e62e276fd4467bd00da7a84cbbb5566a2cd28f58f6",
         ),
-        # Reuse the established 48px color model used by PaddleOCR-VL.
-        "color_model": dict(ModelPaddleOCRVL._MODEL_MAPPING["color_model"]),
-        "color_dict": dict(ModelPaddleOCRVL._MODEL_MAPPING["color_dict"]),
     }
 
     def __init__(self, *args, **kwargs):
@@ -193,7 +187,6 @@ class ModelHayaiOCR(ModelPaddleOCRVL):
         if hasattr(self.model, "drop_ids_head"):
             self.model.drop_ids_head()
         self.model.eval()
-        await self._load_color_model(device)
 
     async def _unload(self):
         if self.model is not None and hasattr(self.model, "reset_inference_cache"):
@@ -301,134 +294,7 @@ class ModelHayaiOCR(ModelPaddleOCRVL):
     def _set_default_colors(textline: Quadrilateral) -> None:
         textline.fg_r = textline.fg_g = textline.fg_b = 0
         textline.bg_r = textline.bg_g = textline.bg_b = 255
-
-    def _apply_48px_color_prediction(
-        self,
-        textline: Quadrilateral,
-        prediction: tuple[Any, ...],
-        region: np.ndarray | None = None,
-    ) -> None:
-        pred_chars_index, _prob, fg_pred, bg_pred, fg_ind_pred, bg_ind_pred = prediction
-        has_fg = fg_ind_pred[:, 1] > fg_ind_pred[:, 0]
-        has_bg = bg_ind_pred[:, 1] > bg_ind_pred[:, 0]
-
-        fr, fg, fb = AvgMeter(), AvgMeter(), AvgMeter()
-        br, bg, bb = AvgMeter(), AvgMeter(), AvgMeter()
-
-        for chid, c_fg, c_bg, h_fg, h_bg in zip(
-            pred_chars_index, fg_pred, bg_pred, has_fg, has_bg
-        ):
-            ch = self.color_model.dictionary[int(chid)]
-            if ch == "<S>":
-                continue
-            if ch == "</S>":
-                break
-            if h_fg.item():
-                fr(int(c_fg[0] * 255))
-                fg(int(c_fg[1] * 255))
-                fb(int(c_fg[2] * 255))
-            if h_bg.item():
-                br(int(c_bg[0] * 255))
-                bg(int(c_bg[1] * 255))
-                bb(int(c_bg[2] * 255))
-            else:
-                br(int(c_fg[0] * 255))
-                bg(int(c_fg[1] * 255))
-                bb(int(c_fg[2] * 255))
-
-        if fr.count == 0 and br.count == 0:
-            self._set_default_colors(textline)
-            return
-
-        fg_rgb, bg_rgb = self._sanitize_48px_colors(
-            region,
-            (
-                min(max(int(fr()), 0), 255),
-                min(max(int(fg()), 0), 255),
-                min(max(int(fb()), 0), 255),
-            ),
-            (
-                min(max(int(br()), 0), 255),
-                min(max(int(bg()), 0), 255),
-                min(max(int(bb()), 0), 255),
-            ),
-        )
-        textline.fg_r, textline.fg_g, textline.fg_b = fg_rgb
-        textline.bg_r, textline.bg_g, textline.bg_b = bg_rgb
-
-    def _run_48px_color_batch(
-        self,
-        chunk: list[tuple[Quadrilateral, str, np.ndarray, int]],
-        text_height: int = 48,
-    ) -> list[Any] | None:
-        """Run one batched 48px color pass in its own frame so temporary tensors drop on error."""
-        widths = [entry[3] for entry in chunk]
-        canvas_w = self._get_ocr_canvas_width(widths, base_align=4)
-        batch_region = np.zeros((len(chunk), text_height, canvas_w, 3), dtype=np.uint8)
-        for i, (_q, _direction, region_resized, width) in enumerate(chunk):
-            batch_region[i, :, :width, :] = region_resized
-
-        image_tensor = (torch.from_numpy(batch_region).float() - 127.5) / 127.5
-        image_tensor = einops.rearrange(image_tensor, "N H W C -> N C H W")
-        if self.use_gpu:
-            image_tensor = image_tensor.to(self.device)
-
-        with torch.no_grad():
-            return self.color_model.infer_beam_batch_tensor(
-                image_tensor, widths, beams_k=5, max_seq_length=255
-            )
-
-    def _estimate_colors_48px_batch(
-        self,
-        image: np.ndarray,
-        items: list[tuple[Quadrilateral, str]],
-    ) -> None:
-        """Batch 48px text color estimation to avoid per-region b=1 GPU stalls."""
-        if not items:
-            return
-        if self.color_model is None:
-            for q, _direction in items:
-                self._set_default_colors(q)
-            return
-
-        text_height = 48
-        prepared: list[tuple[Quadrilateral, str, np.ndarray, int]] = []
-        for q, direction in items:
-            try:
-                region_resized = self._get_48px_color_region(image, q, direction, text_height)
-                if region_resized is None or region_resized.size == 0 or region_resized.shape[1] <= 0:
-                    self._set_default_colors(q)
-                    continue
-                prepared.append((q, direction, region_resized, int(region_resized.shape[1])))
-            except Exception as e:
-                self._set_default_colors(q)
-                self.logger.debug(f"48px color crop preparation failed: {e}")
-
-        if not prepared:
-            return
-
-        # Sort by width to minimize canvas padding inside each 48px chunk.
-        prepared.sort(key=lambda entry: entry[3])
-
-        for chunk in chunks(prepared, self.COLOR_BATCH_SIZE):
-            ret = None
-            chunk_failed = False
-            try:
-                ret = self._run_48px_color_batch(chunk, text_height=text_height)
-            except Exception as e:
-                self.logger.debug(f"48px batch color prediction failed: {e}; falling back per region")
-                chunk_failed = True
-
-            if not chunk_failed and ret and len(ret) == len(chunk):
-                for (q, _direction, region_crop, _width), pred in zip(chunk, ret):
-                    self._apply_48px_color_prediction(q, pred, region_crop)
-                continue
-
-            if chunk_failed and self.device == "cuda" and torch.cuda.is_available():
-                torch.cuda.empty_cache()
-
-            for q, direction, _region, _width in chunk:
-                self._estimate_colors_48px(image, q, direction)
+        textline._has_native_color = False
 
     @staticmethod
     def _join_chunk_texts(parts: list[str]) -> str:
@@ -624,8 +490,8 @@ class ModelHayaiOCR(ModelPaddleOCRVL):
         verbose: bool = False,
         bubble_mask: np.ndarray = None,
     ) -> List[Quadrilateral]:
-        """Run batched Hayai v2.7 OCR and batched 48px color estimation over all page regions."""
-        text_height = 48  # 仅供气泡过滤和颜色预测使用
+        """Run batched Hayai v2.7 OCR over all page regions."""
+        text_height = 48  # 仅供气泡过滤使用
         ignore_bubble = config.ignore_bubble
         use_model_bubble_filter = bool(getattr(config, "use_model_bubble_filter", False))
         image_height, image_width = image.shape[:2]
@@ -697,7 +563,6 @@ class ModelHayaiOCR(ModelPaddleOCRVL):
         self._cleanup_batch_data(pil_crops)
 
         output_regions: List[Quadrilateral] = []
-        color_targets: list[tuple[Quadrilateral, str]] = []
 
         for idx, q, direction, crop_start, crop_count in valid_entries:
             if crop_count == 1:
@@ -737,8 +602,7 @@ class ModelHayaiOCR(ModelPaddleOCRVL):
                 q.text = text
                 q.prob = 0.9  # Hayai OCR 没有置信度输出，使用固定值
 
-            color_targets.append((q, direction))
+            self._set_default_colors(q)
             output_regions.append(q)
 
-        self._estimate_colors_48px_batch(image, color_targets)
         return output_regions

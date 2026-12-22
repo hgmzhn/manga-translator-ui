@@ -9,14 +9,12 @@ import os
 import re
 from typing import List
 
-import einops
 import numpy as np
 import torch
 from PIL import Image
 
 from ..config import OcrConfig
 from ..utils import Quadrilateral, ensure_serial_mps_loading, is_mps_device
-from ..utils.generic import AvgMeter
 from ..utils.image_modes import normalize_rgb_image
 from .common import OfflineOCR
 
@@ -58,21 +56,6 @@ class ModelPaddleOCRVL(OfflineOCR):
                 "file": os.path.join("PaddleOCR-VL-1.6", filename),
             }
             for filename, sha256 in _PADDLEOCR_VL_16_FILES.items()
-        },
-        # 48px 颜色预测模型
-        'color_model': {
-            'url': [
-                'https://github.com/zyddnys/manga-image-translator/releases/download/beta-0.3/ocr_ar_48px.ckpt',
-                'https://www.modelscope.cn/models/hgmzhn/manga-translator-ui/resolve/master/ocr_ar_48px.ckpt',
-            ],
-            'hash': '29daa46d080818bb4ab239a518a88338cbccff8f901bef8c9db191a7cb97671d',
-        },
-        'color_dict': {
-            'url': [
-                'https://github.com/zyddnys/manga-image-translator/releases/download/beta-0.3/alphabet-all-v7.txt',
-                'https://www.modelscope.cn/models/hgmzhn/manga-translator-ui/resolve/master/alphabet-all-v7.txt',
-            ],
-            'hash': 'f5722368146aa0fbcc9f4726866e4efc3203318ebb66c811d8cbbe915576538a',
         },
     }
 
@@ -160,7 +143,6 @@ class ModelPaddleOCRVL(OfflineOCR):
         self.model = None
         self.processor = None
         self.device = None
-        self.color_model = None  # 48px 模型用于颜色预测
 
     async def _download(self):
         os.makedirs(os.path.join(self.model_dir, self.MODEL_DIR_NAME), exist_ok=True)
@@ -233,48 +215,6 @@ class ModelPaddleOCRVL(OfflineOCR):
 
         self.model.eval()
 
-        # 加载 48px 模型用于颜色预测
-        await self._load_color_model(device)
-
-    async def _load_color_model(self, device: str):
-        """加载 48px 颜色预测模型"""
-        from .model_48px import OCR
-
-        try:
-            dict_48px_path = self._get_file_path('alphabet-all-v7.txt')
-            ckpt_48px_path = self._get_file_path('ocr_ar_48px.ckpt')
-
-            if os.path.exists(dict_48px_path) and os.path.exists(ckpt_48px_path):
-                with open(dict_48px_path, 'r', encoding='utf-8') as fp:
-                    dictionary_48px = [s[:-1] for s in fp.readlines()]
-
-                self.color_model = OCR(dictionary_48px, 768)
-                sd = torch.load(ckpt_48px_path, map_location='cpu', weights_only=False)
-
-                # Handle PyTorch Lightning checkpoint format
-                if 'state_dict' in sd:
-                    sd = sd['state_dict']
-
-                # Remove 'model.' prefix from keys if present
-                cleaned_sd = {}
-                for k, v in sd.items():
-                    if k.startswith('model.'):
-                        cleaned_sd[k[6:]] = v
-                    else:
-                        cleaned_sd[k] = v
-
-                self.color_model.load_state_dict(cleaned_sd)
-                self.color_model.eval()
-
-                if device == 'cuda' or device == 'mps':
-                    self.color_model = self.color_model.to(device)
-            else:
-                self.logger.warning(f"48px model files not found: {dict_48px_path} or {ckpt_48px_path}")
-                self.color_model = None
-        except Exception as e:
-            self.logger.warning(f"Failed to load the 48px color model: {e}")
-            self.color_model = None
-
     async def _unload(self):
         """卸载模型"""
         if self.model is not None:
@@ -283,9 +223,6 @@ class ModelPaddleOCRVL(OfflineOCR):
         if self.processor is not None:
             del self.processor
             self.processor = None
-        if self.color_model is not None:
-            del self.color_model
-            self.color_model = None
         if self.use_gpu:
             pass
 
@@ -407,100 +344,6 @@ class ModelPaddleOCRVL(OfflineOCR):
         return '' if self._looks_like_repeated_hallucination(last_output) else last_output
 
 
-    def _estimate_colors_48px(self, image: np.ndarray, textline: Quadrilateral, direction: str):
-        """使用 48px 模型预测前景色和背景色"""
-        try:
-            # 如果 48px 模型未加载，使用默认颜色
-            if self.color_model is None:
-                textline.fg_r = textline.fg_g = textline.fg_b = 0
-                textline.bg_r = textline.bg_g = textline.bg_b = 255
-                return
-
-            text_height = 48
-            region_resized = self._get_48px_color_region(image, textline, direction, text_height)
-            new_w = region_resized.shape[1]
-
-            canvas_w = self._get_ocr_canvas_width([new_w], base_align=4)
-            batch_region = np.zeros((1, text_height, canvas_w, 3), dtype=np.uint8)
-            batch_region[0, :, :new_w, :] = region_resized
-            image_tensor = (torch.from_numpy(batch_region).float() - 127.5) / 127.5
-            image_tensor = einops.rearrange(image_tensor, 'N H W C -> N C H W')
-
-            # GPU 加速
-            if self.use_gpu:
-                image_tensor = image_tensor.to(self.device)
-
-            # 使用 48px 模型推理
-            with torch.no_grad():
-                ret = self.color_model.infer_beam_batch_tensor(image_tensor, [new_w], beams_k=5, max_seq_length=255)
-
-            if ret and len(ret) > 0:
-                pred_chars_index, prob, fg_pred, bg_pred, fg_ind_pred, bg_ind_pred = ret[0]
-
-                # 计算颜色
-                has_fg = (fg_ind_pred[:, 1] > fg_ind_pred[:, 0])
-                has_bg = (bg_ind_pred[:, 1] > bg_ind_pred[:, 0])
-
-                fr = AvgMeter()
-                fg = AvgMeter()
-                fb = AvgMeter()
-                br = AvgMeter()
-                bg = AvgMeter()
-                bb = AvgMeter()
-
-                for chid, c_fg, c_bg, h_fg, h_bg in zip(pred_chars_index, fg_pred, bg_pred, has_fg, has_bg):
-                    ch = self.color_model.dictionary[chid]
-                    if ch == '<S>':
-                        continue
-                    if ch == '</S>':
-                        break
-                    # 处理前景色
-                    if h_fg.item():
-                        fr(int(c_fg[0] * 255))
-                        fg(int(c_fg[1] * 255))
-                        fb(int(c_fg[2] * 255))
-                    # 处理背景色
-                    if h_bg.item():
-                        br(int(c_bg[0] * 255))
-                        bg(int(c_bg[1] * 255))
-                        bb(int(c_bg[2] * 255))
-                    else:
-                        # 如果没有背景色，使用前景色作为背景色
-                        br(int(c_fg[0] * 255))
-                        bg(int(c_fg[1] * 255))
-                        bb(int(c_fg[2] * 255))
-
-                if fr.count == 0 and br.count == 0:
-                    textline.fg_r = textline.fg_g = textline.fg_b = 0
-                    textline.bg_r = textline.bg_g = textline.bg_b = 255
-                    return
-
-                fg_rgb, bg_rgb = self._sanitize_48px_colors(
-                    region_resized,
-                    (
-                        min(max(int(fr()), 0), 255),
-                        min(max(int(fg()), 0), 255),
-                        min(max(int(fb()), 0), 255),
-                    ),
-                    (
-                        min(max(int(br()), 0), 255),
-                        min(max(int(bg()), 0), 255),
-                        min(max(int(bb()), 0), 255),
-                    ),
-                )
-                textline.fg_r, textline.fg_g, textline.fg_b = fg_rgb
-                textline.bg_r, textline.bg_g, textline.bg_b = bg_rgb
-            else:
-                # 如果推理失败，设置默认颜色
-                textline.fg_r = textline.fg_g = textline.fg_b = 0
-                textline.bg_r = textline.bg_g = textline.bg_b = 255
-
-        except Exception as e:
-            # 如果出错，设置默认颜色
-            textline.fg_r = textline.fg_g = textline.fg_b = 0
-            textline.bg_r = textline.bg_g = textline.bg_b = 255
-            self.logger.debug(f"48px color prediction failed: {e}")
-
     async def _infer(self, image: np.ndarray, textlines: List[Quadrilateral], config: OcrConfig, verbose: bool = False, bubble_mask: np.ndarray = None) -> List[Quadrilateral]:
         """
         推理主函数
@@ -514,7 +357,7 @@ class ModelPaddleOCRVL(OfflineOCR):
         Returns:
             带有识别文本的 Quadrilateral 列表
         """
-        text_height = 48  # 仅供气泡过滤和颜色预测使用
+        text_height = 48  # 仅供气泡过滤使用
         ignore_bubble = config.ignore_bubble
         use_model_bubble_filter = bool(getattr(config, 'use_model_bubble_filter', False))
         ocr_prompt = self._build_ocr_prompt(config)
@@ -559,8 +402,10 @@ class ModelPaddleOCRVL(OfflineOCR):
                     q.text = text
                     q.prob = 0.9  # VLM 模型没有置信度输出，使用固定值
 
-                # 使用 48px 模型预测颜色
-                self._estimate_colors_48px(image, q, direction)
+                # 默认颜色，实际颜色由独立 text_color 阶段估计
+                q.fg_r = q.fg_g = q.fg_b = 0
+                q.bg_r = q.bg_g = q.bg_b = 255
+                q._has_native_color = False
 
                 output_regions.append(q)
 
@@ -571,6 +416,7 @@ class ModelPaddleOCRVL(OfflineOCR):
                 # 设置默认颜色
                 q.fg_r = q.fg_g = q.fg_b = 0
                 q.bg_r = q.bg_g = q.bg_b = 255
+                q._has_native_color = False
                 output_regions.append(q)
 
             # 清理内存

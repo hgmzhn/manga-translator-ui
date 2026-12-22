@@ -242,6 +242,10 @@ class PermissionEditor {
         if (key === 'layout_mode') {
             return this.t(`layout_mode_${value}`, value);
         }
+        // 文字颜色识别模式
+        if (key === 'text_color_mode') {
+            return this.t(`text_color_mode_${value}`, value);
+        }
         // Real-CUGAN 模型
         if (key === 'realcugan_model') {
             const modelKey = value.replace(/-/g, '_').replace(/\./g, '_');
@@ -431,6 +435,7 @@ class PermissionEditor {
                 <h3>${this.t('label_ocr', 'OCR设置')}</h3>
                 ${this.createFormRow(this.t('label_ocr', 'OCR模型'), this.createSelect('ocr', 'ocr', opts.ocr), '', 'ocr', 'ocr')}
                 ${this.createFormRow(this.t('label_secondary_ocr', '备用OCR'), this.createSelect('ocr', 'secondary_ocr', opts.secondary_ocr), '', 'ocr', 'secondary_ocr')}
+                ${this.createFormRow(this.t('label_text_color_mode', '文字颜色识别'), this.createSelect('ocr', 'text_color_mode', opts.text_color_mode || ['image', '48px']), this.t('desc_ocr_text_color_mode', '选择文字前景与描边颜色的估计方式：原图分析直接从原图像素计算（默认，零模型下载、零显存占用、速度快）；48px 模型使用 48px 神经网络预测颜色（保留兼容）。'), 'ocr', 'text_color_mode')}
                 ${this.createFormRow(this.t('label_use_hybrid_ocr', '启用混合OCR'), this.createCheckbox('ocr', 'use_hybrid_ocr'), '', 'ocr', 'use_hybrid_ocr')}
                 ${this.createFormRow(this.t('label_min_text_length', '最小文本长度'), this.createInput('ocr', 'min_text_length', 'number'), '', 'ocr', 'min_text_length')}
                 ${this.createFormRow(this.t('label_ignore_bubble', '忽略非气泡文本'), this.createInput('ocr', 'ignore_bubble', 'number', '0', '1', '0.01'), '忽略非气泡区域文本的阈值(0-1)，0=禁用，0.01-0.3=宽松，0.3-0.7=中等，0.7-1.0=严格', 'ocr', 'ignore_bubble')}

@@ -24,6 +24,7 @@ from manga_translator.config import (
     InpaintPrecision,
     Ocr,
     Renderer,
+    TextColorMode,
     Translator,
     Upscaler,
 )
@@ -1164,6 +1165,10 @@ class MainAppLogic(QObject):
                 'strict': self._t("layout_mode_strict"),
                 'balloon_fill': self._t("layout_mode_balloon_fill")
             },
+            "text_color_mode": {
+                "image": self._t("text_color_mode_image"),
+                "48px": self._t("text_color_mode_48px"),
+            },
                 "realcugan_model": {
                     "2x-conservative": self._t("realcugan_2x_conservative"),
                     "2x-conservative-pro": self._t("realcugan_2x_conservative_pro"),
@@ -1236,6 +1241,7 @@ class MainAppLogic(QObject):
                     "ocr": self._t("label_ocr"),
                     "use_hybrid_ocr": self._t("label_use_hybrid_ocr"),
                     "secondary_ocr": self._t("label_secondary_ocr"),
+                    "text_color_mode": self._t("label_text_color_mode"),
                     "min_text_length": self._t("label_min_text_length"),
                     "ignore_bubble": self._t("label_ignore_bubble"),
                     "use_model_bubble_filter": self._t("label_use_model_bubble_filter"),
@@ -1405,6 +1411,7 @@ class MainAppLogic(QObject):
             "inpainting_precision": [member.value for member in InpaintPrecision],
             "ocr": [member.value for member in Ocr],
             "secondary_ocr": [member.value for member in Ocr],
+            "text_color_mode": [member.value for member in TextColorMode],
             "ocr_vl_language_hint": [
                 "auto",
                 "multilingual",

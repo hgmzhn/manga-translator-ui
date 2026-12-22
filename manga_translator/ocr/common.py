@@ -95,47 +95,9 @@ class CommonOCR(InfererModule):
 
     @staticmethod
     def _select_48px_color_quad(textline: Quadrilateral, direction: str) -> Quadrilateral:
-        """为 48px 单行测色模型挑选代表性单行子框：
-        当整块检测器（如 koharu_layout_highres）附带了与当前方向一致的 sub_textlines 时，
-        选面积最大（字数最完整）的一条单行子框，避免多列整块压扁进 48px 高度导致彩字/描边色失真。
-        单行气泡与非整块检测器原样返回 textline。
-        """
-        subs = getattr(textline, "sub_textlines", None)
-        if not isinstance(subs, (list, tuple)) or len(subs) < 2:
-            return textline
-        pts = getattr(textline, "pts", None)
-        if pts is None or getattr(pts, "size", 0) == 0:
-            return textline
-        px1 = float(pts[:, 0].min())
-        py1 = float(pts[:, 1].min())
-        px2 = float(pts[:, 0].max())
-        py2 = float(pts[:, 1].max())
+        from ..text_color.model_48px_color import select_48px_color_quad
 
-        best_sq = None
-        best_area = 0.0
-        for sq in subs:
-            sq_pts = getattr(sq, "pts", None)
-            if sq_pts is None or getattr(sq_pts, "size", 0) == 0:
-                continue
-            sq_dir = getattr(sq, "direction", None) or getattr(sq, "assigned_direction", None)
-            if sq_dir in ("h", "v") and sq_dir != direction:
-                continue
-            sx1 = float(sq_pts[:, 0].min())
-            sy1 = float(sq_pts[:, 1].min())
-            sx2 = float(sq_pts[:, 0].max())
-            sy2 = float(sq_pts[:, 1].max())
-            if sx2 - sx1 < 2.0 or sy2 - sy1 < 2.0:
-                continue
-            scx = 0.5 * (sx1 + sx2)
-            scy = 0.5 * (sy1 + sy2)
-            if scx < px1 or scx > px2 or scy < py1 or scy > py2:
-                continue
-            area = (sx2 - sx1) * (sy2 - sy1)
-            if area > best_area:
-                best_area = area
-                best_sq = sq
-
-        return best_sq if best_sq is not None else textline
+        return select_48px_color_quad(textline, direction)
 
     @classmethod
     def _get_48px_color_region(
@@ -146,15 +108,9 @@ class CommonOCR(InfererModule):
         text_height: int = 48,
         max_width: int = 768,
     ) -> np.ndarray:
-        """提取专供 48px 测色模型使用的单行 48px 高图像条；超长单行裁取中段 <= max_width。"""
-        target_q = cls._select_48px_color_quad(textline, direction)
-        region = target_q.get_transformed_region(image, direction, text_height)
-        if region is None or region.size == 0 or (region.ndim >= 2 and region.shape[1] <= 0):
-            region = textline.get_transformed_region(image, direction, text_height)
-        if region is not None and region.ndim >= 2 and max_width > 0 and region.shape[1] > max_width:
-            start = (region.shape[1] - max_width) // 2
-            region = region[:, start : start + max_width].copy()
-        return region
+        from ..text_color.model_48px_color import get_48px_color_region
+
+        return get_48px_color_region(image, textline, direction, text_height=text_height, max_width=max_width)
 
     @staticmethod
     def _is_achromatic_region(
@@ -162,21 +118,9 @@ class CommonOCR(InfererModule):
         p99_thr: float = 10.0,
         max_thr: int = 24,
     ) -> bool:
-        """判断送入测色的图像裁片本身是否为纯黑白/灰度区（无彩色像素）。
-        同时要求 99% 分位通道色差 <= p99_thr 且最大色差 <= max_thr，
-        既能过滤黑白漫轻微压缩色噪，又确保哪怕只有个别彩色字符也不会误判为灰度。
-        """
-        if region is None or not isinstance(region, np.ndarray) or region.size == 0:
-            return False
-        if region.ndim == 2 or (region.ndim == 3 and region.shape[2] == 1):
-            return True
-        if region.ndim != 3 or region.shape[2] < 3:
-            return False
-        rgb = region[:, :, :3]
-        chroma = rgb.max(axis=-1).astype(np.int16) - rgb.min(axis=-1).astype(np.int16)
-        if int(chroma.max()) > max_thr:
-            return False
-        return float(np.percentile(chroma, 99)) <= p99_thr
+        from ..text_color.model_48px_color import is_achromatic_region
+
+        return is_achromatic_region(region, p99_thr=p99_thr, max_thr=max_thr)
 
     @classmethod
     def _sanitize_48px_colors(
@@ -185,14 +129,9 @@ class CommonOCR(InfererModule):
         fg_rgb: Tuple[int, int, int],
         bg_rgb: Tuple[int, int, int],
     ) -> Tuple[Tuple[int, int, int], Tuple[int, int, int]]:
-        """若输入图像裁片本身为纯黑白/灰度区，则将 48px 神经网络回归出的轻微偏色
-        去色归回中性灰（R=G=B），避免在黑白漫上幻觉出黄绿/米褐描边绕过 fg_bg_compare。
-        """
-        if not cls._is_achromatic_region(region):
-            return fg_rgb, bg_rgb
-        fg_luma = min(max(int(round(0.299 * fg_rgb[0] + 0.587 * fg_rgb[1] + 0.114 * fg_rgb[2])), 0), 255)
-        bg_luma = min(max(int(round(0.299 * bg_rgb[0] + 0.587 * bg_rgb[1] + 0.114 * bg_rgb[2])), 0), 255)
-        return (fg_luma, fg_luma, fg_luma), (bg_luma, bg_luma, bg_luma)
+        from ..text_color.model_48px_color import sanitize_48px_colors
+
+        return sanitize_48px_colors(region, fg_rgb, bg_rgb)
 
     async def recognize(self, image: np.ndarray, textlines: List[Quadrilateral], config: OcrConfig, verbose: bool = False, bubble_mask: np.ndarray = None) -> List[Quadrilateral]:
         '''

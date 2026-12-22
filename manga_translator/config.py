@@ -133,6 +133,11 @@ class Ocr(str, Enum):
             return cls.hayai_ocr
         raise ValueError(f"{value} is not a valid {cls.__name__}")
 
+
+class TextColorMode(str, Enum):
+    image = "image"
+    ocr48px = "48px"
+
 class Translator(str, Enum):
     openai = "openai"
     openai_hq = "openai_hq"
@@ -452,6 +457,8 @@ class OcrConfig(BaseModel):
     """Enable hybrid OCR mode, using a secondary OCR engine if the primary one fails."""
     secondary_ocr: Ocr = Ocr.ocr48px
     """Secondary OCR to use in hybrid mode."""
+    text_color_mode: TextColorMode = TextColorMode.image
+    """Text color and outline estimation backend: 'image' (pure pixel analysis) or '48px' (48px neural model)."""
 
     @model_validator(mode="before")
     @classmethod

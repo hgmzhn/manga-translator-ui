@@ -1,0 +1,433 @@
+import asyncio
+import json
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import _bootstrap  # noqa: F401
+import cv2
+import numpy as np
+import pytest
+import torch
+
+from desktop_qt_ui.core.config_models import AppSettings, OcrSettings
+from manga_translator import MangaTranslator
+from manga_translator.config import Config, Ocr, OcrConfig, RenderConfig, TextColorMode
+from manga_translator.ocr.model_api_ocr import BaseAPIOCR, ModelGeminiOCR, ModelOpenAIOCR
+from manga_translator.ocr.model_hayai import ModelHayaiOCR
+from manga_translator.ocr.model_manga_ocr import ModelMangaOCR
+from manga_translator.ocr.model_paddleocr import (
+    ModelPaddleOCR,
+    ModelPaddleOCRKorean,
+    ModelPaddleOCRLatin,
+    ModelPaddleOCRThai,
+)
+from manga_translator.ocr.model_paddleocr_vl import ModelPaddleOCRVL
+from manga_translator.text_color import (
+    apply_pixel_text_colors,
+    dispatch as dispatch_text_color,
+    estimate_text_color,
+    prepare as prepare_text_color,
+    text_color_cache,
+    unload as unload_text_color,
+)
+from manga_translator.text_color.model_48px_color import (
+    Model48pxColorEstimator,
+    select_48px_color_quad,
+)
+from manga_translator.utils import Context, Quadrilateral, TextBlock
+
+
+def _max_diff(a, b):
+    return max(abs(int(a[i]) - int(b[i])) for i in range(3))
+
+
+def _render_text_sample(
+    bg_rgb,
+    fg_rgb,
+    text="HELLO",
+    outline_rgb=None,
+    outline_px=0,
+    font_scale=1.6,
+    thickness=4,
+    size=(160, 320),
+):
+    h, w = size
+    img = np.full((h, w, 3), bg_rgb, dtype=np.uint8)
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    (tw, th), _ = cv2.getTextSize(text, font, font_scale, thickness)
+    org = ((w - tw) // 2, (h + th) // 2)
+    glyph_mask = np.zeros((h, w), dtype=np.uint8)
+    cv2.putText(glyph_mask, text, org, font, font_scale, 255, thickness, cv2.LINE_AA)
+    if outline_rgb is not None and outline_px > 0:
+        k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * outline_px + 1, 2 * outline_px + 1))
+        halo_mask = cv2.dilate((glyph_mask > 127).astype(np.uint8) * 255, k)
+        img[halo_mask > 0] = outline_rgb
+    alpha = (glyph_mask.astype(np.float32) / 255.0)[:, :, None]
+    fg_arr = np.asarray(fg_rgb, dtype=np.float32)[None, None, :]
+    img = np.clip(np.round(img.astype(np.float32) * (1.0 - alpha) + fg_arr * alpha), 0, 255).astype(
+        np.uint8
+    )
+    pad = max(10, outline_px + 6)
+    x1 = max(2, org[0] - pad)
+    y1 = max(2, org[1] - th - pad)
+    x2 = min(w - 2, org[0] + tw + pad)
+    y2 = min(h - 2, org[1] + pad)
+    pts = np.array([[x1, y1], [x2, y1], [x2, y2], [x1, y2]], dtype=np.int32)
+    return img, pts
+
+
+def test_pixel_estimator_plain_bw_and_colored_text():
+    img_bw, pts_bw = _render_text_sample((250, 250, 250), (12, 12, 12))
+    est_bw = estimate_text_color(img_bw, pts_bw)
+    assert est_bw.confidence == "high"
+    assert not est_bw.has_outline
+    assert _max_diff(est_bw.fg, (12, 12, 12)) <= 12
+    assert est_bw.bg == (255, 255, 255)
+
+    img_inv, pts_inv = _render_text_sample((15, 15, 15), (248, 248, 248))
+    est_inv = estimate_text_color(img_inv, pts_inv)
+    assert est_inv.confidence == "high"
+    assert not est_inv.has_outline
+    assert _max_diff(est_inv.fg, (248, 248, 248)) <= 12
+    assert est_inv.bg == (0, 0, 0)
+
+    img_red, pts_red = _render_text_sample((255, 255, 255), (220, 25, 35))
+    est_red = estimate_text_color(img_red, pts_red)
+    assert est_red.confidence == "high"
+    assert not est_red.has_outline
+    assert _max_diff(est_red.fg, (220, 25, 35)) <= 18
+
+
+def test_pixel_estimator_enclosed_and_outer_ring_outlines():
+    # Black text with white outline on dark background
+    img_dk, pts_dk = _render_text_sample(
+        (15, 15, 15), (10, 10, 10), outline_rgb=(252, 252, 252), outline_px=5
+    )
+    est_dk = estimate_text_color(img_dk, pts_dk)
+    assert est_dk.has_outline is True
+    assert est_dk.confidence == "high"
+    assert _max_diff(est_dk.fg, (10, 10, 10)) <= 15
+    assert _max_diff(est_dk.bg, (252, 252, 252)) <= 15
+
+    # White text with black outline on white background
+    img_lt, pts_lt = _render_text_sample(
+        (250, 250, 250), (250, 250, 250), outline_rgb=(12, 12, 12), outline_px=5
+    )
+    est_lt = estimate_text_color(img_lt, pts_lt)
+    assert est_lt.has_outline is True
+    assert est_lt.confidence == "high"
+    assert _max_diff(est_lt.fg, (250, 250, 250)) <= 15
+    assert _max_diff(est_lt.bg, (12, 12, 12)) <= 15
+
+    # White text with black outline on mid-gray background
+    img_gr, pts_gr = _render_text_sample(
+        (135, 135, 135), (250, 250, 250), outline_rgb=(15, 15, 15), outline_px=4
+    )
+    est_gr = estimate_text_color(img_gr, pts_gr)
+    assert est_gr.has_outline is True
+    assert _max_diff(est_gr.fg, (250, 250, 250)) <= 15
+    assert _max_diff(est_gr.bg, (15, 15, 15)) <= 20
+
+
+def test_pixel_estimator_rejects_closed_loop_counters_and_keeps_ellipsis_outline():
+    # Plain text made entirely of closed-loop characters must NOT invert to white-with-black-outline
+    img_loops, pts_loops = _render_text_sample(
+        (252, 252, 252), (12, 12, 12), text="O8008", font_scale=1.5, thickness=4
+    )
+    est_loops = estimate_text_color(img_loops, pts_loops)
+    assert not est_loops.has_outline
+    assert _max_diff(est_loops.fg, (12, 12, 12)) <= 15
+
+    # Black ellipsis dots with white outline over mid-gray art must stay black + white outline
+    img_dots = np.full((120, 220, 3), 130, dtype=np.uint8)
+    for cx in (60, 95, 130, 165):
+        cv2.circle(img_dots, (cx, 60), 10, (250, 250, 250), -1, cv2.LINE_AA)
+        cv2.circle(img_dots, (cx, 60), 5, (10, 10, 10), -1, cv2.LINE_AA)
+    pts_dots = np.array([[42, 42], [183, 42], [183, 78], [42, 78]], dtype=np.int32)
+    est_dots = estimate_text_color(img_dots, pts_dots)
+    assert est_dots.has_outline is True
+    assert _max_diff(est_dots.fg, (10, 10, 10)) <= 20
+    assert _max_diff(est_dots.bg, (250, 250, 250)) <= 20
+
+
+def test_pixel_estimator_handles_grayscale_rgba_and_textblocks():
+    img_rgb, pts = _render_text_sample((250, 250, 250), (15, 15, 15))
+    img_gray = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2GRAY)
+    img_rgba = np.dstack([img_rgb, np.full(img_gray.shape, 255, dtype=np.uint8)])
+
+    est_gray = estimate_text_color(img_gray, pts)
+    est_rgba = estimate_text_color(img_rgba, pts)
+    assert _max_diff(est_gray.fg, (15, 15, 15)) <= 15
+    assert _max_diff(est_rgba.fg, (15, 15, 15)) <= 15
+
+    q = Quadrilateral(pts=pts, text="HELLO", prob=0.95)
+    q.fg_r, q.fg_g, q.fg_b = 123, 200, 50
+    apply_pixel_text_colors(img_rgb, [q])
+    assert _max_diff((q.fg_r, q.fg_g, q.fg_b), (15, 15, 15)) <= 15
+    assert (q.bg_r, q.bg_g, q.bg_b) == (255, 255, 255)
+
+    tb = TextBlock(lines=[pts], texts=["HELLO"], font_size=36)
+    apply_pixel_text_colors(img_rgb, [tb])
+    assert _max_diff(tuple(int(x) for x in tb.fg_colors), (15, 15, 15)) <= 15
+
+
+def test_model_48px_color_estimator_batches_falls_back_and_desaturates():
+    assert Model48pxColorEstimator._MODEL_SUB_DIR == "ocr"
+    assert Model48pxColorEstimator._MODEL_MAPPING["model"]["url"][0].endswith("ocr_ar_48px.ckpt")
+    assert Model48pxColorEstimator._MODEL_MAPPING["dict"]["url"][0].endswith("alphabet-all-v7.txt")
+
+    batch_sizes = []
+
+    class FakeColorModel:
+        dictionary = ["<S>", "あ", "</S>"]
+
+        def infer_beam_batch_tensor(self, image_tensor, widths, beams_k=5, max_seq_length=255):
+            n = image_tensor.shape[0]
+            batch_sizes.append(n)
+            out = []
+            for _ in range(n):
+                pred_chars = torch.tensor([0, 1, 2])
+                fg_pred = torch.tensor([[0.0, 0.0, 0.0], [0.8, 0.1, 0.2], [0.0, 0.0, 0.0]])
+                bg_pred = torch.tensor([[0.0, 0.0, 0.0], [1.0, 1.0, 1.0], [0.0, 0.0, 0.0]])
+                fg_ind = torch.tensor([[1.0, 0.0], [0.0, 1.0], [1.0, 0.0]])
+                bg_ind = torch.tensor([[1.0, 0.0], [0.0, 1.0], [1.0, 0.0]])
+                out.append((pred_chars, 0.99, fg_pred, bg_pred, fg_ind, bg_ind))
+            return out
+
+    estimator = Model48pxColorEstimator.__new__(Model48pxColorEstimator)
+    estimator.logger = SimpleNamespace(debug=lambda *a, **k: None)
+    estimator.model = FakeColorModel()
+    estimator.device = "cpu"
+    estimator.use_gpu = False
+
+    img = np.full((300, 300, 3), 255, dtype=np.uint8)
+    img[20:40, 20:100] = (204, 25, 51)
+    img[90:110, 20:120] = (204, 25, 51)
+    img[160:180, 20:140] = (204, 25, 51)
+    quads = [
+        Quadrilateral(pts=np.array([[10, 10], [110, 10], [110, 50], [10, 50]]), text="a", prob=0.9),
+        Quadrilateral(pts=np.array([[10, 80], [130, 80], [130, 120], [10, 120]]), text="b", prob=0.9),
+        Quadrilateral(pts=np.array([[10, 150], [150, 150], [150, 190], [10, 190]]), text="c", prob=0.9),
+    ]
+
+    estimator.estimate_batch(img, quads)
+    assert batch_sizes == [3]
+    for q in quads:
+        assert (q.fg_r, q.fg_g, q.fg_b) == (204, 25, 51)
+        assert (q.bg_r, q.bg_g, q.bg_b) == (255, 255, 255)
+
+    # Batch failure must run per-region fallback outside the except block
+    fallback_calls = []
+
+    class FailingColorModel:
+        def infer_beam_batch_tensor(self, *args, **kwargs):
+            raise RuntimeError("cuda oom")
+
+    def fake_single(image_arg, q_arg, dir_arg):
+        fallback_calls.append((q_arg, dir_arg, sys.exc_info()[1]))
+        q_arg.fg_r = q_arg.fg_g = q_arg.fg_b = 12
+        q_arg.bg_r = q_arg.bg_g = q_arg.bg_b = 240
+
+    estimator.model = FailingColorModel()
+    estimator._estimate_single = fake_single
+    estimator.estimate_batch(img, quads)
+    assert len(fallback_calls) == 3
+    assert all(active_exc is None for _q, _dir, active_exc in fallback_calls)
+    for q in quads:
+        assert (q.fg_r, q.fg_g, q.fg_b) == (12, 12, 12)
+        assert (q.bg_r, q.bg_g, q.bg_b) == (240, 240, 240)
+
+    # Achromatic crops desaturate slight neural tint drift while chromatic crops preserve it
+    class DriftingColorModel:
+        dictionary = ["<S>", "あ", "</S>"]
+
+        def infer_beam_batch_tensor(self, image_tensor, widths, beams_k=5, max_seq_length=255):
+            out = []
+            for _ in range(image_tensor.shape[0]):
+                pred_chars = torch.tensor([0, 1, 2])
+                fg_pred = torch.tensor([[0.0, 0.0, 0.0], [17 / 255, 15 / 255, 22 / 255], [0.0, 0.0, 0.0]])
+                bg_pred = torch.tensor([[0.0, 0.0, 0.0], [232 / 255, 240 / 255, 210 / 255], [0.0, 0.0, 0.0]])
+                fg_ind = torch.tensor([[1.0, 0.0], [0.0, 1.0], [1.0, 0.0]])
+                bg_ind = torch.tensor([[1.0, 0.0], [0.0, 1.0], [1.0, 0.0]])
+                out.append((pred_chars, 0.99, fg_pred, bg_pred, fg_ind, bg_ind))
+            return out
+
+    estimator.model = DriftingColorModel()
+    gray_img = np.full((120, 200, 3), 240, dtype=np.uint8)
+    gray_img[30:70, 30:170] = 20
+    q_gray = Quadrilateral(pts=np.array([[20, 20], [180, 20], [180, 80], [20, 80]]), text="あ", prob=0.9)
+    estimator.estimate_batch(gray_img, [q_gray])
+    assert q_gray.fg_r == q_gray.fg_g == q_gray.fg_b
+    assert q_gray.bg_r == q_gray.bg_g == q_gray.bg_b
+    assert q_gray.bg_r >= 225
+
+    color_img = gray_img.copy()
+    color_img[30:70, 30:170] = (232, 40, 120)
+    q_color = Quadrilateral(pts=np.array([[20, 20], [180, 20], [180, 80], [20, 80]]), text="あ", prob=0.9)
+    estimator.estimate_batch(color_img, [q_color])
+    assert (q_color.fg_r, q_color.fg_g, q_color.fg_b) == (17, 15, 22)
+    assert (q_color.bg_r, q_color.bg_g, q_color.bg_b) == (232, 240, 210)
+
+
+def test_select_48px_color_quad_prefers_largest_matching_subline():
+    parent = Quadrilateral(pts=np.array([[0, 0], [200, 0], [200, 200], [0, 200]]), text="", prob=1.0)
+    sub_small = Quadrilateral(pts=np.array([[10, 10], [60, 10], [60, 30], [10, 30]]), text="", prob=1.0)
+    sub_large = Quadrilateral(pts=np.array([[10, 60], [180, 60], [180, 90], [10, 90]]), text="", prob=1.0)
+    parent.sub_textlines = [sub_small, sub_large]
+    assert select_48px_color_quad(parent, "h") is sub_large
+
+
+def test_non_48px_ocr_backends_have_no_embedded_48px_color_models():
+    for cls in (
+        ModelHayaiOCR,
+        ModelPaddleOCRVL,
+        ModelPaddleOCR,
+        ModelPaddleOCRKorean,
+        ModelPaddleOCRLatin,
+        ModelPaddleOCRThai,
+        BaseAPIOCR,
+        ModelOpenAIOCR,
+        ModelGeminiOCR,
+        ModelMangaOCR,
+    ):
+        mapping = cls._MODEL_MAPPING
+        for key, entry in mapping.items():
+            urls = entry.get("url", [])
+            if isinstance(urls, str):
+                urls = [urls]
+            for url in urls:
+                assert "ocr_ar_48px.ckpt" not in url, f"{cls.__name__}.{key} still references ocr_ar_48px.ckpt"
+                assert "alphabet-all-v7.txt" not in url, f"{cls.__name__}.{key} still references alphabet-all-v7.txt"
+
+    assert BaseAPIOCR._MODEL_MAPPING == {}
+    assert "manga_ocr_model" in ModelMangaOCR._MODEL_MAPPING
+
+
+def test_manga_ocr_runs_standalone_without_48px_model():
+    ocr = ModelMangaOCR.__new__(ModelMangaOCR)
+    ocr.logger = SimpleNamespace(info=lambda *a, **k: None, debug=lambda *a, **k: None)
+    ocr.use_gpu = False
+
+    call_responses = iter([("こんにちは", 0.92), ("低置信度", 0.05)])
+    ocr.mocr = lambda _pil_img, return_prob=False: next(call_responses)
+
+    img = np.full((120, 200, 3), 255, dtype=np.uint8)
+    quads = [
+        Quadrilateral(pts=np.array([[10, 10], [100, 10], [100, 40], [10, 40]]), text="", prob=1.0),
+        Quadrilateral(pts=np.array([[10, 60], [100, 60], [100, 90], [10, 90]]), text="", prob=1.0),
+    ]
+    res = asyncio.run(ocr._infer(img, quads, OcrConfig(ocr=Ocr.mocr, prob=0.2)))
+    assert len(res) == 2
+    assert res[0].text == "こんにちは"
+    assert res[0].prob == pytest.approx(0.92)
+    assert getattr(res[0], "_has_native_color", False) is False
+    assert res[1].text == ""
+    assert res[1].prob == pytest.approx(0.05)
+
+
+def test_text_color_dispatch_skip_native_and_translator_integration(monkeypatch):
+    img, pts = _render_text_sample((250, 250, 250), (200, 20, 30))
+
+    # 1. image mode: zero model cache, replaces even native-colored 48px boxes
+    q_native = Quadrilateral(pts=pts, text="HELLO", prob=0.95, fg_r=10, fg_g=10, fg_b=10, bg_r=100, bg_g=100, bg_b=100)
+    q_native._has_native_color = True
+    text_color_cache.clear()
+    asyncio.run(prepare_text_color(TextColorMode.image, device="cpu"))
+    assert text_color_cache == {}
+
+    translator = MangaTranslator(params={})
+    cfg_image = Config(ocr=OcrConfig(ocr=Ocr.ocr48px, text_color_mode=TextColorMode.image))
+    assert translator._needs_standalone_48px_text_color(cfg_image) is False
+    ctx = Context(img_rgb=img, textlines=[q_native], mask_raw=None, bubble_mask=None)
+    asyncio.run(translator._run_text_color(cfg_image, ctx))
+    assert _max_diff((q_native.fg_r, q_native.fg_g, q_native.fg_b), (200, 20, 30)) <= 20
+    assert text_color_cache == {}
+
+    # 2. 48px mode with all native-colored textlines: skips estimator without loading model
+    called = []
+
+    class SpyEstimator:
+        async def load(self, device):
+            called.append(("load", device))
+
+        async def infer(self, image, targets):
+            called.append(("infer", len(targets)))
+            for t in targets:
+                t.fg_r, t.fg_g, t.fg_b = 77, 88, 99
+                t.bg_r, t.bg_g, t.bg_b = 200, 210, 220
+            return targets
+
+        async def unload(self):
+            called.append(("unload",))
+
+    monkeypatch.setattr(
+        "manga_translator.text_color.get_text_color_estimator",
+        lambda _mode: SpyEstimator(),
+    )
+
+    q_already = Quadrilateral(pts=pts, text="A", prob=0.9, fg_r=11, fg_g=22, fg_b=33, bg_r=240, bg_g=240, bg_b=240)
+    q_already._has_native_color = True
+    cfg_48 = Config(ocr=OcrConfig(ocr=Ocr.ocr48px, text_color_mode=TextColorMode.ocr48px))
+    assert translator._needs_standalone_48px_text_color(cfg_48) is False
+    ctx_48 = Context(img_rgb=img, textlines=[q_already], mask_raw=None, bubble_mask=None)
+    asyncio.run(translator._run_text_color(cfg_48, ctx_48))
+    assert called == []
+    assert (q_already.fg_r, q_already.fg_g, q_already.fg_b) == (11, 22, 33)
+
+    # 3. 48px mode with hybrid (1 native + 1 non-native): runs estimator ONLY on the non-native box
+    q_non_native = Quadrilateral(pts=pts, text="B", prob=0.9)
+    q_non_native._has_native_color = False
+    cfg_hybrid = Config(
+        ocr=OcrConfig(
+            ocr=Ocr.ocr48px,
+            use_hybrid_ocr=True,
+            secondary_ocr=Ocr.hayai_ocr,
+            text_color_mode=TextColorMode.ocr48px,
+        )
+    )
+    assert translator._needs_standalone_48px_text_color(cfg_hybrid) is True
+    ctx_hybrid = Context(img_rgb=img, textlines=[q_already, q_non_native], mask_raw=None, bubble_mask=None)
+    asyncio.run(translator._run_text_color(cfg_hybrid, ctx_hybrid))
+    assert called == [("load", translator.device), ("infer", 1)]
+    assert (q_already.fg_r, q_already.fg_g, q_already.fg_b) == (11, 22, 33)
+    assert (q_non_native.fg_r, q_non_native.fg_g, q_non_native.fg_b) == (77, 88, 99)
+
+    # 4. Forced render.font_color overrides must be preserved
+    q_forced = Quadrilateral(pts=pts, text="C", prob=0.9)
+    cfg_forced = Config(
+        ocr=OcrConfig(ocr=Ocr.hayai_ocr, text_color_mode=TextColorMode.image),
+        render=RenderConfig(font_color="00FF00:112233"),
+    )
+    ctx_forced = Context(img_rgb=img, textlines=[q_forced], mask_raw=None, bubble_mask=None)
+    asyncio.run(translator._run_text_color(cfg_forced, ctx_forced))
+    assert (q_forced.fg_r, q_forced.fg_g, q_forced.fg_b) == (0, 255, 0)
+    assert (q_forced.bg_r, q_forced.bg_g, q_forced.bg_b) == (17, 34, 51)
+
+    # 5. Unload clears cache
+    text_color_cache[TextColorMode.ocr48px] = SpyEstimator()
+    asyncio.run(unload_text_color(TextColorMode.ocr48px))
+    assert TextColorMode.ocr48px not in text_color_cache
+    assert ("unload",) in called
+
+
+def test_text_color_mode_config_validation_and_locales():
+    assert OcrConfig().text_color_mode is TextColorMode.image
+    assert OcrSettings().text_color_mode == "image"
+    assert AppSettings().ocr.text_color_mode == "image"
+    assert OcrConfig(text_color_mode="48px").text_color_mode is TextColorMode.ocr48px
+    assert OcrSettings(text_color_mode="48px").text_color_mode == "48px"
+
+    with pytest.raises(ValueError):
+        OcrSettings(text_color_mode="invalid_mode")
+
+    locales_dir = Path(__file__).resolve().parents[1] / "desktop_qt_ui" / "locales"
+    required_keys = {
+        "label_text_color_mode",
+        "text_color_mode_image",
+        "text_color_mode_48px",
+        "desc_ocr_text_color_mode",
+    }
+    for path in sorted(locales_dir.glob("*.json")):
+        data = json.loads(path.read_text(encoding="utf-8"))
+        assert required_keys.issubset(data.keys()), f"Missing text_color_mode keys in {path.name}"

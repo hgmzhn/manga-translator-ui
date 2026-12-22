@@ -54,14 +54,8 @@ def test_hayai_model_is_registered_and_uses_local_model_tree():
         assert "/resolve/main/" not in mapping["url"][1]
         assert "/resolve/main/" not in mapping["url"][2]
 
-    assert "color_model" in ModelHayaiOCR._MODEL_MAPPING
-    assert "color_dict" in ModelHayaiOCR._MODEL_MAPPING
-    assert ModelHayaiOCR._MODEL_MAPPING["color_model"]["url"][0].endswith(
-        "ocr_ar_48px.ckpt"
-    )
-    assert ModelHayaiOCR._MODEL_MAPPING["color_dict"]["url"][0].endswith(
-        "alphabet-all-v7.txt"
-    )
+    assert "color_model" not in ModelHayaiOCR._MODEL_MAPPING
+    assert "color_dict" not in ModelHayaiOCR._MODEL_MAPPING
 
 
 def test_hayai_legacy_config_name_migrates_cleanly():
@@ -200,11 +194,6 @@ def test_hayai_loader_injects_offline_vision_config_and_unloads(monkeypatch, tmp
     )
 
     ocr = ModelHayaiOCR.__new__(ModelHayaiOCR)
-
-    async def load_color_model(device):
-        calls["color_device"] = device
-
-    ocr._load_color_model = load_color_model
     asyncio.run(ocr._load("cpu"))
 
     model_path = tmp_path / "ocr" / "hayai-ocr-v2.7-supernova"
@@ -229,11 +218,9 @@ def test_hayai_loader_injects_offline_vision_config_and_unloads(monkeypatch, tmp
     assert calls["to"] == "cpu"
     assert calls["drop_ids_head"] is True
     assert calls["eval"] is True
-    assert calls["color_device"] == "cpu"
     assert ocr.tokenizer is ocr.processor.tokenizer
     assert ocr.model_dtype is torch.float32
 
-    ocr.color_model = None
     asyncio.run(ocr._unload())
     assert calls["reset_inference_cache"] is True
     assert ocr.model is None
@@ -308,25 +295,7 @@ def test_hayai_recognition_single_and_bucketed_batch_with_fallback():
     assert errors_fb[2] is None
 
 
-def test_hayai_infer_batches_ocr_and_48px_color_estimation():
-    color_batch_sizes = []
-
-    class FakeColorModel:
-        dictionary = ["<S>", "あ", "</S>"]
-
-        def infer_beam_batch_tensor(self, image_tensor, widths, beams_k=5, max_seq_length=255):
-            n = image_tensor.shape[0]
-            color_batch_sizes.append(n)
-            out = []
-            for _ in range(n):
-                pred_chars = torch.tensor([0, 1, 2])
-                fg_pred = torch.tensor([[0.0, 0.0, 0.0], [0.8, 0.1, 0.2], [0.0, 0.0, 0.0]])
-                bg_pred = torch.tensor([[0.0, 0.0, 0.0], [1.0, 1.0, 1.0], [0.0, 0.0, 0.0]])
-                fg_ind = torch.tensor([[1.0, 0.0], [0.0, 1.0], [1.0, 0.0]])
-                bg_ind = torch.tensor([[1.0, 0.0], [0.0, 1.0], [1.0, 0.0]])
-                out.append((pred_chars, 0.99, fg_pred, bg_pred, fg_ind, bg_ind))
-            return out
-
+def test_hayai_infer_batches_ocr_and_sets_default_colors():
     class FakeProcessor:
         def plan_batches(self, images, batch_size=16):
             return [(256, list(range(len(images))), images)]
@@ -344,17 +313,11 @@ def test_hayai_infer_batches_ocr_and_48px_color_estimation():
     )
     ocr.processor = FakeProcessor()
     ocr.model = FakeModel()
-    ocr.color_model = FakeColorModel()
     ocr.device = "cpu"
     ocr.use_gpu = False
     ocr.model_dtype = torch.float32
 
     img = np.full((300, 300, 3), 255, dtype=np.uint8)
-    # Paint colored strokes inside each test box so the crop is genuinely chromatic
-    # and the achromatic grayscale sanitizer preserves the mocked colored fg RGB.
-    img[20:40, 20:100] = (204, 25, 51)
-    img[90:110, 20:120] = (204, 25, 51)
-    img[160:180, 20:140] = (204, 25, 51)
     quads = [
         Quadrilateral(pts=np.array([[10, 10], [110, 10], [110, 50], [10, 50]]), text="", prob=1.0),
         Quadrilateral(pts=np.array([[10, 80], [130, 80], [130, 120], [10, 120]]), text="", prob=1.0),
@@ -365,73 +328,7 @@ def test_hayai_infer_batches_ocr_and_48px_color_estimation():
     assert len(result) == 3
     assert [q.text for q in result] == ["text-0", "text-1", "text-2"]
     assert all(q.prob == 0.9 for q in result)
-    assert color_batch_sizes == [3]
     for q in result:
-        assert (q.fg_r, q.fg_g, q.fg_b) == (204, 25, 51)
+        assert (q.fg_r, q.fg_g, q.fg_b) == (0, 0, 0)
         assert (q.bg_r, q.bg_g, q.bg_b) == (255, 255, 255)
-
-    # Verify failed 48px color batch falls back per region outside the except block.
-    fallback_color_calls = []
-
-    class FailingColorModel:
-        def infer_beam_batch_tensor(self, *args, **kwargs):
-            raise RuntimeError("cuda oom")
-
-    def fake_single_color(image_arg, q_arg, dir_arg):
-        fallback_color_calls.append((q_arg, dir_arg, sys.exc_info()[1]))
-        q_arg.fg_r = q_arg.fg_g = q_arg.fg_b = 12
-        q_arg.bg_r = q_arg.bg_g = q_arg.bg_b = 240
-
-    ocr.color_model = FailingColorModel()
-    ocr._estimate_colors_48px = fake_single_color
-    ocr._estimate_colors_48px_batch(img, [(q, "h") for q in quads])
-    assert len(fallback_color_calls) == 3
-    assert all(active_exc is None for _q, _dir, active_exc in fallback_color_calls)
-    for q in quads:
-        assert (q.fg_r, q.fg_g, q.fg_b) == (12, 12, 12)
-        assert (q.bg_r, q.bg_g, q.bg_b) == (240, 240, 240)
-
-
-def test_hayai_achromatic_crop_desaturates_48px_color_drift():
-    class DriftingColorModel:
-        dictionary = ["<S>", "あ", "</S>"]
-
-        def infer_beam_batch_tensor(self, image_tensor, widths, beams_k=5, max_seq_length=255):
-            n = image_tensor.shape[0]
-            out = []
-            for _ in range(n):
-                pred_chars = torch.tensor([0, 1, 2])
-                fg_pred = torch.tensor([[0.0, 0.0, 0.0], [17 / 255, 15 / 255, 22 / 255], [0.0, 0.0, 0.0]])
-                bg_pred = torch.tensor([[0.0, 0.0, 0.0], [232 / 255, 240 / 255, 210 / 255], [0.0, 0.0, 0.0]])
-                fg_ind = torch.tensor([[1.0, 0.0], [0.0, 1.0], [1.0, 0.0]])
-                bg_ind = torch.tensor([[1.0, 0.0], [0.0, 1.0], [1.0, 0.0]])
-                out.append((pred_chars, 0.99, fg_pred, bg_pred, fg_ind, bg_ind))
-            return out
-
-    ocr = ModelHayaiOCR.__new__(ModelHayaiOCR)
-    ocr.logger = SimpleNamespace(
-        info=lambda *a, **k: None,
-        warning=lambda *a, **k: None,
-        error=lambda *a, **k: None,
-        debug=lambda *a, **k: None,
-    )
-    ocr.color_model = DriftingColorModel()
-    ocr.device = "cpu"
-    ocr.use_gpu = False
-
-    gray_img = np.full((120, 200, 3), 240, dtype=np.uint8)
-    gray_img[30:70, 30:170] = 20
-    q_gray = Quadrilateral(pts=np.array([[20, 20], [180, 20], [180, 80], [20, 80]]), text="あ", prob=0.9)
-    ocr._estimate_colors_48px_batch(gray_img, [(q_gray, "h")])
-
-    assert q_gray.fg_r == q_gray.fg_g == q_gray.fg_b
-    assert q_gray.bg_r == q_gray.bg_g == q_gray.bg_b
-    assert q_gray.bg_r >= 225
-
-    color_img = gray_img.copy()
-    color_img[30:70, 30:170] = (232, 40, 120)
-    q_color = Quadrilateral(pts=np.array([[20, 20], [180, 20], [180, 80], [20, 80]]), text="あ", prob=0.9)
-    ocr._estimate_colors_48px_batch(color_img, [(q_color, "h")])
-
-    assert (q_color.fg_r, q_color.fg_g, q_color.fg_b) == (17, 15, 22)
-    assert (q_color.bg_r, q_color.bg_g, q_color.bg_b) == (232, 240, 210)
+        assert getattr(q, "_has_native_color", False) is False

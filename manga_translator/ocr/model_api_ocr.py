@@ -5,10 +5,7 @@ import io
 import os
 from typing import List
 
-import cv2
-import einops
 import numpy as np
-import torch
 from PIL import Image
 
 from ..api_request_params import (
@@ -25,7 +22,6 @@ from ..api_key_rotation import (
 )
 from ..utils import Quadrilateral
 from ..utils.dotenv_utils import load_app_dotenv
-from ..utils.generic import AvgMeter
 from ..utils.image_modes import normalize_rgb_image
 from .common import OfflineOCR
 from ..utils.curl_cffi_transport import GEMINI_CURL_HEADERS, OPENAI_CURL_HEADERS
@@ -39,22 +35,7 @@ OPENAI_BROWSER_HEADERS = OPENAI_CURL_HEADERS
 GEMINI_BROWSER_HEADERS = GEMINI_CURL_HEADERS
 
 class BaseAPIOCR(OfflineOCR):
-    _MODEL_MAPPING = {
-        "color_model": {
-            "url": [
-                "https://github.com/zyddnys/manga-image-translator/releases/download/beta-0.3/ocr_ar_48px.ckpt",
-                "https://www.modelscope.cn/models/hgmzhn/manga-translator-ui/resolve/master/ocr_ar_48px.ckpt",
-            ],
-            "hash": "29daa46d080818bb4ab239a518a88338cbccff8f901bef8c9db191a7cb97671d",
-        },
-        "color_dict": {
-            "url": [
-                "https://github.com/zyddnys/manga-image-translator/releases/download/beta-0.3/alphabet-all-v7.txt",
-                "https://www.modelscope.cn/models/hgmzhn/manga-translator-ui/resolve/master/alphabet-all-v7.txt",
-            ],
-            "hash": "f5722368146aa0fbcc9f4726866e4efc3203318ebb66c811d8cbbe915576538a",
-        },
-    }
+    _MODEL_MAPPING = {}
 
     API_KEY_ENV = ""
     API_BASE_ENV = ""
@@ -74,7 +55,6 @@ class BaseAPIOCR(OfflineOCR):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.device = "cpu"
-        self.color_model = None
         self.client = None
         self.api_key = None
         self.base_url = None
@@ -90,22 +70,11 @@ class BaseAPIOCR(OfflineOCR):
                 pass
 
     async def _load(self, device: str):
-        if device == "cuda" and torch.cuda.is_available():
-            self.device = "cuda"
-            self.use_gpu = True
-        elif device == "mps" and hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
-            self.device = "mps"
-            self.use_gpu = True
-        else:
-            self.device = "cpu"
-            self.use_gpu = False
-
-        await self._load_color_model(self.device)
+        self.device = device or "cpu"
+        self.use_gpu = False
 
     async def _unload(self):
-        if self.color_model is not None:
-            del self.color_model
-            self.color_model = None
+        return None
 
     def _read_runtime_config(self, runtime_config=None):
         try:
@@ -202,134 +171,6 @@ class BaseAPIOCR(OfflineOCR):
             bubble_mask=bubble_mask,
             cancel_check=cancel_check,
         )
-
-    async def _load_color_model(self, device: str):
-        from .model_48px import OCR
-
-        try:
-            dict_48px_path = self._get_file_path("alphabet-all-v7.txt")
-            ckpt_48px_path = self._get_file_path("ocr_ar_48px.ckpt")
-
-            if os.path.exists(dict_48px_path) and os.path.exists(ckpt_48px_path):
-                with open(dict_48px_path, "r", encoding="utf-8") as fp:
-                    dictionary_48px = [s[:-1] for s in fp.readlines()]
-
-                self.color_model = OCR(dictionary_48px, 768)
-                sd = torch.load(ckpt_48px_path, map_location="cpu", weights_only=False)
-
-                if "state_dict" in sd:
-                    sd = sd["state_dict"]
-
-                cleaned_sd = {}
-                for k, v in sd.items():
-                    if k.startswith("model."):
-                        cleaned_sd[k[6:]] = v
-                    else:
-                        cleaned_sd[k] = v
-
-                self.color_model.load_state_dict(cleaned_sd)
-                self.color_model.eval()
-
-                if device in ("cuda", "mps"):
-                    self.color_model = self.color_model.to(device)
-            else:
-                self.logger.warning(
-                    f"48px model files are missing: {dict_48px_path} or {ckpt_48px_path}"
-                )
-                self.color_model = None
-        except Exception as e:
-            self.logger.warning(f"Failed to load 48px color model: {e}")
-            self.color_model = None
-
-    def _estimate_colors_48px(self, region: np.ndarray, textline: Quadrilateral):
-        try:
-            if self.color_model is None:
-                textline.fg_r = textline.fg_g = textline.fg_b = 0
-                textline.bg_r = textline.bg_g = textline.bg_b = 255
-                return
-
-            text_height = 48
-            h, w = region.shape[:2]
-            ratio = w / float(h)
-            new_w = max(int(round(ratio * text_height)), 1)
-
-            region_resized = cv2.resize(region, (new_w, text_height), interpolation=cv2.INTER_AREA)
-            canvas_w = self._get_ocr_canvas_width([new_w], base_align=4)
-            batch_region = np.zeros((1, text_height, canvas_w, 3), dtype=np.uint8)
-            batch_region[0, :, :new_w, :] = region_resized
-
-            image_tensor = (torch.from_numpy(batch_region).float() - 127.5) / 127.5
-            image_tensor = einops.rearrange(image_tensor, "N H W C -> N C H W")
-
-            if self.use_gpu:
-                image_tensor = image_tensor.to(self.device)
-
-            with torch.no_grad():
-                ret = self.color_model.infer_beam_batch_tensor(
-                    image_tensor, [new_w], beams_k=5, max_seq_length=255
-                )
-
-            if not ret:
-                textline.fg_r = textline.fg_g = textline.fg_b = 0
-                textline.bg_r = textline.bg_g = textline.bg_b = 255
-                return
-
-            pred_chars_index, _, fg_pred, bg_pred, fg_ind_pred, bg_ind_pred = ret[0]
-            has_fg = fg_ind_pred[:, 1] > fg_ind_pred[:, 0]
-            has_bg = bg_ind_pred[:, 1] > bg_ind_pred[:, 0]
-
-            fr = AvgMeter()
-            fg = AvgMeter()
-            fb = AvgMeter()
-            br = AvgMeter()
-            bg = AvgMeter()
-            bb = AvgMeter()
-
-            for chid, c_fg, c_bg, h_fg, h_bg in zip(
-                pred_chars_index, fg_pred, bg_pred, has_fg, has_bg
-            ):
-                ch = self.color_model.dictionary[chid]
-                if ch == "<S>":
-                    continue
-                if ch == "</S>":
-                    break
-                if h_fg.item():
-                    fr(int(c_fg[0] * 255))
-                    fg(int(c_fg[1] * 255))
-                    fb(int(c_fg[2] * 255))
-                if h_bg.item():
-                    br(int(c_bg[0] * 255))
-                    bg(int(c_bg[1] * 255))
-                    bb(int(c_bg[2] * 255))
-                else:
-                    br(int(c_fg[0] * 255))
-                    bg(int(c_fg[1] * 255))
-                    bb(int(c_fg[2] * 255))
-
-            if fr.count == 0 and br.count == 0:
-                textline.fg_r = textline.fg_g = textline.fg_b = 0
-                textline.bg_r = textline.bg_g = textline.bg_b = 255
-                return
-
-            fg_rgb, bg_rgb = self._sanitize_48px_colors(
-                region_resized,
-                (
-                    min(max(int(fr()), 0), 255),
-                    min(max(int(fg()), 0), 255),
-                    min(max(int(fb()), 0), 255),
-                ),
-                (
-                    min(max(int(br()), 0), 255),
-                    min(max(int(bg()), 0), 255),
-                    min(max(int(bb()), 0), 255),
-                ),
-            )
-            textline.fg_r, textline.fg_g, textline.fg_b = fg_rgb
-            textline.bg_r, textline.bg_g, textline.bg_b = bg_rgb
-        except Exception as e:
-            textline.fg_r = textline.fg_g = textline.fg_b = 0
-            textline.bg_r = textline.bg_g = textline.bg_b = 255
-            self.logger.debug(f"48px color estimation failed: {e}")
 
     async def _recognize_single(
         self,
@@ -444,17 +285,16 @@ class BaseAPIOCR(OfflineOCR):
                         self.logger.info(f"[OCR] Region {idx}: {text}")
                         q.text = text
                         q.prob = 0.9
-                        color_region = self._get_48px_color_region(image, q, direction, text_height)
-                        try:
-                            self._estimate_colors_48px(color_region, q)
-                        finally:
-                            self._cleanup_ocr_memory(color_region)
+                        q.fg_r = q.fg_g = q.fg_b = 0
+                        q.bg_r = q.bg_g = q.bg_b = 255
+                        q._has_native_color = False
                     else:
                         self.logger.info(f"[OCR] Region {idx}: (empty)")
                         q.text = ""
                         q.prob = 0.0
                         q.fg_r = q.fg_g = q.fg_b = 0
                         q.bg_r = q.bg_g = q.bg_b = 255
+                        q._has_native_color = False
             except APIRotationExhaustedError as e:
                 self.logger.error(f"[ERROR] Region {idx} OCR failed: {e}")
                 raise
@@ -464,6 +304,7 @@ class BaseAPIOCR(OfflineOCR):
                 q.prob = 0.0
                 q.fg_r = q.fg_g = q.fg_b = 0
                 q.bg_r = q.bg_g = q.bg_b = 255
+                q._has_native_color = False
             finally:
                 self._cleanup_ocr_memory(region_img)
             return q

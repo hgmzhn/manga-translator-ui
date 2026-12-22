@@ -1246,6 +1246,10 @@ function generateConfigUI(config) {
                     'strict': t('layout_mode_strict'),
                     'balloon_fill': t('layout_mode_balloon_fill')
                 };
+                const textColorModeMap = {
+                    'image': t('text_color_mode_image', 'Image Analysis'),
+                    '48px': t('text_color_mode_48px', '48px Model')
+                };
                 
                 options.forEach(opt => {
                     const option = document.createElement('option');
@@ -1253,6 +1257,8 @@ function generateConfigUI(config) {
                     // 如果是排版模式，使用翻译
                     if (key === 'layout_mode' && layoutModeMap[opt]) {
                         option.textContent = layoutModeMap[opt];
+                    } else if (key === 'text_color_mode' && textColorModeMap[opt]) {
+                        option.textContent = textColorModeMap[opt];
                     } else if (key === 'translator') {
                         // 如果是翻译器，使用翻译
                         option.textContent = t(`translator_${opt}`, opt);

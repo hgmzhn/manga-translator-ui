@@ -35,6 +35,7 @@
         "ocr.ocr",
         "ocr.use_hybrid_ocr",
         "ocr.secondary_ocr",
+        "ocr.text_color_mode",
         "ocr.ai_ocr_prompt_path",
         "ocr.ai_ocr_concurrency",
         "ocr.ocr_vl_language_hint",

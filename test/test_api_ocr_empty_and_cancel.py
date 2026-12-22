@@ -111,11 +111,9 @@ def test_openai_ocr_blank_regions_return_empty_without_retry(monkeypatch):
         return next(responses)
 
     ocr = ModelOpenAIOCR()
-    color_calls = []
     monkeypatch.setattr(ocr, "_read_runtime_config", lambda _rc=None: settings)
     monkeypatch.setattr(ocr, "_build_ocr_prompt", lambda _cfg: "Return empty string if no text.")
     monkeypatch.setattr(ocr, "_create_client", lambda api_key, base_url: _FakeOpenAIClient(fake_create))
-    monkeypatch.setattr(ocr, "_estimate_colors_48px", lambda region, q: color_calls.append(q.text))
 
     runtime_config = Config(cli=CliConfig(attempts=-1), ocr=OcrConfig(ocr=Ocr.openai_ocr, ai_ocr_concurrency=1))
     quads = [_make_quad(10 + i * 40, 10, 40 + i * 40, 50) for i in range(5)]
@@ -127,10 +125,9 @@ def test_openai_ocr_blank_regions_return_empty_without_retry(monkeypatch):
     assert call_count == 5
     assert [q.text for q in results] == ["나중에", "", "", "", ""]
     assert [q.prob for q in results] == [0.9, 0.0, 0.0, 0.0, 0.0]
-    assert color_calls == ["나중에"]
-    for empty_q in results[1:]:
-        assert (empty_q.fg_r, empty_q.fg_g, empty_q.fg_b) == (0, 0, 0)
-        assert (empty_q.bg_r, empty_q.bg_g, empty_q.bg_b) == (255, 255, 255)
+    for q in results:
+        assert (q.fg_r, q.fg_g, q.fg_b) == (0, 0, 0)
+        assert (q.bg_r, q.bg_g, q.bg_b) == (255, 255, 255)
 
 
 def test_gemini_ocr_blank_regions_return_empty_without_retry(monkeypatch):
@@ -154,11 +151,9 @@ def test_gemini_ocr_blank_regions_return_empty_without_retry(monkeypatch):
         return next(responses)
 
     ocr = ModelGeminiOCR()
-    color_calls = []
     monkeypatch.setattr(ocr, "_read_runtime_config", lambda _rc=None: settings)
     monkeypatch.setattr(ocr, "_build_ocr_prompt", lambda _cfg: "Return empty string if no text.")
     monkeypatch.setattr(ocr, "_create_client", lambda api_key, base_url: _FakeGeminiClient(fake_generate))
-    monkeypatch.setattr(ocr, "_estimate_colors_48px", lambda region, q: color_calls.append(q.text))
 
     runtime_config = Config(cli=CliConfig(attempts=-1), ocr=OcrConfig(ocr=Ocr.gemini_ocr, ai_ocr_concurrency=1))
     quads = [_make_quad(10 + i * 50, 10, 50 + i * 50, 50) for i in range(4)]
@@ -170,7 +165,6 @@ def test_gemini_ocr_blank_regions_return_empty_without_retry(monkeypatch):
     assert call_count == 4
     assert [q.text for q in results] == ["テスト", "", "", ""]
     assert [q.prob for q in results] == [0.9, 0.0, 0.0, 0.0]
-    assert color_calls == ["テスト"]
 
 
 @pytest.mark.parametrize(
@@ -226,7 +220,6 @@ def test_openai_ocr_abnormal_empty_responses_still_retry_and_failover(monkeypatc
     monkeypatch.setattr(ocr, "_read_runtime_config", lambda _rc=None: settings)
     monkeypatch.setattr(ocr, "_build_ocr_prompt", lambda _cfg: "OCR prompt")
     monkeypatch.setattr(ocr, "_create_client", create_client)
-    monkeypatch.setattr(ocr, "_estimate_colors_48px", lambda _region, _q: None)
 
     runtime_config = Config(cli=CliConfig(attempts=0), ocr=OcrConfig(ocr=Ocr.openai_ocr))
     results = asyncio.run(
@@ -272,7 +265,6 @@ def test_gemini_ocr_blocked_or_truncated_empty_responses_still_retry_and_failove
     monkeypatch.setattr(ocr, "_read_runtime_config", lambda _rc=None: settings)
     monkeypatch.setattr(ocr, "_build_ocr_prompt", lambda _cfg: "OCR prompt")
     monkeypatch.setattr(ocr, "_create_client", create_client)
-    monkeypatch.setattr(ocr, "_estimate_colors_48px", lambda _region, _q: None)
 
     runtime_config = Config(cli=CliConfig(attempts=0), ocr=OcrConfig(ocr=Ocr.gemini_ocr))
     results = asyncio.run(
@@ -465,7 +457,6 @@ def test_run_ocr_forwards_cancel_check_and_filters_empty_api_ocr_results(monkeyp
     monkeypatch.setattr(api_ocr, "_read_runtime_config", lambda _rc=None: settings)
     monkeypatch.setattr(api_ocr, "_build_ocr_prompt", lambda _cfg: "OCR prompt")
     monkeypatch.setattr(api_ocr, "_create_client", lambda api_key, base_url: _FakeOpenAIClient(fake_create))
-    monkeypatch.setattr(api_ocr, "_estimate_colors_48px", lambda _region, _q: None)
     monkeypatch.setattr(api_ocr, "load", AsyncMock(return_value=None))
 
     primary_ocr = SimpleNamespace(

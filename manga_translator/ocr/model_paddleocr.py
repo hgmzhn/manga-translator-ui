@@ -17,9 +17,7 @@ import os
 from typing import List
 
 import cv2
-import einops
 import numpy as np
-import torch
 
 from ..config import OcrConfig
 from ..utils import Quadrilateral
@@ -105,21 +103,6 @@ class ModelPaddleOCR(OfflineOCR):
             'hash': '57f5406f94bb6688fb7077f7be65f08bbd71cecf48c01ea26c522cb5c4836b7a',
             'file': '.',
         },
-        # 48px 模型用于颜色预测
-        'model_48px': {
-            'url': [
-                'https://github.com/zyddnys/manga-image-translator/releases/download/beta-0.3/ocr_ar_48px.ckpt',
-                'https://www.modelscope.cn/models/hgmzhn/manga-translator-ui/resolve/master/ocr_ar_48px.ckpt',
-            ],
-            'hash': '29daa46d080818bb4ab239a518a88338cbccff8f901bef8c9db191a7cb97671d',
-        },
-        'dict_48px': {
-            'url': [
-                'https://github.com/zyddnys/manga-image-translator/releases/download/beta-0.3/alphabet-all-v7.txt',
-                'https://www.modelscope.cn/models/hgmzhn/manga-translator-ui/resolve/master/alphabet-all-v7.txt',
-            ],
-            'hash': 'f5722368146aa0fbcc9f4726866e4efc3203318ebb66c811d8cbbe915576538a',
-        }
     }
 
     _MODELS = {
@@ -150,7 +133,7 @@ class ModelPaddleOCR(OfflineOCR):
         'latin': ('latin_onnx', 'latin_dict'),
         'thai': ('thai_onnx', 'thai_dict'),
     }
-    _COMMON_MODEL_MAPPING_KEYS = ('model_48px', 'dict_48px')
+    _COMMON_MODEL_MAPPING_KEYS = ()
 
     def __init__(self, model_type='ch', *args, **kwargs):
         """
@@ -167,13 +150,10 @@ class ModelPaddleOCR(OfflineOCR):
         self.session = None
         self.char_dict = None
         self.device = 'cpu'
-        self.color_model = None  # 48px 模型用于颜色预测
         self.use_gpu = False  # 初始化 use_gpu 标志
 
     async def _load(self, device: str):
-        """Load PP-OCR ONNX model and 48px color prediction model"""
-        from .model_48px import OCR
-
+        """Load PP-OCR ONNX model."""
         ort = import_onnxruntime(
             "onnxruntime is required for PaddleOCR ONNX inference. "
             "Install with: pip install onnxruntime-gpu (or onnxruntime)"
@@ -205,46 +185,7 @@ class ModelPaddleOCR(OfflineOCR):
                 f"classes, dictionary has {len(self.char_dict)} entries"
             )
 
-        # 加载 48px 模型用于颜色预测
-        try:
-            dict_48px_path = self._get_file_path('alphabet-all-v7.txt')
-            ckpt_48px_path = self._get_file_path('ocr_ar_48px.ckpt')
-            
-            if os.path.exists(dict_48px_path) and os.path.exists(ckpt_48px_path):
-                with open(dict_48px_path, 'r', encoding='utf-8') as fp:
-                    dictionary_48px = [s[:-1] for s in fp.readlines()]
-                
-                self.color_model = OCR(dictionary_48px, 768)
-                sd = torch.load(ckpt_48px_path, map_location='cpu', weights_only=False)
-                
-                # Handle PyTorch Lightning checkpoint format
-                if 'state_dict' in sd:
-                    sd = sd['state_dict']
-                
-                # Remove 'model.' prefix from keys if present
-                cleaned_sd = {}
-                for k, v in sd.items():
-                    if k.startswith('model.'):
-                        cleaned_sd[k[6:]] = v
-                    else:
-                        cleaned_sd[k] = v
-                
-                self.color_model.load_state_dict(cleaned_sd)
-                self.color_model.eval()
-                
-                if device == 'cuda' or device == 'mps':
-                    self.color_model = self.color_model.to(device)
-                    self.use_gpu = True
-                else:
-                    self.use_gpu = False
-                
-                self.logger.info("48px color prediction model loaded for PaddleOCR")
-            else:
-                self.logger.warning(f"48px model not found at {dict_48px_path} or {ckpt_48px_path}")
-                self.color_model = None
-        except Exception as e:
-            self.logger.warning(f"Failed to load 48px color model: {e}")
-            self.color_model = None
+        self.use_gpu = ort_device != 'cpu'
 
         self.logger.info(
             f"{model_config.get('name', 'PP-OCR')} ONNX loaded: {model_config['onnx']} "
@@ -257,9 +198,6 @@ class ModelPaddleOCR(OfflineOCR):
             del self.session
             self.session = None
         self.char_dict = None
-        if self.color_model is not None:
-            del self.color_model
-            self.color_model = None
 
     def _load_char_dict(self, model_config: dict) -> List[str]:
         """Load CTC dictionary from Paddle inference yml or legacy dict text."""
@@ -393,13 +331,8 @@ class ModelPaddleOCR(OfflineOCR):
                     outputs = self.session.run(None, {input_name: batch})
                     predictions = outputs[0]  # [batch, seq_len, num_classes]
 
-                    # Batch color prediction if 48px model is available
-                    color_results = None
-                    if self.color_model is not None:
-                        color_results = self._estimate_colors_batch(chunk_regions)
-
                     # Decode predictions for this chunk
-                    for i, (idx, pred) in enumerate(zip(chunk_indices, predictions)):
+                    for idx, pred in zip(chunk_indices, predictions):
                         text, confidence = self._decode_ctc(pred)
 
                         textline = textlines[idx]
@@ -415,26 +348,18 @@ class ModelPaddleOCR(OfflineOCR):
                             textline.bg_r = 255
                             textline.bg_g = 255
                             textline.bg_b = 255
+                            textline._has_native_color = False
                             continue
 
                         textline.text = text
                         textline.prob = confidence
 
-                        # Apply batch color prediction results
-                        if color_results is not None and i < len(color_results):
-                            fr, fg, fb, br, bg, bb = color_results[i]
-                            textline.fg_r = fr
-                            textline.fg_g = fg
-                            textline.fg_b = fb
-                            textline.bg_r = br
-                            textline.bg_g = bg
-                            textline.bg_b = bb
-                        else:
-                            # Default colors if no color prediction
-                            textline.fg_r = textline.fg_g = textline.fg_b = 0
-                            textline.bg_r = textline.bg_g = textline.bg_b = 255
+                        # 默认颜色，实际颜色由独立 text_color 阶段估计
+                        textline.fg_r = textline.fg_g = textline.fg_b = 0
+                        textline.bg_r = textline.bg_g = textline.bg_b = 255
+                        textline._has_native_color = False
 
-                        self.logger.info(f'prob: {confidence:.3f} {text} fg: ({textline.fg_r}, {textline.fg_g}, {textline.fg_b}) bg: ({textline.bg_r}, {textline.bg_g}, {textline.bg_b})')
+                        self.logger.info(f'prob: {confidence:.3f} {text}')
 
             except Exception as e:
                 self.logger.error(f"Inference failed: {e}")
@@ -560,237 +485,6 @@ class ModelPaddleOCR(OfflineOCR):
         confidence = float(np.mean(kept_confidences)) if kept_confidences else 0.0
 
         return text, confidence
-
-    def _estimate_colors_batch(self, regions: List[np.ndarray]) -> List[tuple]:
-        """批量预测前景色和背景色（复用 mocr 的批量处理逻辑）"""
-        from ..utils import chunks
-        from ..utils.generic import AvgMeter
-        
-        try:
-            if not regions:
-                return []
-            
-            text_height = 48
-            max_chunk_size = 16  # 与 mocr 保持一致
-            results = [None] * len(regions)
-            
-            # 分批处理（与 mocr 相同）
-            for indices in chunks(range(len(regions)), max_chunk_size):
-                N = len(indices)
-                
-                # 准备批量数据
-                widths = []
-                resized_regions = []
-                
-                for idx in indices:
-                    region = regions[idx]
-                    # 将 BGR 转换为 RGB
-                    if len(region.shape) == 3 and region.shape[2] == 3:
-                        region_rgb = cv2.cvtColor(region, cv2.COLOR_BGR2RGB)
-                    else:
-                        region_rgb = region
-                    
-                    # 调整大小到 48px 高度
-                    h, w = region_rgb.shape[:2]
-                    ratio = w / float(h)
-                    new_w = int(round(ratio * text_height))
-                    if new_w == 0:
-                        new_w = 1
-                    
-                    region_resized = cv2.resize(region_rgb, (new_w, text_height), interpolation=cv2.INTER_AREA)
-                    resized_regions.append(region_resized)
-                    widths.append(new_w)
-                
-                # 打包成 batch
-                max_width = self._get_ocr_canvas_width(widths, base_align=4)
-                batch_region = np.zeros((N, text_height, max_width, 3), dtype=np.uint8)
-                
-                for i, region_resized in enumerate(resized_regions):
-                    W = region_resized.shape[1]
-                    batch_region[i, :, :W, :] = region_resized
-                
-                # 转换为 tensor
-                image_tensor = (torch.from_numpy(batch_region).float() - 127.5) / 127.5
-                image_tensor = einops.rearrange(image_tensor, 'N H W C -> N C H W')
-                
-                # GPU 加速
-                if self.use_gpu:
-                    image_tensor = image_tensor.to(self.device)
-                
-                # 批量推理
-                with torch.no_grad():
-                    ret = self.color_model.infer_beam_batch_tensor(image_tensor, widths, beams_k=5, max_seq_length=255)
-                
-                # 处理结果（与 mocr 完全相同的逻辑）
-                for i, (pred_chars_index, prob, fg_pred, bg_pred, fg_ind_pred, bg_ind_pred) in enumerate(ret):
-                    has_fg = (fg_ind_pred[:, 1] > fg_ind_pred[:, 0])
-                    has_bg = (bg_ind_pred[:, 1] > bg_ind_pred[:, 0])
-                    
-                    fr = AvgMeter()
-                    fg = AvgMeter()
-                    fb = AvgMeter()
-                    br = AvgMeter()
-                    bg = AvgMeter()
-                    bb = AvgMeter()
-                    
-                    for chid, c_fg, c_bg, h_fg, h_bg in zip(pred_chars_index, fg_pred, bg_pred, has_fg, has_bg):
-                        ch = self.color_model.dictionary[chid]
-                        if ch == '<S>':
-                            continue
-                        if ch == '</S>':
-                            break
-                        # 处理前景色
-                        if h_fg.item():
-                            fr(int(c_fg[0] * 255))
-                            fg(int(c_fg[1] * 255))
-                            fb(int(c_fg[2] * 255))
-                        # 处理背景色
-                        if h_bg.item():
-                            br(int(c_bg[0] * 255))
-                            bg(int(c_bg[1] * 255))
-                            bb(int(c_bg[2] * 255))
-                        else:
-                            # 如果没有背景色，使用前景色作为背景色
-                            br(int(c_fg[0] * 255))
-                            bg(int(c_fg[1] * 255))
-                            bb(int(c_fg[2] * 255))
-                    
-                    if fr.count == 0 and br.count == 0:
-                        fr, fg, fb = 0, 0, 0
-                        br, bg, bb = 255, 255, 255
-                    else:
-                        (fr, fg, fb), (br, bg, bb) = self._sanitize_48px_colors(
-                            resized_regions[i],
-                            (
-                                min(max(int(fr()), 0), 255),
-                                min(max(int(fg()), 0), 255),
-                                min(max(int(fb()), 0), 255),
-                            ),
-                            (
-                                min(max(int(br()), 0), 255),
-                                min(max(int(bg()), 0), 255),
-                                min(max(int(bb()), 0), 255),
-                            ),
-                        )
-                    
-                    results[indices[i]] = (fr, fg, fb, br, bg, bb)
-            
-            return results
-            
-        except Exception as e:
-            self.logger.warning(f"Batch color prediction failed: {e}")
-            # 返回默认颜色
-            return [(0, 0, 0, 255, 255, 255)] * len(regions)
-
-    def _estimate_colors_48px(self, region: np.ndarray, textline: Quadrilateral):
-        """使用 48px 模型预测前景色和背景色"""
-        from ..utils.generic import AvgMeter
-        
-        try:
-            # 如果 48px 模型未加载，使用默认颜色
-            if self.color_model is None:
-                textline.fg_r = textline.fg_g = textline.fg_b = 0
-                textline.bg_r = textline.bg_g = textline.bg_b = 255
-                return
-            
-            # 将 BGR 转换为 RGB
-            if len(region.shape) == 3 and region.shape[2] == 3:
-                region_rgb = cv2.cvtColor(region, cv2.COLOR_BGR2RGB)
-            else:
-                region_rgb = region
-            
-            # 调整大小到 48px 高度
-            text_height = 48
-            h, w = region_rgb.shape[:2]
-            ratio = w / float(h)
-            new_w = int(round(ratio * text_height))
-            
-            if new_w == 0:
-                new_w = 1
-            
-            region_resized = cv2.resize(region_rgb, (new_w, text_height), interpolation=cv2.INTER_AREA)
-            
-            canvas_w = self._get_ocr_canvas_width([new_w], base_align=4)
-            batch_region = np.zeros((1, text_height, canvas_w, 3), dtype=np.uint8)
-            batch_region[0, :, :new_w, :] = region_resized
-            image_tensor = (torch.from_numpy(batch_region).float() - 127.5) / 127.5
-            image_tensor = einops.rearrange(image_tensor, 'N H W C -> N C H W')
-            
-            # GPU 加速
-            if self.use_gpu:
-                image_tensor = image_tensor.to(self.device)
-            
-            # 使用 48px 模型推理
-            with torch.no_grad():
-                ret = self.color_model.infer_beam_batch_tensor(image_tensor, [new_w], beams_k=5, max_seq_length=255)
-            
-            if ret and len(ret) > 0:
-                pred_chars_index, prob, fg_pred, bg_pred, fg_ind_pred, bg_ind_pred = ret[0]
-                
-                # 计算颜色 - 与 mocr 保持一致的逻辑
-                has_fg = (fg_ind_pred[:, 1] > fg_ind_pred[:, 0])
-                has_bg = (bg_ind_pred[:, 1] > bg_ind_pred[:, 0])
-                
-                fr = AvgMeter()
-                fg = AvgMeter()
-                fb = AvgMeter()
-                br = AvgMeter()
-                bg = AvgMeter()
-                bb = AvgMeter()
-                
-                for chid, c_fg, c_bg, h_fg, h_bg in zip(pred_chars_index, fg_pred, bg_pred, has_fg, has_bg):
-                    ch = self.color_model.dictionary[chid]
-                    if ch == '<S>':
-                        continue
-                    if ch == '</S>':
-                        break
-                    # 处理前景色
-                    if h_fg.item():
-                        fr(int(c_fg[0] * 255))
-                        fg(int(c_fg[1] * 255))
-                        fb(int(c_fg[2] * 255))
-                    # 处理背景色
-                    if h_bg.item():
-                        br(int(c_bg[0] * 255))
-                        bg(int(c_bg[1] * 255))
-                        bb(int(c_bg[2] * 255))
-                    else:
-                        # 如果没有背景色，使用前景色作为背景色
-                        br(int(c_fg[0] * 255))
-                        bg(int(c_fg[1] * 255))
-                        bb(int(c_fg[2] * 255))
-                
-                if fr.count == 0 and br.count == 0:
-                    textline.fg_r = textline.fg_g = textline.fg_b = 0
-                    textline.bg_r = textline.bg_g = textline.bg_b = 255
-                    return
-
-                fg_rgb, bg_rgb = self._sanitize_48px_colors(
-                    region_resized,
-                    (
-                        min(max(int(fr()), 0), 255),
-                        min(max(int(fg()), 0), 255),
-                        min(max(int(fb()), 0), 255),
-                    ),
-                    (
-                        min(max(int(br()), 0), 255),
-                        min(max(int(bg()), 0), 255),
-                        min(max(int(bb()), 0), 255),
-                    ),
-                )
-                textline.fg_r, textline.fg_g, textline.fg_b = fg_rgb
-                textline.bg_r, textline.bg_g, textline.bg_b = bg_rgb
-            else:
-                # 如果推理失败，设置默认颜色
-                textline.fg_r = textline.fg_g = textline.fg_b = 0
-                textline.bg_r = textline.bg_g = textline.bg_b = 255
-                self.logger.debug("48px color prediction returned no results, using default colors")
-                
-        except Exception as e:
-            # 如果出错，设置默认颜色
-            textline.fg_r = textline.fg_g = textline.fg_b = 0
-            textline.bg_r = textline.bg_g = textline.bg_b = 255
-            self.logger.debug(f"48px color prediction failed: {e}, using default colors")
 
     def _get_rotate_crop_image(self, img: np.ndarray, points: np.ndarray) -> np.ndarray:
         """

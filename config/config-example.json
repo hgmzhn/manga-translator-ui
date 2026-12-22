@@ -47,6 +47,7 @@
     "ocr": "48px",
     "use_hybrid_ocr": false,
     "secondary_ocr": "mocr",
+    "text_color_mode": "image",
     "min_text_length": 0,
     "ignore_bubble": 0.0,
     "use_model_bubble_filter": false,

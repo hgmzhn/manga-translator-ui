@@ -66,6 +66,26 @@ def cleanup_all_model_caches(unload_models: bool = False) -> int:
     except Exception as e:
         logger.debug(f"Error clearing OCR cache: {e}")
     
+    # 清理文本颜色模型缓存
+    try:
+        from manga_translator.text_color import text_color_cache
+        if text_color_cache:
+            if unload_models:
+                for model_instance in list(text_color_cache.values()):
+                    try:
+                        if hasattr(model_instance, 'model'):
+                            model_instance.model = None
+                        if hasattr(model_instance, '_loaded'):
+                            model_instance._loaded = False
+                        del model_instance
+                    except Exception as e:
+                        logger.debug(f"Error unloading text_color model: {e}")
+
+            cleanup_count += len(text_color_cache)
+            text_color_cache.clear()
+    except Exception as e:
+        logger.debug(f"Error clearing text_color cache: {e}")
+    
     # 清理检测器缓存
     try:
         from manga_translator.detection import detector_cache

@@ -124,11 +124,6 @@ def test_hayai_load_avoids_mps_device_map_and_moves_single_threaded(tmp_path, mo
     monkeypatch.setattr(transformers.AutoModel, "from_pretrained", staticmethod(load_model))
 
     ocr = ModelHayaiOCR.__new__(ModelHayaiOCR)
-
-    async def skip_color_model(_device):
-        pass
-
-    ocr._load_color_model = skip_color_model
     asyncio.run(ocr._load("mps"))
 
     assert calls["env_at_load"] == "1"
@@ -183,11 +178,6 @@ def test_paddleocr_vl_load_avoids_mps_device_map_and_moves_single_threaded(tmp_p
     )
 
     ocr = ModelPaddleOCRVL.__new__(ModelPaddleOCRVL)
-
-    async def skip_color_model(_device):
-        pass
-
-    ocr._load_color_model = skip_color_model
     asyncio.run(ocr._load("mps"))
 
     assert calls["env_at_load"] == "1"

@@ -7,6 +7,7 @@ from theme_registry import VALID_THEME_PREFERENCES as REGISTERED_THEME_PREFERENC
 from theme_registry import VALID_THEMES as REGISTERED_THEMES
 
 VALID_LAYOUT_MODES = {"smart_scaling", "strict", "balloon_fill"}
+VALID_TEXT_COLOR_MODES = {"image", "48px"}
 
 
 class TranslatorSettings(BaseModel):
@@ -28,6 +29,7 @@ class OcrSettings(BaseModel):
     ocr: str = "48px"
     use_hybrid_ocr: bool = True
     secondary_ocr: str = "mocr"
+    text_color_mode: str = "image"
     min_text_length: int = 0
     ignore_bubble: float = 0.0
     use_model_bubble_filter: bool = False
@@ -54,6 +56,15 @@ class OcrSettings(BaseModel):
             if normalized.get(field_name) == "hayai_ocr_v2":
                 normalized[field_name] = "hayai_ocr"
         return normalized
+
+    @model_validator(mode="after")
+    def _validate_text_color_mode(self):
+        if self.text_color_mode not in VALID_TEXT_COLOR_MODES:
+            raise ValueError(
+                f"Invalid ocr.text_color_mode: {self.text_color_mode!r}. "
+                f"Supported values: {', '.join(sorted(VALID_TEXT_COLOR_MODES))}"
+            )
+        return self
 
 
 class DetectorSettings(BaseModel):
