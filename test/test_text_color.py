@@ -469,6 +469,58 @@ def test_text_color_dispatch_skip_native_and_translator_integration(monkeypatch)
     assert ("unload",) in called
 
 
+def test_text_color_48px_reloads_when_device_changes(monkeypatch):
+    events = []
+
+    class DeviceTrackingEstimator:
+        def __init__(self):
+            self.device = None
+            self._loaded = False
+
+        def is_loaded(self):
+            return self._loaded
+
+        @staticmethod
+        def resolve_device(device):
+            return device
+
+        async def load(self, device):
+            events.append(("load", device))
+            self.device = device
+            self._loaded = True
+
+        async def reload(self, device):
+            events.append(("reload", device))
+            self.device = device
+            self._loaded = True
+
+        async def infer(self, image, targets):
+            events.append(("infer", self.device, len(targets)))
+            return targets
+
+    estimator = DeviceTrackingEstimator()
+    monkeypatch.setattr(
+        "manga_translator.text_color.get_text_color_estimator",
+        lambda _mode: estimator,
+    )
+
+    img = np.full((64, 64, 3), 255, dtype=np.uint8)
+    q = Quadrilateral(pts=np.array([[4, 4], [60, 4], [60, 40], [4, 40]]), text="A", prob=0.9)
+
+    asyncio.run(dispatch_text_color(TextColorMode.ocr48px, img, [q], device="cpu"))
+    asyncio.run(dispatch_text_color(TextColorMode.ocr48px, img, [q], device="cpu"))
+    asyncio.run(dispatch_text_color(TextColorMode.ocr48px, img, [q], device="cuda"))
+
+    assert events == [
+        ("load", "cpu"),
+        ("infer", "cpu", 1),
+        ("load", "cpu"),
+        ("infer", "cpu", 1),
+        ("reload", "cuda"),
+        ("infer", "cuda", 1),
+    ]
+
+
 def test_text_color_mode_config_validation_and_locales():
     assert OcrConfig().text_color_mode is TextColorMode.image
     assert OcrSettings().text_color_mode == "image"

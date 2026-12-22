@@ -58,6 +58,18 @@ def get_text_color_estimator(mode: Union[TextColorMode, str] = TextColorMode.ima
     return text_color_cache[resolved]
 
 
+async def _ensure_estimator_loaded(estimator: Any, device: str) -> None:
+    is_loaded_fn = getattr(estimator, "is_loaded", None)
+    is_loaded = bool(is_loaded_fn()) if callable(is_loaded_fn) else False
+    if is_loaded:
+        resolve_fn = getattr(estimator, "resolve_device", None)
+        target_device = resolve_fn(device) if callable(resolve_fn) else (device or "cpu")
+        if getattr(estimator, "device", None) != target_device and hasattr(estimator, "reload"):
+            await estimator.reload(device)
+            return
+    await estimator.load(device)
+
+
 async def prepare(
     mode: Union[TextColorMode, str] = TextColorMode.image,
     device: str = "cpu",
@@ -68,7 +80,7 @@ async def prepare(
     estimator = get_text_color_estimator(resolved)
     if estimator is not None:
         await estimator.download()
-        await estimator.load(device)
+        await _ensure_estimator_loaded(estimator, device)
 
 
 async def dispatch(
@@ -103,7 +115,7 @@ async def dispatch(
         targets = textlines
 
     estimator = get_text_color_estimator(resolved)
-    await estimator.load(device)
+    await _ensure_estimator_loaded(estimator, device)
     await estimator.infer(image, targets)
     return textlines
 

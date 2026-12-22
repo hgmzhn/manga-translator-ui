@@ -161,22 +161,23 @@ class Model48pxColorEstimator(InfererModule, ModelWrapper):
         self.device = "cpu"
         self.use_gpu = False
 
-    async def _load(self, device: str):
-        from ..ocr.model_48px import OCR
-
+    @staticmethod
+    def resolve_device(device: str) -> str:
         if device == "cuda" and torch.cuda.is_available():
-            self.device = "cuda"
-            self.use_gpu = True
-        elif (
+            return "cuda"
+        if (
             device == "mps"
             and hasattr(torch.backends, "mps")
             and torch.backends.mps.is_available()
         ):
-            self.device = "mps"
-            self.use_gpu = True
-        else:
-            self.device = "cpu"
-            self.use_gpu = False
+            return "mps"
+        return "cpu"
+
+    async def _load(self, device: str):
+        from ..ocr.model_48px import OCR
+
+        self.device = self.resolve_device(device)
+        self.use_gpu = self.device in ("cuda", "mps")
 
         ensure_serial_mps_loading(self.device)
 
