@@ -387,12 +387,16 @@ def _is_bubble_interior_not_outline(
     ow: float,
     char_size: float,
     local_bubble_u8: Optional[np.ndarray],
+    crop_rgb: Optional[np.ndarray] = None,
+    outline_rgb: Optional[RGB] = None,
 ) -> bool:
     """Reject a tight speech-bubble interior mistaken for a thick outline.
 
     Real outlines have width proportional to stroke/character size and hug the
     glyphs uniformly; a speech bubble interior spans far wider or belongs to a
-    known bubble mask substantially larger than the lettering itself.
+    known bubble mask substantially larger than the lettering itself AND shares
+    the same tone as the candidate outline band (so a real white outline inside
+    a black bubble, or a real black outline inside a white bubble, is kept).
     """
     if ow > max(16.0, 0.42 * char_size):
         return True
@@ -407,6 +411,13 @@ def _is_bubble_interior_not_outline(
                 if bub_dists.size > 0 and float(np.percentile(bub_dists, 90)) > max(
                     12.0, 0.45 * char_size
                 ):
+                    if crop_rgb is not None and outline_rgb is not None:
+                        far_dist = max(ow + 2.0, 0.35 * char_size)
+                        far_bub = (local_bubble_u8 > 0) & (dt_g > far_dist)
+                        if int(np.count_nonzero(far_bub)) >= 16:
+                            far_rgb = _dominant_rgb(crop_rgb[far_bub])
+                            if _max_channel_diff(far_rgb, outline_rgb) > 48:
+                                return False
                     return True
     return False
 
@@ -623,8 +634,15 @@ def _detect_enclosed_outlined(
         if span_ratio < 0.50:
             continue
 
+        cand_out_rgb = outline_rgb if outer_found is not None else _median_rgb(crop_rgb[band_in_block])
         if _is_bubble_interior_not_outline(
-            band_in_block, whole_enclosed, ow, char_size, local_bubble_u8
+            band_in_block,
+            whole_enclosed,
+            ow,
+            char_size,
+            local_bubble_u8,
+            crop_rgb=crop_rgb,
+            outline_rgb=cand_out_rgb,
         ):
             continue
 
@@ -646,7 +664,7 @@ def _detect_enclosed_outlined(
 
         if solidities and internal_holes <= max(2, len(solidities) // 4):
             med_sol = float(np.median(solidities))
-            if med_sol >= 0.85:
+            if med_sol >= 0.80:
                 # A hollow counter inside a plain letter is the background paper
                 # showing through the hole. If the enclosed ink color differs
                 # substantially from the crop border background (e.g., black
@@ -1069,7 +1087,15 @@ def estimate_text_color(
     outer_found = _detect_outer_ring_outline(crop, ink_u8, fg_rgb, char_size, allow_ring1=True)
     if outer_found is not None:
         out_rgb, ow = outer_found
-        if not _is_bubble_interior_not_outline(block_u8 > 0, ink_u8, ow, char_size, local_bubble_u8):
+        if not _is_bubble_interior_not_outline(
+            block_u8 > 0,
+            ink_u8,
+            ow,
+            char_size,
+            local_bubble_u8,
+            crop_rgb=crop,
+            outline_rgb=out_rgb,
+        ):
             fg_rgb = _neutralize_if_achromatic(fg_rgb, achromatic)
             out_rgb = _neutralize_if_achromatic(out_rgb, achromatic)
             return TextColorEstimate(

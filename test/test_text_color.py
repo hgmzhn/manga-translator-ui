@@ -129,6 +129,22 @@ def test_pixel_estimator_enclosed_and_outer_ring_outlines():
     assert _max_diff(est_gr.fg, (250, 250, 250)) <= 15
     assert _max_diff(est_gr.bg, (15, 15, 15)) <= 20
 
+    # Black text with white outline inside a large black bubble_mask must NOT invert to white-on-black
+    bub_dk = np.full(img_dk.shape[:2], 255, dtype=np.uint8)
+    est_dk_bub = estimate_text_color(img_dk, pts_dk, bubble_mask=bub_dk)
+    assert est_dk_bub.has_outline is True
+    assert est_dk_bub.confidence == "high"
+    assert _max_diff(est_dk_bub.fg, (10, 10, 10)) <= 15
+    assert _max_diff(est_dk_bub.bg, (252, 252, 252)) <= 15
+
+    # White text with black outline inside a large white bubble_mask must NOT drop its outline
+    bub_lt = np.full(img_lt.shape[:2], 255, dtype=np.uint8)
+    est_lt_bub = estimate_text_color(img_lt, pts_lt, bubble_mask=bub_lt)
+    assert est_lt_bub.has_outline is True
+    assert est_lt_bub.confidence == "high"
+    assert _max_diff(est_lt_bub.fg, (250, 250, 250)) <= 15
+    assert _max_diff(est_lt_bub.bg, (12, 12, 12)) <= 15
+
 
 def test_pixel_estimator_rejects_closed_loop_counters_and_keeps_ellipsis_outline():
     # Plain text made entirely of closed-loop characters must NOT invert to white-with-black-outline
