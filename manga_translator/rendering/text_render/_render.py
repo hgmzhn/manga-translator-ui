@@ -251,7 +251,7 @@ def _vertical_char_parts(plan: VerticalCharPlan, gradient_box=None):
     if bitmap is None or not bitmap.size:
         return None
     stroke_bitmap = None
-    if plan.stroke_ratio > 0:
+    if plan.stroke_ratio > 0 and plan.stroke is not None:
         path = plan.base.path
         if path is not None and not path.isEmpty():
             pad = _stroke_pad_px(plan.font_size, plan.stroke_ratio)
