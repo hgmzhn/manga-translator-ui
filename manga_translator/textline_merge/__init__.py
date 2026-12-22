@@ -395,8 +395,8 @@ def split_text_region(
         connected_region_indices: Set[int],
         width,
         height,
-        gamma = 0.5,
-        sigma = 2,
+        gamma = 0.8,
+        sigma = 2.5,
         debug = False
     ) -> List[Set[int]]:
 
@@ -485,7 +485,28 @@ def split_text_region(
 #     box = np.array(box)
 #     return box
 
-def merge_bboxes_text_region(bboxes: List[Quadrilateral], width, height, debug=False, edge_ratio_threshold=0.0, config=None):
+def merge_bboxes_text_region(
+    bboxes: List[Quadrilateral],
+    width,
+    height,
+    debug=False,
+    edge_ratio_threshold=0.0,
+    config=None,
+    gamma: Optional[float] = None,
+    sigma: Optional[float] = None,
+):
+    ocr_cfg = getattr(config, 'ocr', None) if config is not None else None
+    if gamma is None:
+        cfg_gamma = getattr(ocr_cfg, 'merge_gamma', None) if ocr_cfg is not None else None
+        gamma = 0.8 if cfg_gamma is None else float(cfg_gamma)
+    else:
+        gamma = float(gamma)
+
+    if sigma is None:
+        cfg_sigma = getattr(ocr_cfg, 'merge_sigma', None) if ocr_cfg is not None else None
+        sigma = 2.5 if cfg_sigma is None else float(cfg_sigma)
+    else:
+        sigma = float(sigma)
     # step 0: merge quadrilaterals that belong to the same textline
     # u = 0
     # removed_counter = 0
@@ -557,8 +578,16 @@ def merge_bboxes_text_region(bboxes: List[Quadrilateral], width, height, debug=F
     connected_components = list(nx.algorithms.components.connected_components(G))
 
     for node_set in connected_components:
-         split_result = split_text_region(bboxes, node_set, width, height, debug=debug)
-         region_indices.extend(split_result)
+        split_result = split_text_region(
+            bboxes,
+            node_set,
+            width,
+            height,
+            gamma=gamma,
+            sigma=sigma,
+            debug=debug,
+        )
+        region_indices.extend(split_result)
 
     # step 3: return regions
     for node_set in region_indices:
@@ -611,9 +640,12 @@ async def dispatch(
 ) -> List[TextBlock]:
     # 启用调试模式 (临时)
     debug = verbose
-    # 获取边缘距离比例阈值
-    edge_ratio_threshold = getattr(config.ocr, 'merge_edge_ratio_threshold', 0.0)
-    enable_model_assisted_merge = bool(getattr(config.ocr, 'merge_special_require_full_wrap', True))
+    ocr_cfg = getattr(config, 'ocr', None) if config is not None else None
+    # 获取合并容忍度与边缘距离比例阈值
+    merge_gamma = getattr(ocr_cfg, 'merge_gamma', None) if ocr_cfg is not None else None
+    merge_sigma = getattr(ocr_cfg, 'merge_sigma', None) if ocr_cfg is not None else None
+    edge_ratio_threshold = getattr(ocr_cfg, 'merge_edge_ratio_threshold', 0.0) if ocr_cfg is not None else 0.0
+    enable_model_assisted_merge = bool(getattr(ocr_cfg, 'merge_special_require_full_wrap', True)) if ocr_cfg is not None else True
     text_regions: List[TextBlock] = []
     main_textlines = list(textlines)
     auxiliary_other_textlines = list(model_assisted_other_textlines or [])
@@ -749,7 +781,9 @@ async def dispatch(
             height,
             debug=debug,
             edge_ratio_threshold=edge_ratio_threshold,
-            config=config
+            config=config,
+            gamma=merge_gamma,
+            sigma=merge_sigma,
         ):
             region = _build_text_block_from_txtlns(list(txtlns), fg_color, bg_color, config)
             if region is not None:
