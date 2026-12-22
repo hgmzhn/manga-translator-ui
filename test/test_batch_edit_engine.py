@@ -20,6 +20,18 @@ from services import batch_edit_engine as engine  # noqa: E402
 from services import batch_edit_schemes as schemes  # noqa: E402
 
 
+class _StandaloneSkip(BaseException):
+    pass
+
+
+def _skip_test(reason: str) -> None:
+    try:
+        import pytest
+    except ImportError:
+        raise _StandaloneSkip(reason) from None
+    pytest.skip(reason)
+
+
 # ─── 夹具 ───
 
 
@@ -676,19 +688,488 @@ def test_default_scheme_file_is_loadable():
     assert len(loaded) == 1 and loaded[0]["enabled"] is False
 
 
+def test_write_json_document_preserves_existing_backup_when_write_protection_rejects():
+    with tempfile.TemporaryDirectory() as directory:
+        json_path = os.path.join(directory, "page_translations.json")
+        backup_path = json_path + ".bak"
+        with open(json_path, "w", encoding="utf-8") as handle:
+            json.dump({"page.png": {"regions": []}}, handle)
+        with open(backup_path, "w", encoding="utf-8") as handle:
+            handle.write("previous-undo-backup")
+
+        original_preserve = engine.preserve_output_mode
+
+        def deny_readonly(_staged: str, target: str) -> None:
+            raise PermissionError(13, "Permission denied", target)
+
+        engine.preserve_output_mode = deny_readonly
+        try:
+            try:
+                engine.write_json_document(json_path, {"page.png": {"regions": [{"text": "new"}]}}, backup=True)
+            except PermissionError:
+                pass
+            else:
+                raise AssertionError("expected PermissionError for read-only project")
+        finally:
+            engine.preserve_output_mode = original_preserve
+
+        with open(backup_path, "r", encoding="utf-8") as handle:
+            assert handle.read() == "previous-undo-backup"
+
+
+def test_write_json_document_preserves_existing_backup_when_replace_fails():
+    with tempfile.TemporaryDirectory() as directory:
+        json_path = os.path.join(directory, "page_translations.json")
+        backup_path = json_path + ".bak"
+        original_json = json.dumps({"page.png": {"regions": [{"text": "v2"}]}})
+        with open(json_path, "w", encoding="utf-8") as handle:
+            handle.write(original_json)
+        with open(backup_path, "w", encoding="utf-8") as handle:
+            handle.write("v1-undo-backup")
+
+        real_replace = os.replace
+
+        def fail_target_replace(src: str, dst: str) -> None:
+            if os.path.abspath(dst) == os.path.abspath(json_path):
+                raise PermissionError(13, "Access is denied", dst)
+            real_replace(src, dst)
+
+        engine.os.replace = fail_target_replace
+        try:
+            try:
+                engine.write_json_document(json_path, {"page.png": {"regions": [{"text": "v3"}]}}, backup=True)
+            except PermissionError:
+                pass
+            else:
+                raise AssertionError("expected PermissionError when os.replace fails")
+        finally:
+            engine.os.replace = real_replace
+
+        with open(backup_path, "r", encoding="utf-8") as handle:
+            assert handle.read() == "v1-undo-backup"
+        with open(json_path, "r", encoding="utf-8") as handle:
+            assert handle.read() == original_json
+        leftovers = [name for name in os.listdir(directory) if name.startswith(".batch_edit_")]
+        assert leftovers == []
+
+
+def test_write_json_document_preserves_existing_backup_for_readonly_target():
+    import stat as stat_mod
+
+    with tempfile.TemporaryDirectory() as directory:
+        json_path = os.path.join(directory, "page_translations.json")
+        backup_path = json_path + ".bak"
+        original_json = json.dumps({"page.png": {"regions": [{"text": "v2"}]}})
+        with open(json_path, "w", encoding="utf-8") as handle:
+            handle.write(original_json)
+        with open(backup_path, "w", encoding="utf-8") as handle:
+            handle.write("v1-undo-backup")
+
+        os.chmod(json_path, stat_mod.S_IREAD)
+        try:
+            if os.name == "posix" and os.access(json_path, os.W_OK):
+                _skip_test("Privileged POSIX runner bypasses read-only mode bits")
+            try:
+                engine.write_json_document(json_path, {"page.png": {"regions": [{"text": "v3"}]}}, backup=True)
+            except PermissionError:
+                pass
+            else:
+                raise AssertionError("expected PermissionError for read-only json_path")
+        finally:
+            os.chmod(json_path, stat_mod.S_IREAD | stat_mod.S_IWRITE)
+
+        with open(backup_path, "r", encoding="utf-8") as handle:
+            assert handle.read() == "v1-undo-backup"
+        with open(json_path, "r", encoding="utf-8") as handle:
+            assert handle.read() == original_json
+        leftovers = [name for name in os.listdir(directory) if name.startswith(".batch_edit_")]
+        assert leftovers == []
+
+
+def test_write_json_document_leaves_target_and_backup_untouched_when_backup_install_fails():
+    with tempfile.TemporaryDirectory() as directory:
+        json_path = os.path.join(directory, "page_translations.json")
+        backup_path = json_path + ".bak"
+        original_json = json.dumps({"page.png": {"regions": [{"text": "v2"}]}})
+        with open(json_path, "w", encoding="utf-8") as handle:
+            handle.write(original_json)
+        with open(backup_path, "w", encoding="utf-8") as handle:
+            handle.write("v1-undo-backup")
+
+        real_replace = os.replace
+
+        def fail_backup_replace(src: str, dst: str) -> None:
+            if os.path.abspath(dst) == os.path.abspath(backup_path):
+                raise PermissionError(13, "Backup locked", dst)
+            real_replace(src, dst)
+
+        engine.os.replace = fail_backup_replace
+        try:
+            try:
+                engine.write_json_document(json_path, {"page.png": {"regions": [{"text": "v3"}]}}, backup=True)
+            except PermissionError:
+                pass
+            else:
+                raise AssertionError("expected PermissionError when installing .bak fails")
+        finally:
+            engine.os.replace = real_replace
+
+        with open(backup_path, "r", encoding="utf-8") as handle:
+            assert handle.read() == "v1-undo-backup"
+        with open(json_path, "r", encoding="utf-8") as handle:
+            assert handle.read() == original_json
+        leftovers = [name for name in os.listdir(directory) if name.startswith(".batch_edit_")]
+        assert leftovers == []
+
+
+def test_write_json_document_removes_new_backup_when_replace_fails_without_prior_backup():
+    with tempfile.TemporaryDirectory() as directory:
+        json_path = os.path.join(directory, "page_translations.json")
+        backup_path = json_path + ".bak"
+        original_json = json.dumps({"page.png": {"regions": [{"text": "v2"}]}})
+        with open(json_path, "w", encoding="utf-8") as handle:
+            handle.write(original_json)
+
+        real_replace = os.replace
+
+        def fail_target_replace(src: str, dst: str) -> None:
+            if os.path.abspath(dst) == os.path.abspath(json_path):
+                raise PermissionError(13, "Target locked", dst)
+            real_replace(src, dst)
+
+        engine.os.replace = fail_target_replace
+        try:
+            try:
+                engine.write_json_document(json_path, {"page.png": {"regions": [{"text": "v3"}]}}, backup=True)
+            except PermissionError:
+                pass
+            else:
+                raise AssertionError("expected PermissionError when os.replace fails")
+        finally:
+            engine.os.replace = real_replace
+
+        assert not os.path.exists(backup_path)
+        with open(json_path, "r", encoding="utf-8") as handle:
+            assert handle.read() == original_json
+        leftovers = [name for name in os.listdir(directory) if name.startswith(".batch_edit_")]
+        assert leftovers == []
+
+
+def test_write_json_document_preserves_recovery_copy_when_backup_rollback_also_fails():
+    with tempfile.TemporaryDirectory() as directory:
+        json_path = os.path.join(directory, "page_translations.json")
+        backup_path = json_path + ".bak"
+        original_json = json.dumps({"page.png": {"regions": [{"text": "v2"}]}})
+        with open(json_path, "w", encoding="utf-8") as handle:
+            handle.write(original_json)
+        with open(backup_path, "w", encoding="utf-8") as handle:
+            handle.write("v1-undo-backup")
+
+        real_replace = os.replace
+        backup_replace_calls = 0
+
+        def fail_target_and_rollback(src: str, dst: str) -> None:
+            nonlocal backup_replace_calls
+            if os.path.abspath(dst) == os.path.abspath(backup_path):
+                backup_replace_calls += 1
+                if backup_replace_calls == 2:
+                    raise PermissionError(13, "Rollback backup locked", dst)
+            if os.path.abspath(dst) == os.path.abspath(json_path):
+                raise PermissionError(13, "Target locked", dst)
+            real_replace(src, dst)
+
+        engine.os.replace = fail_target_and_rollback
+        caught = None
+        try:
+            try:
+                engine.write_json_document(json_path, {"page.png": {"regions": [{"text": "v3"}]}}, backup=True)
+            except OSError as exc:
+                caught = exc
+            else:
+                raise AssertionError("expected OSError when both target replace and backup rollback fail")
+        finally:
+            engine.os.replace = real_replace
+
+        assert caught is not None
+        marker = "Previous backup preserved at: "
+        assert marker in str(caught)
+        preserved_path = str(caught).split(marker, 1)[1].strip()
+        assert os.path.isfile(preserved_path)
+        with open(preserved_path, "r", encoding="utf-8") as handle:
+            assert handle.read() == "v1-undo-backup"
+        with open(json_path, "r", encoding="utf-8") as handle:
+            assert handle.read() == original_json
+
+
+def test_apply_and_restore_follow_symlink_project_without_replacing_link():
+    scheme = make_scheme(actions=[{"type": "set_fields", "fields": {"font_size": 30}}])
+    with tempfile.TemporaryDirectory() as directory:
+        real_dir = os.path.join(directory, "real")
+        link_dir = os.path.join(directory, "links")
+        os.makedirs(real_dir)
+        os.makedirs(link_dir)
+        real_json = write_page(real_dir, "p1", [make_region()])
+        linked_json = os.path.join(link_dir, "p1_translations.json")
+        try:
+            os.symlink(real_json, linked_json)
+        except OSError as exc:
+            _skip_test(f"Symbolic links unavailable: {exc}")
+
+        scan = engine.scan_matches([linked_json], scheme)
+        report = engine.apply_matches([item.key for item in scan.matches], scheme, backup=True)
+        assert report.errors == []
+        assert os.path.islink(linked_json)
+        assert os.path.realpath(linked_json) == os.path.realpath(real_json)
+        assert report.backups == [os.path.realpath(real_json) + ".bak"]
+        assert read_page(real_json)[next(iter(read_page(real_json)))]["regions"][0]["font_size"] == 30
+        assert engine.has_backup(linked_json)
+
+        restored = engine.restore_files([linked_json])
+        assert restored.errors == [] and restored.missing_files == []
+        assert os.path.islink(linked_json)
+        assert read_page(real_json)[next(iter(read_page(real_json)))]["regions"][0]["font_size"] == 24
+        assert not engine.has_backup(linked_json)
+
+
+def test_apply_and_restore_deduplicate_real_and_symlink_paths_to_same_project():
+    scheme = make_scheme(actions=[{"type": "replace_text", "pattern": "a", "replace": "aa"}])
+    with tempfile.TemporaryDirectory() as directory:
+        real_dir = os.path.join(directory, "real")
+        link_dir = os.path.join(directory, "links")
+        os.makedirs(real_dir)
+        os.makedirs(link_dir)
+        real_json = write_page(real_dir, "p1", [make_region(translation="a")])
+        linked_json = os.path.join(link_dir, "p1_translations.json")
+        try:
+            os.symlink(real_json, linked_json)
+        except OSError as exc:
+            _skip_test(f"Symbolic links unavailable: {exc}")
+
+        image_key = next(iter(read_page(real_json)))
+        # Both the real path and a symlink pointing to it enter apply_matches together.
+        report = engine.apply_matches(
+            [(real_json, image_key, 0), (linked_json, image_key, 0)],
+            scheme,
+            backup=True,
+        )
+        assert report.errors == []
+        assert len(report.written_files) == 1
+        assert len(report.backups) == 1
+        # Replacement must run exactly once ("a" -> "aa", not "aaaa").
+        assert read_page(real_json)[image_key]["regions"][0]["translation"] == "aa"
+        # Undo backup must preserve the original pre-edit "a".
+        assert read_page(real_json + ".bak")[image_key]["regions"][0]["translation"] == "a"
+        assert os.path.islink(linked_json)
+
+        # Restoring both aliases together must succeed once without a spurious missing_files entry.
+        restored = engine.restore_files([real_json, linked_json])
+        assert restored.errors == [] and restored.missing_files == []
+        assert len(restored.restored_files) == 1
+        assert read_page(real_json)[image_key]["regions"][0]["translation"] == "a"
+        assert os.path.islink(linked_json)
+
+
+def test_apply_and_restore_reject_retargeted_symlink_mid_batch():
+    scheme = make_scheme(actions=[{"type": "set_fields", "fields": {"font_size": 30}}])
+    with tempfile.TemporaryDirectory() as directory:
+        dir_a = os.path.join(directory, "a")
+        dir_b = os.path.join(directory, "b")
+        link_dir = os.path.join(directory, "links")
+        os.makedirs(dir_a)
+        os.makedirs(dir_b)
+        os.makedirs(link_dir)
+        json_a = write_page(dir_a, "p1", [make_region(font_size=24)])
+        json_b = write_page(dir_b, "p2", [make_region(font_size=24)])
+        linked_b = os.path.join(link_dir, "p2_translations.json")
+        try:
+            os.symlink(json_b, linked_b)
+        except OSError as exc:
+            _skip_test(f"Symbolic links unavailable: {exc}")
+
+        key_a = next(iter(read_page(json_a)))
+        key_b = next(iter(read_page(json_b)))
+        real_write = engine.write_json_document
+
+        def retarget_after_first_write(path, *args, **kwargs):
+            result = real_write(path, *args, **kwargs)
+            if os.path.normcase(os.path.realpath(path)) == os.path.normcase(os.path.realpath(json_a)):
+                os.unlink(linked_b)
+                os.symlink(json_a, linked_b)
+            return result
+
+        engine.write_json_document = retarget_after_first_write
+        try:
+            report = engine.apply_matches(
+                [(json_a, key_a, 0), (linked_b, key_b, 0)],
+                scheme,
+                backup=True,
+            )
+        finally:
+            engine.write_json_document = real_write
+
+        assert len(report.written_files) == 1
+        assert len(report.errors) == 1
+        assert "changed" in report.errors[0][1].lower()
+        assert read_page(json_a)[key_a]["regions"][0]["font_size"] == 30
+        assert read_page(json_b)[key_b]["regions"][0]["font_size"] == 24
+
+
+def test_write_json_document_rejects_readonly_or_dir_backup_without_touching_target():
+    import stat as stat_mod
+
+    with tempfile.TemporaryDirectory() as directory:
+        json_path = os.path.join(directory, "page_translations.json")
+        backup_path = json_path + ".bak"
+        original_json = json.dumps({"page.png": {"regions": [{"text": "v2"}]}})
+        with open(json_path, "w", encoding="utf-8") as handle:
+            handle.write(original_json)
+
+        # Case 1: .bak is a directory
+        os.mkdir(backup_path)
+        try:
+            engine.write_json_document(json_path, {"page.png": {"regions": [{"text": "v3"}]}}, backup=True)
+        except OSError:
+            pass
+        else:
+            raise AssertionError("expected OSError when .bak is a directory")
+        with open(json_path, "r", encoding="utf-8") as handle:
+            assert handle.read() == original_json
+        os.rmdir(backup_path)
+
+        # Case 2: .bak is a read-only file
+        with open(backup_path, "w", encoding="utf-8") as handle:
+            handle.write("v1-undo-backup")
+        os.chmod(backup_path, stat_mod.S_IREAD)
+        try:
+            if not (os.name == "posix" and os.access(backup_path, os.W_OK)):
+                try:
+                    engine.write_json_document(json_path, {"page.png": {"regions": [{"text": "v3"}]}}, backup=True)
+                except PermissionError:
+                    pass
+                else:
+                    raise AssertionError("expected PermissionError when .bak is read-only")
+                with open(backup_path, "r", encoding="utf-8") as handle:
+                    assert handle.read() == "v1-undo-backup"
+                with open(json_path, "r", encoding="utf-8") as handle:
+                    assert handle.read() == original_json
+        finally:
+            os.chmod(backup_path, stat_mod.S_IREAD | stat_mod.S_IWRITE)
+
+        leftovers = [name for name in os.listdir(directory) if name.startswith(".batch_edit_")]
+        assert leftovers == []
+
+
+def test_apply_and_restore_cancelled_carry_partial_reports():
+    import threading
+
+    scheme = make_scheme(actions=[{"type": "set_fields", "fields": {"font_size": 30}}])
+    with tempfile.TemporaryDirectory() as directory:
+        json_a = write_page(directory, "a", [make_region(font_size=24)])
+        json_b = write_page(directory, "b", [make_region(font_size=24)])
+        key_a = next(iter(read_page(json_a)))
+        key_b = next(iter(read_page(json_b)))
+
+        cancel_apply = threading.Event()
+        real_write = engine.write_json_document
+
+        def cancel_after_first_write(path, *args, **kwargs):
+            res = real_write(path, *args, **kwargs)
+            if os.path.abspath(path) == os.path.abspath(json_a):
+                cancel_apply.set()
+            return res
+
+        engine.write_json_document = cancel_after_first_write
+        caught_apply = None
+        try:
+            try:
+                engine.apply_matches(
+                    [(json_a, key_a, 0), (json_b, key_b, 0)],
+                    scheme,
+                    backup=True,
+                    cancel_event=cancel_apply,
+                )
+            except engine.BatchEditCancelled as exc:
+                caught_apply = exc
+            else:
+                raise AssertionError("expected BatchEditCancelled during apply")
+        finally:
+            engine.write_json_document = real_write
+
+        assert caught_apply is not None and caught_apply.report is not None
+        assert caught_apply.report.written_files == [json_a]
+        assert read_page(json_a)[key_a]["regions"][0]["font_size"] == 30
+        assert read_page(json_b)[key_b]["regions"][0]["font_size"] == 24
+
+        # Prepare a backup for json_b too, then cancel restore after json_a is restored.
+        engine.write_json_document(json_b, read_page(json_b), backup=True)
+        cancel_restore = threading.Event()
+        real_replace = engine.os.replace
+
+        def cancel_after_first_restore(src, dst):
+            real_replace(src, dst)
+            if os.path.abspath(dst) == os.path.abspath(json_a):
+                cancel_restore.set()
+
+        engine.os.replace = cancel_after_first_restore
+        caught_restore = None
+        try:
+            try:
+                engine.restore_files([json_a, json_b], cancel_event=cancel_restore)
+            except engine.BatchEditCancelled as exc:
+                caught_restore = exc
+            else:
+                raise AssertionError("expected BatchEditCancelled during restore")
+        finally:
+            engine.os.replace = real_replace
+
+        assert caught_restore is not None and caught_restore.report is not None
+        assert caught_restore.report.restored_files == [json_a]
+        assert read_page(json_a)[key_a]["regions"][0]["font_size"] == 24
+        assert os.path.isfile(json_b + ".bak")
+
+
+def test_restore_files_refuses_symlink_backup():
+    with tempfile.TemporaryDirectory() as directory:
+        json_path = write_page(directory, "p1", [make_region(font_size=30)])
+        external = os.path.join(directory, "other.json")
+        with open(external, "w", encoding="utf-8") as handle:
+            handle.write('{"other": {"regions": []}}')
+        backup_link = json_path + ".bak"
+        try:
+            os.symlink(external, backup_link)
+        except OSError as exc:
+            _skip_test(f"Symbolic links unavailable: {exc}")
+
+        report = engine.restore_files([json_path])
+        assert report.restored_files == []
+        assert len(report.errors) == 1
+        assert "linked" in report.errors[0][1].lower()
+        assert not os.path.islink(json_path)
+        assert read_page(json_path)[next(iter(read_page(json_path)))]["regions"][0]["font_size"] == 30
+
+
 def main() -> int:
     failures = []
+    skipped = 0
     for name, func in sorted(globals().items()):
         if not name.startswith("test_") or not callable(func):
             continue
         try:
             func()
-        except Exception as exc:  # noqa: BLE001 - 汇总所有失败再退出
-            failures.append(f"{name}: {type(exc).__name__}: {exc}")
+        except _StandaloneSkip:
+            skipped += 1
+        except BaseException as exc:  # noqa: BLE001 - 汇总所有失败再退出
+            if type(exc).__name__ == "Skipped":
+                skipped += 1
+            elif isinstance(exc, Exception):
+                failures.append(f"{name}: {type(exc).__name__}: {exc}")
+            else:
+                raise
     for line in failures:
         print("FAIL", line)
     total = sum(1 for name, func in globals().items() if name.startswith("test_") and callable(func))
-    print(f"{total - len(failures)}/{total} passed")
+    passed = total - len(failures) - skipped
+    print(f"{passed}/{total} passed ({skipped} skipped)")
     return 1 if failures else 0
 
 

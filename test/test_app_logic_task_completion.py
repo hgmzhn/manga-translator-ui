@@ -98,6 +98,11 @@ def test_all_existing_outputs_use_dedicated_overwrite_disabled_message(
     assert not state_manager.translating
     assert completed_signal.values == [([],)]
 
+    results[0]["skip_reason"] = "existing_output_without_project"
+    MainAppLogic.on_task_finished(logic, results, 7)
+    notice = warning_signal.values[-1][0]
+    assert "JSON" in notice and "1" in notice and "{count}" not in notice
+
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q"]))

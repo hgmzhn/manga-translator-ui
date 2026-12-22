@@ -19,15 +19,26 @@
 from __future__ import annotations
 
 import copy
+import errno
 import json
 import math
 import os
 import re
 import shutil
+import stat
 import tempfile
 import threading
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Optional, Sequence
+
+from manga_translator.output_lock import publication_lock
+from manga_translator.output_paths import file_version
+from manga_translator.output_publication import (
+    preserve_output_mode,
+    require_complete_project,
+)
+from manga_translator.rendering.rich_text import ensure_rich_text_document
+from manga_translator.rendering.rich_text_sync import document_has_styling
 
 from editor.rich_text_editing import (
     apply_ruby_to_range,
@@ -42,8 +53,6 @@ from editor.rich_text_editing import (
     visible_text_from_document,
 )
 from editor.rich_text_presets import normalize_rich_text_preset
-from manga_translator.rendering.rich_text import ensure_rich_text_document
-from manga_translator.rendering.rich_text_sync import document_has_styling
 from utils.json_encoder import CustomJSONEncoder
 
 from .batch_edit_schemes import (
@@ -59,7 +68,11 @@ from .batch_edit_schemes import (
 
 
 class BatchEditCancelled(RuntimeError):
-    """扫描/执行被调用方取消。"""
+    """扫描/执行被调用方取消；若已有部分文件落盘，通过 ``report`` 带回给调用方收尾。"""
+
+    def __init__(self, report: Any = None):
+        super().__init__()
+        self.report = report
 
 
 # ─── 字段表 ───
@@ -481,7 +494,9 @@ def _sync_translation(
     storage_text = plain_text_to_storage_text(post_text)
     rich = None
     if ops is not None:
-        from manga_translator.rendering.rich_text_sync import sync_region_rich_translation
+        from manga_translator.rendering.rich_text_sync import (
+            sync_region_rich_translation,
+        )
 
         try:
             rich = sync_region_rich_translation(
@@ -856,9 +871,11 @@ def _summarize(before: dict, after: dict) -> str:
     return ", ".join(changes)
 
 
-def _check_cancelled(cancel_event: Optional[threading.Event]) -> None:
+def _check_cancelled(
+    cancel_event: Optional[threading.Event], report: Any = None
+) -> None:
     if cancel_event is not None and cancel_event.is_set():
-        raise BatchEditCancelled()
+        raise BatchEditCancelled(report)
 
 
 def iter_pages(data: Any) -> Iterable[tuple[str, dict]]:
@@ -885,35 +902,150 @@ def detect_indent(raw: str, default: int = 4) -> int:
 
 
 def read_json_document(json_path: str) -> tuple[Any, int]:
-    with open(json_path, "r", encoding="utf-8") as handle:
+    require_complete_project(json_path)
+    with open(json_path, "r", encoding="utf-8-sig") as handle:
         raw = handle.read()
     return json.loads(raw), detect_indent(raw)
 
 
-def write_json_document(json_path: str, data: Any, indent: int = 4, backup: bool = True) -> Optional[str]:
+def _resolve_project_path(json_path: str) -> str:
+    """Follow a symlinked project file to its real target without altering regular paths."""
+    return os.path.realpath(json_path) if os.path.islink(json_path) else json_path
+
+
+def _project_identity_key(json_path: str) -> str:
+    """Canonical key for deduplicating aliases/symlinks that resolve to the same project file."""
+    return os.path.normcase(os.path.realpath(json_path))
+
+
+def write_json_document(
+    json_path: str, data: Any, indent: int = 4, backup: bool = True, *,
+    expected_version: tuple[int, ...] | None = None,
+) -> Optional[str]:
     """原子写；返回备份路径（未备份时为 ``None``）。
 
     现有链路完全没有备份机制，而批量修改是一次改几十上百个文件的破坏性操作，
     所以默认自带 ``.bak``。
     """
+    target = _resolve_project_path(json_path)
     backup_path = None
-    if backup and os.path.exists(json_path):
-        backup_path = json_path + ".bak"
-        shutil.copy2(json_path, backup_path)
+    staged_backup = None
+    prev_backup = None
+    backup_installed = False
+    had_prev_backup = False
+    replaced = False
 
-    directory = os.path.dirname(os.path.abspath(json_path)) or "."
+    directory = os.path.dirname(os.path.abspath(target)) or "."
     handle_fd, temp_path = tempfile.mkstemp(dir=directory, prefix=".batch_edit_", suffix=".tmp")
     try:
         with os.fdopen(handle_fd, "w", encoding="utf-8", newline="\n") as handle:
             json.dump(data, handle, indent=indent, ensure_ascii=False, cls=CustomJSONEncoder)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temp_path, json_path)
+        with publication_lock(target):
+            require_complete_project(target)
+            if expected_version is not None and file_version(os.stat(target)) != expected_version:
+                raise OSError("Project changed during batch edit")
+            preserve_output_mode(temp_path, target)
+            if os.path.isfile(target) and not os.access(target, os.W_OK):
+                raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), target)
+            if backup and os.path.exists(target):
+                backup_path = target + ".bak"
+                prev_mode: int | None = None
+                try:
+                    backup_info = os.lstat(backup_path)
+                except FileNotFoundError:
+                    backup_info = None
+                if backup_info is not None:
+                    if stat.S_ISLNK(backup_info.st_mode):
+                        raise OSError("Refusing to overwrite a linked project backup")
+                    if not stat.S_ISREG(backup_info.st_mode):
+                        raise OSError(f"Project backup is not a regular file: {backup_path}")
+                    if not os.access(backup_path, os.W_OK):
+                        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), backup_path)
+                    had_prev_backup = True
+                    prev_mode = stat.S_IMODE(backup_info.st_mode) & 0o777
+                # Preserve any prior .bak and install the new backup before replacing target:
+                # - No crash window where target holds v3 while .bak still points to v1.
+                # - If replacing target fails, restore the prior .bak untouched.
+                if had_prev_backup:
+                    prev_fd, prev_backup = tempfile.mkstemp(
+                        dir=directory, prefix=".batch_edit_prevbak_", suffix=".tmp",
+                    )
+                    with os.fdopen(prev_fd, "wb") as dst:
+                        with open(backup_path, "rb") as src:
+                            shutil.copyfileobj(src, dst)
+                        dst.flush()
+                        os.fsync(dst.fileno())
+                    if os.name != "nt" and prev_mode is not None:
+                        os.chmod(prev_backup, prev_mode)
+                backup_fd, staged_backup = tempfile.mkstemp(
+                    dir=directory, prefix=".batch_edit_bak_", suffix=".tmp",
+                )
+                with os.fdopen(backup_fd, "wb") as dst:
+                    with open(target, "rb") as src:
+                        shutil.copyfileobj(src, dst)
+                    dst.flush()
+                    os.fsync(dst.fileno())
+                if os.name != "nt":
+                    # Never widen permissions beyond the project file, and keep any stricter
+                    # restriction that was already on an existing .bak file.
+                    backup_mode = stat.S_IMODE(os.stat(target).st_mode) & 0o777
+                    if prev_mode is not None:
+                        backup_mode &= prev_mode
+                    os.chmod(staged_backup, backup_mode)
+                os.replace(staged_backup, backup_path)
+                staged_backup = None
+                backup_installed = True
+            try:
+                os.replace(temp_path, target)
+                replaced = True
+            except BaseException as replace_exc:
+                if backup_installed and backup_path is not None:
+                    preserved_prev = prev_backup
+                    try:
+                        if had_prev_backup and prev_backup is not None:
+                            os.replace(prev_backup, backup_path)
+                            prev_backup = None
+                        else:
+                            os.unlink(backup_path)
+                    except OSError as rollback_exc:
+                        if preserved_prev is not None:
+                            # Keep the prior undo backup on disk as a recovery copy instead of
+                            # deleting it in the outer cleanup handler.
+                            prev_backup = None
+                            raise OSError(
+                                f"Could not restore previous backup after project replace failed "
+                                f"({replace_exc}; rollback error: {rollback_exc}). "
+                                f"Previous backup preserved at: {preserved_prev}"
+                            ) from replace_exc
+                        raise OSError(
+                            f"Could not remove newly created backup after project replace failed "
+                            f"({replace_exc}; cleanup error: {rollback_exc})."
+                        ) from replace_exc
+                raise
+            if prev_backup is not None:
+                try:
+                    os.unlink(prev_backup)
+                except OSError:
+                    pass
+                prev_backup = None
     except BaseException:
-        try:
-            os.unlink(temp_path)
-        except OSError:
-            pass
+        if not replaced:
+            try:
+                os.unlink(temp_path)
+            except OSError:
+                pass
+        if staged_backup is not None:
+            try:
+                os.unlink(staged_backup)
+            except OSError:
+                pass
+        if prev_backup is not None:
+            try:
+                os.unlink(prev_backup)
+            except OSError:
+                pass
         raise
     return backup_path
 
@@ -979,16 +1111,35 @@ def apply_matches(
     执行时重新读盘再跑一遍方案（而不是套用预览缓存的结果），预览与执行之间
     文件被别的进程改过时不会写出基于陈旧数据的结果。
     """
-    grouped: dict[str, dict[str, set[int]]] = {}
+    grouped: dict[str, tuple[str, list[str], str, dict[str, set[int]]]] = {}
     for json_path, image_key, region_index in selected:
-        grouped.setdefault(json_path, {}).setdefault(image_key, set()).add(int(region_index))
+        identity = _project_identity_key(json_path)
+        entry = grouped.get(identity)
+        if entry is None:
+            entry = (json_path, [json_path], identity, {})
+            grouped[identity] = entry
+        elif json_path not in entry[1]:
+            entry[1].append(json_path)
+        entry[3].setdefault(image_key, set()).add(int(region_index))
 
     report = ApplyReport()
-    total = len(grouped)
-    for position, (json_path, pages) in enumerate(sorted(grouped.items()), start=1):
-        _check_cancelled(cancel_event)
+    written_identities: set[str] = set()
+    ordered = sorted(grouped.values(), key=lambda item: item[2])
+    total = len(ordered)
+    for position, (json_path, original_paths, initial_identity, pages) in enumerate(ordered, start=1):
+        _check_cancelled(cancel_event, report)
+        # Re-verify that every original alias still resolves to the grouped identity before
+        # touching disk so mid-batch symlink or directory-link retargeting cannot write twice
+        # or mutate an unrelated project.
+        if any(_project_identity_key(path) != initial_identity for path in original_paths):
+            report.errors.append((json_path, "Project link target changed during batch edit"))
+            continue
+        if initial_identity in written_identities:
+            continue
         try:
-            data, indent = read_json_document(json_path)
+            target = _resolve_project_path(json_path)
+            version = file_version(os.stat(target))
+            data, indent = read_json_document(target)
         except (OSError, ValueError) as exc:
             report.errors.append((json_path, str(exc)))
             continue
@@ -1015,11 +1166,18 @@ def apply_matches(
 
         if not changed:
             continue
+        _check_cancelled(cancel_event, report)
+        if any(_project_identity_key(path) != initial_identity for path in original_paths):
+            report.errors.append((json_path, "Project link target changed during batch edit"))
+            continue
         try:
-            backup_path = write_json_document(json_path, data, indent=indent, backup=backup)
+            backup_path = write_json_document(
+                target, data, indent=indent, backup=backup, expected_version=version,
+            )
         except OSError as exc:
             report.errors.append((json_path, str(exc)))
             continue
+        written_identities.add(initial_identity)
         report.written_files.append(json_path)
         report.changed_regions += changed
         if backup_path:
@@ -1033,7 +1191,7 @@ def apply_matches(
 
 
 def backup_path_for(json_path: str) -> str:
-    return json_path + ".bak"
+    return _resolve_project_path(json_path) + ".bak"
 
 
 def has_backup(json_path: str) -> bool:
@@ -1058,19 +1216,45 @@ def restore_files(
     既比逐字节拷贝快，本身也已经是原子的 —— 没有折中。
     """
     report = RestoreReport()
-    paths = sorted({os.path.abspath(path) for path in json_paths})
-    total = len(paths)
-    for position, json_path in enumerate(paths, start=1):
-        _check_cancelled(cancel_event)
-        backup = backup_path_for(json_path)
+    deduped: dict[str, tuple[str, list[str], str]] = {}
+    for path in sorted({os.path.abspath(p) for p in json_paths}):
+        identity = _project_identity_key(path)
+        entry = deduped.get(identity)
+        if entry is None:
+            deduped[identity] = (path, [path], identity)
+        elif path not in entry[1]:
+            entry[1].append(path)
+    restored_identities: set[str] = set()
+    ordered = list(deduped.values())
+    total = len(ordered)
+    for position, (json_path, original_paths, initial_identity) in enumerate(ordered, start=1):
+        _check_cancelled(cancel_event, report)
+        if any(_project_identity_key(path) != initial_identity for path in original_paths):
+            report.errors.append((json_path, "Project link target changed during restore"))
+            continue
+        if initial_identity in restored_identities:
+            continue
+        target = _resolve_project_path(json_path)
+        backup = target + ".bak"
+        if os.path.islink(backup):
+            report.errors.append((json_path, "Refusing to restore from a linked project backup"))
+            continue
         if not os.path.isfile(backup):
             report.missing_files.append(json_path)
             continue
         try:
-            os.replace(backup, json_path)
+            with publication_lock(target):
+                _check_cancelled(cancel_event, report)
+                if os.path.islink(backup):
+                    raise OSError("Refusing to restore from a linked project backup")
+                if any(_project_identity_key(path) != initial_identity for path in original_paths):
+                    raise OSError("Project link target changed during restore")
+                require_complete_project(target)
+                os.replace(backup, target)
         except OSError as exc:
             report.errors.append((json_path, str(exc)))
             continue
+        restored_identities.add(initial_identity)
         report.restored_files.append(json_path)
         if progress is not None:
             progress(position, total)

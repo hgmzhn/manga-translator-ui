@@ -5,19 +5,46 @@ from __future__ import annotations
 import os
 
 from PyQt6.QtCore import (
-    QAbstractListModel, QItemSelectionModel, QModelIndex, QPoint, QRect,
-    QSignalBlocker, QSize, Qt, pyqtSignal,
+    QAbstractListModel,
+    QItemSelectionModel,
+    QModelIndex,
+    QPoint,
+    QRect,
+    QSignalBlocker,
+    QSize,
+    Qt,
+    pyqtSignal,
 )
-from PyQt6.QtGui import QColor, QFontMetrics, QKeySequence, QPixmap
+from PyQt6.QtGui import QColor, QFont, QFontMetrics, QKeySequence, QPixmap
 from PyQt6.QtWidgets import (
-    QAbstractItemView, QApplication, QFrame, QListView, QStackedWidget, QStyle,
-    QStyleOptionButton, QStyleOptionViewItem, QStyledItemDelegate, QVBoxLayout, QWidget,
+    QAbstractItemView,
+    QApplication,
+    QFrame,
+    QListView,
+    QStackedWidget,
+    QStyle,
+    QStyledItemDelegate,
+    QStyleOptionButton,
+    QStyleOptionViewItem,
+    QVBoxLayout,
+    QWidget,
 )
-from qfluentwidgets import FluentIcon as FIF, isDarkTheme, setFont, themeColor
+from qfluentwidgets import FluentIcon as FIF
+from qfluentwidgets import isDarkTheme, setFont, themeColor
 
-from services.file_list_data_service import KIND_FOLDER, KIND_IMAGE, canonical_path_key
+from services.file_list_data_service import (
+    KIND_FOLDER,
+    KIND_IMAGE,
+    FileCatalogNode,
+    canonical_path_key,
+)
 from ui.widgets.file_list_view import (
-    KIND_ROLE, NODE_ROLE, PATH_ROLE, THUMBNAIL_ROLE, FileListView, _single_shot,
+    KIND_ROLE,
+    NODE_ROLE,
+    PATH_ROLE,
+    THUMBNAIL_ROLE,
+    FileListView,
+    _single_shot,
 )
 
 
@@ -101,11 +128,30 @@ class _WorkspaceModel(QAbstractListModel):
         self.endRemoveRows()
 
     def _data_changed(self, top, bottom, roles):
+        parent = top.parent()
+        if parent.isValid():
+            parent_path = parent.data(PATH_ROLE)
+            if isinstance(parent_path, str) and canonical_path_key(parent_path) not in self.expanded:
+                return
+        changed_rows = []
         for row in range(top.row(), bottom.row() + 1):
-            path = self.source.index(row, 0, top.parent()).data(PATH_ROLE)
-            index = self.index_for_path(path)
-            if index.isValid():
-                self.dataChanged.emit(index, index, roles)
+            path = self.source.index(row, 0, parent).data(PATH_ROLE)
+            mapped = self._rows.get(canonical_path_key(path)) if path else None
+            if mapped is not None:
+                changed_rows.append(mapped)
+        if not changed_rows:
+            return
+        changed_rows.sort()
+        run_start = run_end = changed_rows[0]
+        for mapped_row in changed_rows[1:]:
+            if mapped_row == run_end:
+                continue
+            if mapped_row == run_end + 1:
+                run_end = mapped_row
+                continue
+            self.dataChanged.emit(self.index(run_start, 0), self.index(run_end, 0), roles)
+            run_start = run_end = mapped_row
+        self.dataChanged.emit(self.index(run_start, 0), self.index(run_end, 0), roles)
 
 
 class _WorkspaceDelegate(QStyledItemDelegate):
@@ -170,10 +216,175 @@ class _WorkspaceDelegate(QStyledItemDelegate):
             arrow.render(painter, self.arrow_rect(option.rect, index).adjusted(5, 5, -5, -5))
             icon_rect = QRect(check.rect.right() + 12, rect.center().y() - 13, 26, 26)
             FIF.FOLDER.render(painter, icon_rect)
-            text_rect = rect.adjusted(icon_rect.right() - rect.left() + 12, 0, -12, 0)
+
+            node = index.data(NODE_ROLE)
+            total = int(getattr(node, "file_count", 0) or 0) if node else 0
+            done = int(getattr(node, "translated_count", 0) or 0) if node else 0
+            failed = int(getattr(node, "failed_count", 0) or 0) if node else 0
+            folder_name = os.path.basename(getattr(node, "path", "") or "") or title
+            if node.is_scanning:
+                folder_name = title
+
+            right_reserved = 12
+            checking = bool(getattr(node, "outputs_checking", False))
+            scanned = max(0, min(int(getattr(node, "scanned_count", 0) or 0), total)) if node else 0
+            if total > 0 and checking and scanned == 0 and done == 0 and failed == 0:
+                progress_text = f"{total} {self._t('web_files')} · {self._t('Scanning...')}"
+                prog_font = QFont(option.font)
+                if prog_font.pointSize() > 0:
+                    prog_font.setPointSize(max(9, prog_font.pointSize() - 1))
+                elif prog_font.pixelSize() > 0:
+                    prog_font.setPixelSize(max(11, prog_font.pixelSize() - 1))
+                prog_metrics = QFontMetrics(prog_font)
+                max_prog_width = max(0, rect.right() - 12 - (icon_rect.right() + 12 + 48))
+                if max_prog_width > 24:
+                    elided_progress = prog_metrics.elidedText(
+                        progress_text, Qt.TextElideMode.ElideRight, max_prog_width
+                    )
+                    prog_width = min(max_prog_width, prog_metrics.horizontalAdvance(elided_progress) + 4)
+                    prog_rect = QRect(rect.right() - 12 - prog_width, rect.top(), prog_width, rect.height())
+                    painter.save()
+                    painter.setFont(prog_font)
+                    painter.setPen(QColor(140, 140, 140))
+                    painter.drawText(
+                        prog_rect,
+                        int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter),
+                        elided_progress,
+                    )
+                    painter.restore()
+                    right_reserved = (rect.right() - prog_rect.left()) + 12
+            elif total > 0 and checking and scanned > 0 and failed == 0:
+                scan_label = self._t("Scanning...").rstrip(".… ")
+                progress_text = f"{scan_label} {scanned}/{total}"
+                prog_font = QFont(option.font)
+                if prog_font.pointSize() > 0:
+                    prog_font.setPointSize(max(9, prog_font.pointSize() - 1))
+                elif prog_font.pixelSize() > 0:
+                    prog_font.setPixelSize(max(11, prog_font.pixelSize() - 1))
+                prog_metrics = QFontMetrics(prog_font)
+                prog_width = prog_metrics.horizontalAdvance(progress_text) + 4
+                bar_width = 88
+                bar_height = 6
+                min_title_left = icon_rect.right() + 12 + 48
+                if rect.right() - 12 - bar_width - 10 - prog_width >= min_title_left:
+                    bar_x = rect.right() - 12 - bar_width
+                    bar_y = rect.center().y() - bar_height // 2
+                    track_rect = QRect(bar_x, bar_y, bar_width, bar_height)
+                    painter.setPen(Qt.PenStyle.NoPen)
+                    painter.setBrush(QColor(127, 127, 127, 50))
+                    painter.drawRoundedRect(track_rect, 3, 3)
+
+                    scan_w = max(2, round(bar_width * scanned / total))
+                    scan_fill = QColor(themeColor())
+                    scan_fill.setAlpha(95)
+                    painter.setBrush(scan_fill)
+                    painter.drawRoundedRect(QRect(bar_x, bar_y, scan_w, bar_height), 3, 3)
+
+                    done_clamped = max(0, min(done, scanned))
+                    if done_clamped > 0:
+                        done_w = min(scan_w, max(2, round(bar_width * done_clamped / total)))
+                        painter.setBrush(themeColor())
+                        painter.drawRoundedRect(QRect(bar_x, bar_y, done_w, bar_height), 3, 3)
+
+                    prog_rect = QRect(bar_x - 10 - prog_width, rect.top(), prog_width, rect.height())
+                    painter.save()
+                    painter.setFont(prog_font)
+                    painter.setPen(QColor(140, 140, 140))
+                    painter.drawText(
+                        prog_rect,
+                        int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter),
+                        progress_text,
+                    )
+                    painter.restore()
+                    right_reserved = (rect.right() - prog_rect.left()) + 12
+                else:
+                    max_prog_width = max(0, rect.right() - 12 - min_title_left)
+                    if max_prog_width > 24:
+                        elided_progress = prog_metrics.elidedText(
+                            progress_text, Qt.TextElideMode.ElideRight, max_prog_width
+                        )
+                        elided_width = min(max_prog_width, prog_metrics.horizontalAdvance(elided_progress) + 4)
+                        prog_rect = QRect(rect.right() - 12 - elided_width, rect.top(), elided_width, rect.height())
+                        painter.save()
+                        painter.setFont(prog_font)
+                        painter.setPen(QColor(140, 140, 140))
+                        painter.drawText(
+                            prog_rect,
+                            int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter),
+                            elided_progress,
+                        )
+                        painter.restore()
+                        right_reserved = (rect.right() - prog_rect.left()) + 12
+            elif total > 0:
+                bar_width = 88
+                bar_height = 6
+                bar_x = rect.right() - 12 - bar_width
+                bar_y = rect.center().y() - bar_height // 2
+                track_rect = QRect(bar_x, bar_y, bar_width, bar_height)
+
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QColor(127, 127, 127, 50))
+                painter.drawRoundedRect(track_rect, 3, 3)
+
+                done_clamped = max(0, min(done, total))
+                failed_clamped = max(0, min(failed, total - done_clamped))
+                # Even 1 failure out of hundreds must remain visible after rounding.
+                done_w = max(2, round(bar_width * done_clamped / total)) if done_clamped else 0
+                fail_w = max(2, round(bar_width * failed_clamped / total)) if failed_clamped else 0
+                done_w = min(done_w, bar_width - (2 if fail_w else 0))
+                fail_w = min(fail_w, bar_width - done_w)
+
+                success_color = QColor("#6BCB77" if isDarkTheme() else "#0F9D58")
+                fail_color = QColor("#F87171" if isDarkTheme() else "#DC2626")
+                active_color = themeColor()
+
+                if done_w > 0:
+                    painter.setBrush(success_color if (done_clamped == total and failed_clamped == 0) else active_color)
+                    painter.drawRoundedRect(QRect(bar_x, bar_y, done_w, bar_height), 3, 3)
+                if fail_w > 0:
+                    painter.setBrush(fail_color)
+                    painter.drawRoundedRect(QRect(bar_x + done_w, bar_y, fail_w, bar_height), 3, 3)
+
+                pct = int((done_clamped / total) * 100)
+                if failed_clamped > 0:
+                    progress_text = f"{done_clamped}/{total} · {self._t('folder_progress_failed', count=failed_clamped)}"
+                    progress_color = fail_color
+                elif done_clamped == total:
+                    progress_text = f"{done_clamped}/{total} (100%)"
+                    progress_color = success_color
+                elif done_clamped > 0:
+                    progress_text = f"{done_clamped}/{total} ({pct}%)"
+                    progress_color = active_color
+                else:
+                    progress_text = f"0/{total}"
+                    progress_color = QColor(140, 140, 140)
+
+                prog_font = QFont(option.font)
+                if prog_font.pointSize() > 0:
+                    prog_font.setPointSize(max(9, prog_font.pointSize() - 1))
+                elif prog_font.pixelSize() > 0:
+                    prog_font.setPixelSize(max(11, prog_font.pixelSize() - 1))
+                prog_metrics = QFontMetrics(prog_font)
+                prog_width = prog_metrics.horizontalAdvance(progress_text) + 4
+                prog_rect = QRect(bar_x - 10 - prog_width, rect.top(), prog_width, rect.height())
+                painter.save()
+                painter.setFont(prog_font)
+                painter.setPen(progress_color)
+                painter.drawText(
+                    prog_rect,
+                    int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter),
+                    progress_text,
+                )
+                painter.restore()
+                right_reserved = (rect.right() - prog_rect.left()) + 12
+
+            text_rect = rect.adjusted(icon_rect.right() - rect.left() + 12, 0, -right_reserved, 0)
             painter.setPen(text_color)
-            painter.drawText(text_rect, int(Qt.AlignmentFlag.AlignVCenter),
-                             metrics.elidedText(title, Qt.TextElideMode.ElideMiddle, text_rect.width()))
+            painter.drawText(
+                text_rect,
+                int(Qt.AlignmentFlag.AlignVCenter),
+                metrics.elidedText(folder_name, Qt.TextElideMode.ElideMiddle, max(20, text_rect.width())),
+            )
         else:
             image_rect = QRect(rect.left() + 14, rect.top() + 27, rect.width() - 28, 100)
             pixmap = index.data(THUMBNAIL_ROLE)
@@ -189,14 +400,27 @@ class _WorkspaceDelegate(QStyledItemDelegate):
                              int(Qt.AlignmentFlag.AlignCenter),
                              metrics.elidedText(title, Qt.TextElideMode.ElideMiddle, rect.width() - 16))
             node = index.data(NODE_ROLE)
-            translated = bool(node and getattr(node, "json_path", None))
-            status = self._t("Translated" if translated else "Untranslated")
+            is_failed = bool(node and getattr(node, "failed", False))
+            if node is not None and hasattr(node, "is_translated"):
+                translated = bool(node.is_translated)
+            else:
+                translated = bool(
+                    node and (getattr(node, "json_path", None) or getattr(node, "output_path", None))
+                )
             if index.data(KIND_ROLE) != KIND_IMAGE:
                 status = os.path.splitext(title)[1].lstrip(".").upper()
                 status_color = QColor(127, 127, 127)
+            elif is_failed:
+                status = self._t("Failed")
+                status_color = QColor("#F87171" if isDarkTheme() else "#DC2626")
             elif translated:
+                status = self._t("Translated")
                 status_color = QColor("#6BCB77" if isDarkTheme() else "#0F9D58")
+            elif getattr(node, "outputs_checking", False):
+                status = self._t("Scanning...")
+                status_color = QColor(140, 140, 140)
             else:
+                status = self._t("Untranslated")
                 status_color = QColor(127, 127, 127)
             painter.setPen(status_color)
             painter.drawText(QRect(rect.left() + 8, rect.bottom() - 19, rect.width() - 16, 18),
@@ -462,8 +686,19 @@ class FileWorkspace(QWidget):
         self.tree.set_snapshot(snapshot)
         self._update_content()
 
-    def set_loading(self, text=None, *, keep_items=False):
+    def apply_scan_progress(self, update):
+        if self.tree.apply_scan_progress(update):
+            self.view._schedule_thumbnails()
+            self.view.viewport().update()
+            return True
+        return False
+
+    def set_loading(self, text=None, *, keep_items=False, folders=()):
         self.tree.set_loading(text, keep_items=keep_items)
+        if keep_items:
+            self.catalog_model.show_scanning_folders(
+                tuple(FileCatalogNode(path, KIND_FOLDER) for path in folders), keep_subtrees=True,
+            )
         self._update_content()
 
     def set_error(self, message):
@@ -488,6 +723,14 @@ class FileWorkspace(QWidget):
         self.tree.refresh_empty_state_text()
         self.view.viewport().update()
 
+    def mark_files_translated(self, entries, *, snapshot=None):
+        """批量将指定源图片标记为已翻译状态并一次性触发缩略图与视图刷新。"""
+        updated = self.tree.mark_files_translated(entries, snapshot=snapshot)
+        if updated:
+            self.view._schedule_thumbnails()
+            self.view.viewport().update()
+        return updated
+
     def mark_file_translated(self, source_path, output_path=None, json_path=None, *, snapshot=None):
         """实时将指定源图片标记为已翻译状态并触发缩略图与视图刷新。"""
         updated = self.tree.mark_file_translated(
@@ -496,6 +739,34 @@ class FileWorkspace(QWidget):
             json_path=json_path,
             snapshot=snapshot,
         )
+        if updated:
+            self.view._schedule_thumbnails()
+            self.view.viewport().update()
+        return updated
+
+    def mark_file_failed(self, source_path, error_message=None, *, snapshot=None):
+        """实时将指定源图片标记为失败状态并刷新对应文件夹进度。"""
+        updated = self.tree.mark_file_failed(
+            source_path,
+            error_message=error_message,
+            snapshot=snapshot,
+        )
+        if updated:
+            self.view.viewport().update()
+        return updated
+
+    def prepare_for_task_run(self, source_paths=None, *, overwrite=False, output_layout=None, workflow_mode="normal"):
+        self.tree.prepare_for_task_run(
+            source_paths, overwrite=overwrite, output_layout=output_layout, workflow_mode=workflow_mode,
+        )
+        self.view.viewport().update()
+
+    def clear_failure_states(self):
+        self.tree.clear_failure_states()
+        self.view.viewport().update()
+
+    def sync_output_paths(self, output_by_source):
+        updated = self.tree.sync_output_paths(output_by_source)
         if updated:
             self.view._schedule_thumbnails()
             self.view.viewport().update()

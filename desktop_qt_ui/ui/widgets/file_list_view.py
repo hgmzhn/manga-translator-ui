@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import os
+import time
 import weakref
 from collections import OrderedDict
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Optional
 
+from manga_translator.output_paths import OutputLayout, _readable_image, valid_output
 from PyQt6.QtCore import (
     QAbstractItemModel,
     QEvent,
@@ -41,26 +43,29 @@ from PyQt6.QtWidgets import (
     QStyledItemDelegate,
     QStyleOptionViewItem,
 )
-from qfluentwidgets import FluentIcon as FIF, StrongBodyLabel, TreeView, isDarkTheme, themeColor
+from qfluentwidgets import FluentIcon as FIF
+from qfluentwidgets import StrongBodyLabel, TreeView, isDarkTheme, themeColor
 
 from services.file_list_data_service import (
     KIND_ARCHIVE,
     KIND_FOLDER,
     KIND_IMAGE,
     SUPPORTED_IMAGE_EXTENSIONS,
+    CatalogProgressUpdate,
     FileCatalogNode,
     FileCatalogSnapshot,
     FileListDataService,
     canonical_path_key,
     natural_sort_key,
 )
-
+from services.task_audit_service import CheckedOutput
 
 PATH_ROLE = int(Qt.ItemDataRole.UserRole)
 KIND_ROLE = PATH_ROLE + 1
 COUNT_ROLE = PATH_ROLE + 2
 NODE_ROLE = PATH_ROLE + 3
 THUMBNAIL_ROLE = PATH_ROLE + 4
+_THUMBNAIL_LIMIT = 200
 
 _thumbnail_executor: Optional[ThreadPoolExecutor] = ThreadPoolExecutor(
     max_workers=4,
@@ -183,6 +188,7 @@ def _load_thumbnail_worker(
     maximum_size: int = 40,
     output_path: Optional[str] = None,
     json_path: Optional[str] = None,
+    output_check: CheckedOutput | None = None,
 ) -> tuple[str, QImage]:
     """工作线程只返回 QImage；QPixmap 必须留在 GUI 线程创建。"""
     target_path = _resolve_thumbnail_source_path(
@@ -190,8 +196,11 @@ def _load_thumbnail_worker(
         output_path=output_path,
         json_path=json_path,
     )
+    # A file may be replaced in the queue or while Qt is decoding it.
+    if output_check and not output_check.still_current():
+        target_path = file_path
     image = _read_scaled_qimage(target_path, maximum_size)
-    if image.isNull() and target_path != file_path:
+    if target_path != file_path and (image.isNull() or (output_check and not output_check.still_current())):
         image = _read_scaled_qimage(file_path, maximum_size)
     return file_path, image
 
@@ -205,6 +214,16 @@ class _CatalogItem:
         "path",
         "kind",
         "file_count",
+        "translated_count",
+        "failed_count",
+        "failed",
+        "failure_message",
+        "task_status",
+        "is_scanning",
+        "outputs_checking",
+        "scanned_count",
+        "checking_count",
+        "completed_ns",
         "source_path",
         "json_path",
         "source_root",
@@ -212,12 +231,22 @@ class _CatalogItem:
         "size",
         "output_path",
         "output_mtime_ns",
+        "output_check",
+        "requires_output",
         "parent",
         "children",
         "row",
     )
 
-    def __init__(self, node: FileCatalogNode, parent: Optional["_CatalogItem"] = None, row: int = 0):
+    def __init__(
+        self,
+        node: FileCatalogNode,
+        parent: Optional["_CatalogItem"] = None,
+        row: int = 0,
+        *,
+        scanning: bool = False,
+        outputs_checking: bool = False,
+    ):
         self.path = node.path
         self.kind = node.kind
         self.file_count = node.file_count
@@ -226,16 +255,53 @@ class _CatalogItem:
         self.source_root = node.source_root
         self.mtime_ns = node.mtime_ns
         self.size = node.size
-        self.output_path = getattr(node, "output_path", None)
-        self.output_mtime_ns = 0
-        if self.output_path:
-            try:
-                self.output_mtime_ns = os.stat(self.output_path, follow_symlinks=False).st_mtime_ns
-            except OSError:
-                pass
+        self.requires_output = node.requires_output
+        self.output_path = node.output_path
+        self.output_mtime_ns = node.output_mtime_ns
+        self.output_check = node.output_check
+        self.failed = bool(getattr(node, "failed", False))
+        self.failure_message = getattr(node, "failure_message", None)
+        self.is_scanning = scanning
+        self.task_status = "failed" if self.failed else ""
+        self.completed_ns = node.output_checked_ns
         self.parent = parent
         self.row = row
-        self.children = [_CatalogItem(child, self, index) for index, child in enumerate(node.children)]
+        self.children = [
+            _CatalogItem(child, self, index, scanning=scanning, outputs_checking=outputs_checking)
+            for index, child in enumerate(node.children)
+        ]
+        if self.kind == KIND_FOLDER:
+            self.translated_count = sum(child.translated_count for child in self.children)
+            self.failed_count = sum(child.failed_count for child in self.children)
+            self.scanned_count = sum(child.scanned_count for child in self.children)
+            self.checking_count = sum(child.checking_count for child in self.children)
+            self.outputs_checking = bool(outputs_checking) and self.checking_count > 0
+        elif self.kind == KIND_IMAGE:
+            self.failed_count = 1 if self.failed else 0
+            self.translated_count = int(self.is_translated)
+            self.outputs_checking = bool(outputs_checking)
+            self.checking_count = 1 if self.outputs_checking else 0
+            self.scanned_count = 0 if self.outputs_checking else 1
+        else:
+            self.translated_count = node.translated_count
+            self.failed_count = node.failed_count
+            self.outputs_checking = False
+            self.checking_count = 0
+            self.scanned_count = 1
+
+    @property
+    def is_translated(self) -> bool:
+        if self.kind == KIND_ARCHIVE:
+            return self.translated_count > 0
+        if self.kind != KIND_IMAGE:
+            return False
+        if self.failed or self.task_status in {"pending", "failed"}:
+            return False
+        if self.requires_output:
+            return bool(self.output_path)
+        if self.task_status == "translated":
+            return True
+        return bool(self.output_path or (self.json_path and not self.requires_output))
 
     @property
     def thumbnail_key(self) -> tuple:
@@ -246,6 +312,7 @@ class _CatalogItem:
             self.size,
             canonical_path_key(preview_ref) if preview_ref else "",
             self.output_mtime_ns,
+            self.output_check.version if self.output_check else None,
         )
 
 
@@ -254,12 +321,20 @@ class FileCatalogModel(QAbstractItemModel):
 
     def __init__(self, parent: Optional[QObject] = None):
         super().__init__(parent)
+        self._translate = getattr(parent, "_t", lambda key: "files" if key == "web_files" else key)
         self._roots: list[_CatalogItem] = []
         self._path_items: dict[str, _CatalogItem] = {}
         self._source_items: dict[str, list[_CatalogItem]] = {}
         self._image_items: list[_CatalogItem] = []
-        self._thumbnails: dict[str, QPixmap] = {}
+        self._thumbnails: OrderedDict[str, QPixmap] = OrderedDict()
+        self._thumbnail_keys: dict[str, tuple] = {}
         self.snapshot = FileCatalogSnapshot.empty()
+        self._task_active = False
+        self._task_layout = None
+        self._task_workflow = "normal"
+        self._finishing_scan: int | None = None
+        self._pending_overwrites: set[str] = set()
+        self._early_completions: dict[str, CheckedOutput] = {}
 
     def index(self, row: int, column: int, parent: QModelIndex = QModelIndex()) -> QModelIndex:
         if column != 0 or row < 0:
@@ -292,8 +367,28 @@ class FileCatalogModel(QAbstractItemModel):
         item: _CatalogItem = index.internalPointer()
         if role == int(Qt.ItemDataRole.DisplayRole):
             name = os.path.basename(item.path) or item.path
-            return f"{name} ({item.file_count}个文件)" if item.kind == KIND_FOLDER else name
+            if item.kind == KIND_FOLDER:
+                if item.is_scanning:
+                    return f"{name} · {self._translate('Scanning...')}"
+                if item.outputs_checking and item.file_count > 0:
+                    if item.scanned_count > 0:
+                        return f"{name} ({item.scanned_count}/{item.file_count} · {self._translate('Scanning...')})"
+                    return f"{name} ({item.file_count} {self._translate('web_files')} · {self._translate('Scanning...')})"
+                if item.translated_count > 0 or item.failed_count > 0:
+                    return f"{name} ({item.translated_count}/{item.file_count})"
+                return f"{name} ({item.file_count} {self._translate('web_files')})"
+            return name
         if role == int(Qt.ItemDataRole.ToolTipRole):
+            if item.failed and item.failure_message:
+                return f"{item.path}\n{item.failure_message}"
+            if item.kind == KIND_FOLDER and item.file_count > 0:
+                if item.outputs_checking:
+                    scan_label = self._translate("Scanning...").rstrip(".… ")
+                    return f"{item.path}\n{scan_label} {item.scanned_count}/{item.file_count} ({item.translated_count})"
+                summary = f"{item.path}\n{item.translated_count}/{item.file_count}"
+                if item.failed_count > 0:
+                    summary += f" ({self._translate('Failed')}: {item.failed_count})"
+                return summary
             return item.path
         if role == PATH_ROLE:
             return item.path
@@ -312,31 +407,530 @@ class FileCatalogModel(QAbstractItemModel):
             return Qt.ItemFlag.NoItemFlags
         return Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
 
+    def show_scanning_folders(
+        self, folders: tuple[FileCatalogNode, ...], *, keep_subtrees: bool = False,
+    ) -> None:
+        """Show new roots immediately without publishing incomplete pages to the editor."""
+        roots = [item for item in self._roots if not item.is_scanning]
+        # An already expanded child can be a former root when its parent is added.
+        # Keep that subtree intact until the final snapshot replaces both roots.
+        loaded = {canonical_path_key(item.path) for item in roots}
+
+        def skip_loaded(item):
+            item.children = [child for child in item.children if canonical_path_key(child.path) not in loaded]
+            for child in item.children:
+                skip_loaded(child)
+
+        for node in folders:
+            if canonical_path_key(node.path) in loaded:
+                continue
+            # A new drop initially has only root names. Retain the last known
+            # children so a reset cannot discard their expansion or selection.
+            known = self.item_for_path(node.path) if keep_subtrees else None
+            if known is not None and known.is_scanning:
+                roots.append(known)
+                continue
+            preview = _CatalogItem(node, row=len(roots), scanning=True)
+            if loaded:
+                skip_loaded(preview)
+            roots.append(preview)
+        if roots != self._roots:
+            self.beginResetModel()
+            self._roots = roots
+            self._reindex()
+            self.endResetModel()
+
     def set_snapshot(self, snapshot: FileCatalogSnapshot) -> None:
-        previous_outputs: dict[str, tuple[Optional[str], int, Optional[str]]] = {}
-        for key, prev_item in self._path_items.items():
-            if prev_item.output_path or prev_item.json_path:
-                previous_outputs[key] = (
-                    prev_item.output_path,
-                    prev_item.output_mtime_ns,
-                    prev_item.json_path,
-                )
+        final = getattr(snapshot, "output_verified", True)
+        # A scan requested before a completion may finish after its signal. Keep
+        # changes for the active task or the one scan still in flight when stopped.
+        completed = {}
+        if self._task_active or self._finishing_scan == snapshot.generation:
+            # Key canonically so live items always supersede earlier entries even on case-insensitive paths.
+            live_completions = dict(self._early_completions)
+            for item in self._image_items:
+                if item.task_status == "translated" and item.output_check:
+                    live_completions[canonical_path_key(item.path)] = item.output_check
+            completed = snapshot.unchanged_results(
+                self.snapshot,
+                live_completions,
+                self._task_layout.source_versions if self._task_layout is not None else None,
+                completion_time=lambda item: item.completed_ns,
+            )
+            if completed:
+                stale = []
+                for path, item in list(completed.items()):
+                    if not item.still_current():
+                        stale.append(path)
+                        del completed[path]
+                        if not final:
+                            # Retain invalidated completions until the final verified snapshot
+                            # arrives so an obsolete scan entry cannot revive a vanished save.
+                            self._early_completions[canonical_path_key(path)] = item
+                snapshot = snapshot.with_task_completions(completed, invalidated=stale)
+        if final:
+            self._early_completions.clear()
+            self._finishing_scan = None
+            if not self._task_active:
+                self._task_layout = None
         self.beginResetModel()
         self.snapshot = snapshot
-        self._roots = [_CatalogItem(node, row=index) for index, node in enumerate(snapshot.roots)]
-        self._thumbnails.clear()
+        outputs_checking = not final
+        self._roots = [
+            _CatalogItem(node, row=index, outputs_checking=outputs_checking)
+            for index, node in enumerate(snapshot.roots)
+        ]
         self._reindex()
-        for key, item in self._path_items.items():
-            preserved = previous_outputs.get(key)
-            if preserved is None:
-                continue
-            prev_output, prev_mtime, prev_json = preserved
-            if not item.output_path and prev_output:
-                item.output_path = prev_output
-                item.output_mtime_ns = prev_mtime
-            if not item.json_path and prev_json and os.path.isfile(prev_json):
-                item.json_path = prev_json
+        for path, previous in completed.items():
+            item = self.item_for_path(path)
+            if item and not item.failed:
+                item.task_status = "translated"
+                item.completed_ns = previous.completed_ns
+                item.output_check = previous
+        for key in self._pending_overwrites:
+            item = self._path_items.get(key)
+            if item and not item.failed:
+                item.task_status = "pending"
+        if self._pending_overwrites:
+            self._recompute_all_folder_counts()
+        retained_thumbnails: OrderedDict[str, QPixmap] = OrderedDict()
+        retained_keys: dict[str, tuple] = {}
+        for key, pixmap in self._thumbnails.items():
+            item = self._path_items.get(key)
+            if item is not None and self._thumbnail_keys.get(key) == item.thumbnail_key:
+                retained_thumbnails[key] = pixmap
+                retained_keys[key] = item.thumbnail_key
+        self._thumbnails = retained_thumbnails
+        self._thumbnail_keys = retained_keys
         self.endResetModel()
+
+    def apply_scan_progress(self, update: CatalogProgressUpdate) -> bool:
+        """Apply incremental per-folder/per-page scan results in place without resetting the model."""
+        if (
+            not isinstance(update, CatalogProgressUpdate)
+            or update.generation != self.snapshot.generation
+            or getattr(self.snapshot, "output_verified", True)
+            or not update.pages
+        ):
+            return False
+
+        roles = [
+            NODE_ROLE,
+            COUNT_ROLE,
+            THUMBNAIL_ROLE,
+            int(Qt.ItemDataRole.DisplayRole),
+            int(Qt.ItemDataRole.ToolTipRole),
+        ]
+        touched_ancestors: set[_CatalogItem] = set()
+        rows_by_parent: dict[_CatalogItem | None, list[int]] = {}
+        changed_any = False
+
+        for page in update.pages:
+            item = self._path_items.get(canonical_path_key(page.path))
+            if item is None or item.kind != KIND_IMAGE:
+                continue
+
+            was_checking = item.outputs_checking
+            old_translated = item.translated_count
+            item_changed = was_checking
+
+            item.outputs_checking = False
+            item.checking_count = 0
+            item.scanned_count = 1
+
+            preserve_live = (
+                item.failed
+                or item.task_status == "pending"
+                or (item.task_status == "translated" and item.completed_ns >= page.output_checked_ns)
+            )
+            if not preserve_live:
+                old_thumb_key = item.thumbnail_key
+                if (
+                    item.json_path != page.json_path
+                    or item.output_path != page.output_path
+                    or item.output_mtime_ns != page.output_mtime_ns
+                    or item.output_check != page.output_check
+                    or item.translated_count != page.translated_count
+                ):
+                    item_changed = True
+                item.json_path = page.json_path
+                item.output_path = page.output_path
+                item.output_mtime_ns = page.output_mtime_ns
+                item.output_check = page.output_check
+                item.completed_ns = max(item.completed_ns, page.output_checked_ns)
+                item.translated_count = page.translated_count
+                if item.thumbnail_key != old_thumb_key:
+                    item_key = canonical_path_key(item.path)
+                    self._thumbnails.pop(item_key, None)
+                    self._thumbnail_keys.pop(item_key, None)
+
+            if not item_changed:
+                continue
+
+            changed_any = True
+            rows_by_parent.setdefault(item.parent, []).append(item.row)
+
+            delta_trans = item.translated_count - old_translated
+            delta_check = -1 if was_checking else 0
+            delta_scan = 1 if was_checking else 0
+            if delta_trans or delta_check or delta_scan:
+                ancestor = item.parent
+                while ancestor is not None:
+                    ancestor.translated_count += delta_trans
+                    ancestor.checking_count = max(0, ancestor.checking_count + delta_check)
+                    ancestor.scanned_count = min(ancestor.file_count, ancestor.scanned_count + delta_scan)
+                    ancestor.outputs_checking = ancestor.checking_count > 0
+                    touched_ancestors.add(ancestor)
+                    ancestor = ancestor.parent
+
+        if not changed_any:
+            return False
+
+        for parent, rows in rows_by_parent.items():
+            rows.sort()
+            siblings = parent.children if parent is not None else self._roots
+            start = prev = rows[0]
+            for row in rows[1:]:
+                if row == prev + 1:
+                    prev = row
+                else:
+                    self.dataChanged.emit(
+                        self.createIndex(start, 0, siblings[start]),
+                        self.createIndex(prev, 0, siblings[prev]),
+                        roles,
+                    )
+                    start = prev = row
+            self.dataChanged.emit(
+                self.createIndex(start, 0, siblings[start]),
+                self.createIndex(prev, 0, siblings[prev]),
+                roles,
+            )
+
+        for folder in touched_ancestors:
+            index = self.createIndex(folder.row, 0, folder)
+            self.dataChanged.emit(index, index, roles)
+        return True
+
+    def _recompute_all_folder_counts(self) -> None:
+        def visit(item: _CatalogItem) -> tuple[int, int]:
+            if item.kind == KIND_FOLDER:
+                translated = 0
+                failed = 0
+                for child in item.children:
+                    c_trans, c_fail = visit(child)
+                    translated += c_trans
+                    failed += c_fail
+                item.translated_count = translated
+                item.failed_count = failed
+                return translated, failed
+            if item.kind == KIND_IMAGE:
+                item.failed_count = 1 if item.failed else 0
+                item.translated_count = 1 if item.is_translated else 0
+                return item.translated_count, item.failed_count
+            return item.translated_count, item.failed_count
+
+        for root in self._roots:
+            visit(root)
+
+    def _emit_changes(self, items: list[_CatalogItem]) -> None:
+        """Recalculate each touched folder once, from children towards roots."""
+        if not items:
+            return
+        ancestors = {}
+        for item in items:
+            parent = item.parent
+            depth = 0
+            while parent is not None:
+                if ancestors.get(parent, -1) >= depth:
+                    break
+                ancestors[parent] = depth
+                depth += 1
+                parent = parent.parent
+        for parent in sorted(ancestors, key=ancestors.get):
+            parent.translated_count = sum(child.translated_count for child in parent.children)
+            parent.failed_count = sum(child.failed_count for child in parent.children)
+        roles = [
+            NODE_ROLE,
+            COUNT_ROLE,
+            THUMBNAIL_ROLE,
+            int(Qt.ItemDataRole.DisplayRole),
+            int(Qt.ItemDataRole.ToolTipRole),
+        ]
+        by_parent: dict[Optional[_CatalogItem], list[_CatalogItem]] = {}
+        for node in (*items, *ancestors):
+            by_parent.setdefault(node.parent, []).append(node)
+        for group in by_parent.values():
+            group.sort(key=lambda item: item.row)
+            run_start = group[0]
+            run_end = group[0]
+            for node in group[1:]:
+                if node.row == run_end.row:
+                    continue
+                if node.row == run_end.row + 1:
+                    run_end = node
+                    continue
+                self.dataChanged.emit(
+                    self.createIndex(run_start.row, 0, run_start),
+                    self.createIndex(run_end.row, 0, run_end),
+                    roles,
+                )
+                run_start = run_end = node
+            self.dataChanged.emit(
+                self.createIndex(run_start.row, 0, run_start),
+                self.createIndex(run_end.row, 0, run_end),
+                roles,
+            )
+
+    def _matching_items(self, path: str) -> list[_CatalogItem]:
+        key = canonical_path_key(path)
+        matches = list(self._source_items.get(key, ()))
+        direct = self._path_items.get(key)
+        if direct and direct.kind == KIND_IMAGE and direct not in matches:
+            matches.append(direct)
+        return matches
+
+    @staticmethod
+    def _same_optional_path(left: Optional[str], right: Optional[str]) -> bool:
+        if left == right:
+            return True
+        if not left or not right:
+            return False
+        return canonical_path_key(left) == canonical_path_key(right)
+
+    def _is_already_matching_translated(
+        self,
+        item: _CatalogItem,
+        *,
+        item_key: str,
+        norm_output: Optional[str],
+        norm_json: Optional[str],
+        checked: CheckedOutput | None,
+    ) -> bool:
+        """Return True when applying this completion would be a strict no-op."""
+        if (
+            item.failed
+            or item.outputs_checking
+            or item.task_status == "pending"
+            or item_key in self._pending_overwrites
+        ):
+            return False
+        if not item.is_translated or item.translated_count != 1:
+            return False
+        if norm_output and not self._same_optional_path(item.output_path, norm_output):
+            return False
+        if norm_json and not self._same_optional_path(item.json_path, norm_json):
+            return False
+        if checked is None or item.output_check is None:
+            return False
+        if item.output_check.version != checked.version:
+            return False
+        if norm_output and item.output_mtime_ns != checked.output_mtime_ns:
+            return False
+        return True
+
+    def mark_files_translated(
+        self,
+        entries: list[dict],
+        *,
+        snapshot: Optional[FileCatalogSnapshot] = None,
+        evicted_thumbnail_keys: Optional[list[tuple]] = None,
+    ) -> tuple[str, ...]:
+        """批量增量更新匹配图片的已翻译路径、输出时间戳及父文件夹进度。"""
+        if not entries:
+            return ()
+        text_export = self._task_workflow in {"export_original", "export_translation"}
+        is_json_only = self._task_workflow == "translate_json_only"
+        snapshot_entries: list[tuple[str, Optional[str], Optional[str], CheckedOutput | None]] = []
+        changed_items: list[_CatalogItem] = []
+        updated_paths: list[str] = []
+
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            source_path = entry.get("source_path")
+            if not source_path:
+                continue
+            output_path = entry.get("output_path")
+            json_path = entry.get("json_path")
+            provided_check = entry.get("output_check")
+            norm_json = os.path.abspath(json_path) if json_path else None
+            norm_output = os.path.abspath(output_path) if output_path else None
+            candidates = self._matching_items(source_path)
+            requires_output = text_export or is_json_only or any(
+                item.requires_output for item in candidates
+            )
+            if requires_output and not norm_output:
+                continue
+
+            is_skipped = bool(entry.get("skipped"))
+            check_matches_paths = (
+                isinstance(provided_check, CheckedOutput)
+                and self._same_optional_path(provided_check.output_path, norm_output)
+                and (
+                    self._same_optional_path(provided_check.json_path, norm_json)
+                    if not norm_output
+                    else (
+                        provided_check.json_path is None
+                        or self._same_optional_path(provided_check.json_path, norm_json)
+                    )
+                )
+            )
+            # Memory-only no-op shortcut for incremental-skip notifications when worker
+            # already captured a versioned CheckedOutput and every catalog item already
+            # matches that exact translated state.
+            if (
+                is_skipped
+                and candidates
+                and check_matches_paths
+                and all(
+                    self._is_already_matching_translated(
+                        item,
+                        item_key=canonical_path_key(item.path),
+                        norm_output=norm_output,
+                        norm_json=norm_json,
+                        checked=provided_check,
+                    )
+                    for item in candidates
+                )
+            ):
+                continue
+
+            has_usable_check = (
+                isinstance(provided_check, CheckedOutput)
+                and self._same_optional_path(provided_check.output_path, norm_output)
+                and self._same_optional_path(provided_check.json_path, norm_json)
+                and (
+                    provided_check.project == (is_json_only or not norm_output)
+                    if self._task_active
+                    else (provided_check.project if not norm_output else True)
+                )
+            )
+            if has_usable_check:
+                checked = provided_check
+                if norm_output:
+                    effective_text = (
+                        text_export
+                        or checked.project
+                        or (not self._task_active and requires_output)
+                    )
+                    is_image_output = (
+                        not effective_text
+                        and os.path.splitext(norm_output)[1].lower() in SUPPORTED_IMAGE_EXTENSIONS
+                    )
+                    if self._task_layout is not None:
+                        if is_image_output:
+                            if self._task_layout.verified_images.get(canonical_path_key(norm_output)) != checked.version:
+                                if not valid_output(
+                                    norm_output,
+                                    text_output=False,
+                                    layout=self._task_layout,
+                                    verified_only=True,
+                                ):
+                                    continue
+                        elif getattr(self._task_layout, "_before", None):
+                            if not valid_output(
+                                norm_output,
+                                text_output=effective_text,
+                                layout=self._task_layout,
+                                verified_only=True,
+                            ):
+                                continue
+                    elif is_image_output:
+                        cached_ok = _readable_image.peek(norm_output, checked.version)
+                        if cached_ok is False:
+                            continue
+                        if cached_ok is None and not valid_output(
+                            norm_output,
+                            text_output=False,
+                            fast_image_check=True,
+                        ):
+                            continue
+                if not checked.still_current():
+                    continue
+            else:
+                checked = CheckedOutput.capture(
+                    norm_output,
+                    time.perf_counter_ns(),
+                    json_path=norm_json,
+                    project=is_json_only,
+                )
+                if norm_output and not valid_output(
+                    norm_output,
+                    text_output=text_export or (not self._task_active and requires_output),
+                    layout=self._task_layout,
+                    verified_only=self._task_layout is not None,
+                ):
+                    continue
+                if (norm_output or norm_json) and (not checked or not checked.still_current()):
+                    continue
+
+            if is_skipped and candidates and all(
+                self._is_already_matching_translated(
+                    item,
+                    item_key=canonical_path_key(item.path),
+                    norm_output=norm_output,
+                    norm_json=norm_json,
+                    checked=checked,
+                )
+                for item in candidates
+            ):
+                continue
+
+            if not candidates and self._task_active and self._task_layout is not None:
+                # A task can start and save pages before the first catalog arrives.
+                key = canonical_path_key(source_path)
+                if key in self._task_layout.source_versions and checked:
+                    self._early_completions[key] = checked
+                    self._pending_overwrites.discard(key)
+                    updated_paths.append(source_path)
+                continue
+
+            item_updated = False
+            for item in candidates:
+                item_key = canonical_path_key(item.path)
+                if is_skipped and self._is_already_matching_translated(
+                    item,
+                    item_key=item_key,
+                    norm_output=norm_output,
+                    norm_json=norm_json,
+                    checked=checked,
+                ):
+                    continue
+                if evicted_thumbnail_keys is not None:
+                    evicted_thumbnail_keys.append(item.thumbnail_key)
+                if norm_json:
+                    item.json_path = norm_json
+                if norm_output:
+                    item.output_path = norm_output
+                    item.output_mtime_ns = checked.output_mtime_ns
+                item.output_check = checked
+                item.failed = False
+                item.failure_message = None
+                item.failed_count = 0
+                self._thumbnails.pop(item_key, None)
+                self._thumbnail_keys.pop(item_key, None)
+                self._early_completions.pop(item_key, None)
+                item.task_status = "translated"
+                item.completed_ns = checked.completed_ns if checked else time.perf_counter_ns()
+                item.translated_count = 1
+                self._pending_overwrites.discard(item_key)
+                updated_paths.append(item.path)
+                changed_items.append(item)
+                item_updated = True
+            if item_updated:
+                self._early_completions.pop(canonical_path_key(source_path), None)
+                snapshot_entries.append((source_path, norm_output, norm_json, checked))
+
+        if changed_items:
+            self._emit_changes(changed_items)
+        if snapshot is not None:
+            self.snapshot = snapshot
+        elif snapshot_entries:
+            self.snapshot = self.snapshot.with_files_translated(
+                snapshot_entries,
+                skip_output_check=True,
+            )
+        return tuple(updated_paths)
 
     def mark_file_translated(
         self,
@@ -346,58 +940,177 @@ class FileCatalogModel(QAbstractItemModel):
         json_path: Optional[str] = None,
         snapshot: Optional[FileCatalogSnapshot] = None,
     ) -> tuple[str, ...]:
-        """增量更新模型中匹配图片的已翻译路径与输出时间戳。"""
+        """增量更新模型中匹配图片的已翻译路径、输出时间戳及父文件夹进度。"""
         if not source_path:
             return ()
-        target_key = canonical_path_key(source_path)
-        norm_json = os.path.abspath(os.path.normpath(json_path)) if json_path else None
-        norm_output = None
-        output_mtime_ns = 0
-        if output_path:
-            ext = os.path.splitext(output_path)[1].lower()
-            if ext in SUPPORTED_IMAGE_EXTENSIONS:
-                candidate = os.path.abspath(os.path.normpath(output_path))
-                if os.path.isfile(candidate):
-                    norm_output = candidate
-                    try:
-                        output_mtime_ns = os.stat(candidate, follow_symlinks=False).st_mtime_ns
-                    except OSError:
-                        output_mtime_ns = 1
+        return self.mark_files_translated(
+            [
+                {
+                    "source_path": source_path,
+                    "output_path": output_path,
+                    "json_path": json_path,
+                }
+            ],
+            snapshot=snapshot,
+        )
 
-        candidates: list[_CatalogItem] = []
-        direct_item = self._path_items.get(target_key)
-        if direct_item is not None and direct_item.kind == KIND_IMAGE:
-            candidates.append(direct_item)
-        for src_item in self._source_items.get(target_key, ()):
-            if src_item not in candidates:
-                candidates.append(src_item)
+    def mark_file_failed(
+        self,
+        source_path: str,
+        error_message: Optional[str] = None,
+        *,
+        snapshot: Optional[FileCatalogSnapshot] = None,
+    ) -> tuple[str, ...]:
+        return self.mark_failures({source_path: error_message or ""}, snapshot=snapshot)
 
-        updated_paths: list[str] = []
-        for item in candidates:
-            if norm_json:
-                item.json_path = norm_json
-            elif not item.json_path and norm_output:
-                item.json_path = norm_output
-            if norm_output:
-                item.output_path = norm_output
-                item.output_mtime_ns = output_mtime_ns
-            updated_paths.append(item.path)
-            index = self.createIndex(item.row, 0, item)
-            self.dataChanged.emit(
-                index,
-                index,
-                [NODE_ROLE, THUMBNAIL_ROLE, int(Qt.ItemDataRole.DisplayRole)],
-            )
+    def mark_failures(
+        self, failures: dict[str, str], *, snapshot: Optional[FileCatalogSnapshot] = None,
+    ) -> tuple[str, ...]:
+        changed = []
+        for path, message in failures.items():
+            if not path:
+                continue
+            self._early_completions.pop(canonical_path_key(path), None)
+            for item in self._matching_items(path):
+                item.failed = True
+                item.failure_message = message.strip() or None
+                item.failed_count = 1
+                item.task_status = "failed"
+                item.translated_count = 0
+                changed.append(item)
+        self.snapshot = snapshot if snapshot is not None else self.snapshot.with_failures(failures)
+        self._emit_changes(changed)
+        return tuple(item.path for item in changed)
 
-        if snapshot is not None:
-            self.snapshot = snapshot
-        elif updated_paths:
-            self.snapshot = self.snapshot.with_file_translated(
-                source_path,
-                json_path=norm_json,
-                output_path=norm_output,
-            )
-        return tuple(updated_paths)
+    def clear_failure_states(self) -> None:
+        """清除列表中所有失败状态标记。"""
+        changed_items: list[_CatalogItem] = []
+        for item in self._image_items:
+            if item.failed or item.task_status == "failed":
+                item.failed = False
+                item.failure_message = None
+                item.failed_count = 0
+                if item.task_status == "failed":
+                    item.task_status = ""
+                item.translated_count = 1 if item.is_translated else 0
+                changed_items.append(item)
+        self.snapshot = self.snapshot.without_failures(item.path for item in changed_items)
+        self._emit_changes(changed_items)
+
+    def prepare_for_task_run(
+        self,
+        source_paths: Optional[list[str]] = None,
+        *,
+        overwrite: bool = False,
+        output_layout: OutputLayout | None = None,
+        workflow_mode: str = "normal",
+    ) -> None:
+        """新任务启动时清理旧失败状态；若覆盖输出，将本轮待处理文件置为进行中待翻译状态。"""
+        self._task_active = True
+        self._task_layout = output_layout
+        self._task_workflow = workflow_mode
+        self._finishing_scan = None
+        self._early_completions.clear()
+        self._pending_overwrites = {
+            canonical_path_key(path) for path in (source_paths or self.image_paths()) if path
+        } if overwrite else set()
+        changed_items: list[_CatalogItem] = []
+        cleared = []
+        for item in self._image_items:
+            item_changed = False
+            if item.failed or item.task_status == "failed":
+                item.failed = False
+                item.failure_message = None
+                item.failed_count = 0
+                item.task_status = ""
+                cleared.append(item.path)
+                item_changed = True
+            if overwrite and canonical_path_key(item.path) in self._pending_overwrites:
+                if item.task_status != "pending":
+                    item.task_status = "pending"
+                    item_changed = True
+            elif item.task_status in {"pending", "translated"}:
+                item.task_status = ""
+                item_changed = True
+
+            new_trans = 1 if item.is_translated else 0
+            if new_trans != item.translated_count:
+                item.translated_count = new_trans
+                item_changed = True
+            if item_changed:
+                changed_items.append(item)
+
+        if cleared:
+            self.snapshot = self.snapshot.without_failures(cleared)
+        self._emit_changes(changed_items)
+
+    def finish_task_run(self, *, scan_generation: int | None = None) -> None:
+        """Release pending pages, keeping saves only for a scan already in progress."""
+        self._task_active = False
+        self._task_workflow = "normal"
+        self._finishing_scan = scan_generation
+        if scan_generation is None:
+            self._task_layout = None
+            self._early_completions.clear()
+        self._pending_overwrites.clear()
+        changed = []
+        for item in self._image_items:
+            if item.task_status == "pending":
+                item.task_status = ""
+                item.translated_count = int(item.is_translated)
+                changed.append(item)
+        self._emit_changes(changed)
+
+    def sync_output_paths(self, output_by_source: dict[str, str | CheckedOutput]) -> tuple[str, ...]:
+        """Only confirmed backend success may supersede a failure, never a disk poll."""
+        accepted = {}
+        changed = []
+        for source, output in output_by_source.items():
+            if not source or not output:
+                continue
+            candidates = [item for item in self._matching_items(source) if not item.failed]
+            if not candidates:
+                continue
+            if isinstance(output, CheckedOutput):
+                checked = output
+            else:
+                checked = CheckedOutput.capture(os.path.abspath(output), time.perf_counter_ns())
+                if not checked or not valid_output(
+                    output, text_output=any(item.requires_output for item in candidates),
+                    layout=self._task_layout, verified_only=self._task_layout is not None,
+                ):
+                    continue
+            target = checked.output_path
+            if not target:
+                continue
+            # Only new state needs a final version check. Never decode pixels on the UI thread.
+            candidates = [
+                item for item in candidates if item.completed_ns <= checked.completed_ns
+                and not (
+                    item.is_translated and item.output_path == target
+                    and item.output_check and item.output_check.version == checked.version
+                )
+            ]
+            if not candidates or not checked.still_current():
+                continue
+            for item in candidates:
+                item.output_path = target
+                item.output_mtime_ns = checked.output_mtime_ns
+                item.output_check = checked
+                item_key = canonical_path_key(item.path)
+                self._thumbnails.pop(item_key, None)
+                self._thumbnail_keys.pop(item_key, None)
+                self._early_completions.pop(item_key, None)
+                item.task_status = "translated"
+                item.completed_ns = checked.completed_ns
+                item.translated_count = 1
+                self._pending_overwrites.discard(item_key)
+                accepted[item.path] = checked
+                changed.append(item)
+        if accepted:
+            self.snapshot = self.snapshot.with_task_completions(accepted)
+            self._emit_changes(changed)
+        return tuple(item.path for item in changed)
 
     def clear(self) -> None:
         self.set_snapshot(FileCatalogSnapshot.empty(self.snapshot.generation + 1))
@@ -408,11 +1121,12 @@ class FileCatalogModel(QAbstractItemModel):
         self._image_items.clear()
 
         def visit(item: _CatalogItem) -> None:
-            self._path_items[canonical_path_key(item.path)] = item
+            key = canonical_path_key(item.path)
+            self._path_items[key] = item
             if item.kind == KIND_IMAGE:
                 self._image_items.append(item)
                 if item.source_path:
-                    src_key = canonical_path_key(item.source_path)
+                    src_key = key if item.source_path == item.path else canonical_path_key(item.source_path)
                     self._source_items.setdefault(src_key, []).append(item)
             for row, child in enumerate(item.children):
                 child.parent = item
@@ -461,7 +1175,17 @@ class FileCatalogModel(QAbstractItemModel):
         if expected_key is not None and item.thumbnail_key != expected_key:
             return False
         key = canonical_path_key(path)
+        if self._thumbnails.get(key) is pixmap:
+            self._thumbnail_keys[key] = item.thumbnail_key
+            self._thumbnails.move_to_end(key)
+            return True
+        # Do not retain every pixmap ever viewed after the shared cache evicts it.
         self._thumbnails[key] = pixmap
+        self._thumbnail_keys[key] = item.thumbnail_key
+        self._thumbnails.move_to_end(key)
+        if len(self._thumbnails) > _THUMBNAIL_LIMIT:
+            evicted_key, _ = self._thumbnails.popitem(last=False)
+            self._thumbnail_keys.pop(evicted_key, None)
         index = self.createIndex(item.row, 0, item)
         self.dataChanged.emit(index, index, [THUMBNAIL_ROLE])
         return True
@@ -472,7 +1196,12 @@ class FileCatalogModel(QAbstractItemModel):
             return ()
 
         # 连同删除后变空的祖先一起移除，保留其余节点的索引和展开状态。
-        while target.parent is not None and target.parent.file_count == target.file_count:
+        # 扫描中所有预览节点的页数都为 0，不能据此判定父文件夹已空。
+        while (
+            target.parent is not None
+            and not target.is_scanning
+            and target.parent.file_count == target.file_count
+        ):
             target = target.parent
 
         removed: list[str] = []
@@ -491,9 +1220,16 @@ class FileCatalogModel(QAbstractItemModel):
         ancestor = parent
         while ancestor is not None:
             ancestor.file_count -= target.file_count
+            ancestor.translated_count = sum(child.translated_count for child in ancestor.children)
+            ancestor.failed_count = sum(child.failed_count for child in ancestor.children)
+            ancestor.scanned_count = sum(child.scanned_count for child in ancestor.children)
+            ancestor.checking_count = sum(child.checking_count for child in ancestor.children)
+            ancestor.outputs_checking = ancestor.checking_count > 0
             ancestor = ancestor.parent
         for removed_path in removed:
-            self._thumbnails.pop(canonical_path_key(removed_path), None)
+            removed_key = canonical_path_key(removed_path)
+            self._thumbnails.pop(removed_key, None)
+            self._thumbnail_keys.pop(removed_key, None)
         self._reindex()
         self.endRemoveRows()
         while parent is not None:
@@ -581,17 +1317,24 @@ class FileCatalogDelegate(QStyledItemDelegate):
         dark = isDarkTheme()
         painter.setPen(QColor(255, 255, 255) if dark else QColor(31, 31, 31))
         node = index.data(NODE_ROLE)
-        if kind == KIND_IMAGE and node is not None:
+        if kind in {KIND_IMAGE, KIND_ARCHIVE} and node is not None:
             title_rect = QRect(text_rect.left(), rect.top(), text_rect.width(), 22)
             painter.drawText(
                 title_rect,
                 int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft),
                 metrics.elidedText(text, Qt.TextElideMode.ElideMiddle, title_rect.width()),
             )
-            translated = bool(getattr(node, "json_path", None))
-            if translated:
+            if node.failed:
+                status = "Failed"
+                status_color = QColor("#F87171" if dark else "#DC2626")
+            elif node.is_translated:
+                status = "Translated"
                 status_color = QColor("#6BCB77" if dark else "#0F9D58")
+            elif getattr(node, "outputs_checking", False):
+                status = "Scanning..."
+                status_color = QColor(255, 255, 255, 150) if dark else QColor(0, 0, 0, 130)
             else:
+                status = "Untranslated"
                 status_color = QColor(255, 255, 255, 150) if dark else QColor(0, 0, 0, 130)
             status_rect = QRect(text_rect.left(), rect.top() + 23, text_rect.width(), 18)
             dot_rect = QRect(status_rect.left(), status_rect.center().y() - 3, 6, 6)
@@ -602,7 +1345,7 @@ class FileCatalogDelegate(QStyledItemDelegate):
             painter.drawText(
                 status_rect.adjusted(12, 0, 0, 0),
                 int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft),
-                self._translate("Translated" if translated else "Untranslated"),
+                self._translate(status),
             )
         else:
             painter.drawText(
@@ -645,9 +1388,9 @@ class FileListView(TreeView):
     file_remove_requested = pyqtSignal(str)
     file_selected = pyqtSignal(str)
     files_dropped = pyqtSignal(list)
-    _THUMBNAIL_CACHE_SIZE = 200
+    _THUMBNAIL_CACHE_SIZE = _THUMBNAIL_LIMIT
     _UI_COALESCE_MS = 16
-    _thumbnail_cache: OrderedDict[tuple[str, int, int, int], QPixmap] = OrderedDict()
+    _thumbnail_cache: OrderedDict[tuple, QPixmap] = OrderedDict()
 
     def __init__(
         self,
@@ -680,6 +1423,7 @@ class FileListView(TreeView):
         self._thumbnail_size = thumbnail_size
         self._channel = f"file-list-view-{id(self)}"
         self._expected_catalog_generation = 0
+        self._applied_final_generation: Optional[int] = None
         self._view_generation = 0
         self._sources: list[str] = []
         self._source_keys: set[str] = set()
@@ -692,7 +1436,7 @@ class FileListView(TreeView):
         self._restore_top_offset = 0
         self._restore_scroll_value = 0
         self._thumbnail_update_scheduled = False
-        self._thumbnail_pending: set[tuple[int, tuple[str, int, int, int]]] = set()
+        self._thumbnail_pending: set[tuple[int, tuple]] = set()
         self._thumbnail_bridge = _ThumbnailBridge(self)
 
         self.empty_hint_label = StrongBodyLabel(self._empty_state_text(), self.viewport())
@@ -713,6 +1457,14 @@ class FileListView(TreeView):
         )
         self._data_service.loading.connect(
             self._on_catalog_loading,
+            type=Qt.ConnectionType.QueuedConnection,
+        )
+        self._data_service.preliminary_ready.connect(
+            self._on_catalog_preliminary,
+            type=Qt.ConnectionType.QueuedConnection,
+        )
+        self._data_service.progress_ready.connect(
+            self._on_catalog_progress,
             type=Qt.ConnectionType.QueuedConnection,
         )
         self._data_service.snapshot_ready.connect(
@@ -759,6 +1511,7 @@ class FileListView(TreeView):
         if self._state == "empty":
             self.empty_hint_label.setText(self._empty_state_text())
         self._sync_empty_state_overlay()
+        self.viewport().update()
 
     def _capture_view_state(self) -> None:
         self._expanded_keys = set()
@@ -863,14 +1616,40 @@ class FileListView(TreeView):
 
     @pyqtSlot(str, int)
     def _on_catalog_loading(self, channel: str, generation: int) -> None:
-        if channel != self._channel:
+        if channel != self._channel or generation < self._expected_catalog_generation:
             return
         self._expected_catalog_generation = generation
         self.set_loading()
 
+    def apply_scan_progress(self, update: object) -> bool:
+        if not self.catalog_model.apply_scan_progress(update):
+            return False
+        self._schedule_visible_thumbnail_loads()
+        self.viewport().update()
+        return True
+
+    @pyqtSlot(str, int, object)
+    def _on_catalog_preliminary(self, channel: str, generation: int, snapshot: object) -> None:
+        if (
+            channel == self._channel
+            and generation == self._expected_catalog_generation
+            and self._applied_final_generation != generation
+        ):
+            self.set_snapshot(snapshot)
+
+    @pyqtSlot(str, int, object)
+    def _on_catalog_progress(self, channel: str, generation: int, update: object) -> None:
+        if (
+            channel == self._channel
+            and generation == self._expected_catalog_generation
+            and self._applied_final_generation != generation
+        ):
+            self.apply_scan_progress(update)
+
     @pyqtSlot(str, int, object)
     def _on_catalog_ready(self, channel: str, generation: int, snapshot: object) -> None:
         if channel == self._channel and generation == self._expected_catalog_generation:
+            self._applied_final_generation = generation
             self.set_snapshot(snapshot)
 
     @pyqtSlot(str, int, str)
@@ -961,6 +1740,7 @@ class FileListView(TreeView):
     def clear(self, clear_cache: bool = False) -> None:
         self._data_service.cancel(self._channel)
         self._expected_catalog_generation += 1
+        self._applied_final_generation = None
         self._view_generation += 1
         self._sources.clear()
         self._source_keys.clear()
@@ -1063,6 +1843,7 @@ class FileListView(TreeView):
             self._thumbnail_size,
             item.output_path,
             item.json_path,
+            item.output_check,
         )
 
         def done(completed: Future, token=generation, key=cache_key, path=item.path) -> None:
@@ -1095,6 +1876,34 @@ class FileListView(TreeView):
             self._thumbnail_cache.popitem(last=False)
         self.catalog_model.set_thumbnail(path, pixmap, expected_key=item.thumbnail_key)
 
+    def mark_files_translated(
+        self,
+        entries: list[dict],
+        *,
+        snapshot: Optional[FileCatalogSnapshot] = None,
+    ) -> tuple[str, ...]:
+        """批量将对应源图片标记为已翻译，并在确实发生变更时一次性刷新缩略图与视图。"""
+        if not entries:
+            return ()
+        track_evictions = bool(self._thumbnail_cache or self._thumbnail_pending)
+        evicted_thumb_keys: list[tuple] | None = [] if track_evictions else None
+        updated_paths = self.catalog_model.mark_files_translated(
+            entries,
+            snapshot=snapshot,
+            evicted_thumbnail_keys=evicted_thumb_keys,
+        )
+        if not updated_paths:
+            return ()
+        if evicted_thumb_keys:
+            thumb_size = self._thumbnail_size
+            for old_thumb_key in evicted_thumb_keys:
+                old_cache_key = (*old_thumb_key, thumb_size)
+                self._thumbnail_pending.discard((self._view_generation, old_cache_key))
+                self._thumbnail_cache.pop(old_cache_key, None)
+        self._schedule_visible_thumbnail_loads()
+        self.viewport().update()
+        return updated_paths
+
     def mark_file_translated(
         self,
         source_path: str,
@@ -1104,27 +1913,56 @@ class FileListView(TreeView):
         snapshot: Optional[FileCatalogSnapshot] = None,
     ) -> tuple[str, ...]:
         """将列表中对应源图片标记为已翻译并重新请求缩略图。"""
-        existing_item = self.catalog_model.item_for_path(source_path) if source_path else None
-        old_cache_key = (
-            (*existing_item.thumbnail_key, self._thumbnail_size)
-            if existing_item is not None
-            else None
-        )
-        updated_paths = self.catalog_model.mark_file_translated(
-            source_path,
-            output_path=output_path,
-            json_path=json_path,
+        if not source_path:
+            return ()
+        return self.mark_files_translated(
+            [
+                {
+                    "source_path": source_path,
+                    "output_path": output_path,
+                    "json_path": json_path,
+                }
+            ],
             snapshot=snapshot,
         )
+
+    def mark_file_failed(
+        self,
+        source_path: str,
+        error_message: Optional[str] = None,
+        *,
+        snapshot: Optional[FileCatalogSnapshot] = None,
+    ) -> tuple[str, ...]:
+        updated_paths = self.catalog_model.mark_file_failed(
+            source_path,
+            error_message=error_message,
+            snapshot=snapshot,
+        )
+        if updated_paths:
+            self.viewport().update()
+        return updated_paths
+
+    def prepare_for_task_run(
+        self,
+        source_paths: Optional[list[str]] = None,
+        *,
+        overwrite: bool = False,
+        output_layout: OutputLayout | None = None,
+        workflow_mode: str = "normal",
+    ) -> None:
+        self.catalog_model.prepare_for_task_run(
+            source_paths, overwrite=overwrite, output_layout=output_layout, workflow_mode=workflow_mode,
+        )
+        self.viewport().update()
+
+    def clear_failure_states(self) -> None:
+        self.catalog_model.clear_failure_states()
+        self.viewport().update()
+
+    def sync_output_paths(self, output_by_source: dict[str, str | CheckedOutput]) -> tuple[str, ...]:
+        updated_paths = self.catalog_model.sync_output_paths(output_by_source)
         if not updated_paths:
             return ()
-        if old_cache_key is not None:
-            self._thumbnail_pending.discard((self._view_generation, old_cache_key))
-            self._thumbnail_cache.pop(old_cache_key, None)
-        for path in updated_paths:
-            index = self.catalog_model.index_for_path(path)
-            if index.isValid():
-                self._request_thumbnail(index)
         self._schedule_visible_thumbnail_loads()
         self.viewport().update()
         return updated_paths

@@ -22,6 +22,7 @@ class EditorLogic(QObject):
     PREFETCH_RADIUS = 2
     file_snapshot_changed = pyqtSignal(object)
     file_item_translated = pyqtSignal(str, object, object)
+    files_items_translated = pyqtSignal(list)
     file_list_loading = pyqtSignal(str)
     file_list_error = pyqtSignal(str)
 
@@ -222,6 +223,102 @@ class EditorLogic(QObject):
             self._load_resolved_image(self.file_model.files[0].path)
         self._load_first_after_snapshot = False
 
+    @staticmethod
+    def _same_optional_path(left: str | None, right: str | None) -> bool:
+        if left == right:
+            return True
+        if not left or not right:
+            return False
+        return canonical_path_key(left) == canonical_path_key(right)
+
+    def on_files_translated(self, infos: list[dict]) -> None:
+        """批量同步已翻译状态、编辑器文件列表以及文档预取缓存。"""
+        if not infos:
+            return
+        source_by_key = self._source_by_key
+        snapshot = self._snapshot
+        snapshot_has_files = bool(snapshot.files)
+        file_model_has_files = bool(self.file_model.files)
+        doc_refresh_sources: list[str] = []
+        stale_prefetch_sources: list[str] = []
+        resolved_entries: list[dict] = []
+        snapshot_updates: list[tuple[str, str | None, str | None, object]] = []
+
+        for info in infos:
+            if not isinstance(info, dict):
+                continue
+            source_path = info.get("source_path")
+            if not source_path:
+                continue
+            key = canonical_path_key(source_path)
+            resolved_source = source_by_key.get(key)
+            if resolved_source is None:
+                resolved_source = os.path.abspath(os.path.normpath(source_path))
+            output_path = info.get("output_path")
+            json_path = info.get("json_path")
+            output_check = info.get("output_check")
+            is_skipped = bool(info.get("skipped", False))
+
+            discovered_new_json = False
+            if json_path and file_model_has_files:
+                existing_item = self.file_model.get_file_item(resolved_source)
+                if existing_item is not None and not self._same_optional_path(
+                    existing_item.json_path, json_path
+                ):
+                    discovered_new_json = True
+                self.file_model.mark_file_translated(resolved_source, json_path)
+
+            if not is_skipped or discovered_new_json:
+                doc_refresh_sources.append(resolved_source)
+            else:
+                stale_prefetch_sources.append(resolved_source)
+
+            if not snapshot_has_files:
+                continue
+
+            norm_output = os.path.abspath(output_path) if output_path else None
+            norm_json = os.path.abspath(json_path) if json_path else None
+            node = snapshot._direct_node(resolved_source) if is_skipped else None
+            already_matching = (
+                is_skipped
+                and node is not None
+                and not node.failed
+                and node.translated_count == 1
+                and (not norm_output or self._same_optional_path(node.output_path, norm_output))
+                and (not norm_json or self._same_optional_path(node.json_path, norm_json))
+                and output_check is not None
+                and node.output_check is not None
+                and node.output_check.version == output_check.version
+                and (not norm_output or node.output_mtime_ns == output_check.output_mtime_ns)
+            )
+            if not already_matching:
+                snapshot_updates.append((resolved_source, output_path, json_path, output_check))
+                resolved_entries.append({
+                    "source_path": resolved_source,
+                    "output_path": output_path,
+                    "json_path": json_path,
+                    "output_check": output_check,
+                    "skipped": is_skipped,
+                })
+
+        if snapshot_updates:
+            self._snapshot = snapshot.with_files_translated(
+                snapshot_updates,
+                skip_output_check=True,
+            )
+            self.files_items_translated.emit(resolved_entries)
+
+        doc_service = getattr(self.controller, "document_service", None)
+        if doc_service is not None:
+            if doc_refresh_sources:
+                if hasattr(doc_service, "on_files_translated"):
+                    doc_service.on_files_translated(doc_refresh_sources)
+                else:
+                    for resolved_source in doc_refresh_sources:
+                        doc_service.on_file_translated(resolved_source)
+            if stale_prefetch_sources and hasattr(doc_service, "invalidate_prefetched_if_present"):
+                doc_service.invalidate_prefetched_if_present(stale_prefetch_sources)
+
     def on_file_translated(
         self,
         source_path: str,
@@ -240,10 +337,9 @@ class EditorLogic(QObject):
             json_path=json_path,
             output_path=output_path,
         )
-        self.file_model.mark_file_translated(
-            resolved_source,
-            json_path or output_path,
-        )
+        # A rendered image alone does not make the page an editable project.
+        if json_path:
+            self.file_model.mark_file_translated(resolved_source, json_path)
         self.file_item_translated.emit(resolved_source, output_path, json_path)
         if getattr(self.controller, "document_service", None) is not None:
             self.controller.document_service.on_file_translated(resolved_source)
