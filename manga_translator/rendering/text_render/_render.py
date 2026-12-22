@@ -31,12 +31,14 @@ from ._compose import (
     _paste_rgba,
     _rgba_for_paint_part,
     _stroke_bitmap_from_alpha,
+    _stroke_pad_px,
     _style_fill_color,
     _style_font_size,
     _style_italic_shear,
     _style_stroke_color,
 )
 from ._fonts import _state, _style_font_scope
+from ._glyphs import _rasterize_stroked_path
 from ._layout import (
     _build_rich_horizontal_layout,
     _build_rich_vertical_layout,
@@ -248,11 +250,19 @@ def _vertical_char_parts(plan: VerticalCharPlan, gradient_box=None):
     bitmap = plan.base.bitmap
     if bitmap is None or not bitmap.size:
         return None
-    stroke_bitmap = (
-        _stroke_bitmap_from_alpha(bitmap, plan.font_size, plan.stroke_ratio)
-        if plan.stroke_ratio > 0
-        else None
-    )
+    stroke_bitmap = None
+    if plan.stroke_ratio > 0:
+        path = plan.base.path
+        if path is not None and not path.isEmpty():
+            pad = _stroke_pad_px(plan.font_size, plan.stroke_ratio)
+            stroked, _, _ = _rasterize_stroked_path(
+                path, float(plan.stroke_ratio) * float(plan.font_size), pad
+            )
+            stroke_bitmap = stroked if stroked.size else None
+        else:
+            stroke_bitmap = _stroke_bitmap_from_alpha(
+                bitmap, plan.font_size, plan.stroke_ratio
+            )
     style, font_size = plan.span.style, plan.font_size
     combined, _, _ = _glyph_pair_rgba(
         bitmap, stroke_bitmap, plan.fill, plan.stroke, "all"

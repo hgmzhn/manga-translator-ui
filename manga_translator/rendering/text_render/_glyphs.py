@@ -5,7 +5,7 @@ from dataclasses import dataclass
 
 import numpy as np
 from PyQt6.QtCore import QPointF, Qt
-from PyQt6.QtGui import QColor, QImage, QPainter, QPainterPath, QRawFont, QTransform
+from PyQt6.QtGui import QColor, QImage, QPainter, QPainterPath, QPen, QRawFont, QTransform
 
 from ._fonts import _create_text_layout, _state
 from ._shared import (
@@ -32,6 +32,7 @@ class GlyphRaster:
     advance_y: int
     vert_bearing_y: int
     frame_width: int
+    path: QPainterPath | None = None
 
 
 def _glyph_has_advance(raw_font: QRawFont, glyph_id: int) -> bool:
@@ -156,6 +157,46 @@ def _rasterize_path(path: QPainterPath) -> tuple[np.ndarray, int, int]:
     return _qimage_alpha_to_array(image), left, top
 
 
+def _rasterize_stroked_path(
+    path: QPainterPath,
+    stroke_width_px: float,
+    pad: int | None = None,
+) -> tuple[np.ndarray, int, int]:
+    """光栅化矢量路径的外扩描边（含实心内部），避免位图二值化与半透明灰边。"""
+    if path is None or path.isEmpty():
+        return np.zeros((0, 0), dtype=np.uint8), 0, 0
+    stroke_width = max(float(stroke_width_px), 0.0)
+    if stroke_width <= 0.0:
+        return _rasterize_path(path)
+    rect = path.boundingRect()
+    fill_left, fill_top = math.floor(rect.left()), math.floor(rect.top())
+    fill_width = max(0, math.ceil(rect.right()) - fill_left)
+    fill_height = max(0, math.ceil(rect.bottom()) - fill_top)
+    if fill_width <= 0 or fill_height <= 0:
+        return np.zeros((0, 0), dtype=np.uint8), fill_left, fill_top
+    stroke_pad = math.ceil(stroke_width) + 1 if pad is None else max(int(pad), 0)
+    left = fill_left - stroke_pad
+    top = fill_top - stroke_pad
+    width = fill_width + stroke_pad * 2
+    height = fill_height + stroke_pad * 2
+    pen = QPen(QColor(255, 255, 255, 255))
+    pen.setWidthF(2.0 * stroke_width)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    image = QImage(width, height, QImage.Format.Format_ARGB32_Premultiplied)
+    image.fill(0)
+    painter = QPainter(image)
+    try:
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setBrush(QColor(255, 255, 255, 255))
+        painter.setPen(pen)
+        painter.translate(-left, -top)
+        painter.drawPath(path)
+    finally:
+        painter.end()
+    return _qimage_alpha_to_array(image), left, top
+
+
 def _map_path_about_center(path: QPainterPath, transform: QTransform) -> QPainterPath:
     """Apply a vector transform while preserving the current ink-box center."""
     if path.isEmpty() or transform.isIdentity():
@@ -233,5 +274,6 @@ def _glyph_raster(
         int(advance_y),
         int(top),
         max(round(metrics.width()), int(advance_x), 1),
+        path=path,
     )
     return _cache_put(state.glyphs, key, raster, _GLYPH_RASTER_CACHE_MAX)

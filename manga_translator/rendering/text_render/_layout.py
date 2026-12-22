@@ -46,6 +46,7 @@ from ._glyphs import (
     GlyphRaster,
     _glyph_raster,
     _rasterize_path,
+    _rasterize_stroked_path,
     _scale_path_about_center,
 )
 from ._plans import (
@@ -587,11 +588,17 @@ def _line_surface(
         )
         if border_size > 0:
             stage_t0 = perf_counter() if profile_stats is not None else None
-            stroke_px = max(round(stroke_ratio * font_size), 1)
-            border_alpha, border_dx, border_dy = _stroke_alpha_from_text_alpha(
-                fill_alpha, stroke_px
-            )
-            border_left, border_top = fill_left + border_dx, fill_top + border_dy
+            stroke_width_px = float(stroke_ratio) * float(font_size)
+            pad = _stroke_pad_px(font_size, stroke_ratio)
+            if path is not None and not path.isEmpty():
+                border_alpha, border_left, border_top = _rasterize_stroked_path(
+                    path, stroke_width_px, pad
+                )
+            else:
+                border_alpha, border_dx, border_dy = _stroke_alpha_from_text_alpha(
+                    fill_alpha, stroke_width_px
+                )
+                border_left, border_top = fill_left + border_dx, fill_top + border_dy
             _paste_bitmap(
                 border_canvas,
                 border_alpha,
@@ -1326,8 +1333,7 @@ def _build_vertical_char_plan(
     if bitmap is not None and bitmap.size:
         height, width = int(bitmap.shape[0]), int(bitmap.shape[1])
         if stroke_ratio > 0 and stroke is not None:
-            stroke_px = max(round(stroke_ratio * font_size), 1)
-            pad = max(1, stroke_px) + 1
+            pad = _stroke_pad_px(font_size, stroke_ratio)
             height += pad * 2
             width += pad * 2
             off_x = off_y = float(-pad)
@@ -1948,6 +1954,7 @@ def _vertical_base(
         advance_x=int(max(glyph.advance_x, 1)),
         glyph_left=float(glyph.left),
         frame_width=int(frame_width),
+        path=glyph.path,
     )
     return _cache_put(state.vertical, key, base, _VERTICAL_CACHE_MAX)
 

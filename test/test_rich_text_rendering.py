@@ -2383,6 +2383,47 @@ class RichTextRenderingTest(unittest.TestCase):
             (metrics["width"], metrics["height"]),
         )
 
+    def test_small_text_vector_stroke_has_solid_outline_and_consistent_padding(self):
+        from manga_translator.rendering import _estimate_effect_padding
+        from manga_translator.rendering.text_render._compose import _stroke_pad_px
+
+        self.assertEqual(_estimate_effect_padding(19, stroke_width=0.07), 2.0)
+        self.assertEqual(_stroke_pad_px(19, 0.07), 3)
+
+        horiz = text_render.put_text_horizontal(
+            19,
+            "测试文字",
+            300,
+            100,
+            "center",
+            False,
+            (0, 0, 0),
+            (255, 255, 255),
+            line_spacing=1.0,
+            stroke_width=0.07,
+        )
+        vert = text_render.put_text_vertical(
+            19,
+            "测试文字",
+            200,
+            "center",
+            (0, 0, 0),
+            (255, 255, 255),
+            line_spacing=1.0,
+            stroke_width=0.07,
+        )
+        for surface in (horiz, vert):
+            self.assertIsNotNone(surface)
+            solid_white = int(
+                (
+                    (surface[:, :, 3] >= 240)
+                    & (surface[:, :, 0] >= 240)
+                    & (surface[:, :, 1] >= 240)
+                    & (surface[:, :, 2] >= 240)
+                ).sum()
+            )
+            self.assertGreater(solid_white, 50)
+
 
 if __name__ == "__main__":
     unittest.main()

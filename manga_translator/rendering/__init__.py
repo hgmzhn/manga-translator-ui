@@ -102,8 +102,8 @@ def _estimate_effect_padding(
     if stroke_ratio <= 0.0:
         return 0.0
 
-    # 与 text_render.py 中 bg_size 计算保持一致
-    return float(max(int(font_size * stroke_ratio), 1))
+    # 与描边外扩宽度保持一致（向上取整，避免小字号下偏小）
+    return float(max(math.ceil(font_size * stroke_ratio), 1))
 
 
 def _has_explicit_line_breaks(text: str) -> bool:
