@@ -94,27 +94,7 @@ class InternalMangaOcr:
             generated_ids = outputs.sequences[0].cpu()
             scores = getattr(outputs, "scores", None)
             if return_prob and scores:
-                special_ids = set(getattr(self.tokenizer, "all_special_ids", []) or [])
-                stop_ids = {
-                    tok_id
-                    for tok_id in (
-                        getattr(self.tokenizer, "eos_token_id", None),
-                        getattr(self.tokenizer, "sep_token_id", None),
-                    )
-                    if tok_id is not None
-                }
-                token_probs = []
-                for step_logits, tok_id_tensor in zip(scores, generated_ids[1:]):
-                    tok_id = int(tok_id_tensor.item())
-                    if tok_id in stop_ids:
-                        break
-                    if tok_id in special_ids:
-                        continue
-                    step_probs = torch.softmax(step_logits[0].float(), dim=-1)
-                    if 0 <= tok_id < step_probs.shape[0]:
-                        token_probs.append(float(step_probs[tok_id].item()))
-                if token_probs:
-                    prob = float(np.mean(token_probs))
+                prob = self._compute_generation_prob(outputs, generated_ids)
         else:
             generated_ids = outputs[0].cpu()
         
@@ -129,6 +109,79 @@ class InternalMangaOcr:
                 return text, 0.0
             return text, (prob if prob is not None else 0.9)
         return text
+
+    def _compute_generation_prob(self, outputs, generated_ids):
+        """Compute beam-aware geometric mean token probability for the winning sequence."""
+        scores = getattr(outputs, "scores", None)
+        if not scores:
+            return None
+
+        special_ids = set(getattr(self.tokenizer, "all_special_ids", []) or [])
+        stop_ids = {
+            tok_id
+            for tok_id in (
+                getattr(self.tokenizer, "eos_token_id", None),
+                getattr(self.tokenizer, "sep_token_id", None),
+            )
+            if tok_id is not None
+        }
+        beam_indices = getattr(outputs, "beam_indices", None)
+        token_logprobs = []
+
+        compute_fn = getattr(self.model, "compute_transition_scores", None)
+        if callable(compute_fn):
+            try:
+                transition_scores = compute_fn(
+                    outputs.sequences,
+                    scores,
+                    beam_indices,
+                    normalize_logits=True,
+                )
+                step_logprobs = transition_scores[0].detach().cpu()
+                for lp_tensor, tok_id_tensor in zip(step_logprobs, generated_ids[1:]):
+                    tok_id = int(tok_id_tensor.item())
+                    if tok_id in stop_ids:
+                        break
+                    if tok_id in special_ids:
+                        continue
+                    lp = float(lp_tensor.item())
+                    if np.isfinite(lp):
+                        token_logprobs.append(lp)
+                if token_logprobs:
+                    return float(np.clip(np.exp(float(np.mean(token_logprobs))), 0.0, 1.0))
+            except Exception:
+                token_logprobs.clear()
+
+        beam_row_indices = None
+        if beam_indices is not None:
+            beam_row_indices = beam_indices[0].detach().cpu().tolist()
+
+        for step_idx, (step_logits, tok_id_tensor) in enumerate(zip(scores, generated_ids[1:])):
+            tok_id = int(tok_id_tensor.item())
+            if tok_id in stop_ids:
+                break
+            if tok_id in special_ids:
+                continue
+            row_idx = 0
+            if beam_row_indices is not None and step_idx < len(beam_row_indices):
+                candidate_row = int(beam_row_indices[step_idx])
+                if 0 <= candidate_row < step_logits.shape[0]:
+                    row_idx = candidate_row
+            log_probs = torch.log_softmax(step_logits[row_idx].float(), dim=-1)
+            if 0 <= tok_id < log_probs.shape[0]:
+                lp = float(log_probs[tok_id].item())
+                if np.isfinite(lp):
+                    token_logprobs.append(lp)
+
+        if token_logprobs:
+            return float(np.clip(np.exp(float(np.mean(token_logprobs))), 0.0, 1.0))
+
+        seq_scores = getattr(outputs, "sequences_scores", None)
+        if seq_scores is not None and len(seq_scores) > 0:
+            val = float(seq_scores[0].item())
+            if np.isfinite(val):
+                return float(np.clip(np.exp(val), 0.0, 1.0))
+        return None
     
     def _post_process(self, text):
         """后处理识别的文本"""

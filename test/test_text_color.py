@@ -326,6 +326,64 @@ def test_manga_ocr_runs_standalone_without_48px_model():
     assert res[1].prob == pytest.approx(0.05)
 
 
+def test_internal_manga_ocr_beam_search_prob_uses_beam_indices():
+    from manga_translator.ocr.model_manga_ocr import InternalMangaOcr
+
+    mocr = InternalMangaOcr.__new__(InternalMangaOcr)
+    mocr.device = "cpu"
+    mocr.tokenizer = SimpleNamespace(
+        all_special_ids=[0, 2, 3],
+        eos_token_id=3,
+        sep_token_id=3,
+        decode=lambda _ids, skip_special_tokens=True: "テスト",
+    )
+
+    # Beam 0 has terrible logit for token 5 at step 1, while winning beam 2 has high logit.
+    step0 = torch.full((4, 10), -10.0)
+    step0[0, 4] = 10.0  # winning beam 0 picks tok 4
+    step1 = torch.full((4, 10), -10.0)
+    step1[2, 5] = 10.0  # winning beam 2 picks tok 5 (beam 0 has -10.0!)
+    step2 = torch.full((4, 10), -10.0)
+    step2[1, 3] = 10.0  # EOS on beam 1
+
+    fake_outputs = SimpleNamespace(
+        sequences=torch.tensor([[2, 4, 5, 3]]),
+        scores=(step0, step1, step2),
+        beam_indices=torch.tensor([[0, 2, 1]], dtype=torch.int32),
+    )
+
+    class FakeModel:
+        def generate(self, pixel_values, **kwargs):
+            return fake_outputs
+
+        def compute_transition_scores(self, sequences, scores, beam_indices=None, normalize_logits=False):
+            # Mimic HuggingFace compute_transition_scores along beam_indices
+            vals = []
+            for t, step_logits in enumerate(scores):
+                b = int(beam_indices[0, t].item()) if beam_indices is not None else 0
+                tok = int(sequences[0, t + 1].item())
+                lp = torch.log_softmax(step_logits[b].float(), dim=-1)[tok]
+                vals.append(lp)
+            return torch.stack(vals).unsqueeze(0)
+
+    mocr.model = FakeModel()
+    mocr.processor = lambda _img, return_tensors="pt": SimpleNamespace(
+        pixel_values=torch.zeros((1, 3, 224, 224))
+    )
+
+    from PIL import Image
+
+    txt, prob = mocr(Image.new("RGB", (32, 32), (255, 255, 255)), return_prob=True)
+    assert txt == "テスト"
+    assert prob > 0.99
+
+    # Also verify fallback path (without compute_transition_scores) still respects beam_indices
+    mocr.model = SimpleNamespace(generate=lambda _pv, **kwargs: fake_outputs)
+    txt_fb, prob_fb = mocr(Image.new("RGB", (32, 32), (255, 255, 255)), return_prob=True)
+    assert txt_fb == "テスト"
+    assert prob_fb > 0.99
+
+
 def test_text_color_dispatch_skip_native_and_translator_integration(monkeypatch):
     img, pts = _render_text_sample((250, 250, 250), (200, 20, 30))
 
