@@ -631,6 +631,54 @@ def _bubble_fill_extent_ratio(plan: _RegionPlan, line_polys: List[np.ndarray]) -
     return text_span / room_span
 
 
+def _is_tiny_noise_plan(plan: _RegionPlan, candidates: List[_RegionPlan]) -> bool:
+    """识别明显退化的极小检测残片；仅当同页存在明显更大的非 SFX 块时返回 True。"""
+    max_dim = max(plan.box_w, plan.box_h)
+    area = plan.box_w * plan.box_h
+    if not (plan.own_font_size < 10.0 or max_dim < 16.0 or area < 225.0):
+        return False
+    ref_max_fs = max((p.own_font_size for p in candidates if p is not plan), default=0.0)
+    return ref_max_fs >= max(16.0, plan.own_font_size * 2.0)
+
+
+def _search_clear_font(
+    plan: _RegionPlan,
+    hi_fs: int,
+    lo_fs: int,
+    config: Config,
+    resolve_center_fn: Callable[..., tuple],
+    is_clear_fn: Callable[[List[np.ndarray], float], bool],
+    *,
+    try_hi_first: bool = False,
+) -> Tuple[Optional[int], Optional[np.ndarray], List[np.ndarray]]:
+    """在 [lo_fs, hi_fs] 内二分查找满足 is_clear_fn 的最大字号与几何框。"""
+    if hi_fs < lo_fs:
+        return None, None, []
+    if try_hi_first:
+        dst_hi, polys_hi, _, _ = _measure_world_geometry(plan, hi_fs, config, resolve_center_fn)
+        if dst_hi is not None and is_clear_fn(polys_hi, float(hi_fs) * _COLLISION_INFLATE_EM):
+            return int(hi_fs), dst_hi, polys_hi
+        hi_fs -= 1
+        if hi_fs < lo_fs:
+            return None, None, []
+
+    best_fs: Optional[int] = None
+    best_dst: Optional[np.ndarray] = None
+    best_polys: List[np.ndarray] = []
+    lo, hi = lo_fs, hi_fs
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        dst_m, polys_m, _, _ = _measure_world_geometry(plan, mid, config, resolve_center_fn)
+        if dst_m is not None and is_clear_fn(polys_m, float(mid) * _COLLISION_INFLATE_EM):
+            best_fs = mid
+            best_dst = dst_m
+            best_polys = polys_m
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return best_fs, best_dst, best_polys
+
+
 def plan_page_font_layout(
     *,
     img_shape: Tuple[int, int],
@@ -754,7 +802,8 @@ def plan_page_font_layout(
     # Step 1: 计算页级基准字号 page_size（仅统计气泡内常规对白，无气泡时回退全部非 SFX 文本）
     # ------------------------------------------------------------------
     non_sfx = [p for p in plans if not p.is_sfx]
-    dialogue = [p for p in non_sfx if p.in_bubble] or non_sfx or plans
+    clean_non_sfx = [p for p in non_sfx if not _is_tiny_noise_plan(p, non_sfx)] or non_sfx
+    dialogue = [p for p in clean_non_sfx if p.in_bubble] or clean_non_sfx or plans
 
     source_median = _median([p.own_font_size for p in dialogue])
     if source_median is None:
@@ -941,43 +990,96 @@ def plan_page_font_layout(
             and p.bubble_field is not None
             and _polys_in_bubble_strict(p.line_polygons, p.bubble_field)
         )
+        # 气泡距离场本身已包含画幅零边约束；贴边出血气泡无需再叠加 2px 页边留白。
+        base_page_margin = 0.0 if require_bubble_fit else 2.0
 
-        def _is_clear(polys: List[np.ndarray], cur_pad: float) -> bool:
-            if not _polys_within_page(polys, img_w, img_h):
-                return False
-            if require_bubble_fit and p.bubble_field is not None and not _polys_in_bubble_strict(polys, p.bubble_field):
-                return False
-            for oi, other in enumerate(plans):
-                if oi == pi or not other.line_polygons:
-                    continue
-                if _polys_overlap(polys, other.line_polygons, pad=cur_pad):
+        def _make_clear_check(page_margin: float) -> Callable[[List[np.ndarray], float], bool]:
+            def _check(polys: List[np.ndarray], cur_pad: float) -> bool:
+                if not _polys_within_page(polys, img_w, img_h, margin=page_margin):
                     return False
-            return True
+                if require_bubble_fit and p.bubble_field is not None and not _polys_in_bubble_strict(polys, p.bubble_field):
+                    return False
+                for oi, other in enumerate(plans):
+                    if oi == pi or not other.line_polygons:
+                        continue
+                    if _polys_overlap(polys, other.line_polygons, pad=cur_pad):
+                        return False
+                return True
 
-        if _is_clear(p.line_polygons, pad):
+            return _check
+
+        is_clear_base = _make_clear_check(base_page_margin)
+        if is_clear_base(p.line_polygons, pad):
             continue
+
+        orig_anchor = p.anchor_mode
+        orig_fs = p.chosen_font_size
 
         # 二分下限放开至 1px：始终找到最大的无重叠/不出界字号，避免卡在半字号导致直接保留越界原字号
-        lo = _HARD_MIN_FONT_SIZE
-        hi = p.chosen_font_size - 1
-        if hi < lo:
-            continue
-        best_fs: Optional[int] = None
-        best_dst: Optional[np.ndarray] = None
-        best_polys: List[np.ndarray] = []
-        while lo <= hi:
-            mid = (lo + hi) // 2
-            dst_m, polys_m, _, _ = _measure_world_geometry(p, mid, config, resolve_center_fn)
-            if dst_m is not None and _is_clear(polys_m, float(mid) * _COLLISION_INFLATE_EM):
-                best_fs = mid
-                best_dst = dst_m
-                best_polys = polys_m
-                lo = mid + 1
-            else:
-                hi = mid - 1
+        best_fs, best_dst, best_polys = _search_clear_font(
+            p, orig_fs - 1, _HARD_MIN_FONT_SIZE, config, resolve_center_fn, is_clear_base
+        )
+        best_anchor = orig_anchor
+
+        # 自由文字/SFX 在 top 锚点下若因贴顶边或紧贴上方文字被迫大幅缩字，尝试切换 center 锚点以保留可读字号
+        center_trigger = max(_MIN_FONT_SIZE, int(round(float(orig_fs) * 0.75)))
+        if (
+            not p.in_bubble
+            and orig_anchor == "top"
+            and (best_fs is None or best_fs < center_trigger)
+        ):
+            p.anchor_mode = "center"
+            try:
+                c_fs, c_dst, c_polys = _search_clear_font(
+                    p,
+                    orig_fs,
+                    _HARD_MIN_FONT_SIZE,
+                    config,
+                    resolve_center_fn,
+                    is_clear_base,
+                    try_hi_first=True,
+                )
+            finally:
+                p.anchor_mode = orig_anchor
+            if c_fs is not None and c_dst is not None and (best_fs is None or c_fs > best_fs):
+                best_fs, best_dst, best_polys = c_fs, c_dst, c_polys
+                best_anchor = "center"
+
+        # 若仍仅因 2px 页边留白导致自由文字/SFX 被压到一半以下（如紧贴边缘的旋转框），放宽页边至 0px 重试
+        tight_trigger = max(_MIN_FONT_SIZE, int(round(float(orig_fs) * 0.5)))
+        if (
+            not p.in_bubble
+            and base_page_margin > 0.0
+            and (best_fs is None or best_fs < tight_trigger)
+        ):
+            is_clear_tight = _make_clear_check(0.0)
+            candidate_anchors = ("top", "center") if orig_anchor == "top" else (orig_anchor,)
+            for cand_anchor in candidate_anchors:
+                p.anchor_mode = cand_anchor
+                try:
+                    t_fs, t_dst, t_polys = _search_clear_font(
+                        p,
+                        orig_fs,
+                        _HARD_MIN_FONT_SIZE,
+                        config,
+                        resolve_center_fn,
+                        is_clear_tight,
+                        try_hi_first=True,
+                    )
+                finally:
+                    p.anchor_mode = orig_anchor
+                if t_fs is not None and t_dst is not None and (best_fs is None or t_fs > best_fs):
+                    best_fs, best_dst, best_polys = t_fs, t_dst, t_polys
+                    best_anchor = cand_anchor
 
         if best_fs is not None and best_dst is not None:
-            logger.debug(f"[PAGE_FONT] clear region={p.index}: {p.chosen_font_size} -> {best_fs}")
+            if best_anchor != orig_anchor:
+                logger.debug(
+                    f"[PAGE_FONT] clear region={p.index}: anchor {orig_anchor}->{best_anchor}, {orig_fs} -> {best_fs}"
+                )
+            else:
+                logger.debug(f"[PAGE_FONT] clear region={p.index}: {orig_fs} -> {best_fs}")
+            p.anchor_mode = best_anchor
             p.chosen_font_size = int(best_fs)
             p.chosen_dst_points = best_dst
             p.line_polygons = best_polys

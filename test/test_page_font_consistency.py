@@ -581,3 +581,86 @@ def test_textline_merge_preserves_det_label_for_page_font_consistency_sfx():
     assert by_text["正常对白乙"].font_size >= 38
     assert by_text["ドキ"].font_size <= 20
     assert by_text["パチ"].font_size <= 20
+
+
+def test_page_font_consistency_ignores_tiny_noise_fragment_and_edge_free_text_collapse():
+    image = np.full((1133, 800, 3), 255, dtype=np.uint8)
+    mask = np.zeros((1133, 800), dtype=np.uint8)
+    cv2.ellipse(mask, (580, 496), (42, 45), 0, 0, 360, 255, -1)
+
+    # Tiny 8x10 residual fragment inside the sole detected bubble must not hijack page_size,
+    # and the top-edge tilted free text block must not be crushed down to ~5px by clear().
+    r_noise = _make_block(575, 482, 583, 492, "咦︙", fs=8, direction="v")
+    r_edge = _make_block(1, 0, 71, 120, "哈啊", fs=60, direction="v")
+    r_edge.angle = -5.0
+
+    config = Config()
+    config.render.layout_mode = "balloon_fill"
+    config.render.disable_auto_wrap = True
+    config.render.page_font_consistency = True
+
+    points = rendering.resize_regions_to_font_size(
+        image,
+        [r_noise, r_edge],
+        config,
+        original_img=image.copy(),
+        skip_text_replacements=True,
+        bubble_mask=mask,
+    )
+
+    assert r_edge.font_size >= 24
+    poly = np.asarray(points[1]).reshape(-1, 2)
+    assert poly[:, 0].min() >= -1.0 and poly[:, 1].min() >= -1.0
+
+
+def test_page_font_consistency_clear_switches_anchor_instead_of_crushing_grazing_sfx():
+    image = np.full((1133, 800, 3), 255, dtype=np.uint8)
+    mask = np.zeros((1133, 800), dtype=np.uint8)
+    cv2.ellipse(mask, (580, 502), (42, 45), 0, 0, 360, 255, -1)
+
+    r_top_sfx = _make_block(694, 428, 800, 604, "哈啊！", fs=70, direction="v")
+    r_top_sfx.det_label = "onomatopoeia"
+    r_dlg = _make_block(562, 470, 598, 534, "咦……", fs=23, direction="v")
+    r_lower_sfx = _make_block(580, 601, 800, 1133, "呜啊啊啊", fs=109, direction="v")
+    r_lower_sfx.det_label = "onomatopoeia"
+
+    config = Config()
+    config.render.layout_mode = "balloon_fill"
+    config.render.disable_auto_wrap = True
+    config.render.page_font_consistency = True
+
+    rendering.resize_regions_to_font_size(
+        image,
+        [r_top_sfx, r_dlg, r_lower_sfx],
+        config,
+        original_img=image.copy(),
+        skip_text_replacements=True,
+        bubble_mask=mask,
+    )
+
+    assert r_lower_sfx.font_size >= 85
+    assert r_top_sfx.font_size >= 40
+
+
+def test_page_font_consistency_edge_touching_bubble_ignores_extra_page_margin():
+    image = np.full((600, 600, 3), 255, dtype=np.uint8)
+    mask = np.zeros((600, 600), dtype=np.uint8)
+    # Bleed bubble touching the top-left corner (0, 0)
+    mask[0:180, 0:140] = 255
+
+    r_bleed = _make_block(2, 2, 136, 176, "你好[BR]世界", fs=42, direction="v")
+    config = Config()
+    config.render.layout_mode = "balloon_fill"
+    config.render.disable_auto_wrap = True
+    config.render.page_font_consistency = True
+
+    rendering.resize_regions_to_font_size(
+        image,
+        [r_bleed],
+        config,
+        original_img=image.copy(),
+        skip_text_replacements=True,
+        bubble_mask=mask,
+    )
+
+    assert r_bleed.font_size >= 36
