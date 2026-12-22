@@ -568,6 +568,11 @@
 - **备用OCR (secondary_ocr)**：第二个 OCR 模型（混合 OCR 时使用）
   - **日漫推荐**：主 OCR 为 `48px` 时，备用 OCR 设为 `mocr`
 
+- **文字颜色识别 (text_color_mode)**：独立控制文字前景色与描边色的估计方式（默认：`image`）
+  - `image`（原图分析，推荐）：直接从原图像素计算文字颜色与描边，零额外模型下载、零显存占用、CPU 上速度极快；配合 `hayai_ocr`、`paddleocr_vl`、`paddleocr`、`mocr`、`openai_ocr`、`gemini_ocr` 等 OCR 使用时不再依赖 `48px` 模型
+  - `48px`（48px 模型，兼容）：使用独立的 48px 神经网络测色器（复用 `models/ocr/ocr_ar_48px.ckpt`）；当主 OCR 本身已为 `48px`/`32px`/`48px_ctc` 且未触发非原生备用 OCR 时会自动跳过重复推理
+  - 若在排版设置中手动指定了 `font_color`，仍以手动指定的颜色为准
+
 - **最小文本长度 (min_text_length)**：最小文本长度（过滤掉长度小于此值的文本）
 
 - **忽略非气泡文本 (ignore_bubble)**：智能过滤非对话框区域的文本

@@ -710,6 +710,12 @@ Older versions grouped the interface into broad settings tabs. In the current de
   - Current UI location: `Settings` -> `OCR` -> `Secondary OCR`
   - For Japanese manga, if the primary OCR is `48px`, `mocr` is a good secondary OCR
 
+- **`Text Color Estimation` (`text_color_mode`)**: choose how foreground text and outline colors are estimated (default: `image`).
+  - Current UI location: `Settings` -> `OCR` -> `Text Color Estimation`
+  - `image` (`Image Analysis (Recommended)`): estimates foreground and outline colors directly from the original image pixels with zero extra model downloads, zero VRAM overhead, and fast CPU execution; removes the `48px` color-model dependency from `hayai_ocr`, `paddleocr_vl`, `paddleocr`, `mocr`, `openai_ocr`, and `gemini_ocr`
+  - `48px` (`48px Model (Legacy)`): runs the standalone 48px neural color estimator (reusing `models/ocr/ocr_ar_48px.ckpt`); automatically skips duplicate inference when the OCR engine already produces native 48px/32px colors
+  - Explicit `render.font_color` overrides still take precedence over automatic color estimation
+
 - **`Minimum Text Length` (`min_text_length`)**: minimum text length; shorter text is filtered out.
   - Current UI location: `Settings` -> `OCR` -> `Minimum Text Length`
 
