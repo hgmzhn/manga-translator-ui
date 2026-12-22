@@ -541,3 +541,12 @@ def test_text_color_mode_config_validation_and_locales():
     for path in sorted(locales_dir.glob("*.json")):
         data = json.loads(path.read_text(encoding="utf-8"))
         assert required_keys.issubset(data.keys()), f"Missing text_color_mode keys in {path.name}"
+
+    layout_path = Path(__file__).resolve().parents[1] / "desktop_qt_ui" / "ui" / "main_page" / "settings_tab_layout.json"
+    layout = json.loads(layout_path.read_text(encoding="utf-8"))
+    ocr_tab = next(tab for tab in layout["tabs"] if tab["title"] == "OCR")
+    items = ocr_tab["items"]
+    advanced_idx = next(
+        i for i, item in enumerate(items) if isinstance(item, dict) and item.get("kind") == "divider" and item.get("title") == "Advanced"
+    )
+    assert items.index("ocr.text_color_mode") > advanced_idx
