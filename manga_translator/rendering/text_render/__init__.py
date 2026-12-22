@@ -63,6 +63,7 @@ from ._render import (
     get_string_height,
     get_string_width,
     measure_rich_text_horizontal,
+    measure_rich_text_line_boxes,
     measure_rich_text_metrics,
     measure_rich_text_vertical,
     put_text_horizontal,
