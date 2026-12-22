@@ -1153,7 +1153,10 @@ def _resolve_region_layout_center(
     config: Config,
     anchor_mode: str = 'top',
     render_value=None,
+    center_override: Optional[tuple] = None,
 ) -> tuple:
+    if center_override is not None:
+        return (float(center_override[0]), float(center_override[1]))
     if anchor_mode in ('center', 'center_box'):
         return tuple(region.center)
     if anchor_mode != 'top':
@@ -1185,6 +1188,7 @@ def _calc_region_dst_points_for_font(
     letter_spacing_multiplier: float,
     config: Config,
     anchor_mode: str = 'top',
+    center_override: Optional[tuple] = None,
 ) -> Optional[np.ndarray]:
     # F24：富文本渲染值在此解析一次；锚点计算与 dst 计算（以及掩码二分的
     # 每一步）复用同一实例，不再重复解析 dict。
@@ -1201,6 +1205,7 @@ def _calc_region_dst_points_for_font(
         config=config,
         anchor_mode=anchor_mode,
         render_value=render_value,
+        center_override=center_override,
     )
     dst_points, body_world = calc_box_from_font(
         int(max(font_size, 1)),
@@ -1304,7 +1309,12 @@ def _finalize_region_font_sizes(
 ) -> None:
     """Apply global size settings once, then measure with the final rich-text styles."""
     for index, (region, anchor_mode) in enumerate(zip(text_regions, anchor_modes)):
-        if region is None or anchor_mode is None:
+        if region is None:
+            continue
+        center_override = getattr(region, '_page_font_center_override', None)
+        if hasattr(region, '_page_font_center_override'):
+            delattr(region, '_page_font_center_override')
+        if anchor_mode is None:
             continue
         if not skip_font_scaling:
             region.font_size = _apply_final_font_constraints(region.font_size, config)
@@ -1320,6 +1330,7 @@ def _finalize_region_font_sizes(
                 letter_spacing_multiplier=_resolve_letter_spacing_multiplier(region, config),
                 config=config,
                 anchor_mode=anchor_mode,
+                center_override=center_override,
             )
         except Exception as exc:
             logger.exception(f"Final font measurement failed for region {index}: {exc}")

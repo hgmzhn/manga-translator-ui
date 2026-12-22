@@ -664,3 +664,41 @@ def test_page_font_consistency_edge_touching_bubble_ignores_extra_page_margin():
     )
 
     assert r_bleed.font_size >= 36
+
+
+def test_page_font_consistency_shifts_to_bubble_center_for_clipped_bubble_mask():
+    image = np.full((900, 700, 3), 255, dtype=np.uint8)
+    mask = np.zeros((900, 700), dtype=np.uint8)
+    # Normal peer bubble so page_size stays near 25
+    cv2.ellipse(mask, (480, 300), (75, 140), 0, 0, 360, 255, -1)
+    # Speech bubble whose right side is clipped flat at x=212 across a panel gutter
+    cv2.ellipse(mask, (176, 322), (71, 140), 0, 0, 360, 255, -1)
+    mask[330:, 212:] = 0
+
+    r_peer = _make_block(445, 200, 515, 400, "我会接纳[BR]诗织小姐的灵魂", fs=25, direction="v")
+    r_clipped = _make_block(152, 212, 229, 432, "真的非常感谢你[BR]沙月", fs=25, direction="v")
+    r_clipped.default_stroke_width = 0.07
+    r_peer.default_stroke_width = 0.07
+
+    config = Config()
+    config.render.layout_mode = "balloon_fill"
+    config.render.disable_auto_wrap = True
+    config.render.page_font_consistency = True
+    config.render.stroke_width = 0.07
+
+    points = rendering.resize_regions_to_font_size(
+        image,
+        [r_peer, r_clipped],
+        config,
+        original_img=image.copy(),
+        skip_text_replacements=True,
+        bubble_mask=mask,
+    )
+
+    assert r_clipped.font_size >= 20
+    assert not hasattr(r_clipped, "_page_font_center_override")
+    poly = np.asarray(points[1]).reshape(-1, 2)
+    assert float(poly[:, 0].mean()) < 185.0
+    x0, y0 = int(np.floor(poly[:, 0].min())), int(np.floor(poly[:, 1].min()))
+    x1, y1 = int(np.ceil(poly[:, 0].max())), int(np.ceil(poly[:, 1].max()))
+    assert np.all(mask[y0:y1, x0:x1] > 0)

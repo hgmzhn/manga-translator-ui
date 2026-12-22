@@ -118,6 +118,8 @@ class _RegionPlan:
     balloon_group_id: int
     bubble_field: Optional[_BubbleDistanceField]
     anchor_mode: str
+    bubble_local_center: Optional[Tuple[float, float]] = None
+    center_override: Optional[Tuple[float, float]] = None
     chosen_font_size: int = 12
     chosen_dst_points: Optional[np.ndarray] = None
     line_polygons: List[np.ndarray] = field(default_factory=list)
@@ -316,6 +318,17 @@ def _ocr_box_bubble_coverage(
     return float(inside) / float(total)
 
 
+def _bubble_crop_center(crop: Optional[BubbleMaskCrop]) -> Optional[Tuple[float, float]]:
+    """计算单个气泡裁剪掩码的前景质心（世界坐标），避免细长对话尾巴拉偏中心。"""
+    if crop is None or crop.mask is None or crop.mask.size == 0:
+        return None
+    moments = cv2.moments((crop.mask > 0).astype(np.uint8), binaryImage=True)
+    m00 = float(moments["m00"])
+    if m00 <= 0.0:
+        return None
+    return (float(crop.x0) + float(moments["m10"]) / m00, float(crop.y0) + float(moments["m01"]) / m00)
+
+
 def _measure_world_geometry(
     plan: _RegionPlan,
     font_size: int,
@@ -367,16 +380,19 @@ def _measure_world_geometry(
     else:
         shifted_boxes = raw_boxes
 
-    anchor = resolve_center_fn(
-        region=region,
-        font_size=fs,
-        render_horizontally=plan.is_horizontal,
-        line_spacing_multiplier=plan.line_spacing,
-        letter_spacing_multiplier=plan.letter_spacing,
-        config=config,
-        anchor_mode=plan.anchor_mode,
-        render_value=plan.render_value,
-    )
+    if plan.center_override is not None:
+        anchor = (float(plan.center_override[0]), float(plan.center_override[1]))
+    else:
+        anchor = resolve_center_fn(
+            region=region,
+            font_size=fs,
+            render_horizontally=plan.is_horizontal,
+            line_spacing_multiplier=plan.line_spacing,
+            letter_spacing_multiplier=plan.letter_spacing,
+            config=config,
+            anchor_mode=plan.anchor_mode,
+            render_value=plan.render_value,
+        )
     cx, cy = float(anchor[0]), float(anchor[1])
     half_w = req_w / 2.0
     half_h = req_h / 2.0
@@ -759,6 +775,7 @@ def plan_page_font_layout(
                 else None
             )
         in_bubble = bfield is not None
+        bubble_local_center = _bubble_crop_center(rcrop) if in_bubble else None
         group_id = _lookup_balloon_group_id(rcrop, group_labels, region) if in_bubble else 0
         is_sfx = str(getattr(region, "det_label", "") or "").lower() == "onomatopoeia"
 
@@ -788,6 +805,7 @@ def plan_page_font_layout(
                 balloon_group_id=group_id,
                 bubble_field=bfield,
                 anchor_mode=eff_anchor,
+                bubble_local_center=bubble_local_center,
             )
         )
 
@@ -935,6 +953,55 @@ def plan_page_font_layout(
                     fitted_in_bubble = True
                 else:
                     p.anchor_mode = "center"
+
+            # 若仍远低于 0.9 * target_fs（如气泡掩码在分格线处单侧截断导致 OCR 中心偏离掩码中心），
+            # 再尝试以本块气泡掩码中心（优先仅做垂直于行方向的平移）在气泡内重新寻优。
+            if p.bubble_local_center is not None and (not fitted_in_bubble or int(held_fs) < near_floor):
+                base_cx, base_cy = float(p.region.center[0]), float(p.region.center[1])
+                mcx, mcy = p.bubble_local_center
+                raw_candidates = (
+                    [(base_cx, mcy), (mcx, mcy)] if p.is_horizontal else [(mcx, base_cy), (mcx, mcy)]
+                )
+                candidates: List[Tuple[float, float]] = []
+                for cand in raw_candidates:
+                    if math.hypot(cand[0] - base_cx, cand[1] - base_cy) < 1.0:
+                        continue
+                    if any(math.hypot(cand[0] - prev[0], cand[1] - prev[1]) < 1.0 for prev in candidates):
+                        continue
+                    candidates.append(cand)
+
+                prev_anchor = p.anchor_mode
+                best_center: Optional[Tuple[float, float]] = None
+                for cand in candidates:
+                    if fitted_in_bubble and int(held_fs) >= target_fs:
+                        break
+                    p.anchor_mode = "center"
+                    p.center_override = cand
+                    try:
+                        cand_lo = (int(held_fs) + 1) if fitted_in_bubble else _HARD_MIN_FONT_SIZE
+                        cand_fs, cand_dst, cand_polys = _binary_search_bubble_font(
+                            p, cand_lo, target_fs, 0.0, config, resolve_center_fn
+                        )
+                    finally:
+                        p.anchor_mode = prev_anchor
+                        p.center_override = best_center
+                    min_gain = 0 if (not fitted_in_bubble or int(held_fs) < _MIN_FONT_SIZE) else 2
+                    if (
+                        cand_fs is not None
+                        and cand_dst is not None
+                        and (not fitted_in_bubble or cand_fs > int(held_fs) + min_gain)
+                    ):
+                        old_fs = held_fs
+                        held_fs, held_dst, held_polys = cand_fs, cand_dst, cand_polys
+                        fitted_in_bubble = True
+                        best_center = cand
+                        logger.debug(
+                            f"[PAGE_FONT] bubble-center region={p.index}: "
+                            f"({base_cx:.1f},{base_cy:.1f})->({cand[0]:.1f},{cand[1]:.1f}), {old_fs} -> {cand_fs}"
+                        )
+                if best_center is not None:
+                    p.anchor_mode = "center"
+                    p.center_override = best_center
 
             if not fitted_in_bubble or held_fs is None or held_dst is None:
                 # 极端退化情况（例如气泡掩码极端狭窄或锚点偏移出掩码）：以 1px 最小化越界
@@ -1124,6 +1191,10 @@ def plan_page_font_layout(
     # Step 5: 写回 region.font_size / anchor_modes / dst_points_list
     # ------------------------------------------------------------------
     for p in plans:
+        if p.center_override is not None:
+            p.region._page_font_center_override = p.center_override
+        elif hasattr(p.region, "_page_font_center_override"):
+            delattr(p.region, "_page_font_center_override")
         p.region.font_size = int(max(1, p.chosen_font_size))
         anchor_modes[p.index] = p.anchor_mode
         if p.chosen_dst_points is not None:
