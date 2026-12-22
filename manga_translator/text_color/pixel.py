@@ -591,8 +591,18 @@ def _detect_enclosed_outlined(
                 tot_band_cc += ba
                 if bi in touch_ids:
                     wrap_band_cc += ba
-            if tot_band_cc > 0 and (float(wrap_band_cc) / float(tot_band_cc)) < 0.82:
-                continue
+            if tot_band_cc > 0:
+                wrap_ratio = float(wrap_band_cc) / float(tot_band_cc)
+                if wrap_ratio < 0.75:
+                    continue
+                if wrap_ratio < 0.90 and touch_ids:
+                    # Exclude detached non-wrapping art specks (e.g. a nearby highlight
+                    # caught in page_mask) from distorting span/near metrics when the
+                    # text outline itself wraps cleanly.
+                    wrapped_mask = np.isin(blbl_in, list(touch_ids))
+                    if int(np.count_nonzero(wrapped_mask)) >= 24:
+                        band_in_block = wrapped_mask
+                        band_in_u8 = band_in_block.astype(np.uint8) * 255
 
         stroke_pixels = crop_rgb[glyphs_u8 > 0]
         raw_stroke_med = _median_rgb(stroke_pixels)

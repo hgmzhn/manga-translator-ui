@@ -146,6 +146,30 @@ def test_pixel_estimator_enclosed_and_outer_ring_outlines():
     assert _max_diff(est_lt_bub.bg, (12, 12, 12)) <= 15
 
 
+def test_pixel_estimator_ignores_detached_highlight_speck_for_outlined_text():
+    img = np.full((260, 140, 3), (72, 58, 86), dtype=np.uint8)
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    glyph = np.zeros((260, 140), dtype=np.uint8)
+    cv2.putText(glyph, "HI", (40, 92), font, 1.4, 255, 3, cv2.LINE_AA)
+    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+    halo = cv2.dilate((glyph > 127).astype(np.uint8) * 255, k)
+    img[halo > 0] = (252, 250, 254)
+    img[glyph > 127] = (12, 12, 12)
+
+    # Detached bright highlight caught far below inside the same page_mask (~20% of band area)
+    cv2.circle(img, (70, 210), 8, (252, 250, 254), -1)
+    page_mask = np.zeros((260, 140), dtype=np.uint8)
+    page_mask[halo > 0] = 255
+    cv2.circle(page_mask, (70, 210), 8, 255, -1)
+    pts = np.array([[28, 42], [112, 42], [112, 228], [28, 228]], dtype=np.int32)
+
+    est = estimate_text_color(img, pts, page_mask=page_mask)
+    assert est.has_outline is True
+    assert est.confidence == "high"
+    assert _max_diff(est.fg, (12, 12, 12)) <= 18
+    assert _max_diff(est.bg, (252, 250, 254)) <= 18
+
+
 def test_pixel_estimator_rejects_closed_loop_counters_and_keeps_ellipsis_outline():
     # Plain text made entirely of closed-loop characters must NOT invert to white-with-black-outline
     img_loops, pts_loops = _render_text_sample(
