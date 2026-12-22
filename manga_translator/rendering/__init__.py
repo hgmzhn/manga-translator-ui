@@ -37,6 +37,7 @@ from .chinese_linebreak import (
     bubble_mask_overflow_pixels,
     choose_chinese_bubble_linebreak_with_trace,
     download_chinese_linebreak_models_if_enabled,
+    is_chinese_linebreak_debug_recording,
 )
 from .text_replacement_layout import prepare_text_replacements_for_layout, sync_translation_raw_from_layout
 from .text_render_eng import apply_manga2eng_line_breaks
@@ -1943,14 +1944,19 @@ def _layout_regions_to_font_size(
                                 stroke_width=_resolve_region_stroke_width(region, config),
                             )
                             total_budget = float(single_width if render_horizontally else single_height)
-                            linebreak_snapshot = build_chinese_linebreak_debug_snapshot(
-                                no_br_source_text,
-                                font_size=preferred_font_size,
-                                target_segments=candidate_n,
-                                total_budget=total_budget,
-                                line_budget=line_budget,
-                                horizontal=render_horizontally,
-                                letter_spacing=letter_spacing_multiplier,
+                            record_semantic_debug = is_chinese_linebreak_debug_recording(config)
+                            linebreak_snapshot = (
+                                build_chinese_linebreak_debug_snapshot(
+                                    no_br_source_text,
+                                    font_size=preferred_font_size,
+                                    target_segments=candidate_n,
+                                    total_budget=total_budget,
+                                    line_budget=line_budget,
+                                    horizontal=render_horizontally,
+                                    letter_spacing=letter_spacing_multiplier,
+                                )
+                                if record_semantic_debug
+                                else None
                             )
 
                             original_candidate_text = region.translation
@@ -2015,70 +2021,71 @@ def _layout_regions_to_font_size(
                                 preferred_dst_points = chosen_semantic_candidate.dst_points
                                 preferred_fits = chosen_semantic_candidate.fits
                                 overflow_candidate_dst_points = None if preferred_fits else chosen_semantic_candidate.dst_points
-                                append_chinese_linebreak_debug_record(
-                                    config,
-                                    {
-                                        "stage": "bubble_mask_choice",
-                                        "region_index": region_idx,
-                                        "input": no_br_source_text,
-                                        "current_candidate": original_candidate_text,
-                                        "direction": "h" if render_horizontally else "v",
-                                        "font_size": preferred_font_size,
-                                        "target_segments": expected_candidate_n,
-                                        "ocr_box_xywh": np.asarray(region.xywh).tolist() if getattr(region, "xywh", None) is not None else None,
-                                        "ocr_box_size": {"width": float(line_box_width), "height": float(line_box_height)},
-                                        "bubble_inscribed_rect": {
-                                            "width": float(bubble_w),
-                                            "height": float(bubble_h),
-                                            "line_budget": float(line_budget),
-                                        },
-                                        "single_line_required": {"width": float(single_width), "height": float(single_height)},
-                                        "total_budget": float(total_budget),
-                                        "mask": {
-                                            "encoding": "png_base64",
-                                            "width": int(region_bubble_mask.shape[1]) if region_bubble_mask is not None else 0,
-                                            "height": int(region_bubble_mask.shape[0]) if region_bubble_mask is not None else 0,
-                                            "nonzero_pixels": int(np.count_nonzero(region_bubble_mask)) if region_bubble_mask is not None else 0,
-                                            "data": _encode_mask_png_base64(region_bubble_mask),
-                                        },
-                                        "linebreak_snapshot": linebreak_snapshot,
-                                        "selected": {
-                                            "text_with_br": chosen_semantic_candidate.text_with_br,
-                                            "segments": int(chosen_semantic_candidate.n_segments),
-                                            "required": {
-                                                "width": float(chosen_semantic_candidate.required_width),
-                                                "height": float(chosen_semantic_candidate.required_height),
+                                if record_semantic_debug:
+                                    append_chinese_linebreak_debug_record(
+                                        config,
+                                        {
+                                            "stage": "bubble_mask_choice",
+                                            "region_index": region_idx,
+                                            "input": no_br_source_text,
+                                            "current_candidate": original_candidate_text,
+                                            "direction": "h" if render_horizontally else "v",
+                                            "font_size": preferred_font_size,
+                                            "target_segments": expected_candidate_n,
+                                            "ocr_box_xywh": np.asarray(region.xywh).tolist() if getattr(region, "xywh", None) is not None else None,
+                                            "ocr_box_size": {"width": float(line_box_width), "height": float(line_box_height)},
+                                            "bubble_inscribed_rect": {
+                                                "width": float(bubble_w),
+                                                "height": float(bubble_h),
+                                                "line_budget": float(line_budget),
                                             },
-                                            "fits": bool(chosen_semantic_candidate.fits),
-                                            "overflow_pixels": int(chosen_semantic_candidate.overflow_pixels),
-                                            "dst_points": np.asarray(chosen_semantic_candidate.dst_points).tolist()
-                                            if chosen_semantic_candidate.dst_points is not None
-                                            else None,
-                                        },
-                                        "candidate_evaluations": semantic_choice.evaluations,
-                                        "candidates": [
-                                            {
-                                                "rank": rank,
-                                                "score": list(score),
-                                                "selected": candidate.text_with_br == chosen_semantic_candidate.text_with_br,
-                                                "text_with_br": candidate.text_with_br,
-                                                "segments": int(candidate.n_segments),
-                                                "semantic_penalty": int(score[1]),
+                                            "single_line_required": {"width": float(single_width), "height": float(single_height)},
+                                            "total_budget": float(total_budget),
+                                            "mask": {
+                                                "encoding": "png_base64",
+                                                "width": int(region_bubble_mask.shape[1]) if region_bubble_mask is not None else 0,
+                                                "height": int(region_bubble_mask.shape[0]) if region_bubble_mask is not None else 0,
+                                                "nonzero_pixels": int(np.count_nonzero(region_bubble_mask)) if region_bubble_mask is not None else 0,
+                                                "data": _encode_mask_png_base64(region_bubble_mask),
+                                            },
+                                            "linebreak_snapshot": linebreak_snapshot,
+                                            "selected": {
+                                                "text_with_br": chosen_semantic_candidate.text_with_br,
+                                                "segments": int(chosen_semantic_candidate.n_segments),
                                                 "required": {
-                                                    "width": float(candidate.required_width),
-                                                    "height": float(candidate.required_height),
+                                                    "width": float(chosen_semantic_candidate.required_width),
+                                                    "height": float(chosen_semantic_candidate.required_height),
                                                 },
-                                                "fits": bool(candidate.fits),
-                                                "overflow_pixels": int(candidate.overflow_pixels),
-                                                "dst_points": np.asarray(candidate.dst_points).tolist()
-                                                if candidate.dst_points is not None
+                                                "fits": bool(chosen_semantic_candidate.fits),
+                                                "overflow_pixels": int(chosen_semantic_candidate.overflow_pixels),
+                                                "dst_points": np.asarray(chosen_semantic_candidate.dst_points).tolist()
+                                                if chosen_semantic_candidate.dst_points is not None
                                                 else None,
-                                            }
-                                            for rank, (score, candidate) in enumerate(semantic_choice.candidates, start=1)
-                                        ],
-                                    },
-                                )
-                            else:
+                                            },
+                                            "candidate_evaluations": semantic_choice.evaluations,
+                                            "candidates": [
+                                                {
+                                                    "rank": rank,
+                                                    "score": list(score),
+                                                    "selected": candidate.text_with_br == chosen_semantic_candidate.text_with_br,
+                                                    "text_with_br": candidate.text_with_br,
+                                                    "segments": int(candidate.n_segments),
+                                                    "semantic_penalty": int(score[1]),
+                                                    "required": {
+                                                        "width": float(candidate.required_width),
+                                                        "height": float(candidate.required_height),
+                                                    },
+                                                    "fits": bool(candidate.fits),
+                                                    "overflow_pixels": int(candidate.overflow_pixels),
+                                                    "dst_points": np.asarray(candidate.dst_points).tolist()
+                                                    if candidate.dst_points is not None
+                                                    else None,
+                                                }
+                                                for rank, (score, candidate) in enumerate(semantic_choice.candidates, start=1)
+                                            ],
+                                        },
+                                    )
+                            elif record_semantic_debug:
                                 append_chinese_linebreak_debug_record(
                                     config,
                                     {

@@ -284,6 +284,10 @@ _enabled_notice_logged = False
 _download_lock: Optional[asyncio.Lock] = None
 _unit_cache: dict[str, Tuple["SemanticUnit", ...]] = {}
 _MAX_UNIT_CACHE_SIZE = 2048
+_MAX_EXACT_PARTITION_COMBINATIONS = 256
+_MAX_PARTITION_CANDIDATES = 64
+_MAX_DP_PARTITION_LINES = 128
+_MAX_BUBBLE_LINEBREAK_CANDIDATES = 512
 _inference_fallback_log_cache: set[tuple[str, str]] = set()
 _MAX_INFERENCE_FALLBACK_LOG_CACHE_SIZE = 256
 _BR_RE = re.compile(r"\s*(\[BR\]|<br>|【BR】)\s*", re.IGNORECASE)
@@ -756,31 +760,217 @@ def layout_chinese_cjk_candidates(
         candidates.append((budget, lines, metrics))
     return candidates
 
+def _build_partition_from_cuts(lines: list[str], cut_positions: Tuple[int, ...]) -> list[str]:
+    boundaries = (0, *cut_positions, len(lines))
+    return [
+        "".join(lines[boundaries[index] : boundaries[index + 1]])
+        for index in range(len(boundaries) - 1)
+    ]
+
+
+def _dp_balanced_partition_cuts(
+    prefix: list[float],
+    target: int,
+    *,
+    mode: str = "l2",
+    segment_ratios: Optional[list[float]] = None,
+) -> Optional[Tuple[int, ...]]:
+    count = len(prefix) - 1
+    if target <= 1 or count <= target:
+        return None
+    total = prefix[count]
+    if total <= 0:
+        return None
+
+    if segment_ratios is not None and len(segment_ratios) == target:
+        ratio_sum = sum(segment_ratios)
+        ideals = [total * (ratio / ratio_sum) for ratio in segment_ratios]
+    else:
+        ideals = [total / target] * target
+
+    inf = float("inf")
+    dp = [[inf] * (count + 1) for _ in range(target + 1)]
+    parent = [[-1] * (count + 1) for _ in range(target + 1)]
+    dp[0][0] = 0.0
+
+    for seg in range(1, target + 1):
+        ideal = ideals[seg - 1]
+        min_end = seg
+        max_end = count - (target - seg)
+        for end in range(min_end, max_end + 1):
+            min_prev = seg - 1
+            max_prev = end - 1
+            best_cost = inf
+            best_prev = -1
+            for prev in range(min_prev, max_prev + 1):
+                prev_cost = dp[seg - 1][prev]
+                if prev_cost >= best_cost:
+                    continue
+                seg_len = prefix[end] - prefix[prev]
+                if mode == "minimax":
+                    cost = prev_cost if prev_cost >= seg_len else seg_len
+                else:
+                    diff = seg_len - ideal
+                    cost = prev_cost + diff * diff
+                if cost < best_cost:
+                    best_cost = cost
+                    best_prev = prev
+            dp[seg][end] = best_cost
+            parent[seg][end] = best_prev
+
+    if parent[target][count] < 0:
+        return None
+
+    cuts: list[int] = []
+    curr = count
+    for seg in range(target, 1, -1):
+        prev = parent[seg][curr]
+        if prev <= 0 or prev >= curr:
+            return None
+        cuts.append(prev)
+        curr = prev
+    cuts.reverse()
+    return tuple(cuts)
+
+
+def _greedy_prefix_partition_cuts(
+    prefix: list[float],
+    target: int,
+    segment_ratios: Optional[list[float]] = None,
+) -> Tuple[int, ...]:
+    count = len(prefix) - 1
+    total = prefix[count]
+    if segment_ratios is not None and len(segment_ratios) == target:
+        ratio_sum = sum(segment_ratios)
+        cumulative_targets: list[float] = []
+        acc = 0.0
+        for ratio in segment_ratios[:-1]:
+            acc += total * (ratio / ratio_sum)
+            cumulative_targets.append(acc)
+    else:
+        cumulative_targets = [total * (seg / target) for seg in range(1, target)]
+
+    cuts: list[int] = []
+    prev = 0
+    for idx, goal in enumerate(cumulative_targets, start=1):
+        min_pos = prev + 1
+        max_pos = count - (target - idx)
+        # 二分查找最接近 goal 的前缀切分点
+        lo, hi = min_pos, max_pos
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if prefix[mid] < goal:
+                lo = mid + 1
+            else:
+                hi = mid
+        best_pos = lo
+        if best_pos > min_pos and abs(prefix[best_pos - 1] - goal) < abs(prefix[best_pos] - goal):
+            best_pos -= 1
+        cuts.append(best_pos)
+        prev = best_pos
+    return tuple(cuts)
+
+
+def _bounded_partition_cuts(
+    lines: list[str],
+    target: int,
+    *,
+    weights: Optional[list[float]] = None,
+    max_candidates: int = _MAX_PARTITION_CANDIDATES,
+) -> list[Tuple[int, ...]]:
+    count = len(lines)
+    if weights is not None and len(weights) == count:
+        line_weights = [max(1.0, float(value)) for value in weights]
+    else:
+        line_weights = [float(max(1, _visible_line_length(line))) for line in lines]
+
+    prefix = [0.0]
+    running = 0.0
+    for weight in line_weights:
+        running += weight
+        prefix.append(running)
+
+    # 针对矩形与椭圆气泡构造几组长度分布模板（均匀、中间偏宽、首尾倾斜）
+    center = (target - 1) / 2.0
+    half_span = max(1.0, center)
+    oval_mild = [0.85 + 0.30 * (1.0 - abs(i - center) / half_span) for i in range(target)]
+    oval_strong = [0.70 + 0.60 * (1.0 - abs(i - center) / half_span) for i in range(target)]
+    front_heavy = [1.15 - 0.30 * (i / max(1, target - 1)) for i in range(target)]
+    back_heavy = [0.85 + 0.30 * (i / max(1, target - 1)) for i in range(target)]
+    profiles: list[Optional[list[float]]] = [None, oval_mild, oval_strong, front_heavy, back_heavy]
+
+    selected: list[Tuple[int, ...]] = []
+    seen_cuts: set[Tuple[int, ...]] = set()
+
+    def add_cuts(cuts: Optional[Tuple[int, ...]]) -> None:
+        if cuts is None or len(cuts) != target - 1:
+            return
+        if cuts in seen_cuts or len(selected) >= max_candidates:
+            return
+        seen_cuts.add(cuts)
+        selected.append(cuts)
+
+    if count <= _MAX_DP_PARTITION_LINES:
+        add_cuts(_dp_balanced_partition_cuts(prefix, target, mode="l2"))
+        add_cuts(_dp_balanced_partition_cuts(prefix, target, mode="minimax"))
+        for profile in profiles[1:]:
+            add_cuts(_dp_balanced_partition_cuts(prefix, target, mode="l2", segment_ratios=profile))
+    for profile in profiles:
+        add_cuts(_greedy_prefix_partition_cuts(prefix, target, segment_ratios=profile))
+
+    # 在最优种子切分点周围做单步局部扰动，保留气泡边界适配的微调空间，同时严格封顶候选数量
+    seeds = list(selected)
+    for seed in seeds:
+        if len(selected) >= max_candidates:
+            break
+        for pos_idx in range(len(seed)):
+            lower = 1 if pos_idx == 0 else seed[pos_idx - 1] + 1
+            upper = (count - 1) if pos_idx == len(seed) - 1 else seed[pos_idx + 1] - 1
+            for delta in (-1, 1):
+                shifted = seed[pos_idx] + delta
+                if lower <= shifted <= upper:
+                    candidate = seed[:pos_idx] + (shifted,) + seed[pos_idx + 1 :]
+                    add_cuts(candidate)
+                    if len(selected) >= max_candidates:
+                        break
+            if len(selected) >= max_candidates:
+                break
+
+    return selected
+
+
 def _merge_lines_to_target_segments(
     lines: list[str],
     target_segments: int,
+    *,
+    weights: Optional[list[float]] = None,
+    max_candidates: int = _MAX_PARTITION_CANDIDATES,
 ) -> list[list[str]]:
-    """枚举已有语义断点的全部目标分区，不在此处做评分或择优。
+    """生成已有语义断点的目标段数分区。
 
-    ``lines`` 是语义布局已经暴露出的合法断点序列。函数只删除其中的
-    一部分断点，生成所有连续分区；候选的语义代价、像素均匀度和气泡
-    适配统一交给调用方评估，避免在生成阶段偷偷丢掉语义更好的方案。
+    ``lines`` 是语义布局已经暴露出的合法断点序列。当总组合数
+    C(len(lines)-1, target-1) 不超过上限时做全量枚举；超过上限时改用
+    动态规划/前缀均衡切分加局部扰动生成有界候选集，避免长台词触发组合爆炸导致 OOM。
     """
     target = max(1, int(target_segments))
     count = len(lines)
     if target <= 1 or count <= target:
         return []
 
-    candidates: list[list[str]] = []
-    for cut_positions in combinations(range(1, count), target - 1):
-        boundaries = (0, *cut_positions, count)
-        candidates.append(
-            [
-                "".join(lines[boundaries[index] : boundaries[index + 1]])
-                for index in range(target)
-            ]
-        )
-    return candidates
+    total_combinations = math.comb(count - 1, target - 1)
+    if total_combinations <= _MAX_EXACT_PARTITION_COMBINATIONS:
+        return [
+            _build_partition_from_cuts(lines, cut_positions)
+            for cut_positions in combinations(range(1, count), target - 1)
+        ]
+
+    bounded_cuts = _bounded_partition_cuts(
+        lines,
+        target,
+        weights=weights,
+        max_candidates=max(1, int(max_candidates)),
+    )
+    return [_build_partition_from_cuts(lines, cut_positions) for cut_positions in bounded_cuts]
 
 def _make_measure(font_size: int, horizontal: bool, letter_spacing: float) -> Callable[[str], int]:
     if horizontal:
@@ -942,31 +1132,47 @@ def choose_chinese_bubble_linebreak_with_trace(
     seen: set[str] = set()
     target = max(1, int(target_segments))
 
-    def add_candidate(candidate_text: str, source: dict[str, Any]) -> None:
+    def add_candidate(candidate_text: str, source: dict[str, Any]) -> bool:
         if not candidate_text or candidate_text in seen:
-            return
+            return False
+        if len(candidate_items) >= _MAX_BUBBLE_LINEBREAK_CANDIDATES:
+            return False
         seen.add(candidate_text)
         candidate_items.append((candidate_text, source))
+        return True
 
     add_candidate(current_text, {"source": "current"})
     measure = _make_measure(font_size, horizontal, letter_spacing)
 
-    for budget, lines, metrics in layout_chinese_cjk_candidates(
+    budget_layouts = layout_chinese_cjk_candidates(
         font_size,
         source_text,
         budgets,
         horizontal=horizontal,
         letter_spacing=letter_spacing,
-    ):
+    )
+    for budget, lines, metrics in budget_layouts:
         add_candidate(
             "[BR]".join(lines),
             {"source": "budget", "budget": budget, "lines": lines, "metrics": metrics},
         )
+
+    for budget, lines, metrics in budget_layouts:
+        if len(candidate_items) >= _MAX_BUBBLE_LINEBREAK_CANDIDATES:
+            break
         if len(lines) > target:
+            remaining_quota = _MAX_BUBBLE_LINEBREAK_CANDIDATES - len(candidate_items)
             for partition_index, merged_lines in enumerate(
-                _merge_lines_to_target_segments(lines, target),
+                _merge_lines_to_target_segments(
+                    lines,
+                    target,
+                    weights=[float(m) for m in metrics] if len(metrics) == len(lines) else None,
+                    max_candidates=min(_MAX_PARTITION_CANDIDATES, remaining_quota),
+                ),
                 start=1,
             ):
+                if len(candidate_items) >= _MAX_BUBBLE_LINEBREAK_CANDIDATES:
+                    break
                 add_candidate(
                     "[BR]".join(merged_lines),
                     {
@@ -1159,12 +1365,32 @@ def bubble_mask_overflow_pixels(dst_points: Any, bubble_mask: Any) -> int:
     if polygon.shape[0] < 3:
         return 1 << 60
 
-    candidate_mask = np.zeros(mask_array.shape[:2], dtype=np.uint8)
-    cv2.fillPoly(candidate_mask, [np.rint(polygon).astype(np.int32)], 255)
+    mask_h, mask_w = mask_array.shape[:2]
+    if mask_h <= 0 or mask_w <= 0:
+        return 1 << 60
+
+    poly_int = np.rint(polygon).astype(np.int32)
+    x1 = max(0, int(np.min(poly_int[:, 0])))
+    y1 = max(0, int(np.min(poly_int[:, 1])))
+    x2 = min(mask_w, int(np.max(poly_int[:, 0])) + 1)
+    y2 = min(mask_h, int(np.max(poly_int[:, 1])) + 1)
+    if x2 <= x1 or y2 <= y1:
+        return 1 << 60
+
+    shifted_poly = poly_int - np.array([x1, y1], dtype=np.int32)
+    candidate_mask = np.zeros((y2 - y1, x2 - x1), dtype=np.uint8)
+    cv2.fillPoly(candidate_mask, [shifted_poly], 255)
     candidate_pixels = candidate_mask > 0
     if int(np.count_nonzero(candidate_pixels)) <= 0:
         return 1 << 60
-    return int(np.count_nonzero(candidate_pixels & (mask_array <= 0)))
+    mask_roi = mask_array[y1:y2, x1:x2]
+    if mask_roi.ndim > 2:
+        mask_roi = mask_roi[..., 0]
+    return int(np.count_nonzero(candidate_pixels & (mask_roi <= 0)))
+
+
+def is_chinese_linebreak_debug_recording(config: Any) -> bool:
+    return isinstance(getattr(config, "_chinese_linebreak_debug_records", None), list)
 
 
 # ---------------------------------------------------------------------------

@@ -3760,6 +3760,10 @@ class MangaTranslator:
                         logger.info(f"Chinese linebreak debug JSON saved: {semantic_debug_path}")
                     except Exception as e:
                         logger.error(f"Failed to save Chinese linebreak debug JSON: {e}")
+                    finally:
+                        config._chinese_linebreak_debug_records = None
+                elif hasattr(config, '_chinese_linebreak_debug_records'):
+                    config._chinese_linebreak_debug_records = None
             else:
                 output = result
 

@@ -21,7 +21,11 @@ from .text_render import (
     get_string_width,
     select_hyphenator,
 )
-from .chinese_linebreak import append_chinese_linebreak_debug_record, layout_chinese_cjk
+from .chinese_linebreak import (
+    append_chinese_linebreak_debug_record,
+    is_chinese_linebreak_debug_recording,
+    layout_chinese_cjk,
+)
 from ..utils.log import get_logger
 from ..utils.textblock import resolve_effective_region_line_count
 from ..config import Config
@@ -1558,7 +1562,7 @@ def solve_no_br_layout(
     initial_font = current_font
 
     def finish(result: NoBrLayoutResult, reason: str) -> NoBrLayoutResult:
-        if semantic_debug:
+        if semantic_debug and is_chinese_linebreak_debug_recording(config):
             expected_segments = (
                 int(debug_expected_segments)
                 if isinstance(debug_expected_segments, (int, float)) and debug_expected_segments > 0
