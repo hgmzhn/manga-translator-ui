@@ -10,7 +10,7 @@ if str(WORKSPACE_ROOT) not in sys.path:
     sys.path.insert(0, str(WORKSPACE_ROOT))
 
 from desktop_qt_ui.core.config_models import OcrSettings
-from manga_translator.config import Config, OcrConfig
+from manga_translator.config import Config, OcrConfig, RenderConfig
 from manga_translator.textline_merge import dispatch, merge_bboxes_text_region
 from manga_translator.utils import Quadrilateral
 
@@ -100,3 +100,55 @@ def test_merge_bboxes_text_region_reads_config_and_allows_explicit_override():
 
     via_override = list(merge_bboxes_text_region(boxes, 200, 200, config=cfg_default, gamma=0.5))
     assert len(via_override) == 2
+
+
+def _block_box(x1: float, y1: float, x2: float, y2: float, text: str, detected_direction: str) -> Quadrilateral:
+    q = _vertical_box(x1, y1, x2, y2, text)
+    q.is_block_box = True
+    q.detected_direction = detected_direction
+    return q
+
+
+def test_single_char_square_cjk_aligns_with_vertical_page():
+    cfg = Config(ocr=OcrConfig(merge_special_require_full_wrap=False))
+
+    # Keep 6 vertical peers so even with 1 non-candidate h box, v / (v + h) = 6/7 >= 0.75.
+    v_peers = [_block_box(100 + i * 70, 100, 150 + i * 70, 420, f"縦{i}", "v") for i in range(6)]
+
+    # Single near-square CJK kanji (47x44) flips h -> v
+    pos_regions = asyncio.run(dispatch([_block_box(1256, 472, 1303, 516, "話", "h"), *v_peers], 1500, 2099, cfg))
+    pos_by_x = {int(r.lines[0][:, 0].min()): r for r in pos_regions}
+    assert pos_by_x[1256].detected_direction == "v"
+    assert pos_by_x[1256].direction == "v"
+
+    # Negative guards on vertical-majority pages (v / (v + h) = 6/7 = 0.86 >= 0.75)
+    for label, neg_box in [
+        ("multi-char", _block_box(500, 500, 547, 544, "会話", "h")),
+        ("non-cjk", _block_box(600, 500, 647, 544, "A", "h")),
+        ("non-square", _block_box(700, 500, 760, 535, "話", "h")),
+    ]:
+        neg_regions = asyncio.run(dispatch([neg_box, *v_peers], 1500, 2099, cfg))
+        neg_by_x = {int(r.lines[0][:, 0].min()): r for r in neg_regions}
+        x_key = int(neg_box.pts[:, 0].min())
+        assert neg_by_x[x_key].direction == "h", f"{label} should stay horizontal"
+
+    # Mixed/horizontal-majority page must NOT flip
+    mixed_boxes = [
+        _block_box(10, 10, 57, 54, "話", "h"),
+        _block_box(100, 10, 150, 250, "縦一", "v"),
+        _block_box(200, 10, 250, 250, "縦二", "v"),
+        _block_box(10, 300, 300, 340, "横一", "h"),
+        _block_box(10, 360, 300, 400, "横二", "h"),
+    ]
+    mixed_regions = asyncio.run(dispatch(mixed_boxes, 800, 800, cfg))
+    mixed_by_x = {int(r.lines[0][:, 0].min()): r for r in mixed_regions}
+    assert mixed_by_x[10].direction == "h"
+
+    # Explicit render.direction="horizontal" must NOT be overridden
+    cfg_h = Config(
+        ocr=OcrConfig(merge_special_require_full_wrap=False),
+        render=RenderConfig(direction="horizontal"),
+    )
+    forced_regions = asyncio.run(dispatch([_block_box(1256, 472, 1303, 516, "話", "h"), *v_peers], 1500, 2099, cfg_h))
+    forced_by_x = {int(r.lines[0][:, 0].min()): r for r in forced_regions}
+    assert forced_by_x[1256].detected_direction == "h"
