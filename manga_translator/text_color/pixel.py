@@ -799,10 +799,28 @@ def _detect_core_outline_reversal(
     all_diffs = np.abs(crop_rgb.astype(np.int16) - shell_ref).max(axis=-1)
     distinct_in_ink = (ink_u8 > 0) & (all_diffs >= 42)
     distinct_core_only = distinct_in_ink & (dt >= 1.5)
-    if int(np.count_nonzero(distinct_core_only)) < 10:
+    n_distinct_core = int(np.count_nonzero(distinct_core_only))
+    if n_distinct_core < 10:
         return None
-    mean_dt_distinct = float(dt[distinct_core_only].mean())
     shell_in_ink = (ink_u8 > 0) & (all_diffs <= 36)
+    # Require the colored/dark core and neutral shell to coexist inside the same
+    # connected component(s) so a separate solid symbol (e.g. a filled heart next
+    # to black text) cannot masquerade as an outlined core.
+    n_cc, cc_lbl = cv2.connectedComponents(ink_u8, connectivity=8)
+    if n_cc > 2:
+        shell_cc_cnt = np.bincount(cc_lbl[shell_in_ink].ravel(), minlength=n_cc)
+        dist_cc_cnt = np.bincount(cc_lbl[distinct_core_only].ravel(), minlength=n_cc)
+        shared_cc = (shell_cc_cnt >= 12) & (dist_cc_cnt >= 6)
+        shared_cc[0] = False
+        if not np.any(shared_cc):
+            return None
+        shared_mask = shared_cc[cc_lbl]
+        shared_distinct = int(np.count_nonzero(distinct_core_only & shared_mask))
+        if shared_distinct < max(10, int(0.5 * n_distinct_core)):
+            return None
+        distinct_core_only = distinct_core_only & shared_mask
+        shell_in_ink = shell_in_ink & shared_mask
+    mean_dt_distinct = float(dt[distinct_core_only].mean())
     mean_dt_shell = float(dt[shell_in_ink].mean()) if np.any(shell_in_ink) else 0.0
     if mean_dt_distinct <= mean_dt_shell + 0.35:
         return None
@@ -813,6 +831,66 @@ def _detect_core_outline_reversal(
         float(max(1.5, core_thr)),
         f"core_share={distinct_share:.2f} dt_d={mean_dt_distinct:.2f}>{mean_dt_shell:.2f} ch={core_chroma}/{shell_chroma}",
     )
+
+
+def _prefer_text_stroke_cc_fg(
+    crop_rgb: np.ndarray,
+    ink_u8: np.ndarray,
+    dt_ink: np.ndarray,
+    paper_rgb: RGB,
+    fg_rgb: RGB,
+) -> Optional[Tuple[RGB, np.ndarray]]:
+    """Recover thin text color when a solid symbol (e.g. a filled heart) dominates dt_ink >= 1.8."""
+    n_ink = int(np.count_nonzero(ink_u8))
+    if n_ink < 64:
+        return None
+    n_cc, labels, stats, _ = cv2.connectedComponentsWithStats(ink_u8, connectivity=8)
+    if n_cc <= 3:
+        return None
+
+    min_cc_area = max(24, int(0.05 * n_ink))
+    fg_ccs = []  # (area, dt_vals, lbl)
+    alt_ccs = []  # (area, cc_rgb, dt_vals, lbl)
+    for lbl in range(1, n_cc):
+        area = int(stats[lbl, cv2.CC_STAT_AREA])
+        if area < min_cc_area:
+            continue
+        mask = labels == lbl
+        cc_pts = crop_rgb[mask]
+        cc_rgb = _unlike_rgb(cc_pts, paper_rgb, frac=0.45)
+        dt_vals = dt_ink[mask]
+        diff = _max_channel_diff(cc_rgb, fg_rgb)
+        if diff <= 45:
+            fg_ccs.append((area, dt_vals, lbl))
+        elif diff >= 60:
+            alt_ccs.append((area, cc_rgb, dt_vals, lbl))
+
+    if not fg_ccs or len(alt_ccs) < 2 or len(alt_ccs) <= len(fg_ccs):
+        return None
+
+    alt_mask = np.isin(labels, [c[3] for c in alt_ccs])
+    alt_core_pts = _unlike_subset(crop_rgb[alt_mask], paper_rgb, frac=0.38)
+    alt_fg_rgb = _dominant_rgb(alt_core_pts)
+    if _max_channel_diff(alt_fg_rgb, fg_rgb) < 60:
+        return None
+
+    agree_alt = [c for c in alt_ccs if _max_channel_diff(c[1], alt_fg_rgb) <= 45]
+    if len(agree_alt) < 2 or len(agree_alt) <= len(fg_ccs):
+        return None
+
+    fg_area = sum(c[0] for c in fg_ccs)
+    alt_area = sum(c[0] for c in agree_alt)
+    if alt_area < 0.55 * fg_area:
+        return None
+
+    fg_dt = np.concatenate([c[1] for c in fg_ccs])
+    alt_dt = np.concatenate([c[2] for c in agree_alt])
+    if float(np.percentile(fg_dt, 75)) < 1.6 * float(np.percentile(alt_dt, 75)):
+        return None
+
+    agree_mask = np.isin(labels, [c[3] for c in agree_alt])
+    chosen_pts = _unlike_subset(crop_rgb[agree_mask], paper_rgb, frac=0.38)
+    return _dominant_rgb(chosen_pts), chosen_pts
 
 
 def estimate_text_color(
@@ -1084,6 +1162,9 @@ def estimate_text_color(
     if int(np.count_nonzero(thick_core)) >= max(16, n_ink // 6):
         core_pts = crop[thick_core]
         fg_rgb = _dominant_rgb(core_pts)
+        cc_override = _prefer_text_stroke_cc_fg(crop, ink_u8, dt_ink, paper_rgb, fg_rgb)
+        if cc_override is not None:
+            fg_rgb, core_pts = cc_override
     else:
         core_pts = _unlike_subset(crop[ink_u8 > 0], paper_rgb, frac=0.38)
         fg_rgb = _dominant_rgb(core_pts)

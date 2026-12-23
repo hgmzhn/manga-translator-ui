@@ -191,6 +191,35 @@ def test_pixel_estimator_rejects_closed_loop_counters_and_keeps_ellipsis_outline
     assert _max_diff(est_dots.bg, (250, 250, 250)) <= 20
 
 
+def test_pixel_estimator_ignores_solid_colored_symbol_for_black_text():
+    # Thin black text accompanied by a large solid magenta heart inside a white bubble
+    img = np.full((220, 110, 3), (255, 255, 255), dtype=np.uint8)
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    cv2.putText(img, "A", (40, 56), font, 1.0, (6, 6, 6), 2, cv2.LINE_AA)
+    cv2.putText(img, "o", (43, 102), font, 0.9, (6, 6, 6), 2, cv2.LINE_AA)
+    cv2.putText(img, "c", (43, 144), font, 0.9, (6, 6, 6), 2, cv2.LINE_AA)
+    cv2.circle(img, (46, 174), 9, (254, 59, 222), -1, cv2.LINE_AA)
+    cv2.circle(img, (60, 174), 9, (254, 59, 222), -1, cv2.LINE_AA)
+    tri = np.array([[37, 176], [69, 176], [53, 198]], dtype=np.int32)
+    cv2.fillConvexPoly(img, tri, (254, 59, 222), cv2.LINE_AA)
+    pts = np.array([[26, 20], [84, 20], [84, 208], [26, 208]], dtype=np.int32)
+    bub = np.full(img.shape[:2], 255, dtype=np.uint8)
+
+    est = estimate_text_color(img, pts, bubble_mask=bub)
+    assert est.confidence == "high"
+    assert _max_diff(est.fg, (6, 6, 6)) <= 20
+    assert est.bg == (255, 255, 255)
+
+    # Genuine solid-colored lettering with small black dots must stay colored
+    img_col = np.full((140, 220, 3), (255, 255, 255), dtype=np.uint8)
+    cv2.putText(img_col, "GO", (36, 94), font, 1.8, (220, 30, 80), 6, cv2.LINE_AA)
+    cv2.circle(img_col, (162, 92), 4, (10, 10, 10), -1, cv2.LINE_AA)
+    cv2.circle(img_col, (182, 92), 4, (10, 10, 10), -1, cv2.LINE_AA)
+    pts_col = np.array([[20, 30], [200, 30], [200, 115], [20, 115]], dtype=np.int32)
+    est_col = estimate_text_color(img_col, pts_col)
+    assert _max_diff(est_col.fg, (220, 30, 80)) <= 25
+
+
 def test_pixel_estimator_handles_grayscale_rgba_and_textblocks():
     img_rgb, pts = _render_text_sample((250, 250, 250), (15, 15, 15))
     img_gray = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2GRAY)
