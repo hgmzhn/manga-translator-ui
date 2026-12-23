@@ -1280,6 +1280,7 @@ class MainAppLogic(QObject):
                     "renderer": self._t("label_renderer"),
                     "font_family": self._t("label_font_family"),
                     "disable_system_fonts": self._t("label_disable_system_fonts"),
+                    "display_font_filename": self._t("label_display_font_filename"),
                     "alignment": self._t("label_alignment"),
                     "disable_font_border": self._t("label_disable_font_border"),
                     "disable_auto_wrap": self._t("label_disable_auto_wrap"),

@@ -100,6 +100,7 @@
     "lowercase": false,
     "font_family": "Arial Unicode MS",
     "disable_system_fonts": false,
+    "display_font_filename": false,
     "no_hyphenation": false,
     "bubble_layout_english": false,
     "font_color": null,

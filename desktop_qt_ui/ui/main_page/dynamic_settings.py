@@ -25,7 +25,11 @@ from ui.widgets.hover_hint import set_hover_hint
 from ui.widgets.toggle_switch import ToggleSwitch
 from ui.widgets.wheel_filter import NoWheelComboBox as QComboBox
 from ui.widgets.widget_cleanup import clear_layout
-from utils.font_list import FontComboBox, set_system_fonts_enabled
+from utils.font_list import (
+    FontComboBox,
+    set_display_font_filename,
+    set_system_fonts_enabled,
+)
 
 
 class IntRangeValidator(QIntValidator):
@@ -682,6 +686,7 @@ def set_parameters(self, config: dict):
     """
     render_config = config.get("render", {}) if isinstance(config, dict) else {}
     set_system_fonts_enabled(not bool(render_config.get("disable_system_fonts", False)))
+    set_display_font_filename(bool(render_config.get("display_font_filename", False)))
     try:
         config_signature = json.dumps(config, sort_keys=True, ensure_ascii=False, default=str)
     except Exception:
@@ -998,6 +1003,8 @@ def _on_setting_changed(self, value, full_key, display_map=None):
 
     if full_key == "render.disable_system_fonts":
         set_system_fonts_enabled(not bool(final_value))
+    elif full_key == "render.display_font_filename":
+        set_display_font_filename(bool(final_value))
     
     self.setting_changed.emit(full_key, final_value)
     if full_key in {

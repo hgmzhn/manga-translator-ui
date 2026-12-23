@@ -83,9 +83,13 @@ def _font_search_placeholder(locale_code: str) -> str:
         pass
     return key
 _SYSTEM_FONTS_ENABLED = True
+_DISPLAY_FONT_FILENAME = False
 _FONT_COMBO_INSTANCES: weakref.WeakSet = weakref.WeakSet()
 _FONT_DIRECTORY_SIGNATURE: tuple | None = None
 _FONT_FILE_SIGNATURES: dict[str, tuple] = {}
+_PROJECT_FONT_FILE_STEMS: dict[str, str] = {}
+_PROJECT_FONT_FILE_DIGESTS: dict[str, tuple[bytes, ...]] = {}
+_PROJECT_FAMILY_TO_PATHS: dict[str, tuple[str, ...]] = {}
 _FONT_REGISTRY_REVISION = -1
 _FONT_DATABASE_APP = None
 _FONT_FILE_LIST_CACHE: tuple[tuple[str, str], ...] = ()
@@ -96,6 +100,7 @@ def _clear_font_catalog_caches() -> None:
     _FONT_FAMILY_CACHE.clear()
     _font_name_records.cache_clear()
     _font_family_name_records.cache_clear()
+    _raw_font_face_digest.cache_clear()
     _font_candidate_key.cache_clear()
     _resolved_font_identity.cache_clear()
     localized_font_family.cache_clear()
@@ -129,7 +134,7 @@ def list_font_files() -> list[tuple[str, str]]:
                 except FileNotFoundError:
                     continue  # A file may disappear while the directory is scanned.
                 path = os.path.normcase(os.path.abspath(entry.path))
-                signatures[path] = (stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+                signatures[path] = (entry.name, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
                 font_files.append((os.path.splitext(entry.name)[0], entry.name))
     except FileNotFoundError:
         pass
@@ -153,20 +158,26 @@ def list_font_files() -> list[tuple[str, str]]:
             if unregister_font_file(path):
                 _REGISTERED_FONT_FAMILIES.pop(path, None)
                 _FONT_FILE_SIGNATURES.pop(path, None)
-        for _stem, filename in _FONT_FILE_LIST_CACHE:
+                _PROJECT_FONT_FILE_STEMS.pop(path, None)
+                _PROJECT_FONT_FILE_DIGESTS.pop(path, None)
+        for stem, filename in _FONT_FILE_LIST_CACHE:
             path = os.path.normcase(os.path.abspath(os.path.join(fonts_dir, filename)))
+            _PROJECT_FONT_FILE_STEMS[path] = stem
             if (
                 _FONT_FILE_SIGNATURES.get(path) == signatures[path]
                 and _REGISTERED_FONT_FAMILIES.get(path)
+                and path in _PROJECT_FONT_FILE_DIGESTS
             ):
                 continue
             _REGISTERED_FONT_FAMILIES[path] = register_font_file(path)
+            _PROJECT_FONT_FILE_DIGESTS[path] = _read_font_file_face_digests(path)
             _FONT_FILE_SIGNATURES[path] = signatures[path]
         revision = font_registry_revision()
         if files_changed or revision != _FONT_REGISTRY_REVISION:
             _ORIGINAL_FONT_DISPLAY_NAMES.clear()
             for path in _REGISTERED_FONT_FAMILIES:
                 _remember_original_font_names(path)
+            _rebuild_project_font_file_indexes()
             _clear_font_catalog_caches()
             _FONT_REGISTRY_REVISION = revision
     return list(_FONT_FILE_LIST_CACHE)
@@ -292,6 +303,9 @@ def _raw_font_for_selection(family: str, style: str = "") -> QRawFont:
 # Compare inexpensive metadata before reading large outline/layout tables. Equal
 # names or equal weight/style attributes alone never establish face identity.
 _FONT_METADATA_TABLES = ("name", "head", "OS/2", "maxp")
+# Tables preserved verbatim even when a bracketed font is sanitized in memory
+# (sanitization only rewrites ``name``/``head`` and drops ``DSIG``).
+_FONT_FACE_MATCH_TABLES = ("OS/2", "maxp", "hhea", "post", "cmap")
 _FONT_RENDER_TABLES = (
     "cmap", "hhea", "hmtx", "loca", "glyf", "CFF ", "CFF2", "post",
     "vhea", "vmtx", "VORG", "cvt ", "fpgm", "prep", "gasp",
@@ -311,6 +325,124 @@ def _font_tables_digest(raw: QRawFont, tags: tuple[str, ...]) -> bytes:
         digest.update(len(data).to_bytes(8, "big"))
         digest.update(data)
     return digest.digest()
+
+
+def _ttfont_tables_digest(tt, tags: tuple[str, ...]) -> bytes | None:
+    reader = getattr(tt, "reader", None)
+    if reader is None:
+        return None
+    digest = hashlib.sha256()
+    has_any = False
+    for tag in tags:
+        data = reader[tag] if tag in reader else b""
+        if data:
+            has_any = True
+        digest.update(tag.encode("ascii"))
+        digest.update(len(data).to_bytes(8, "big"))
+        digest.update(data)
+    return digest.digest() if has_any else None
+
+
+def _read_font_file_face_digests(path: str) -> tuple[bytes, ...]:
+    """Read per-face SFNT table digests for matching Qt faces back to project files."""
+    lower = path.lower()
+    if not lower.endswith(FONT_FILE_EXTENSIONS):
+        return ()
+    try:
+        from fontTools.ttLib import TTCollection, TTFont
+
+        digests: list[bytes] = []
+        if lower.endswith(".ttc"):
+            collection = TTCollection(path, lazy=True)
+            try:
+                for font in collection.fonts:
+                    digest = _ttfont_tables_digest(font, _FONT_FACE_MATCH_TABLES)
+                    if digest is not None:
+                        digests.append(digest)
+            finally:
+                collection.close()
+        else:
+            font = TTFont(path, lazy=True)
+            try:
+                digest = _ttfont_tables_digest(font, _FONT_FACE_MATCH_TABLES)
+                if digest is not None:
+                    digests.append(digest)
+            finally:
+                font.close()
+        return tuple(dict.fromkeys(digests))
+    except Exception as exc:
+        logger.debug("Failed to read face digests for %s: %s", path, exc)
+        return ()
+
+
+def _rebuild_project_font_file_indexes() -> None:
+    family_map: dict[str, list[str]] = {}
+    for path in sorted(
+        _REGISTERED_FONT_FAMILIES,
+        key=lambda p: (_PROJECT_FONT_FILE_STEMS.get(p, "").casefold(), p),
+    ):
+        stem = _PROJECT_FONT_FILE_STEMS.get(path, "")
+        if not stem:
+            continue
+        for family in _REGISTERED_FONT_FAMILIES.get(path, ()):
+            key = _selection_key(family)
+            paths = family_map.setdefault(key, [])
+            if path not in paths:
+                paths.append(path)
+    _PROJECT_FAMILY_TO_PATHS.clear()
+    for key, paths in family_map.items():
+        _PROJECT_FAMILY_TO_PATHS[key] = tuple(paths)
+
+
+@lru_cache(maxsize=None)
+def _raw_font_face_digest(family: str, style: str = "") -> bytes | None:
+    try:
+        raw = _raw_font_for_selection(family, style)
+        if not raw.isValid():
+            return None
+        if not any(raw.fontTable(tag) for tag in _FONT_FACE_MATCH_TABLES):
+            return None
+        return _font_tables_digest(raw, _FONT_FACE_MATCH_TABLES)
+    except Exception as exc:
+        logger.debug("Failed to read face digest for %s (%s): %s", family, style, exc)
+        return None
+
+
+def _project_file_stems_for_face(
+    family: str,
+    style: str,
+    style_count: int,
+    include_system: bool,
+) -> tuple[str, ...]:
+    paths = _PROJECT_FAMILY_TO_PATHS.get(_selection_key(family), ())
+    if not paths:
+        return ()
+    if len(paths) == 1 and style_count <= 1:
+        stem = _PROJECT_FONT_FILE_STEMS.get(paths[0], "")
+        return (stem,) if stem else ()
+
+    # Scope SFNT digest matching strictly to project files that registered this
+    # family so unrelated fonts sharing identical geometry tables never collide,
+    # while multi-weight split files and system+project mixed families still
+    # resolve to their exact physical file.
+    digest = _raw_font_face_digest(family, style)
+    if digest is not None:
+        matched: list[str] = []
+        for path in paths:
+            if digest in _PROJECT_FONT_FILE_DIGESTS.get(path, ()):
+                stem = _PROJECT_FONT_FILE_STEMS.get(path, "")
+                if stem and stem not in matched:
+                    matched.append(stem)
+        if matched:
+            return tuple(matched)
+
+    if len(paths) == 1:
+        has_file_digests = bool(_PROJECT_FONT_FILE_DIGESTS.get(paths[0]))
+        if not has_file_digests and not include_system:
+            stem = _PROJECT_FONT_FILE_STEMS.get(paths[0], "")
+            if stem:
+                return (stem,)
+    return ()
 
 
 @lru_cache(maxsize=None)
@@ -464,6 +596,7 @@ class _FontCatalogEntry:
     search_aliases: tuple[str, ...]
     selection_aliases: tuple[str, ...]
     candidate_key: tuple
+    project_stems: tuple[str, ...] = ()
 
 
 def _canonical_font_rank(entry: _FontCatalogEntry) -> tuple:
@@ -483,10 +616,52 @@ def _canonical_font_rank(entry: _FontCatalogEntry) -> tuple:
     )
 
 
+def _apply_filename_display(entries: list[_FontCatalogEntry]) -> list[_FontCatalogEntry]:
+    by_stem: dict[str, list[int]] = {}
+    for index, entry in enumerate(entries):
+        if entry.project_stems:
+            by_stem.setdefault(_search_key(entry.project_stems[0]), []).append(index)
+
+    formatted: list[_FontCatalogEntry] = []
+    for index, entry in enumerate(entries):
+        if not entry.project_stems:
+            formatted.append(entry)
+            continue
+        stem = entry.project_stems[0]
+        peers = by_stem[_search_key(stem)]
+        if len(peers) == 1:
+            display = stem
+        else:
+            peer_parts = [split_font_value(entries[i].value) for i in peers]
+            peer_families = {_selection_key(fam) for fam, _st in peer_parts}
+            peer_styles = [st for _fam, st in peer_parts]
+            _family, style = split_font_value(entry.value)
+            if (
+                len(peer_families) == 1
+                and all(peer_styles)
+                and len({_selection_key(st) for st in peer_styles}) == len(peers)
+            ):
+                display = f"{stem} - {style}"
+            else:
+                display = f"{stem} ({entry.display})"
+        formatted.append(
+            _FontCatalogEntry(
+                display,
+                entry.value,
+                entry.search_aliases,
+                entry.selection_aliases,
+                entry.candidate_key,
+                entry.project_stems,
+            )
+        )
+    return formatted
+
+
 @lru_cache(maxsize=None)
 def _list_font_style_entries_cached(
     locale_code: str,
     include_system: bool,
+    display_filename: bool = False,
 ) -> tuple[_FontCatalogEntry, ...]:
     """Merge equivalent physical faces only after enumerating every style.
 
@@ -500,9 +675,12 @@ def _list_font_style_entries_cached(
         for style in styles:
             display, family_aliases = localized_font_family(family, locale_code, style)
             value = font_value(family, style)
+            project_stems = _project_file_stems_for_face(
+                family, style, len(styles), include_system
+            )
             search_aliases = tuple(dict.fromkeys(
                 (
-                    value, *family_aliases,
+                    value, *family_aliases, *project_stems,
                     *(name for _id, _language, name in _font_name_records(family, style)),
                     *(f"{alias} {style}" for alias in family_aliases if style),
                 )
@@ -510,7 +688,7 @@ def _list_font_style_entries_cached(
             candidate = _font_candidate_key(family, style)
             entry = _FontCatalogEntry(
                 f"{display} - {style}" if style and len(styles) > 1 else display,
-                value, search_aliases, (value,), candidate,
+                value, search_aliases, (value,), candidate, project_stems,
             )
             key = ("candidate", candidate) if candidate else ("entry", value)
             candidates.setdefault(key, []).append(entry)
@@ -527,19 +705,30 @@ def _list_font_style_entries_cached(
             groups.setdefault(key, []).append(entry)
         for group in groups.values():
             canonical = min(group, key=_canonical_font_rank)
+            group_stems = tuple(
+                sorted(
+                    {stem for item in group for stem in item.project_stems},
+                    key=lambda stem: (stem.casefold(), stem),
+                )
+            )
             merged.append(_FontCatalogEntry(
                 canonical.display, canonical.value,
                 tuple(sorted({alias for item in group for alias in item.search_aliases})),
                 tuple(sorted({alias for item in group for alias in item.selection_aliases})),
                 canonical.candidate_key,
+                group_stems,
             ))
+
+    if display_filename:
+        merged = _apply_filename_display(merged)
 
     counts = Counter(_search_key(entry.display) for entry in merged)
     return tuple(sorted((
         _FontCatalogEntry(
             f"{entry.display} ({entry.value})"
             if counts[_search_key(entry.display)] > 1 else entry.display,
-            entry.value, entry.search_aliases, entry.selection_aliases, entry.candidate_key,
+            entry.value, entry.search_aliases, entry.selection_aliases,
+            entry.candidate_key, entry.project_stems,
         )
         for entry in merged
     ), key=lambda entry: (_search_key(entry.display), entry.value)))
@@ -601,7 +790,7 @@ def qfont_for_value(value: str) -> QFont:
 def populate_font_combo(
     combo, current: str | None = None, locale_code: str = "en_US"
 ) -> None:
-    """清空并填充字体下拉框：显示本地化名称，userData 保留 family/style。
+    """清空并填充字体下拉框：显示本地化名称或项目文件名，userData 保留 family/style。
 
     ``current`` 传当前 font value 时选中对应条目；
     条目不在列表里则追加一条（userData 保留原值）再选中。
@@ -610,7 +799,10 @@ def populate_font_combo(
     combo._font_search_terms = {}
     list_font_files()
     include_system = getattr(combo, "_include_system_fonts", _SYSTEM_FONTS_ENABLED)
-    for entry in _list_font_style_entries_cached(locale_code, include_system):
+    display_filename = getattr(combo, "_display_font_filename", _DISPLAY_FONT_FILENAME)
+    for entry in _list_font_style_entries_cached(
+        locale_code, include_system, display_filename
+    ):
         display, value, aliases = entry.display, entry.value, entry.search_aliases
         combo.addItem(display, userData=value)
         combo._font_search_terms[value] = _search_key(" ".join((display, *aliases)))
@@ -1141,6 +1333,7 @@ class FontComboBox(TopLevelComboBox):
         self._locale_getter = locale_getter
         self._cached_locale_code: str | None = None
         self._include_system_fonts = _SYSTEM_FONTS_ENABLED
+        self._display_font_filename = _DISPLAY_FONT_FILENAME
         self._font_search_terms: dict[str, str] = {}
         super().__init__(parent)
         _FONT_COMBO_INSTANCES.add(self)
@@ -1213,6 +1406,14 @@ class FontComboBox(TopLevelComboBox):
         self._include_system_fonts = enabled
         self.refresh(current)
 
+    def set_display_font_filename(self, enabled: bool) -> None:
+        enabled = bool(enabled)
+        if self._display_font_filename == enabled:
+            return
+        current = self.currentFamily()
+        self._display_font_filename = enabled
+        self.refresh(current)
+
     def wheelEvent(self, event: QWheelEvent) -> None:
         """Font selection is explicit: scrolling never changes the family."""
         event.ignore()
@@ -1269,5 +1470,17 @@ def set_system_fonts_enabled(enabled: bool) -> None:
     for combo in list(_FONT_COMBO_INSTANCES):
         try:
             combo.set_include_system_fonts(enabled)
+        except RuntimeError:
+            continue
+
+
+def set_display_font_filename(enabled: bool) -> None:
+    """Update whether project fonts display by custom filename and refresh selectors."""
+    global _DISPLAY_FONT_FILENAME
+    enabled = bool(enabled)
+    _DISPLAY_FONT_FILENAME = enabled
+    for combo in list(_FONT_COMBO_INSTANCES):
+        try:
+            combo.set_display_font_filename(enabled)
         except RuntimeError:
             continue
