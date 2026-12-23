@@ -459,6 +459,16 @@ Older versions grouped the interface into broad settings tabs. In the current de
   - The list combines fonts installed in the operating system with font files from the project `fonts` directory
   - Click `Open Directory` beside the selector to open the project font directory
   - Add a `.ttf`, `.otf`, or `.ttc` file there, then reopen the dropdown to refresh the list; no restart is required
+  - Dropdown search matches both internal font names and custom filenames from the project `fonts` directory
+
+- **`Disable System Fonts` (`disable_system_fonts`)**: when enabled, font dropdowns only list fonts from the project `fonts` directory and exclude operating-system fonts.
+  - Current UI location: `Settings` -> `Typesetting` -> `Disable System Fonts`
+  - Default: `false`
+
+- **`Display Project Fonts by Filename` (`display_font_filename`)**: when enabled, fonts from the project `fonts` directory are displayed and sorted by their custom filenames (without extension) in font dropdowns, while system fonts keep their font names.
+  - Current UI location: `Settings` -> `Typesetting` -> `Display Project Fonts by Filename`
+  - Default: `false`
+  - Saved `font_family` values, rendering, and editable PSD export remain unchanged; filename search works regardless of this toggle
 
 - **`Disable Font Border` (`disable_font_border`)**: disable text border / stroke.
   - Current UI location: `Settings` -> `Typesetting` -> `Disable Font Border`

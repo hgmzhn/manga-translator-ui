@@ -15,7 +15,7 @@ This guide covers the `render.*` parameters in the “Typesetting” settings ta
 
 Open “Settings” → “Typesetting”. Each dynamic row shows a field label on the left and a selector, checkbox, numeric/text input, or an “Edit” file action on the right; the description panel shows the current field’s explanation. Changes update the in-memory configuration immediately, and a `render.*` change emits the render-settings-changed signal so the editor can refresh; the config service then writes the configuration file. Selecting `openai_renderer` or `gemini_renderer` requires the corresponding API candidates in API management before translation can start.
 
-The “Font” dropdown lists operating-system fonts and `.ttf`, `.otf`, and `.ttc` files in the project `fonts/` directory. Add a font file there and reopen the dropdown to refresh it. Enable “Disable System Fonts” to keep only project fonts in the list. The AI renderer prompt is a file-edit action: “Edit” opens the fixed YAML file directly; do not treat its path as an ordinary renderer enum.
+The “Font” dropdown lists operating-system fonts and `.ttf`, `.otf`, and `.ttc` files in the project `fonts/` directory. Add a font file there and reopen the dropdown to refresh it; dropdown search matches both font names and custom filenames. Enable “Disable System Fonts” to keep only project fonts in the list, and enable “Display Project Fonts by Filename” to display and sort project fonts by their custom filenames. The AI renderer prompt is a file-edit action: “Edit” opens the fixed YAML file directly; do not treat its path as an ordinary renderer enum.
 
 ## Parameter reference
 
@@ -32,6 +32,10 @@ Choose a font in the “Font” combo box; options come from operating-system fo
 #### Disable System Fonts
 
 When enabled, the Typesetting and editor font lists only show fonts registered from the project `fonts/` directory and exclude fonts installed by the operating system. Default: off (`false`). An existing system font remains as the current value for configuration compatibility; new selections are limited to project fonts.
+
+#### Display Project Fonts by Filename
+
+When enabled, fonts from the project `fonts/` directory are displayed and sorted by their custom filenames (without extension) in the Typesetting and editor font lists, while operating-system fonts keep their original names. Default: off (`false`). Saved font values, rendering, and editable PSD export are unchanged, and searching by filename works regardless of this toggle.
 
 #### Alignment
 
