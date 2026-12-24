@@ -191,6 +191,31 @@ def test_pixel_estimator_rejects_closed_loop_counters_and_keeps_ellipsis_outline
     assert _max_diff(est_dots.bg, (250, 250, 250)) <= 20
 
 
+def test_pixel_estimator_rejects_drop_shadow_black_text_inversion():
+    # Bold black lettering with a thin white separation seam + offset black
+    # drop-shadow border (common comic emphasis style) must stay black, not
+    # invert to white-with-black-outline via the trapped shadow slits.
+    h, w = 220, 150
+    img = np.full((h, w, 3), (255, 255, 255), dtype=np.uint8)
+    base = np.zeros((h, w), dtype=np.uint8)
+    for y_off, ch in ((58, "B"), (116, "R"), (174, "8")):
+        cv2.putText(base, ch, (46, y_off), cv2.FONT_HERSHEY_SIMPLEX, 1.5, 255, 5, cv2.LINE_AA)
+    gap = cv2.warpAffine(base, np.float32([[1, 0, 2], [0, 1, 2]]), (w, h))
+    shadow = cv2.warpAffine(base, np.float32([[1, 0, 4], [0, 1, 4]]), (w, h))
+    img[shadow > 100] = (20, 20, 20)
+    img[gap > 100] = (255, 255, 255)
+    img[base > 100] = (15, 15, 15)
+
+    pts = np.array([[30, 10], [120, 10], [120, 196], [30, 196]], dtype=np.int32)
+    bub = np.full((h, w), 255, dtype=np.uint8)
+
+    for bm in (None, bub):
+        est = estimate_text_color(img, pts, bubble_mask=bm)
+        assert not est.has_outline
+        assert _max_diff(est.fg, (15, 15, 15)) <= 20
+        assert est.bg == (255, 255, 255)
+
+
 def test_pixel_estimator_ignores_solid_colored_symbol_for_black_text():
     # Thin black text accompanied by a large solid magenta heart inside a white bubble
     img = np.full((220, 110, 3), (255, 255, 255), dtype=np.uint8)

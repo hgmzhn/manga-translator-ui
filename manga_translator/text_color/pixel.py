@@ -656,6 +656,32 @@ def _detect_enclosed_outlined(
         ):
             continue
 
+        # Sparse-fragment / asymmetric drop-shadow guard:
+        # In genuine outlined lettering, the banded interior strokes cover a
+        # substantial share of the outline area, and dilating the enclosed core
+        # by `ow` closely reconstructs `whole_enclosed | band_in_block`. Bold
+        # drop-shadow lettering (thick main stroke + thin opposite-tone gap +
+        # thin offset shadow border) traps only tiny non-convex slits/pinholes
+        # whose dilation poorly matches the surrounding ink.
+        band_area = max(1, int(np.count_nonzero(band_in_block)))
+        glyphs_area = int(np.count_nonzero(glyphs_u8))
+        if glyphs_area < 0.15 * band_area or encl_area < 0.20 * band_area:
+            r_dil = max(1, int(round(ow)))
+            act_u = (whole_enclosed > 0) | band_in_block
+            best_iou = 0.0
+            for r_try in (r_dil, r_dil + 1):
+                k_dil = cv2.getStructuringElement(
+                    cv2.MORPH_ELLIPSE, (2 * r_try + 1, 2 * r_try + 1)
+                )
+                pred_u = cv2.dilate(whole_enclosed, k_dil) > 0
+                iou_try = float(np.count_nonzero(pred_u & act_u)) / float(
+                    max(1, np.count_nonzero(pred_u | act_u))
+                )
+                if iou_try > best_iou:
+                    best_iou = iou_try
+            if best_iou < 0.75:
+                continue
+
         # Anti-counter guard (rejects plain text made almost entirely of closed loops,
         # e.g. "O8B0QPD", "OO8800", "80880", "目日田口回国の", at both large & small fonts).
         solidities = []
