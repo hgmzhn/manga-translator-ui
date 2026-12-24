@@ -465,10 +465,10 @@ Older versions grouped the interface into broad settings tabs. In the current de
   - Current UI location: `Settings` -> `Typesetting` -> `Disable System Fonts`
   - Default: `false`
 
-- **`Display Project Fonts by Filename` (`display_font_filename`)**: when enabled, fonts from the project `fonts` directory are displayed and sorted by their custom filenames (without extension) in font dropdowns, while system fonts keep their font names.
-  - Current UI location: `Settings` -> `Typesetting` -> `Display Project Fonts by Filename`
+- **`Display Fonts by Filename` (`display_font_filename`)**: when enabled, fonts from the `fonts` directory are displayed and sorted by their custom filenames (without extension) in font dropdowns, while system fonts keep their font names.
+  - Current UI location: `Settings` -> `Typesetting` -> `Display Fonts by Filename`
   - Default: `false`
-  - Saved `font_family` values, rendering, and editable PSD export remain unchanged; filename search works regardless of this toggle
+  - Saved `font_family` values, rendering, and editable PSD export remain unchanged
 
 - **`Disable Font Border` (`disable_font_border`)**: disable text border / stroke.
   - Current UI location: `Settings` -> `Typesetting` -> `Disable Font Border`

@@ -157,7 +157,7 @@ lastUpdated: true
 | `render.renderer` | Renderer | 渲染器 | [页面](../desktop/settings/typesetting-and-rendering.md) |
 | `render.font_family` | Font | 字体 | [页面](../desktop/settings/typesetting-and-rendering.md) |
 | `render.disable_system_fonts` | Disable System Fonts | 禁止使用系统字体库 | [页面](../desktop/settings/typesetting-and-rendering.md) |
-| `render.display_font_filename` | Display Project Fonts by Filename | 项目字体按文件名显示 | [页面](../desktop/settings/typesetting-and-rendering.md) |
+| `render.display_font_filename` | Display Fonts by Filename | 字体按文件名显示 | [页面](../desktop/settings/typesetting-and-rendering.md) |
 | `render.ai_renderer_prompt_path` | AI Renderer Prompt | AI 渲染提示词 | [页面](../desktop/settings/typesetting-and-rendering.md) |
 | `render.ai_renderer_concurrency` | AI Renderer Concurrency | AI 渲染并发数 | [页面](../desktop/settings/typesetting-and-rendering.md) |
 | `render.alignment` | Alignment | 对齐方式 | [页面](../desktop/settings/typesetting-and-rendering.md) |
