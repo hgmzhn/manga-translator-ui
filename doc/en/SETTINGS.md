@@ -461,6 +461,12 @@ Older versions grouped the interface into broad settings tabs. In the current de
   - Add a `.ttf`, `.otf`, or `.ttc` file there, then reopen the dropdown to refresh the list; no restart is required
   - Dropdown search matches both internal font names and custom filenames from the project `fonts` directory
 
+- **`Outside-Bubble Font` (`outside_bubble_font_family`)**: optional font automatically applied to text regions detected outside speech bubbles (`< 30%` overlap with the bubble mask), while dialogue inside bubbles keeps the main `font_family`.
+  - Current UI location: `Settings` -> `Typesetting` -> `Outside-Bubble Font`
+  - Works with all detectors by reusing the detector's native bubble mask or the built-in bubble detector
+  - Default: empty (follows the main font); click `Reset` beside the selector to clear
+  - Written to each region's `font_family` so it can be fine-tuned per box in the editor without overwriting existing explicit fonts
+
 - **`Disable System Fonts` (`disable_system_fonts`)**: when enabled, font dropdowns only list fonts from the project `fonts` directory and exclude operating-system fonts.
   - Current UI location: `Settings` -> `Typesetting` -> `Disable System Fonts`
   - Default: `false`

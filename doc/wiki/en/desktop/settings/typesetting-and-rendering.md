@@ -29,6 +29,10 @@ Choose how text is drawn in the “Renderer” combo box. Options: Default (loca
 
 Choose a font in the “Font” combo box; options come from operating-system fonts and `.ttf`, `.otf`, and `.ttc` files in the project `fonts/` directory. Add a font file there and reopen the combo box to refresh it. In the editor’s “Style Settings → Font” list, hovering temporarily refreshes the text-box preview; clicking commits the font, and leaving the list restores the current font. Default: `Microsoft YaHei UI`.
 
+#### Outside-Bubble Font
+
+Optional font automatically applied to text regions detected outside speech bubbles (`< 30%` overlap with the bubble mask), while dialogue inside bubbles keeps the main font. Works with all detectors by reusing either the detector’s native bubble mask or the built-in bubble mask cache. Default: empty (`""`, follows the main font); click “Reset” beside the selector to clear. The assigned font is saved to each region’s `font_family` so it can be adjusted individually in the editor.
+
 #### Disable System Fonts
 
 When enabled, the Typesetting and editor font lists only show fonts registered from the project `fonts/` directory and exclude fonts installed by the operating system. Default: off (`false`). An existing system font remains as the current value for configuration compatibility; new selections are limited to project fonts.
