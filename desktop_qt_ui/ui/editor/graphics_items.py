@@ -189,6 +189,40 @@ def _is_valid_quad(quad, min_area: float = 8.0) -> bool:
     return abs(area2) / 2.0 >= float(min_area)
 
 
+def _clamp_box_delta(
+    box: tuple,
+    page_left: float,
+    page_top: float,
+    page_right: float,
+    page_bottom: float,
+) -> tuple:
+    """返回把 ``box``（min_x, min_y, max_x, max_y）收进页面矩形所需的平移量。
+
+    只有 box 放得进页面时才平移（返回 (dx, dy)，可为 0）；比页面还大时
+    返回 (0.0, 0.0)，交给最终裁切处理，避免把文字推到看不见的位置。
+    """
+    min_x, min_y, max_x, max_y = (float(v) for v in box)
+    page_w = float(page_right) - float(page_left)
+    page_h = float(page_bottom) - float(page_top)
+    if page_w <= 0.0 or page_h <= 0.0:
+        return 0.0, 0.0
+    if (max_x - min_x) > page_w or (max_y - min_y) > page_h:
+        return 0.0, 0.0
+
+    dx = 0.0
+    if min_x < page_left:
+        dx = page_left - min_x
+    elif max_x > page_right:
+        dx = page_right - max_x
+
+    dy = 0.0
+    if min_y < page_top:
+        dy = page_top - min_y
+    elif max_y > page_bottom:
+        dy = page_bottom - max_y
+    return dx, dy
+
+
 # ======================================================================
 # 辅助类
 # ======================================================================
@@ -377,15 +411,17 @@ class RegionTextItem(QGraphicsItemGroup):
     def update_text_pixmap(
         self, pixmap, pos, rotation=0.0, pivot_point=None, render_center=None
     ):
-        """更新文字 pixmap 位置。
+        """更新文字 pixmap 位置，并返回最终可见文字图的世界四角坐标。
 
         当区域启用透视白框时，把矩形文字图透视变换到局部四边形；
         否则沿用白框中心锚点居中放置（父 item 已带旋转）。
+        返回 ``(1, 4, 2)`` float32 四角（左上、右上、右下、左下），
+        空图或无法定位时返回 None；调用方可据此同步白框/持久化几何。
         """
         if pixmap is None or pixmap.isNull():
             self.text_item.setPixmap(QPixmap())
             self._text_source_pixmap = None
-            return
+            return None
 
         # 缓存未变换的文字图：拖动透视角点时从这里重新透视，避免等到
         # 下一次渲染结果才更新预览。
@@ -397,9 +433,7 @@ class RegionTextItem(QGraphicsItemGroup):
             self.text_item.setPixmap(warped)
             self.text_item.setPos(top_left)
             self.text_item.setRotation(0)
-            return
-
-        self.text_item.setPixmap(pixmap)
+            return self._text_item_scene_corners()
 
         if render_center is not None:
             # 以白框中心为锚点定位
@@ -413,10 +447,137 @@ class RegionTextItem(QGraphicsItemGroup):
         else:
             # 回退：直接映射世界坐标左上角
             local_pos = self.mapFromScene(QPointF(float(pos.x()), float(pos.y())))
+            local_center = QPointF(
+                local_pos.x() + pixmap.width() / 2.0,
+                local_pos.y() + pixmap.height() / 2.0,
+            )
 
-        self.text_item.setPos(local_pos)
+        # 与后端合成阶段保持一致：文字图比页面还大时先整体等比缩小到放得进，
+        # 再交给 _clamp_pixmap_pos_to_page 回移，避免预览里超长气泡溢出页面。
+        pixmap, local_pos = self._fit_pixmap_to_page(pixmap, local_pos, local_center)
+        self._text_source_pixmap = pixmap
+        self.text_item.setPixmap(pixmap)
+        self.text_item.setPos(self._clamp_pixmap_pos_to_page(local_pos, pixmap))
         self.text_item.setTransformOriginPoint(self.text_item.boundingRect().center())
         self.text_item.setRotation(0)  # 父 item 已旋转
+        return self._text_item_scene_corners()
+
+    def _text_item_scene_corners(self):
+        """返回当前 text_item pixmap 的世界四角坐标（TL, TR, BR, BL）。"""
+        if self.text_item is None:
+            return None
+        pixmap = self.text_item.pixmap()
+        if pixmap is None or pixmap.isNull():
+            return None
+        w = float(pixmap.width())
+        h = float(pixmap.height())
+        corners = [
+            QPointF(0.0, 0.0),
+            QPointF(w, 0.0),
+            QPointF(w, h),
+            QPointF(0.0, h),
+        ]
+        scene_points = [self.text_item.mapToScene(corner) for corner in corners]
+        return np.array(
+            [[[float(p.x()), float(p.y())] for p in scene_points]],
+            dtype=np.float32,
+        )
+
+    def _get_page_rect(self):
+        """返回编辑器当前图片页面的场景矩形；取不到时返回 None。"""
+        scene = self.scene()
+        if scene is None:
+            return None
+        for view in scene.views():
+            image_item = getattr(view, "_image_item", None)
+            if image_item is not None and image_item.scene() is scene:
+                page_rect = image_item.sceneBoundingRect()
+                if not page_rect.isEmpty():
+                    return page_rect
+        return None
+
+    def _pixmap_scene_bbox(self, local_pos: QPointF, pixmap) -> tuple:
+        width = float(pixmap.width())
+        height = float(pixmap.height())
+        corners = [
+            QPointF(0.0, 0.0),
+            QPointF(width, 0.0),
+            QPointF(width, height),
+            QPointF(0.0, height),
+        ]
+        scene_points = [self.mapToScene(local_pos + corner) for corner in corners]
+        xs = [point.x() for point in scene_points]
+        ys = [point.y() for point in scene_points]
+        return min(xs), min(ys), max(xs), max(ys)
+
+    def _fit_pixmap_to_page(self, pixmap, local_pos: QPointF, local_center: QPointF):
+        """文字图旋转后的场景包围盒超出页面时，围绕中心等比缩小到刚好放进页面。"""
+        page_rect = self._get_page_rect()
+        if page_rect is None or pixmap is None or pixmap.isNull():
+            return pixmap, local_pos
+
+        page_w = float(page_rect.width())
+        page_h = float(page_rect.height())
+        if page_w <= 0.0 or page_h <= 0.0:
+            return pixmap, local_pos
+
+        bbox = self._pixmap_scene_bbox(local_pos, pixmap)
+        box_w = bbox[2] - bbox[0]
+        box_h = bbox[3] - bbox[1]
+        if box_w <= page_w and box_h <= page_h:
+            return pixmap, local_pos
+
+        scale = min(page_w / box_w, page_h / box_h)
+        # 连续缩放两次，抵消取整/旋转带来的 1px 误差
+        for _ in range(2):
+            new_w = max(1, int(math.floor(float(pixmap.width()) * scale)))
+            new_h = max(1, int(math.floor(float(pixmap.height()) * scale)))
+            pixmap = pixmap.scaled(
+                new_w,
+                new_h,
+                Qt.AspectRatioMode.IgnoreAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            local_pos = QPointF(
+                local_center.x() - pixmap.width() / 2.0,
+                local_center.y() - pixmap.height() / 2.0,
+            )
+            bbox = self._pixmap_scene_bbox(local_pos, pixmap)
+            box_w = bbox[2] - bbox[0]
+            box_h = bbox[3] - bbox[1]
+            if box_w <= page_w and box_h <= page_h:
+                break
+            scale = min(page_w / box_w, page_h / box_h) * 0.999
+        return pixmap, local_pos
+
+    def _clamp_pixmap_pos_to_page(self, local_pos: QPointF, pixmap) -> QPointF:
+        """把文字图整体平移进页面矩形内，避免预览里文字跑到图片外面。
+
+        与后端合成阶段保持一致：文字图放得下就只挪位置（字号不变）。
+        """
+        scene = self.scene()
+        if scene is None or pixmap is None or pixmap.isNull():
+            return local_pos
+
+        page_rect = self._get_page_rect()
+        if page_rect is None:
+            return local_pos
+
+        min_x, min_y, max_x, max_y = self._pixmap_scene_bbox(local_pos, pixmap)
+        dx, dy = _clamp_box_delta(
+            (min_x, min_y, max_x, max_y),
+            page_rect.left(),
+            page_rect.top(),
+            page_rect.right(),
+            page_rect.bottom(),
+        )
+        if dx == 0.0 and dy == 0.0:
+            return local_pos
+
+        scene_top_left = self.mapToScene(local_pos)
+        return self.mapFromScene(
+            QPointF(scene_top_left.x() + dx, scene_top_left.y() + dy)
+        )
 
     def set_dst_points(self, dst_points):
         """设置渲染 dst_points，自动模式下同步到白框。"""

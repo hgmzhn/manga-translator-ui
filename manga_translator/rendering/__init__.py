@@ -48,6 +48,7 @@ from .rich_text import (
     is_rich_text_document,
     plain_equivalent_text,
     plain_text_of,
+    scale_rich_text_metrics,
 )
 
 logger = get_logger('render')
@@ -2974,10 +2975,85 @@ def render(
         return img
 
     img_h, img_w = img.shape[:2]
+    native_w, native_h = w, h
+    shift_x = 0
+    shift_y = 0
+
+    # 文字层比画布还大（超长对话气泡）：先把旋转后的文字图层整体等比缩小到
+    # 能放进画布，再回移。否则后续裁切会把文字硬切掉，看起来就是“框超出图片”。
+    if rotated_w > img_w or rotated_h > img_h:
+        scale = min(
+            img_w / float(rotated_w),
+            img_h / float(rotated_h),
+        )
+        scaled_w = max(1, int(math.floor(rotated_w * scale)))
+        scaled_h = max(1, int(math.floor(rotated_h * scale)))
+        rgba_region = cv2.resize(
+            rgba_region,
+            (scaled_w, scaled_h),
+            interpolation=cv2.INTER_AREA,
+        )
+        # 用实际缩放比例同步原生文字框尺寸与字号，保证编辑器/JSON 数据与画面一致。
+        scale = min(scaled_w / float(rotated_w), scaled_h / float(rotated_h))
+        rotated_w, rotated_h = scaled_w, scaled_h
+        native_w = max(1, int(round(native_w * scale)))
+        native_h = max(1, int(round(native_h * scale)))
+        current_font_size = getattr(region, "font_size", None)
+        if isinstance(current_font_size, (int, float)) and current_font_size > 0:
+            region.font_size = max(1, int(round(current_font_size * scale)))
+        rich_value = getattr(region, "translation_rich", None)
+        if rich_value is not None:
+            try:
+                scaled_rich = scale_rich_text_metrics(rich_value, scale)
+                if scaled_rich is not None:
+                    region.translation_rich = scaled_rich
+            except Exception as exc:
+                logger.warning(
+                    "[RENDER FIT] failed to scale rich text metrics: %s", exc
+                )
+        logger.debug(
+            "[RENDER FIT] text layer larger than image, scaled to fit: "
+            "scale=%.4f, native_size=(%s, %s), image_size=(%s, %s)",
+            scale,
+            rotated_w,
+            rotated_h,
+            img_w,
+            img_h,
+        )
+
     dst_x1 = int(round(float(anchor[0]) - rotated_w / 2.0))
     dst_y1 = int(round(float(anchor[1]) - rotated_h / 2.0))
     dst_x2 = dst_x1 + rotated_w
     dst_y2 = dst_y1 + rotated_h
+
+    # 越界自动回移：文字层放得进画布时把它整体平移回画面内，避免靠近页边的
+    # 气泡被硬裁掉（字号保持当前值，只改位置）。
+    if rotated_w <= img_w and rotated_h <= img_h:
+        clamped_x1 = min(max(dst_x1, 0), img_w - rotated_w)
+        clamped_y1 = min(max(dst_y1, 0), img_h - rotated_h)
+        if (clamped_x1, clamped_y1) != (dst_x1, dst_y1):
+            shift_x = clamped_x1 - dst_x1
+            shift_y = clamped_y1 - dst_y1
+            logger.debug(
+                "[RENDER CLAMP] moved text layer into image bounds: "
+                "dx=%s, dy=%s, native_size=(%s, %s), image_size=(%s, %s)",
+                shift_x,
+                shift_y,
+                rotated_w,
+                rotated_h,
+                img_w,
+                img_h,
+            )
+            dst_x1, dst_y1 = clamped_x1, clamped_y1
+            dst_x2 = dst_x1 + rotated_w
+            dst_y2 = dst_y1 + rotated_h
+
+    region.dst_points = _native_render_rect_points(
+        (float(anchor[0]) + shift_x, float(anchor[1]) + shift_y),
+        native_w,
+        native_h,
+        angle,
+    )
 
     clip_x1 = max(0, dst_x1)
     clip_y1 = max(0, dst_y1)
