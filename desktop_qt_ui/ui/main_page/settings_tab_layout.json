@@ -127,6 +127,7 @@
       "items": [
         "render.renderer",
         "render.font_family",
+        "render.outside_bubble_font_family",
         "render.disable_system_fonts",
         "render.display_font_filename",
         "render.ai_renderer_prompt_path",

@@ -99,6 +99,7 @@
     "uppercase": false,
     "lowercase": false,
     "font_family": "Arial Unicode MS",
+    "outside_bubble_font_family": "",
     "disable_system_fonts": false,
     "display_font_filename": false,
     "no_hyphenation": false,

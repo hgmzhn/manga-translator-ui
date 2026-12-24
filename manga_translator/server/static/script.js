@@ -1183,8 +1183,12 @@ function generateConfigUI(config) {
             // String, null, or Enum - check if we have options for this key
             const options = configOptions[key];
             
-            // font_family 和 high_quality_prompt_path 即使为空也显示下拉菜单
-            const alwaysDropdown = (key === 'font_family' || key === 'high_quality_prompt_path');
+            // font_family、outside_bubble_font_family 和 high_quality_prompt_path 即使为空也显示下拉菜单
+            const alwaysDropdown = (
+                key === 'font_family'
+                || key === 'outside_bubble_font_family'
+                || key === 'high_quality_prompt_path'
+            );
             
             // 如果有选项列表，创建下拉框（即使当前值是null）
             if (options && Array.isArray(options) && (options.length > 0 || alwaysDropdown)) {
@@ -1192,7 +1196,11 @@ function generateConfigUI(config) {
                 input = document.createElement('select');
                 
                 // 为字体和提示词添加实时刷新功能
-                if (key === 'font_family' || key === 'high_quality_prompt_path') {
+                if (
+                    key === 'font_family'
+                    || key === 'outside_bubble_font_family'
+                    || key === 'high_quality_prompt_path'
+                ) {
                     input.onfocus = async () => {
                         const currentValue = input.value;
                         try {
@@ -1233,7 +1241,11 @@ function generateConfigUI(config) {
                 }
                 
                 // 为某些参数添加空选项
-                if (key === 'font_family' || key === 'high_quality_prompt_path') {
+                if (
+                    key === 'font_family'
+                    || key === 'outside_bubble_font_family'
+                    || key === 'high_quality_prompt_path'
+                ) {
                     const emptyOption = document.createElement('option');
                     emptyOption.value = '';
                     emptyOption.textContent = '-- 不使用 --';
@@ -1275,7 +1287,11 @@ function generateConfigUI(config) {
                         // OCR 语言提示显示翻译后的全称
                         const langKey = `ocr_lang_${String(opt).toLowerCase().replace(/\s+/g, '_')}`;
                         option.textContent = t(langKey, opt);
-                    } else if (key === 'font_family' || key === 'high_quality_prompt_path') {
+                    } else if (
+                        key === 'font_family'
+                        || key === 'outside_bubble_font_family'
+                        || key === 'high_quality_prompt_path'
+                    ) {
                         // 字体和提示词显示简短文件名
                         option.textContent = opt.includes('/') ? opt.split('/').pop() : opt;
                     } else {

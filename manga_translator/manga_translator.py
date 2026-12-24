@@ -40,6 +40,7 @@ from .utils import (
     visualize_textblocks,
 )
 from .utils.batch_skip import BatchInputPlan, input_path, plan_batch_inputs, slice_batch_indices
+from .utils.bubble import calc_region_bubble_overlap_ratio
 from .utils.generic import clean_text_for_langid, is_non_linguistic_symbol_char
 from .utils.onnx_runtime import set_onnx_gpu_disabled
 from .utils.text_filter import match_filter
@@ -397,6 +398,7 @@ class MangaTranslator:
     _CONTEXT_INTERMEDIATE_FIELDS = (
         'img_rgb',
         'bubble_mask',
+        'bubble_mask_failed',
         'bubble_seams',
         'detected_panels',
         'img_colorized',
@@ -2138,6 +2140,7 @@ class MangaTranslator:
                     and native_bubble_mask.shape[:2] == ctx.img_rgb.shape[:2]
                 ):
                     ctx.bubble_mask = native_bubble_mask
+                    ctx.bubble_mask_failed = False
                     ctx.bubble_seams = native_bubble_seams
                     logger.info(
                         f"Bubble mask reused from detector '{config.detector.detector.value}' "
@@ -2284,16 +2287,22 @@ class MangaTranslator:
 
         return result
 
+    _OUTSIDE_BUBBLE_FONT_OVERLAP_THRESHOLD = 0.30
+
     def _should_prime_bubble_cache(self, config: Config) -> bool:
         render_cfg = getattr(config, 'render', None)
         ocr_cfg = getattr(config, 'ocr', None)
         detector_cfg = getattr(config, 'detector', None)
         inpainter_cfg = getattr(config, 'inpainter', None)
+        outside_bubble_font = (
+            getattr(render_cfg, 'outside_bubble_font_family', None) or ''
+        ).strip()
         return any(
             (
                 getattr(render_cfg, 'layout_mode', None) == 'balloon_fill',
                 bool(getattr(render_cfg, 'page_font_consistency', False)),
                 bool(getattr(render_cfg, 'center_text_in_bubble', False)),
+                bool(outside_bubble_font),
                 bool(getattr(ocr_cfg, 'use_model_bubble_filter', False)),
                 bool(getattr(ocr_cfg, 'use_model_bubble_repair_intersection', False)),
                 bool(getattr(ocr_cfg, 'limit_mask_dilation_to_bubble_mask', False)),
@@ -2320,11 +2329,13 @@ class MangaTranslator:
         try:
             result = detect_bubbles_with_mangalens(image, return_annotated=False, verbose=False)
             ctx.bubble_mask = build_bubble_mask_from_mangalens_result(result, image.shape[:2])
+            ctx.bubble_mask_failed = False
             ctx.bubble_seams = None
             detected = len(result.detections) if result is not None else 0
             logger.info(f"Bubble mask prepared in image context: detections={detected}")
         except Exception as exc:
             ctx.bubble_mask = np.zeros(image.shape[:2], dtype=np.uint8)
+            ctx.bubble_mask_failed = True
             ctx.bubble_seams = None
             logger.warning(f"Bubble mask preparation failed: {exc}")
 
@@ -3827,6 +3838,52 @@ class MangaTranslator:
             Renderer.gemini_renderer,
         )
 
+    def _assign_default_region_fonts(self, config: Config, ctx: Context) -> None:
+        """Assign main or outside-bubble fallback font to regions without an explicit font."""
+        text_regions = getattr(ctx, 'text_regions', None)
+        if not text_regions:
+            return
+
+        fallback_font_family = config.render.font_family or self.font_family or ''
+        outside_font_family = (
+            getattr(config.render, 'outside_bubble_font_family', None) or ''
+        ).strip()
+
+        bubble_mask = getattr(ctx, 'bubble_mask', None)
+        img_rgb = getattr(ctx, 'img_rgb', None)
+        can_use_outside_font = (
+            bool(outside_font_family)
+            and not getattr(ctx, 'editor_export', False)
+            and not bool(getattr(ctx, 'bubble_mask_failed', False))
+            and bubble_mask is not None
+            and getattr(bubble_mask, 'ndim', 0) >= 2
+            and bubble_mask.shape[0] > 0
+            and bubble_mask.shape[1] > 0
+            and (
+                img_rgb is None
+                or getattr(img_rgb, 'ndim', 0) < 2
+                or bubble_mask.shape[:2] == img_rgb.shape[:2]
+            )
+        )
+
+        outside_assigned = 0
+        for region in text_regions:
+            if getattr(region, 'font_family', ''):
+                continue
+            if can_use_outside_font:
+                overlap = calc_region_bubble_overlap_ratio(region, bubble_mask)
+                if overlap < self._OUTSIDE_BUBBLE_FONT_OVERLAP_THRESHOLD:
+                    region.font_family = outside_font_family
+                    outside_assigned += 1
+                    continue
+            region.font_family = fallback_font_family
+
+        if outside_assigned > 0:
+            logger.info(
+                f"[Rendering] Assigned outside-bubble font '{outside_font_family}' to "
+                f"{outside_assigned}/{len(text_regions)} region(s)"
+            )
+
     async def _run_text_rendering(
         self,
         config: Config,
@@ -3841,11 +3898,7 @@ class MangaTranslator:
         current_time = time.time()
         self._model_usage_timestamps[("rendering", config.render.renderer)] = current_time
 
-        fallback_font_family = config.render.font_family or self.font_family or ''
-        if ctx.text_regions:
-            for region in ctx.text_regions:
-                if not getattr(region, 'font_family', ''):
-                    region.font_family = fallback_font_family
+        self._assign_default_region_fonts(config, ctx)
 
         render_base_img = (
             ctx.img_inpainted
@@ -3922,6 +3975,7 @@ class MangaTranslator:
             del ctx.img_rgb
             ctx.img_rgb = None
         ctx.bubble_mask = None
+        ctx.bubble_mask_failed = False
         ctx.bubble_seams = None
         if hasattr(ctx, 'img_inpainted') and ctx.img_inpainted is not None:
             del ctx.img_inpainted
@@ -4412,6 +4466,7 @@ class MangaTranslator:
                             
                             ctx.img_rgb, ctx.img_alpha = load_image(ctx.upscaled)
                             ctx.bubble_mask = None
+                            ctx.bubble_mask_failed = False
                             ctx.bubble_seams = None
                             
                             # 验证加载的图片
@@ -4437,6 +4492,12 @@ class MangaTranslator:
                                         getattr(config.render, 'layout_mode', None) == 'balloon_fill'
                                         or bool(getattr(config.render, 'page_font_consistency', False))
                                         or bool(getattr(config.render, 'center_text_in_bubble', False))
+                                        or bool(
+                                            (
+                                                getattr(config.render, 'outside_bubble_font_family', None)
+                                                or ''
+                                            ).strip()
+                                        )
                                     )
                                 )
                                 needs_bubble_cache = render_needs_bubble_cache or (
@@ -5334,6 +5395,7 @@ class MangaTranslator:
 
         ctx.img_rgb, ctx.img_alpha = load_image(ctx.upscaled)
         ctx.bubble_mask = None
+        ctx.bubble_mask_failed = False
         ctx.bubble_seams = None
         
         # 验证加载的图片

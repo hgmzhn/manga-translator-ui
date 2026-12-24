@@ -597,6 +597,8 @@ def _setting_control_kind(full_key: str, key: str, value, options, display_map) 
         return "toggle-action"
     if full_key == "render.font_family":
         return "font-action"
+    if full_key == "render.outside_bubble_font_family":
+        return "font-clear-action"
     if isinstance(value, bool):
         return "toggle-action" if full_key == "use_custom_api_params" else "toggle"
     if isinstance(value, float):
@@ -650,6 +652,9 @@ def _sync_setting_widget_values(self, config: dict) -> bool:
                     widget.setChecked(bool(value))
                 elif isinstance(widget, FontComboBox):
                     widget.setCurrentFamily(str(value or ""))
+                    clear_btn = getattr(widget, "_clear_button", None)
+                    if clear_btn is not None:
+                        clear_btn.setEnabled(bool(value))
                 elif isinstance(widget, QComboBox):
                     if full_key == "upscale.upscale_ratio":
                         continue
@@ -1230,6 +1235,34 @@ def _create_param_widgets(self, data, parent_layout, prefix=""):
             button = QPushButton(self._t("Open Directory"))
             button.clicked.connect(self.controller.open_fonts_directory)
             widget = [combo, button]
+
+        elif full_key == "render.outside_bubble_font_family":
+            locale_getter = self.i18n.get_current_locale if self.i18n else None
+            combo = FontComboBox(locale_getter=locale_getter)
+            combo.setMinimumWidth(260)
+            combo.setPlaceholderText(self._t("outside_bubble_font_placeholder"))
+            combo.setCurrentFamily(str(value or ""))
+            clear_button = QPushButton(self._t("Reset"))
+            clear_button.setEnabled(bool(value))
+            combo._clear_button = clear_button
+
+            def _on_outside_font_changed(_font, k=full_key, c=combo, btn=clear_button):
+                selected = c.currentFamily()
+                btn.setEnabled(bool(selected))
+                self._on_setting_changed(selected, k, None)
+
+            def _on_clear_outside_font(_checked=False, k=full_key, c=combo, btn=clear_button):
+                blocker = QSignalBlocker(c)
+                try:
+                    c.setCurrentFamily("")
+                finally:
+                    del blocker
+                btn.setEnabled(False)
+                self._on_setting_changed("", k, None)
+
+            combo.currentFontChanged.connect(_on_outside_font_changed)
+            clear_button.clicked.connect(_on_clear_outside_font)
+            widget = [combo, clear_button]
 
         elif full_key == "translator.high_quality_prompt_path":
             # 创建自定义ComboBox,在下拉时刷新提示词列表

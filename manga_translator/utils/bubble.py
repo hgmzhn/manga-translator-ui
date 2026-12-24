@@ -16,6 +16,69 @@ def calc_bbox_mask_overlap_ratio(
     return np.count_nonzero(bubble_mask[y1:y2, x1:x2]) / max(float(box_w * box_h), 1.0)
 
 
+def calc_region_bubble_overlap_ratio(
+    region,
+    bubble_mask: np.ndarray | None,
+) -> float:
+    """Return the fraction of a text region's polygons covered by a bubble mask."""
+    if bubble_mask is None or getattr(bubble_mask, 'ndim', 0) < 2:
+        return 0.0
+    h, w = bubble_mask.shape[:2]
+    if h <= 0 or w <= 0:
+        return 0.0
+
+    raw_polygons = getattr(region, 'lines', None)
+    polygons = (
+        np.asarray(raw_polygons)
+        if raw_polygons is not None
+        else np.empty((0,), dtype=np.int32)
+    )
+    if not polygons.size:
+        min_rect = getattr(region, 'min_rect', None)
+        if min_rect is not None:
+            polygons = np.asarray(min_rect)
+    if not polygons.size:
+        xyxy = getattr(region, 'xyxy', None)
+        if xyxy is not None and len(xyxy) == 4:
+            rx1, ry1, rx2, ry2 = map(float, xyxy)
+            polygons = np.array(
+                [[[rx1, ry1], [rx2, ry1], [rx2, ry2], [rx1, ry2]]],
+                dtype=np.float32,
+            )
+    if not polygons.size:
+        return 0.0
+
+    try:
+        if polygons.ndim == 2 and polygons.shape[1] == 2 and polygons.shape[0] >= 3:
+            poly_list = [np.rint(polygons).astype(np.int32)]
+        else:
+            reshaped = np.rint(polygons).astype(np.int32).reshape(-1, 4, 2)
+            poly_list = [poly for poly in reshaped]
+    except (TypeError, ValueError):
+        return 0.0
+    if not poly_list:
+        return 0.0
+
+    all_pts = np.concatenate(poly_list, axis=0)
+    x1 = max(int(all_pts[:, 0].min()), 0)
+    y1 = max(int(all_pts[:, 1].min()), 0)
+    x2 = min(int(all_pts[:, 0].max()) + 1, w)
+    y2 = min(int(all_pts[:, 1].max()) + 1, h)
+    if x2 <= x1 or y2 <= y1:
+        return 0.0
+
+    region_mask = np.zeros((y2 - y1, x2 - x1), dtype=np.uint8)
+    shifted = [poly - np.array([x1, y1], dtype=np.int32) for poly in poly_list]
+    cv2.fillPoly(region_mask, shifted, 255)
+    total_pixels = int(np.count_nonzero(region_mask))
+    if total_pixels <= 0:
+        return 0.0
+
+    local_bubbles = bubble_mask[y1:y2, x1:x2]
+    inside_pixels = int(np.count_nonzero((region_mask > 0) & (local_bubbles > 0)))
+    return inside_pixels / float(total_pixels)
+
+
 def build_region_reference_mask(
     region,
     bubble_mask: np.ndarray,

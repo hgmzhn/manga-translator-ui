@@ -108,6 +108,7 @@ class RenderSettings(BaseModel):
     uppercase: bool = False
     lowercase: bool = False
     font_family: str = ""
+    outside_bubble_font_family: str = ""
     disable_system_fonts: bool = False
     display_font_filename: bool = False
     no_hyphenation: bool = False

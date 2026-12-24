@@ -311,6 +311,7 @@ class ConcurrentPipeline:
                     # 统一转换为 numpy
                     ctx.img_rgb, ctx.img_alpha = load_image(ctx.upscaled)
                     ctx.bubble_mask = None
+                    ctx.bubble_mask_failed = False
                     
                     # 检查取消
                     self._check_cancelled_or_raise('Detection+OCR', f'Processed {idx}/{len(file_paths)} images')

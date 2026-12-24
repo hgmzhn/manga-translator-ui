@@ -1431,6 +1431,8 @@ class FontComboBox(TopLevelComboBox):
         return self._cached_locale_code
 
     def currentFamily(self) -> str:
+        if self.currentIndex() < 0:
+            return ""
         return str(self.currentData() or self.currentText() or "")
 
     def setCurrentFamily(self, family: str) -> None:

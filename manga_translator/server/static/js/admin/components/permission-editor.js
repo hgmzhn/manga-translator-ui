@@ -262,6 +262,9 @@ class PermissionEditor {
             return value;
         }
         if (key === 'font_family') return value;
+        if (key === 'outside_bubble_font_family') {
+            return value ? value : this.t('outside_bubble_font_placeholder', '跟随主字体（不启用）');
+        }
         return value;
     }
     
@@ -549,6 +552,7 @@ class PermissionEditor {
             <div class="form-section">
                 <h3>${this.t('label_font_family', '字体设置')}</h3>
                 ${this.createFormRow(this.t('label_font_family', '字体'), this.createSelect('render', 'font_family', opts.font_family), '', 'render', 'font_family')}
+                ${this.createFormRow(this.t('label_outside_bubble_font_family', '框外文字字体'), this.createSelect('render', 'outside_bubble_font_family', ['', ...(opts.outside_bubble_font_family || opts.font_family || [])]), '', 'render', 'outside_bubble_font_family')}
                 ${this.createFormRow(this.t('label_disable_system_fonts', '禁止使用系统字体库'), this.createCheckbox('render', 'disable_system_fonts'), '', 'render', 'disable_system_fonts')}
                 ${this.createFormRow(this.t('label_display_font_filename', '字体按文件名显示'), this.createCheckbox('render', 'display_font_filename'), '', 'render', 'display_font_filename')}
                 ${this.createFormRow(this.t('label_font_size', '字体大小'), this.createInput('render', 'font_size', 'number'), '', 'render', 'font_size')}

@@ -541,6 +541,7 @@ async def get_config_options(
             '4x-conservative', '4x-no-denoise', '4x-denoise3x'
         ],
         'font_family': all_font_families,
+        'outside_bubble_font_family': all_font_families,
         'high_quality_prompt_path': all_prompt_paths,
         'layout_mode': ['smart_scaling', 'strict', 'balloon_fill'],
         'ocr_vl_language_hint': [

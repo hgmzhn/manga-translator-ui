@@ -207,6 +207,8 @@ class RenderConfig(BaseModel):
     """Enable bubble-based English typesetting (balloon mask line breaking) and force horizontal rendering."""
     font_family: Optional[str] = None
     """Qt font family, optionally suffixed with ``::style``, used for rendering."""
+    outside_bubble_font_family: Optional[str] = None
+    """Optional Qt font family automatically applied to text regions detected outside speech bubbles."""
     font_color: Optional[str] = None
     """Overwrite the text fg/bg color detected by the OCR model. Use hex string without the "#" such as FFFFFF for a white foreground or FFFFFF:000000 to also have a black background around the text."""
     line_spacing: Optional[float] = None
