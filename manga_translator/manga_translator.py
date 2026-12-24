@@ -43,6 +43,7 @@ from .utils.batch_skip import BatchInputPlan, input_path, plan_batch_inputs, sli
 from .utils.generic import clean_text_for_langid, is_non_linguistic_symbol_char
 from .utils.onnx_runtime import set_onnx_gpu_disabled
 from .utils.text_filter import match_filter
+from .utils.textblock import apply_saved_render_frame_to_region_dict
 
 matplotlib.use('Agg')  # 使用非GUI后端
 
@@ -1010,6 +1011,70 @@ class MangaTranslator:
             logger.error(f"Failed to write translation file to {text_output_file}: {e}")
             return False
 
+    def _update_existing_json_metadata_after_load_text(self, image_path: str, ctx: Context) -> bool:
+        """在 load_text 复用已定稿排版（skip_font_scaling=True）时，只按需更新顶层元数据，不覆写 regions。"""
+        text_output_file = find_json_path(image_path)
+        if not text_output_file or not os.path.exists(text_output_file):
+            return False
+
+        try:
+            with open(text_output_file, 'r', encoding='utf-8') as f:
+                existing_data = json.load(f)
+        except Exception as e:
+            logger.error(f"Failed to read existing JSON {text_output_file} for metadata update: {e}")
+            return False
+
+        if not isinstance(existing_data, dict) or not existing_data:
+            return False
+
+        _, existing_image_data = next(iter(existing_data.items()))
+        ctx.json_path = text_output_file
+        if not isinstance(existing_image_data, dict):
+            # 旧版 list 结构，保持原文件不被破坏
+            return True
+
+        changed = False
+        final_output_dir = getattr(ctx, 'final_output_dir', None)
+        if isinstance(final_output_dir, str) and final_output_dir:
+            if existing_image_data.get('last_export_dir') != final_output_dir:
+                existing_image_data['last_export_dir'] = final_output_dir
+                changed = True
+
+        output_path = getattr(ctx, 'output_path', None)
+        if isinstance(output_path, str) and output_path:
+            if existing_image_data.get('last_output_path') != output_path:
+                existing_image_data['last_output_path'] = output_path
+                changed = True
+
+        if (
+            self.save_mask
+            and ctx.mask is not None
+            and not existing_image_data.get('mask_raw')
+        ):
+            try:
+                import base64
+
+                ok, buffer = cv2.imencode('.png', ctx.mask)
+                if ok:
+                    existing_image_data['mask_raw'] = base64.b64encode(buffer).decode('utf-8')
+                    existing_image_data['mask_is_refined'] = True
+                    changed = True
+            except Exception as e:
+                logger.error(f"Failed to encode mask to base64: {e}")
+
+        if not changed:
+            return True
+
+        try:
+            json_string = json.dumps(existing_data, ensure_ascii=False, indent=4)
+            with open(text_output_file, 'wb') as f:
+                f.write(json_string.encode('utf-8'))
+            logger.info(f"Updated JSON metadata (regions preserved): {text_output_file}")
+            return True
+        except Exception as e:
+            logger.error(f"Failed to write updated JSON metadata to {text_output_file}: {e}")
+            return False
+
     def _prepare_loaded_regions(self, loaded_regions: List[TextBlock], use_text_as_translation: bool = False) -> None:
         for region in loaded_regions:
             if not hasattr(region, 'font_size') or not region.font_size:
@@ -1671,8 +1736,12 @@ class MangaTranslator:
 
         regions = []
         parse_failure_count = 0
-        for region_data in regions_data:
+        apply_saved_frame = bool(self.load_text and preloaded is None and skip_font_scaling)
+        for raw_region_data in regions_data:
             try:
+                if not isinstance(raw_region_data, dict):
+                    raise TypeError(f"Expected dict region, got {type(raw_region_data).__name__}")
+                region_data = dict(raw_region_data)
                 # Convert literal '\\n' to newline characters for the rendering engine
                 if 'text' in region_data and isinstance(region_data['text'], str):
                     region_data['text'] = region_data['text'].replace('\\n', '\n')
@@ -1744,8 +1813,14 @@ class MangaTranslator:
                         continue
                     region_data['lines'] = lines_arr
 
+                # 磁盘 load_text 复用已定稿布局时，将保存的白框偏移/透视四边形折算为世界渲染中心，
+                # 与编辑器导出保持一致（内存直通载荷在编辑器侧已完成换算）。
+                if apply_saved_frame:
+                    apply_saved_render_frame_to_region_dict(region_data)
+
                 # 导入翻译模式：颜色已由用户确认，不需要自动调整描边颜色
                 region_data['adjust_bg_color'] = False
+                region_data['_lines_already_unrotated'] = True
                 try:
                     region = TextBlock(**region_data)
                 except Exception as construct_err:
@@ -4406,8 +4481,13 @@ class MangaTranslator:
 
                                 if ctx.mask_raw is None and ctx.mask is None:
                                     mask = np.zeros_like(ctx.img_rgb[:, :, 0])
-                                    polygons = [p.reshape((-1, 1, 2)) for r in ctx.text_regions for p in r.lines]
-                                    cv2.fillPoly(mask, polygons, 255)
+                                    polygons = [
+                                        np.round(p).astype(np.int32).reshape((-1, 1, 2))
+                                        for r in ctx.text_regions
+                                        for p in r.lines
+                                    ]
+                                    if polygons:
+                                        cv2.fillPoly(mask, polygons, 255)
                                     ctx.mask_raw = mask
                             
                             # load_text 模式下：无论是否超分，都强制对齐 mask 到当前图像尺寸，
@@ -4626,8 +4706,9 @@ class MangaTranslator:
                                 except Exception as save_err:
                                     logger.error(f"Error saving load_text result for {os.path.basename(ctx.image_name)}: {save_err}")
 
-                            # load_text模式：渲染并保存输出图后回写JSON（同步最新regions及last_output_path）
-                            # 编辑器导出（编辑器已自行持久化工程 JSON）时跳过回写
+                            # load_text模式：渲染并保存输出图后回写JSON
+                            # - 编辑器导出（editor_export=True）已自行持久化工程 JSON，跳过回写
+                            # - skip_font_scaling=True 的定稿 JSON 只更新顶层元数据，避免有损覆写编辑器白框/透视字段
                             if (
                                 hasattr(ctx, 'text_regions') and ctx.text_regions is not None
                                 and hasattr(ctx, 'image_name') and ctx.image_name
@@ -4641,6 +4722,11 @@ class MangaTranslator:
                                         f"{parse_failures} region(s) failed to parse for "
                                         f"{os.path.basename(ctx.image_name)}; skipped JSON write-back to protect the project file"
                                     )
+                                elif getattr(ctx, 'skip_font_scaling', False) and not self.text_output_file:
+                                    try:
+                                        self._update_existing_json_metadata_after_load_text(ctx.image_name, ctx)
+                                    except Exception as save_json_err:
+                                        logger.error(f"Error updating JSON metadata in load_text mode for {os.path.basename(ctx.image_name)}: {save_json_err}")
                                 else:
                                     try:
                                         self._save_text_to_file(ctx.image_name, ctx, config)

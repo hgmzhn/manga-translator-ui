@@ -1,4 +1,5 @@
 # import copy
+import math
 import re
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeoutError
@@ -129,6 +130,143 @@ def resolve_effective_region_line_count(region: Any) -> int:
             if break_segments > line_count:
                 line_count = break_segments
     return max(1, int(line_count))
+
+
+def _is_finite_rect_like(value: Any) -> bool:
+    if not isinstance(value, (list, tuple)) or len(value) != 4:
+        return False
+    try:
+        return all(math.isfinite(float(v)) for v in value)
+    except (TypeError, ValueError):
+        return False
+
+
+def _is_finite_quad_like(value: Any) -> bool:
+    if not isinstance(value, (list, tuple)) or len(value) != 4:
+        return False
+    for point in value:
+        if not isinstance(point, (list, tuple)) or len(point) < 2:
+            return False
+        try:
+            if not (math.isfinite(float(point[0])) and math.isfinite(float(point[1]))):
+                return False
+        except (TypeError, ValueError):
+            return False
+    return True
+
+
+def _resolve_region_base_center(region_data: dict) -> Optional[Tuple[float, float]]:
+    base_center = region_data.get('center')
+    if isinstance(base_center, (list, tuple, np.ndarray)) and len(base_center) >= 2:
+        try:
+            cx, cy = float(base_center[0]), float(base_center[1])
+            if math.isfinite(cx) and math.isfinite(cy):
+                return cx, cy
+        except (TypeError, ValueError):
+            pass
+
+    lines = region_data.get('lines')
+    if lines is None:
+        return None
+    try:
+        pts = np.asarray(lines, dtype=np.float64).reshape(-1, 2)
+        if pts.shape[0] == 0:
+            return None
+        cx = float(pts[:, 0].min() + pts[:, 0].max()) / 2.0
+        cy = float(pts[:, 1].min() + pts[:, 1].max()) / 2.0
+        if math.isfinite(cx) and math.isfinite(cy):
+            return cx, cy
+    except (TypeError, ValueError):
+        return None
+    return None
+
+
+def apply_saved_render_frame_to_region_dict(region_data: dict) -> None:
+    """Resolve persisted white-frame / render-box local geometry into world render center or perspective quad.
+
+    Mirrors editor export center/perspective resolution for authored disk JSON
+    loaded directly by ``load_text`` (``skip_font_scaling=True``).
+    """
+    if not isinstance(region_data, dict):
+        return
+    if region_data.get('perspective_quad') is not None:
+        return
+
+    custom_quad = region_data.get('white_frame_quad_local')
+    render_quad = region_data.get('render_box_quad_local')
+    custom_box = region_data.get('white_frame_rect_local')
+    render_box = region_data.get('render_box_rect_local')
+    has_custom_quad = _is_finite_quad_like(custom_quad)
+    has_render_quad = _is_finite_quad_like(render_quad)
+    has_custom = bool(region_data.get('has_custom_white_frame', False))
+    if has_custom_quad and 'has_custom_white_frame' not in region_data:
+        has_custom = True
+
+    effective_quad = None
+    if has_custom and has_custom_quad:
+        effective_quad = custom_quad
+    elif has_render_quad:
+        effective_quad = render_quad
+    elif has_custom_quad:
+        effective_quad = custom_quad
+
+    if effective_quad is not None:
+        base_center = _resolve_region_base_center(region_data)
+        if base_center is None:
+            return
+        try:
+            angle = float(region_data.get('angle') or 0.0)
+            if not math.isfinite(angle):
+                return
+        except (TypeError, ValueError):
+            return
+        cx, cy = base_center
+        rad = math.radians(angle)
+        cos_a, sin_a = math.cos(rad), math.sin(rad)
+        quad_world = [
+            [
+                cx + float(x) * cos_a - float(y) * sin_a,
+                cy + float(x) * sin_a + float(y) * cos_a,
+            ]
+            for x, y in effective_quad[:4]
+        ]
+        region_data['perspective_quad'] = quad_world
+        region_data['center'] = [
+            sum(p[0] for p in quad_world) / 4.0,
+            sum(p[1] for p in quad_world) / 4.0,
+        ]
+        return
+
+    effective_box = None
+    if has_custom and _is_finite_rect_like(custom_box):
+        effective_box = custom_box
+    elif _is_finite_rect_like(render_box):
+        effective_box = render_box
+    elif _is_finite_rect_like(custom_box):
+        effective_box = custom_box
+    if effective_box is None:
+        return
+
+    base_center = _resolve_region_base_center(region_data)
+    if base_center is None:
+        return
+    try:
+        angle = float(region_data.get('angle') or 0.0)
+        if not math.isfinite(angle):
+            return
+        left, top, right, bottom = (float(v) for v in effective_box)
+    except (TypeError, ValueError):
+        return
+
+    cx, cy = base_center
+    lx = (left + right) / 2.0
+    ly = (top + bottom) / 2.0
+    rad = math.radians(angle)
+    cos_a, sin_a = math.cos(rad), math.sin(rad)
+    region_data['center'] = [
+        cx + lx * cos_a - ly * sin_a,
+        cy + lx * sin_a + ly * cos_a,
+    ]
 
 
 class TextBlock(object):
@@ -297,6 +435,9 @@ class TextBlock(object):
             except (TypeError, ValueError):
                 self._center_override = None
 
+        # JSON 中保存的 lines 已经过反旋转，再次序列化时不能按 -angle 二次反旋转
+        self._lines_already_unrotated: bool = bool(kwargs.get('_lines_already_unrotated', False))
+
     @cached_property
     def xyxy(self):
         """Coordinates of the bounding box"""
@@ -441,36 +582,49 @@ class TextBlock(object):
         # This export is from the perspective of the backend pipeline.
         
         # 将倾斜的多边形反旋转成正矩形（配合angle字段使用）
-        import math
-        
-        # 计算中心点：使用 lines 的最小外接矩形中心（而非顶点均值）
-        all_vertices = self.lines.reshape((-1, 2)).astype(np.float32)
-        if len(all_vertices) >= 3:
-            (center_x, center_y), _, _ = cv2.minAreaRect(all_vertices)
-        elif len(all_vertices) > 0:
-            center_x = float(np.mean(all_vertices[:, 0]))
-            center_y = float(np.mean(all_vertices[:, 1]))
+        if getattr(self, '_lines_already_unrotated', False):
+            if self._center_override is not None:
+                center_x = float(self._center_override[0])
+                center_y = float(self._center_override[1])
+            else:
+                all_vertices = self.lines.reshape((-1, 2)).astype(np.float32)
+                if len(all_vertices) >= 3:
+                    (center_x, center_y), _, _ = cv2.minAreaRect(all_vertices)
+                elif len(all_vertices) > 0:
+                    center_x = float(np.mean(all_vertices[:, 0]))
+                    center_y = float(np.mean(all_vertices[:, 1]))
+                else:
+                    center_x, center_y = 0.0, 0.0
+            new_lines = self.lines.tolist()
         else:
-            center_x, center_y = 0.0, 0.0
-        
-        # 反旋转角度（将倾斜的坐标旋转回正）
-        angle_rad = -math.radians(self.angle)  # 负号表示反旋转
-        cos_a = math.cos(angle_rad)
-        sin_a = math.sin(angle_rad)
-        
-        new_lines = []
-        for line_poly in self.lines:
-            unrotated_poly = []
-            for x, y in line_poly:
-                # 平移到原点
-                dx = x - center_x
-                dy = y - center_y
-                # 旋转
-                new_x = dx * cos_a - dy * sin_a
-                new_y = dx * sin_a + dy * cos_a
-                # 平移回去
-                unrotated_poly.append([new_x + center_x, new_y + center_y])
-            new_lines.append(unrotated_poly)
+            # 计算中心点：使用 lines 的最小外接矩形中心（而非顶点均值）
+            all_vertices = self.lines.reshape((-1, 2)).astype(np.float32)
+            if len(all_vertices) >= 3:
+                (center_x, center_y), _, _ = cv2.minAreaRect(all_vertices)
+            elif len(all_vertices) > 0:
+                center_x = float(np.mean(all_vertices[:, 0]))
+                center_y = float(np.mean(all_vertices[:, 1]))
+            else:
+                center_x, center_y = 0.0, 0.0
+            
+            # 反旋转角度（将倾斜的坐标旋转回正）
+            angle_rad = -math.radians(self.angle)  # 负号表示反旋转
+            cos_a = math.cos(angle_rad)
+            sin_a = math.sin(angle_rad)
+            
+            new_lines = []
+            for line_poly in self.lines:
+                unrotated_poly = []
+                for x, y in line_poly:
+                    # 平移到原点
+                    dx = x - center_x
+                    dy = y - center_y
+                    # 旋转
+                    new_x = dx * cos_a - dy * sin_a
+                    new_y = dx * sin_a + dy * cos_a
+                    # 平移回去
+                    unrotated_poly.append([new_x + center_x, new_y + center_y])
+                new_lines.append(unrotated_poly)
 
         # 保存时走一遍对比度检查，确保 fg/bg 颜色有足够差异
         fg_out, bg_out = self.get_font_colors()
