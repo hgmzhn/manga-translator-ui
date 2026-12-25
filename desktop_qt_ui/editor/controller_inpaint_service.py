@@ -12,6 +12,7 @@ from services import get_config_service
 
 from .document_state import normalize_binary_mask
 from .image_utils import image_like_to_rgb_array
+from .mask_region import build_regions_mask, normalize_mask_for_shape
 from .inpaint_state import (
     InpaintArtifact,
     InpaintConfigSnapshot,
@@ -106,6 +107,18 @@ class EditorControllerInpaintService:
 
         image = self._get_base_image_array(key)
         if image is None or key != self.model.get_inpaint_key():
+            return None
+        if (
+            image.shape[0] != current_mask.shape[0]
+            or image.shape[1] != current_mask.shape[1]
+        ):
+            # 图片与蒙版不同坐标空间时，增量裁剪会切错区域、全页修复会喂错尺寸。
+            # 与其发出坏请求，不如拒绝并留下日志。
+            self.logger.warning(
+                "Inpaint skipped: mask shape %s does not match image %s.",
+                current_mask.shape,
+                image.shape[:2],
+            )
             return None
         previous = self.model.get_committed_inpaint_artifact()
         if previous is not None and previous.key.document_id != key.document_id:
@@ -406,6 +419,91 @@ class EditorControllerInpaintService:
             self.controller.execute_command(command)
         except Exception as e:
             self.logger.error(f"Clear {layer} overlay failed: {e}", exc_info=True)
+
+    def _source_image_shape(self) -> Optional[tuple[int, int]]:
+        rgb = self.model.get_source_rgb()
+        if isinstance(rgb, np.ndarray) and rgb.ndim >= 2 and rgb.size:
+            height, width = int(rgb.shape[0]), int(rgb.shape[1])
+            if height > 0 and width > 0:
+                return height, width
+        return None
+
+    def current_edit_mask_shape(self) -> Optional[tuple[int, int]]:
+        """蒙版编辑使用的画布尺寸：以源图为准，退化到现有 refined mask。
+
+        修复请求里的图片是源图，蒙版必须和它同一坐标空间；否则全页修复会拿
+        不同尺寸的蒙版去跑模型，增量修复裁剪也会落在错误区域。源图不可用时
+        才退回现有蒙版尺寸。
+        """
+        source_shape = self._source_image_shape()
+        if source_shape is not None:
+            return source_shape
+        mask = self.model.get_refined_mask()
+        if mask is not None:
+            array = np.asarray(mask)
+            if array.ndim == 3:
+                array = array[:, :, 0]
+            if array.ndim == 2 and array.size:
+                return int(array.shape[0]), int(array.shape[1])
+        return None
+
+    def mask_regions(self, region_indices: Any, *, whole_box: bool) -> bool:
+        """把选中区域的文字（或整框）并进 refined mask，返回是否产生变更。"""
+        regions = self.model.get_regions()
+        if not regions:
+            return False
+
+        indexes = sorted(
+            {
+                int(index)
+                for index in region_indices or []
+                if isinstance(index, int) and 0 <= index < len(regions)
+            }
+        )
+        if not indexes:
+            return False
+
+        shape = self.current_edit_mask_shape()
+        if shape is None:
+            self.logger.warning("Region mask edit skipped: unknown canvas size.")
+            return False
+
+        selected = [regions[index] for index in indexes]
+        current_mask = normalize_mask_for_shape(self.model.get_refined_mask(), shape)
+        region_mask = build_regions_mask(
+            selected,
+            shape,
+            whole_box=whole_box,
+            source_shape=self._source_image_shape(),
+        )
+        if not np.any(region_mask):
+            return False
+
+        # 只增不减：抹字与整框涂抹都不会擦掉用户已有的蒙版笔画。
+        # 已有蒙版可能是别的分辨率（导入的旧蒙版），这里统一到源图尺寸，
+        # 保证后续修复请求里图片和蒙版同一坐标空间。
+        existing_mask = self.model.get_refined_mask()
+        current_mask = normalize_mask_for_shape(existing_mask, shape)
+        region_mask = build_regions_mask(
+            selected,
+            shape,
+            whole_box=whole_box,
+            source_shape=self._source_image_shape(),
+        )
+        if not np.any(region_mask):
+            return False
+
+        new_mask = np.maximum(current_mask, region_mask)
+        if np.array_equal(current_mask, new_mask):
+            return False
+
+        # 不传 repair_mask：replace_masks 会把它扩展到整个相连蒙版块，
+        # 一次小改动就会连带重修大片旧区域。普通 delta 已经覆盖新增像素。
+        from editor.commands import MaskEditCommand
+
+        command = MaskEditCommand(self.model, current_mask, new_mask)
+        self.controller.execute_command(command)
+        return True
 
     def clear_all_masks(self) -> None:
         try:

@@ -48,6 +48,15 @@ The table below lists pointer semantics per active tool; the input layer treats 
 
 Brush, eraser, paint, clone stamp, and stamp eraser all show a circular cursor whose radius follows the brush size and the current zoom; `draw_textbox` shows a cross cursor. An in-progress box select or stroke is cleaned up uniformly when you switch tools, open the context menu, press `Escape`, or the window loses focus: switching tools commits with the old tool semantics, while the context menu and focus loss discard it.
 
+### Region context menu
+
+Right-clicking a text region selects it (Ctrl keeps the existing selection) and opens the context menu. With one or more regions selected the menu offers, besides OCR/translate/copy/delete:
+
+- **Erase Text in Region** — unions the region's text-line polygons into the refined mask, so the inpainter removes the original lettering while the translation stays rendered. Regions without line polygons fall back to their bounding box.
+- **Mask Whole Region Box** — unions the bounding rectangle of the region's **current white frame** into the refined mask, bubble outlines inside it included, for cases where the entire block must be repainted. The rectangle follows the frame after dragging or resizing.
+
+Both actions only add mask pixels (existing strokes are preserved), run through one `MaskEditCommand` so they are undoable, and feed the added area to the incremental inpaint request.
+
 ### Select, drag, and zoom
 
 - Selection: with the `select` tool, click a text region to select it; hold `Ctrl` and click to add to the selection; press and drag on blank canvas to draw a dashed selection box, then on release regions intersecting the box are hit precisely (including rotated and thin regions), and the old selection is cleared unless `Ctrl` is held. Clicking blank canvas (a zero-size box) is equivalent to deselecting.
