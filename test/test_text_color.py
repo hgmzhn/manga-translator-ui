@@ -216,6 +216,73 @@ def test_pixel_estimator_rejects_drop_shadow_black_text_inversion():
         assert est.bg == (255, 255, 255)
 
 
+def test_pixel_estimator_rejects_small_speech_bubble_enclosed_inversion():
+    # Small white speech bubble enclosed inside padded crop must keep black text
+    # rather than mistaking the bubble interior for a white glyph with black outline.
+    im_w = np.full((180, 180, 3), 240, dtype=np.uint8)
+    cv2.ellipse(im_w, (90, 90), (35, 42), 0, 0, 360, (15, 15, 15), 3)
+    cv2.putText(im_w, "AB", (66, 84), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (15, 15, 15), 2, cv2.LINE_AA)
+    cv2.putText(im_w, "CD", (66, 112), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (15, 15, 15), 2, cv2.LINE_AA)
+    pts = np.array([[62, 62], [118, 62], [118, 120], [62, 120]], dtype=np.int32)
+    bm_w = np.zeros((180, 180), dtype=np.uint8)
+    cv2.ellipse(bm_w, (90, 90), (34, 41), 0, 0, 360, 255, -1)
+
+    for bm in (None, bm_w):
+        est = estimate_text_color(im_w, pts, bubble_mask=bm)
+        assert not est.has_outline
+        assert _max_diff(est.fg, (15, 15, 15)) <= 25
+        assert est.bg == (255, 255, 255)
+
+    # Small white speech bubble floating on a pure black manga background.
+    im_w_darkbg = np.full((180, 180, 3), 15, dtype=np.uint8)
+    cv2.ellipse(im_w_darkbg, (90, 90), (35, 42), 0, 0, 360, (250, 250, 250), -1)
+    cv2.putText(im_w_darkbg, "AB", (66, 84), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (15, 15, 15), 2, cv2.LINE_AA)
+    cv2.putText(im_w_darkbg, "CD", (66, 112), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (15, 15, 15), 2, cv2.LINE_AA)
+    for bm in (None, bm_w):
+        est = estimate_text_color(im_w_darkbg, pts, bubble_mask=bm)
+        assert _max_diff(est.fg, (15, 15, 15)) <= 25
+        assert _max_diff(est.bg, (250, 250, 250)) <= 25
+
+    # Small black speech bubble with plain white text must keep white text.
+    im_b = np.full((180, 180, 3), 245, dtype=np.uint8)
+    cv2.ellipse(im_b, (90, 90), (35, 42), 0, 0, 360, (15, 15, 15), -1)
+    cv2.putText(im_b, "AB", (66, 84), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (250, 250, 250), 2, cv2.LINE_AA)
+    cv2.putText(im_b, "CD", (66, 112), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (250, 250, 250), 2, cv2.LINE_AA)
+    for bm in (None, bm_w):
+        est = estimate_text_color(im_b, pts, bubble_mask=bm)
+        assert _max_diff(est.fg, (250, 250, 250)) <= 25
+        assert _max_diff(est.bg, (15, 15, 15)) <= 25
+
+    # Genuine thick single white letter with thin black outline must stay outlined white-on-black,
+    # even with a tight page_mask inside a large bubble_mask.
+    im_o = np.full((160, 160, 3), 250, dtype=np.uint8)
+    g = np.zeros((160, 160), dtype=np.uint8)
+    cv2.putText(g, "B", (48, 110), cv2.FONT_HERSHEY_SIMPLEX, 1.8, 255, 12, cv2.LINE_AA)
+    halo = cv2.dilate((g > 127).astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+    im_o[halo > 0] = (15, 15, 15)
+    im_o[g > 127] = (250, 250, 250)
+    ys, xs = np.nonzero(halo > 0)
+    pts_o = np.array(
+        [[xs.min(), ys.min()], [xs.max(), ys.min()], [xs.max(), ys.max()], [xs.min(), ys.max()]],
+        dtype=np.int32,
+    )
+    bub_full = np.full((160, 160), 255, dtype=np.uint8)
+    for pm in (None, halo):
+        for bm in (None, bub_full):
+            est_o = estimate_text_color(im_o, pts_o, page_mask=pm, bubble_mask=bm)
+            assert est_o.has_outline is True
+            assert _max_diff(est_o.fg, (250, 250, 250)) <= 20
+            assert _max_diff(est_o.bg, (15, 15, 15)) <= 20
+
+    # Zero-padding tight box on a solid horizontal bar ("一"/"ー") must NOT flip polarity.
+    for bg_c, fg_c in (((252, 252, 252), (12, 12, 12)), ((12, 12, 12), (248, 248, 248))):
+        im_bar = np.full((160, 160, 3), bg_c, dtype=np.uint8)
+        cv2.rectangle(im_bar, (40, 68), (120, 92), fg_c, -1)
+        pts_bar = np.array([[40, 68], [120, 68], [120, 92], [40, 92]], dtype=np.int32)
+        est_bar = estimate_text_color(im_bar, pts_bar)
+        assert _max_diff(est_bar.fg, fg_c) <= 20
+
+
 def test_pixel_estimator_ignores_solid_colored_symbol_for_black_text():
     # Thin black text accompanied by a large solid magenta heart inside a white bubble
     img = np.full((220, 110, 3), (255, 255, 255), dtype=np.uint8)

@@ -508,6 +508,7 @@ def _detect_enclosed_outlined(
         in_counts = np.bincount(labels[inside].ravel(), minlength=num_labels)
 
         keep_whole = np.zeros(num_labels, dtype=np.uint8)
+        max_encl_cc_area = 0
         banded_candidates = []  # (length, area, label)
         near_k = k_near2 if using_thin_band else k_near3
         near_pad = 2 if using_thin_band else 3
@@ -529,6 +530,8 @@ def _detect_enclosed_outlined(
             if comp_len < min_len:
                 continue
             keep_whole[lbl] = 255
+            if area > max_encl_cc_area:
+                max_encl_cc_area = area
 
             x0, y0 = max(0, bx - near_pad), max(0, by - near_pad)
             x1, y1 = min(w, bx + bw + near_pad), min(h, by + bh + near_pad)
@@ -697,6 +700,46 @@ def _detect_enclosed_outlined(
                             solidities.append(area_c / hull_a)
                 elif area_c >= 4.0:
                     internal_holes += 1
+
+        # Speech-bubble / narration-box interior guard:
+        # When the padded crop encloses a small speech bubble or box, its entire
+        # background paper can form a single non-border-touching component in
+        # `whole_enclosed` that dominates the block area and traps the actual
+        # text strokes as internal holes, fooling enclosed-outline detection
+        # into inverting fg/bg colors (even if `glyphs_u8` kept only counters).
+        largest_encl_share = float(max_encl_cc_area) / float(max(1, encl_area))
+        if largest_encl_share >= 0.80:
+            filled_encl = _fill_holes_u8(whole_enclosed)
+            encl_holes = (filled_encl > 0) & (whole_enclosed == 0)
+            if int(np.count_nonzero(encl_holes)) >= 12:
+                inside_area = max(1, int(np.count_nonzero(inside)))
+                encl_in_blk_ratio = float(np.count_nonzero((whole_enclosed > 0) & inside)) / float(inside_area)
+                encl_to_band_ratio = float(encl_area) / float(band_area)
+                is_enclosed_bubble_bg = encl_in_blk_ratio >= 0.62 and encl_to_band_ratio >= 2.5
+                if not is_enclosed_bubble_bg and span_ratio > 1.05 and encl_to_band_ratio >= 2.5:
+                    if float(np.count_nonzero(band_in_block & encl_holes)) / float(band_area) >= 0.30:
+                        is_enclosed_bubble_bg = True
+                if not is_enclosed_bubble_bg and local_bubble_u8 is not None:
+                    bub_bool = local_bubble_u8 > 0
+                    we_bool = whole_enclosed > 0
+                    we_in_bub = int(np.count_nonzero(we_bool & bub_bool))
+                    bub_in_blk = bub_bool & inside
+                    n_bub_in_blk = int(np.count_nonzero(bub_in_blk))
+                    if we_in_bub >= 0.70 * encl_area and n_bub_in_blk >= 24:
+                        _, blbl_b, bstats_b, _ = cv2.connectedComponentsWithStats(
+                            local_bubble_u8, connectivity=8
+                        )
+                        hit_b = set(np.unique(blbl_b[we_bool & bub_bool]).tolist())
+                        hit_b.discard(0)
+                        touched_bub_area = sum(int(bstats_b[bi, cv2.CC_STAT_AREA]) for bi in hit_b)
+                        if (
+                            touched_bub_area > 0
+                            and we_in_bub >= 0.50 * touched_bub_area
+                            and int(np.count_nonzero(we_bool & bub_in_blk)) >= 0.60 * n_bub_in_blk
+                        ):
+                            is_enclosed_bubble_bg = True
+                if is_enclosed_bubble_bg:
+                    continue
 
         if solidities and internal_holes <= max(2, len(solidities) // 4):
             med_sol = float(np.median(solidities))
@@ -1117,6 +1160,23 @@ def estimate_text_color(
     else:
         light_ink = dark_around_ratio > 0.5
         ink_bool = ((gray >= thr) if light_ink else (gray < thr)) & (block_u8 > 0)
+        n_ink_chk = int(np.count_nonzero(ink_bool))
+        n_blk_chk = max(1, int(np.count_nonzero(block_u8)))
+        if n_ink_chk > 0.68 * n_blk_chk and (n_blk_chk - n_ink_chk) >= 14:
+            # If `around_mask` spilled outside a small speech bubble onto
+            # opposite-tone page art, polarity can flip and select the bubble's
+            # own background (>68% of `block_u8`) as ink. Verify on the box's
+            # own interior and rim: the selected tone must dominate the rim
+            # while genuine opposite-tone strokes sit inside `poly_eroded`.
+            poly_eroded = cv2.erode(poly_u8, np.ones((5, 5), dtype=np.uint8))
+            poly_rim = (poly_u8 > 0) & (poly_eroded == 0)
+            if (
+                int(np.count_nonzero(poly_rim)) >= 16
+                and float(np.mean(ink_bool[poly_rim])) >= 0.65
+                and int(np.count_nonzero((~ink_bool) & (poly_eroded > 0))) >= 14
+            ):
+                light_ink = not light_ink
+                ink_bool = ((gray >= thr) if light_ink else (gray < thr)) & (block_u8 > 0)
         ink_u8 = ink_bool.astype(np.uint8) * 255
 
     n_ink = int(np.count_nonzero(ink_u8))
