@@ -19,12 +19,16 @@ BUBBLE_MASK_ERODE_RATIO = 0.02
 BUBBLE_MASK_DILATION_LIMIT_ERODE_RATIO = 0.01
 # line 最小外接矩形保护区外扩像素；0 表示只保护原始外接矩形内
 LINE_MIN_RECT_PROTECT_EXPAND_PX = 0
+# 保护区相对原始 raw_mask 的最大允许外扩像素，避免多行大框的空白角落把邻近气泡边线回填进蒙版
+LINE_PROTECT_RAW_MASK_DILATE_PX = 2
 
 
 def _build_line_protect_mask(
     text_regions: List[TextBlock],
     image_shape: Tuple[int, int],
     expand_px: int = LINE_MIN_RECT_PROTECT_EXPAND_PX,
+    raw_mask: Optional[np.ndarray] = None,
+    raw_mask_dilate_px: int = LINE_PROTECT_RAW_MASK_DILATE_PX,
 ) -> np.ndarray:
     h, w = int(image_shape[0]), int(image_shape[1])
     protect_mask = np.zeros((h, w), dtype=np.uint8)
@@ -59,6 +63,21 @@ def _build_line_protect_mask(
             box[:, 0] = np.clip(box[:, 0], 0, max(w - 1, 0))
             box[:, 1] = np.clip(box[:, 1], 0, max(h - 1, 0))
             cv2.fillPoly(protect_mask, [box.astype(np.int32)], 255)
+
+    if raw_mask is not None and getattr(raw_mask, 'size', 0) > 0:
+        arr = np.asarray(raw_mask)
+        if arr.ndim == 3:
+            arr = arr[..., 0]
+        if arr.ndim == 2:
+            if arr.shape[:2] != (h, w):
+                arr = cv2.resize(arr, (w, h), interpolation=cv2.INTER_LINEAR)
+            raw_bin = np.where(arr > 0, np.uint8(255), np.uint8(0))
+            if np.any(raw_bin):
+                if raw_mask_dilate_px > 0:
+                    ksize = int(raw_mask_dilate_px) * 2 + 1
+                    kern = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ksize, ksize))
+                    raw_bin = cv2.dilate(raw_bin, kern)
+                protect_mask = cv2.bitwise_and(protect_mask, raw_bin)
 
     return protect_mask
 
@@ -272,6 +291,7 @@ async def dispatch(
                     text_regions=text_regions,
                     image_shape=final_mask.shape[:2],
                     expand_px=LINE_MIN_RECT_PROTECT_EXPAND_PX,
+                    raw_mask=raw_mask if method == 'fit_text' else None,
                 )
                 protected_restore_mask = (mask_before_clip > 0) & (line_protect_mask > 0) & (clipped_mask == 0)
                 protected_pixels = int(np.count_nonzero(protected_restore_mask))
