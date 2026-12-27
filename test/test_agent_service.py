@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import _bootstrap  # noqa: F401, I001
+
 import base64
 import io
 import json
@@ -14,12 +16,12 @@ import cv2
 import numpy as np
 import pytest
 from PIL import Image
+from PyQt6.QtWidgets import QApplication
 
-ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
-if str(ROOT / "desktop_qt_ui") not in sys.path:
-    sys.path.insert(0, str(ROOT / "desktop_qt_ui"))
+ROOT = _bootstrap.ROOT
+# Initialize QApplication (after _bootstrap preloads torch and sets QT_QPA_PLATFORM=offscreen)
+# before any offscreen rerender creates a bare QGuiApplication.
+_QT_APP = QApplication.instance() or QApplication([])
 
 from manga_translator.agent_service import (  # noqa: E402
     AGENT_TOOL_DEFINITIONS,
@@ -624,7 +626,17 @@ def test_mcp_server_protocol_handlers_and_openai_tool_schema(tmp_path: Path):
     assert server.handle_message({"jsonrpc": "2.0", "id": 2, "method": "ping"})["result"] == {}
     list_resp = server.handle_message({"jsonrpc": "2.0", "id": 3, "method": "tools/list"})
     tool_names = [t["name"] for t in list_resp["result"]["tools"]]
-    assert tool_names == ["list_pages", "get_book_texts", "inspect_page", "edit_regions", "rerender_page"]
+    assert tool_names == [
+        "list_pages",
+        "get_book_texts",
+        "inspect_page",
+        "edit_regions",
+        "rerender_page",
+        "run_detect",
+        "run_translate_from_boxes",
+        "re_inpaint_page",
+        "unload_models",
+    ]
 
     # tools/call with include_image_data=True attaches ImageContent
     call_resp = server.handle_message(
@@ -1135,3 +1147,755 @@ def test_p1_6_p2_2_mcp_strict_jsonrpc_logging_bom_and_string_booleans(tmp_path: 
     server.serve_streams(io.BytesIO(bom_payload), out_buf)
     bom_resp = json.loads(out_buf.getvalue().decode("utf-8"))
     assert bom_resp["id"] == 14 and bom_resp["result"] == {}
+
+
+# ─── Phase 2 AI Pipeline Tools & Desktop About MCP Card Tests ───
+
+
+def test_phase2_run_detect_and_run_translate_from_boxes(tmp_path: Path, monkeypatch):
+    from types import SimpleNamespace
+    import manga_translator.manga_translator as mt_mod
+
+    book_dir = tmp_path / "manga"
+    out_dir = tmp_path / "translated"
+    p1 = _make_png(book_dir / "01.png", size=(320, 420), color=(240, 240, 240))
+    p2 = _make_png(book_dir / "02.png", size=(320, 420), color=(240, 240, 240))
+
+    captured_calls = []
+
+    class FakeTranslator:
+        def __init__(self, params=None):
+            self.params = dict(params or {})
+
+        async def translate_batch(self, images_with_configs, save_info=None):
+            captured_calls.append((self.params, list(images_with_configs), dict(save_info or {})))
+            results = []
+            for img_path, _cfg in images_with_configs:
+                src = Path(img_path)
+                if self.params.get("detect_only"):
+                    _write_page_json(
+                        src,
+                        [_make_region(text="", translation=""), _make_region(x1=160, y1=60, x2=240, y2=160, text="", translation="")],
+                        extra_page_fields={"detect_only": True, "mask_raw": None, "mask_is_refined": False},
+                    )
+                    results.append(SimpleNamespace(image_name=str(src), success=True, skipped=False))
+                elif self.params.get("translate_from_boxes"):
+                    _write_page_json(src, [_make_region(text="原文", translation="译文完成")])
+                    out_folder = Path(save_info["output_folder"])
+                    out_file = _make_png(out_folder / src.name, size=(320, 420), color=(220, 220, 220))
+                    results.append(
+                        SimpleNamespace(
+                            image_name=str(src),
+                            output_path=str(out_file),
+                            success=True,
+                            skipped=False,
+                        )
+                    )
+            return results
+
+    monkeypatch.setattr(mt_mod, "MangaTranslator", FakeTranslator)
+
+    service = AgentPageService(allowed_roots=[str(tmp_path)])
+
+    # run_translate_from_boxes fails upfront if JSON is missing
+    with pytest.raises(FileNotFoundError, match="Missing _translations.json"):
+        service.run_translate_from_boxes([str(p1)], output_dir=str(out_dir))
+
+    # run_detect writes detect_only JSON and auto-generates numbered overlays
+    det_res = service.run_detect([str(p1), str(p2)], draw_overlay=True, use_gpu=False, unload_after=True)
+    assert det_res["total"] == 2
+    assert det_res["succeeded"] == 2
+    assert det_res["failed"] == 0
+    assert captured_calls[0][0]["detect_only"] is True
+    assert captured_calls[0][0]["translate_from_boxes"] is False
+    assert captured_calls[0][0]["use_gpu"] is False
+    assert "unloaded_models" in det_res
+    for page_entry in det_res["pages"]:
+        assert page_entry["status"] == "detected"
+        assert page_entry["region_count"] == 2
+        assert page_entry["overlay_path"] and os.path.isfile(page_entry["overlay_path"])
+
+    # Agent deletes box #1 on p1 before continuing translation
+    service.edit_regions(str(p1), operations=[{"region_id": 1, "delete": True}])
+
+    # Refuses writing translated outputs directly into raw source directory
+    with pytest.raises(ValueError, match="raw source directory"):
+        service.run_translate_from_boxes([str(p1)], output_dir=str(book_dir))
+
+    # run_translate_from_boxes runs with translate_from_boxes=True and draws rendered overlays
+    tr_res = service.run_translate_from_boxes(
+        [str(p1), str(p2)],
+        output_dir=str(out_dir),
+        draw_overlay=True,
+        use_gpu=False,
+    )
+    assert tr_res["total"] == 2
+    assert tr_res["succeeded"] == 2
+    assert captured_calls[1][0]["translate_from_boxes"] is True
+    assert captured_calls[1][0]["detect_only"] is False
+    for page_entry in tr_res["pages"]:
+        assert page_entry["status"] == "translated"
+        assert page_entry["output_path"] and os.path.isfile(page_entry["output_path"])
+        assert page_entry["overlay_path"] and os.path.isfile(page_entry["overlay_path"])
+
+
+def test_phase2_re_inpaint_page_restores_deleted_box_and_handles_empty_regions(tmp_path: Path, monkeypatch):
+    import manga_translator.manga_translator as mt_mod
+
+    book_dir = tmp_path / "manga"
+    out_dir = tmp_path / "out"
+    p1 = _make_png(book_dir / "01.png", size=(320, 320), color=(230, 230, 230))
+    old_inp = Path(get_inpainted_path(str(p1), create_dir=True))
+    _make_png(old_inp, size=(320, 320), color=(100, 100, 100))
+
+    # Original detect_mask_raw had strokes in box A (20..100) and box B (200..280).
+    # Agent already deleted box B and kept box A + added box C (40..120, 200..280).
+    detect_mask = np.zeros((320, 320), dtype=np.uint8)
+    detect_mask[30:90, 30:90] = 255
+    detect_mask[30:90, 210:270] = 255
+    ok, buf = cv2.imencode(".png", detect_mask)
+    assert ok
+    detect_mask_b64 = base64.b64encode(buf.tobytes()).decode("ascii")
+
+    json_path = _write_page_json(
+        p1,
+        [
+            _make_region(x1=20, y1=20, x2=100, y2=100, translation="保留框", direction="h"),
+            _make_region(x1=40, y1=200, x2=120, y2=280, translation="新增框", direction="h"),
+        ],
+        indent=2,
+        extra_page_fields={
+            "original_width": 320,
+            "original_height": 320,
+            "detect_mask_raw": detect_mask_b64,
+            "detect_panels": [[0, 0, 320, 320]],
+        },
+    )
+
+    seen_masks = []
+
+    class FakeInpaintTranslator:
+        def __init__(self, params=None):
+            self.params = dict(params or {})
+
+        async def _run_mask_refinement(self, cfg, ctx):
+            # Keep only pixels overlapping current regions (simulate fit_text dropping deleted box B)
+            refined = np.zeros_like(ctx.mask_raw)
+            for blk in ctx.text_regions:
+                pts = np.round(blk.lines[0]).astype(np.int32)
+                x1, y1 = int(pts[:, 0].min()), int(pts[:, 1].min())
+                x2, y2 = int(pts[:, 0].max()), int(pts[:, 1].max())
+                refined[y1:y2, x1:x2] = ctx.mask_raw[y1:y2, x1:x2]
+            seen_masks.append(refined.copy())
+            return refined
+
+        async def _run_inpainting(self, cfg, ctx):
+            # Fill masked pixels with pure white (255), leave unmasked source pixels (230) intact
+            out = ctx.img_rgb.copy()
+            out[ctx.mask > 0] = (255, 255, 255)
+            return out
+
+    monkeypatch.setattr(mt_mod, "MangaTranslator", FakeInpaintTranslator)
+
+    service = AgentPageService(allowed_roots=[str(tmp_path)])
+
+    # Refuses overwriting raw source BEFORE invoking inpainter
+    with pytest.raises(ValueError, match="Refusing to overwrite"):
+        service.re_inpaint_page(str(p1), output_path=str(p1))
+    assert seen_masks == []
+
+    res = service.re_inpaint_page(
+        str(p1),
+        output_dir=str(out_dir),
+        draw_overlay=True,
+        include_image_data=True,
+        use_gpu=False,
+    )
+    assert res["mask_pixels"] > 0
+    assert res["rendered_regions"] == 2
+    assert os.path.isfile(res["inpainted_path"])
+    assert os.path.isfile(res["output_path"])
+    assert res["overlay_path"] and os.path.isfile(res["overlay_path"])
+    assert res["_mcp_image_paths"] == [res["overlay_path"]]
+
+    # Verify kept box A and added box C received mask pixels, while deleted box B has ZERO mask pixels
+    refined = seen_masks[0]
+    assert np.count_nonzero(refined[20:100, 20:100]) > 100
+    assert np.count_nonzero(refined[200:280, 40:120]) > 100
+    assert np.count_nonzero(refined[20:100, 200:280]) == 0
+
+    # New inpainted image restored deleted box B area back to raw source (230, 230, 230)
+    with Image.open(res["inpainted_path"]) as new_inp:
+        inp_arr = np.asarray(new_inp.convert("RGB"))
+    assert tuple(inp_arr[50, 240]) == (230, 230, 230)
+    assert tuple(inp_arr[50, 50]) == (255, 255, 255)
+
+    # JSON preserved indent=2, detect caches, and updated mask_is_refined=True
+    saved_text = json_path.read_text(encoding="utf-8")
+    assert '\n  "' in saved_text
+    saved_page = next(iter(json.loads(saved_text).values()))
+    assert saved_page["mask_is_refined"] is True
+    assert saved_page["detect_panels"] == [[0, 0, 320, 320]]
+
+    # Now delete ALL remaining regions and re_inpaint_page -> deletes stale inpainted & clears mask
+    service.edit_regions(str(p1), operations=[{"region_id": 0, "delete": True}, {"region_id": 1, "delete": True}])
+    res_empty = service.re_inpaint_page(str(p1), output_dir=str(out_dir))
+    assert res_empty["mask_pixels"] == 0
+    assert res_empty["inpainted_path"] is None
+    assert not old_inp.exists()
+    empty_page = next(iter(json.loads(json_path.read_text(encoding="utf-8")).values()))
+    assert "mask_raw" not in empty_page
+    assert "mask_is_refined" not in empty_page
+
+
+def test_phase2_unload_models_drains_loaded_caches_and_validates_categories(tmp_path: Path):
+    import manga_translator.detection as det_mod
+    import manga_translator.inpainting as inp_mod
+    import manga_translator.translators as tr_mod
+    import manga_translator.utils.mangalens_detector as ml_mod
+
+    unloaded_events = []
+
+    class FakeAsyncModel:
+        def __init__(self, label):
+            self.label = label
+
+        async def unload(self):
+            unloaded_events.append(self.label)
+
+    class FakeDeviceModel:
+        async def unload(self, device):
+            unloaded_events.append(f"translator:{device}")
+
+    class FakeBubbleDetector:
+        def unload_model(self):
+            unloaded_events.append("bubble:mangalens")
+
+    det_mod.detector_cache["fake_det"] = FakeAsyncModel("det")
+    det_mod.detector_cache["yolo_obb"] = FakeAsyncModel("yolo_obb")
+    inp_mod.inpainter_cache["fake_inp"] = FakeAsyncModel("inp")
+    tr_mod.translator_cache["fake_tr"] = FakeDeviceModel()
+    old_bubble = ml_mod._default_detector
+    ml_mod._default_detector = FakeBubbleDetector()
+
+    service = AgentPageService(allowed_roots=[str(tmp_path)])
+    try:
+        # Invalid category raises ValueError
+        with pytest.raises(ValueError, match="Invalid model category"):
+            service.unload_models(categories=["nonexistent"])
+
+        # Selective unload only touches requested category
+        res_det = service.unload_models(categories=["detection"])
+        assert set(res_det["unloaded"]) >= {"detection:fake_det", "detection:yolo_obb"}
+        assert "fake_det" not in det_mod.detector_cache
+        assert "yolo_obb" not in det_mod.detector_cache
+        assert "fake_inp" in inp_mod.inpainter_cache
+
+        # Full unload drains all remaining caches including bubble detector & 1-arg translator
+        res_all = service.unload_models()
+        assert "inpainting:fake_inp" in res_all["unloaded"]
+        assert "translation:fake_tr" in res_all["unloaded"]
+        assert "bubble:mangalens" in res_all["unloaded"]
+        assert "fake_inp" not in inp_mod.inpainter_cache
+        assert "fake_tr" not in tr_mod.translator_cache
+        assert ml_mod._default_detector is None
+        assert "translator:cuda" in unloaded_events
+        assert "bubble:mangalens" in unloaded_events
+    finally:
+        det_mod.detector_cache.pop("fake_det", None)
+        det_mod.detector_cache.pop("yolo_obb", None)
+        inp_mod.inpainter_cache.pop("fake_inp", None)
+        tr_mod.translator_cache.pop("fake_tr", None)
+        ml_mod._default_detector = old_bubble
+
+
+def test_about_page_mcp_integration_card_copy_and_refresh(tmp_path: Path):
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PyQt6.QtWidgets import QApplication
+    from types import SimpleNamespace
+    from ui.main_page.pages import about_page as about_mod
+
+    app = QApplication.instance() or QApplication([])
+
+    # Pure config JSON helper sanity
+    raw_no_root = json.loads(about_mod._build_about_mcp_config_json(""))
+    assert "manga-translator-ui" in raw_no_root["mcpServers"]
+    assert "--allowed-roots" not in raw_no_root["mcpServers"]["manga-translator-ui"]["args"]
+
+    raw_with_root = json.loads(about_mod._build_about_mcp_config_json(str(tmp_path)))
+    args = raw_with_root["mcpServers"]["manga-translator-ui"]["args"]
+    assert "--allowed-roots" in args
+    assert os.path.abspath(str(tmp_path)) in args
+
+    class DummySignal:
+        def emit(self, *a, **kw):
+            pass
+
+    class DummyMainView:
+        app_version = "v3.0.5"
+        i18n = None
+        theme_change_requested = DummySignal()
+        language_change_requested = DummySignal()
+        controller = SimpleNamespace(update_single_config=lambda *a, **kw: None)
+        config_service = SimpleNamespace(
+            get_config=lambda: SimpleNamespace(
+                app=SimpleNamespace(
+                    theme="light",
+                    ui_language="auto",
+                    auto_check_updates=False,
+                    use_system_proxy=True,
+                )
+            )
+        )
+
+        def _t(self, key, **kwargs):
+            return key.format(**kwargs) if kwargs else key
+
+        def _dialog_parent(self):
+            return None
+
+        def check_for_updates(self):
+            pass
+
+        def open_latest_release(self):
+            pass
+
+        _open_about_directory = about_mod._open_about_directory
+        _open_about_url = about_mod._open_about_url
+        _on_about_mirror_changed = about_mod._on_about_mirror_changed
+        _on_about_branch_changed = about_mod._on_about_branch_changed
+        _on_about_system_proxy_changed = about_mod._on_about_system_proxy_changed
+        _on_about_browse_mcp_root = about_mod._on_about_browse_mcp_root
+        _on_about_copy_mcp_config = about_mod._on_about_copy_mcp_config
+        _on_about_preview_mcp_config = about_mod._on_about_preview_mcp_config
+
+    view = DummyMainView()
+    widget = about_mod.create_about_page(view)
+    try:
+        assert hasattr(view, "about_mcp_card")
+        assert hasattr(view, "about_mcp_root_input")
+        assert hasattr(view, "about_mcp_copy_button")
+        assert hasattr(view, "about_mcp_preview_button")
+
+        view.about_mcp_root_input.setText(str(tmp_path))
+        copied = view._on_about_copy_mcp_config()
+        parsed = json.loads(copied)
+        assert os.path.abspath(str(tmp_path)) in parsed["mcpServers"]["manga-translator-ui"]["args"]
+        assert view._about_mcp_status_key == "MCP Config Copied"
+        if app.clipboard() is not None:
+            assert app.clipboard().text() == copied
+
+        # Re-translating all texts must succeed cleanly and keep status key
+        about_mod.refresh_about_page_texts(view)
+        assert view.about_mcp_status_label.text() == "MCP Config Copied"
+
+        # Editing allowed root resets copied status back to hint
+        view.about_mcp_root_input.setText(str(tmp_path / "other"))
+        assert view._about_mcp_status_key == "MCP Integration Hint"
+        assert view.about_mcp_status_label.text() == "MCP Integration Hint"
+    finally:
+        widget.deleteLater()
+
+
+# ─── Round-2 Independent Review Regression Tests ───
+
+
+def test_round2_re_inpaint_world_lines_empty_fallback_bubble_panels_and_mapped_output(tmp_path: Path, monkeypatch):
+    import manga_translator.manga_translator as mt_mod
+
+    book_dir = tmp_path / "manga"
+    out_dir = tmp_path / "translated"
+    p1 = _make_png(book_dir / "01.png", size=(320, 320), color=(230, 230, 230))
+    mapped_out = _make_png(out_dir / "01.png", size=(320, 320), color=(180, 180, 180))
+    (out_dir / "translation_map.json").write_text(
+        json.dumps({str(mapped_out): str(p1)}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+    # P2-3: detect_only page must be rejected upfront by re_inpaint_page
+    _write_page_json(
+        p1,
+        [_make_region(text="", translation="")],
+        extra_page_fields={"detect_only": True},
+    )
+    service = AgentPageService(allowed_roots=[str(tmp_path)])
+    with pytest.raises(ValueError, match="detect_only"):
+        service.re_inpaint_page(str(p1))
+
+    # P0-1: rotated custom-white-frame region whose stale `lines` points to top-left (10..50),
+    # while its moved world center + white_frame_rect_local is at bottom-right (220, 220).
+    moved_region = _make_region(
+        x1=10.0,
+        y1=10.0,
+        x2=50.0,
+        y2=50.0,
+        translation="旋转移动框",
+        direction="h",
+        extra={
+            "center": [220.0, 220.0],
+            "angle": 35.0,
+            "has_custom_white_frame": True,
+            "white_frame_rect_local": [-35.0, -25.0, 35.0, 25.0],
+        },
+    )
+    # Seed detect_mask_raw with pixels at stale top-left (deleted box) only -> real world box needs seed + fallback
+    stale_detect_mask = np.zeros((320, 320), dtype=np.uint8)
+    stale_detect_mask[15:45, 15:45] = 255
+    ok, buf = cv2.imencode(".png", stale_detect_mask)
+    assert ok
+    _write_page_json(
+        p1,
+        [moved_region],
+        extra_page_fields={
+            "original_width": 320,
+            "original_height": 320,
+            "detect_mask_raw": base64.b64encode(buf.tobytes()).decode("ascii"),
+            "detect_panels": [[0, 0, 320, 320]],
+        },
+    )
+
+    cfg_path = tmp_path / "inpaint_cfg.json"
+    cfg_path.write_text(
+        json.dumps({"ocr": {"limit_mask_dilation_to_bubble_mask": True}}),
+        encoding="utf-8",
+    )
+
+    observed = {}
+
+    class FakeStrictInpaintTranslator:
+        def __init__(self, params=None):
+            self.params = dict(params or {})
+
+        def _prime_bubble_detection_cache(self, cfg, ctx):
+            observed["primed_bubble"] = True
+            ctx.bubble_mask = np.full(ctx.img_rgb.shape[:2], 255, dtype=np.uint8)
+
+        async def _run_mask_refinement(self, cfg, ctx):
+            observed["detected_panels"] = ctx.detected_panels
+            observed["world_lines"] = [np.asarray(b.lines, dtype=np.float64).copy() for b in ctx.text_regions]
+            observed["is_custom_flags"] = [bool(getattr(b, "_is_custom_box", False)) for b in ctx.text_regions]
+            # P0-2: simulate dispatch_mask_refinement returning all-zeros instead of None
+            return np.zeros(ctx.img_rgb.shape[:2], dtype=np.uint8)
+
+        def _fallback_simple_mask_dilation(self, cfg, ctx):
+            observed["fallback_called"] = True
+            return ctx.mask_raw.copy()
+
+        async def _run_inpainting(self, cfg, ctx):
+            observed["final_mask"] = ctx.mask.copy()
+            out = ctx.img_rgb.copy()
+            out[ctx.mask > 0] = (255, 255, 255)
+            return out
+
+    monkeypatch.setattr(mt_mod, "MangaTranslator", FakeStrictInpaintTranslator)
+
+    # P1-2: call with mapped translated image path (no output_dir/output_path) -> must update mapped_out in place
+    res = service.re_inpaint_page(
+        str(mapped_out),
+        config_path=str(cfg_path),
+        use_gpu=False,
+    )
+    assert Path(res["output_path"]) == mapped_out
+    assert res["mask_pixels"] > 0
+    assert observed.get("primed_bubble") is True
+    assert observed.get("detected_panels") == [(0, 0, 320, 320)]
+    assert observed.get("is_custom_flags") == [True]
+    assert observed.get("fallback_called") is True
+
+    # World lines must be centered at (220, 220) and genuinely rotated (not axis-aligned or at stale (30, 30))
+    pts = observed["world_lines"][0].reshape(-1, 2)
+    assert abs(float(pts[:, 0].mean()) - 220.0) < 1e-2
+    assert abs(float(pts[:, 1].mean()) - 220.0) < 1e-2
+    assert abs(float(pts[0, 1] - pts[1, 1])) > 10.0
+
+    # Fallback mask must cover bottom-right moved box and MUST NOT re-erase stale top-left (15..45)
+    final_mask = observed["final_mask"]
+    assert np.count_nonzero(final_mask[180:260, 180:260]) > 500
+    assert np.count_nonzero(final_mask[10:55, 10:55]) == 0
+
+    # Also verify real dispatch_mask_refinement accepts world-space rotated custom-box blocks cleanly
+    import asyncio
+    from manga_translator.agent_service import _build_inpaint_world_blocks
+    from manga_translator.config import Config
+    from manga_translator.mask_refinement import dispatch as dispatch_mask_refinement
+
+    real_blocks, real_skipped = _build_inpaint_world_blocks([moved_region], Config())
+    assert real_skipped == 0 and len(real_blocks) == 1
+    real_img = np.full((320, 320, 3), 245, dtype=np.uint8)
+    real_img[210:230, 200:240] = (15, 15, 15)  # dark text strokes inside the moved rotated box
+    real_seed = np.zeros((320, 320), dtype=np.uint8)
+    real_seed[205:235, 195:245] = 255
+    real_refined = asyncio.run(
+        dispatch_mask_refinement(
+            real_blocks,
+            real_img,
+            real_seed,
+            method="fit_text",
+            dilation_offset=4,
+            kernel_size=3,
+        )
+    )
+    assert real_refined is not None and np.count_nonzero(real_refined[180:260, 180:260]) > 100
+    assert np.count_nonzero(real_refined[10:55, 10:55]) == 0
+
+
+def test_round2_task_cleanup_unload_on_error_hanlp_and_error_reporting(tmp_path: Path, monkeypatch):
+    import asyncio
+    import manga_translator.detection as det_mod
+    import manga_translator.manga_translator as mt_mod
+    import manga_translator.rendering.chinese_linebreak as lb_mod
+
+    book_dir = tmp_path / "manga"
+    p1 = _make_png(book_dir / "01.png")
+    spawned_tasks = []
+
+    class LeakyTranslator:
+        def __init__(self, params=None):
+            self.params = dict(params or {})
+            self._detector_cleanup_task = None
+
+        async def translate_batch(self, images_with_configs, save_info=None):
+            async def _forever():
+                while True:
+                    await asyncio.sleep(60)
+
+            self._detector_cleanup_task = asyncio.create_task(_forever())
+            spawned_tasks.append(self._detector_cleanup_task)
+            raise RuntimeError("simulated detector crash")
+
+    monkeypatch.setattr(mt_mod, "MangaTranslator", LeakyTranslator)
+
+    unloaded_sentinel = []
+
+    class FakeDet:
+        async def unload(self):
+            unloaded_sentinel.append("ok")
+
+    class BrokenDet:
+        async def unload(self):
+            raise RuntimeError("cuda free failed")
+
+    det_mod.detector_cache["ok_det"] = FakeDet()
+    service = AgentPageService(allowed_roots=[str(tmp_path)])
+    try:
+        # Even when translate_batch raises, cleanup task must be cancelled AND unload_after must still run
+        with pytest.raises(RuntimeError, match="simulated detector crash"):
+            service.run_detect([str(p1)], use_gpu=False, unload_after=True)
+        assert len(spawned_tasks) == 1
+        assert spawned_tasks[0].cancelled() is True
+        assert unloaded_sentinel == ["ok"]
+        assert "ok_det" not in det_mod.detector_cache
+
+        # Failing unloader reported in errors (NOT unloaded); HanLP chinese_linebreak cleared by category="linebreak"
+        det_mod.detector_cache["broken_det"] = BrokenDet()
+        old_tok = getattr(lb_mod, "_tokenizer", None)
+        old_par = getattr(lb_mod, "_parser", None)
+        lb_mod._tokenizer = object()
+        lb_mod._parser = object()
+        try:
+            res_lb = service.unload_models(categories=["linebreak"])
+            assert set(res_lb["unloaded"]) == {"linebreak:hanlp_tokenizer", "linebreak:hanlp_parser"}
+            assert lb_mod._tokenizer is None
+            assert lb_mod._parser is None
+
+            res_err = service.unload_models(categories=["detection"])
+            assert "detection:broken_det" not in res_err["unloaded"]
+            assert any("detection:broken_det" in e for e in res_err.get("errors", []))
+        finally:
+            lb_mod._tokenizer = old_tok
+            lb_mod._parser = old_par
+    finally:
+        det_mod.detector_cache.pop("ok_det", None)
+        det_mod.detector_cache.pop("broken_det", None)
+
+
+def test_round2_phase2_sandbox_config_sanitization_and_runtime_env(tmp_path: Path, monkeypatch):
+    from manga_translator.agent_service import (
+        APP_DOTENV_PATH_ENV,
+        _build_full_pipeline_config,
+        _build_translator_params,
+        _prepare_phase2_runtime_env,
+    )
+    from manga_translator.config import Alignment
+    from manga_translator.workflow_stages import WorkflowMode
+
+    raw_cfg = {
+        "save_text_file": str(tmp_path / "escape.txt"),
+        "model_dir": str(tmp_path / "hijack_models"),
+        "input": [str(tmp_path / "evil_in")],
+        "dest": str(tmp_path / "evil_dest"),
+        "render": {
+            "alignment": "left",
+            "font_size_offset": "not_an_int",  # single bad field must not wipe alignment="left"
+        },
+        "cli": {
+            "save_text_file": str(tmp_path / "escape2.txt"),
+            "model_dir": str(tmp_path / "hijack_models2"),
+            "batch_size": None,
+            "kernel_size": None,
+            "save_quality": None,
+            "models_ttl": None,
+            "export_editable_psd": True,
+        },
+        "app": {"use_system_proxy": False},
+    }
+
+    params = _build_translator_params(raw_cfg, mode=WorkflowMode.DETECT_ONLY, use_gpu=False)
+    for forbidden in ("save_text_file", "model_dir", "input", "dest"):
+        assert forbidden not in params
+        assert forbidden not in params["cli"]
+    for nullable in ("batch_size", "kernel_size", "save_quality", "models_ttl"):
+        assert nullable not in params
+        assert nullable not in params["cli"]
+    assert params["export_editable_psd"] is False
+    assert params["cli"]["export_editable_psd"] is False
+
+    cfg = _build_full_pipeline_config(raw_cfg)
+    assert cfg.render.alignment == Alignment.left
+    assert cfg.cli.export_editable_psd is False
+
+    proxy_calls = []
+    monkeypatch.setattr(
+        "manga_translator.agent_service.set_system_proxy_enabled",
+        lambda enabled: proxy_calls.append(enabled),
+    )
+    monkeypatch.delenv(APP_DOTENV_PATH_ENV, raising=False)
+    _prepare_phase2_runtime_env(raw_cfg)
+    assert os.environ.get(APP_DOTENV_PATH_ENV, "").endswith(".env")
+    assert proxy_calls == [False]
+
+
+def test_round2_sync_wrapper_lock_reentrancy_guard(tmp_path: Path):
+    import asyncio
+    import threading
+
+    service = AgentPageService(allowed_roots=[str(tmp_path)])
+
+    async def _attempt_reentrant_sync():
+        service._pipeline_lock_owner = threading.get_ident()
+        try:
+            with pytest.raises(RuntimeError, match="already owns a pipeline/render lock"):
+                service._run_async_coro(lambda: asyncio.sleep(0))
+        finally:
+            service._pipeline_lock_owner = None
+
+    asyncio.run(_attempt_reentrant_sync())
+
+
+def test_round2_multidir_collision_detect_same_dir_and_failure_accounting(tmp_path: Path, monkeypatch):
+    from types import SimpleNamespace
+    import manga_translator.manga_translator as mt_mod
+
+    ch1 = tmp_path / "ch1"
+    ch2 = tmp_path / "ch2"
+    vol1_ch = tmp_path / "vol1" / "ch"
+    vol2_ch = tmp_path / "vol2" / "ch"
+    out_dir = tmp_path / "out"
+
+    p1 = _make_png(ch1 / "01.png")
+    p2 = _make_png(ch2 / "01.png")
+    p3 = _make_png(vol1_ch / "01.png")
+    p4 = _make_png(vol2_ch / "01.png")
+    for p in (p1, p2, p3, p4):
+        _write_page_json(p, [_make_region(translation="")], extra_page_fields={"detect_only": True})
+
+    captured_save_infos = []
+
+    class FakePartialFailureTranslator:
+        def __init__(self, params=None):
+            self.params = dict(params or {})
+
+        async def translate_batch(self, images_with_configs, save_info=None):
+            captured_save_infos.append(dict(save_info or {}))
+            if self.params.get("detect_only"):
+                # Return empty list -> simulates ctx is None failure
+                return []
+            # First page errors, second page omitted (ctx is None)
+            first_src = str(images_with_configs[0][0])
+            return [SimpleNamespace(image_name=first_src, success=False, skipped=False, translation_error="ocr error")]
+
+    monkeypatch.setattr(mt_mod, "MangaTranslator", FakePartialFailureTranslator)
+    service = AgentPageService(allowed_roots=[str(tmp_path)])
+
+    # P2-1 & P2-2: run_detect allows output_dir == source_dir and counts ctx=None as failed
+    det_res = service.run_detect([str(p1)], output_dir=str(ch1), use_gpu=False)
+    assert det_res["failed"] == 1
+    assert det_res["succeeded"] == 0
+    assert det_res["pages"][0]["error"]
+    assert det_res["pages"][0]["overlay_path"] is None
+
+    # P1-6: multi-dir with distinct basenames populates input_folders with both dirs
+    tr_res = service.run_translate_from_boxes([str(p1), str(p2)], output_dir=str(out_dir), use_gpu=False)
+    assert tr_res["failed"] == 2
+    assert tr_res["succeeded"] == 0
+    assert all(page["output_path"] is None and page["error"] for page in tr_res["pages"])
+    assert captured_save_infos[-1]["input_folders"] == {os.path.normpath(str(ch1)), os.path.normpath(str(ch2))}
+
+    # P1-6: multi-dir with colliding basenames ("ch" vs "ch") falls back to commonpath
+    service.run_translate_from_boxes([str(p3), str(p4)], output_dir=str(out_dir), use_gpu=False)
+    assert captured_save_infos[-1]["input_folders"] == {os.path.normpath(str(tmp_path))}
+
+
+def test_round2_mcp_config_snippet_pythonw_frozen_quotes_and_locales(tmp_path: Path, monkeypatch):
+    from ui.main_page.pages import about_page as about_mod
+
+    # P1-7: Windows quoted path + pythonw.exe -> sibling python.exe + PYTHONPATH in env
+    fake_venv = tmp_path / "venv"
+    fake_venv.mkdir()
+    fake_py = fake_venv / "python.exe"
+    fake_pyw = fake_venv / "pythonw.exe"
+    fake_py.write_bytes(b"")
+    fake_pyw.write_bytes(b"")
+
+    quoted_root = f'"{tmp_path / "My Manga"}"'
+    snippet = build_client_config_snippet(
+        allowed_roots=[quoted_root],
+        python_executable=str(fake_pyw),
+        cwd=str(tmp_path),
+    )
+    server_cfg = snippet["mcpServers"]["manga-translator-ui"]
+    assert server_cfg["command"] == str(fake_py)
+    assert server_cfg["cwd"] == os.path.abspath(str(tmp_path))
+    assert server_cfg["env"]["PYTHONPATH"] == os.path.abspath(str(tmp_path))
+    assert os.path.abspath(str(tmp_path / "My Manga")) in server_cfg["args"]
+    assert not any('"' in arg for arg in server_cfg["args"])
+
+    # Frozen build resolution order: packaging/python/python.exe -> .venv -> fallback "python" (never app.exe)
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    app_dir = tmp_path / "frozen_app"
+    app_dir.mkdir()
+    assert about_mod._resolve_mcp_python_executable(str(app_dir)) == "python"
+
+    venv_py = app_dir / ".venv" / "Scripts" / "python.exe"
+    venv_py.parent.mkdir(parents=True)
+    venv_py.write_bytes(b"")
+    assert about_mod._resolve_mcp_python_executable(str(app_dir)) == str(venv_py)
+
+    pkg_py = app_dir / "packaging" / "python" / "python.exe"
+    pkg_py.parent.mkdir(parents=True)
+    pkg_py.write_bytes(b"")
+    assert about_mod._resolve_mcp_python_executable(str(app_dir)) == str(pkg_py)
+
+    # All 7 locale JSON files must contain all MCP card keys + "Close"
+    required_keys = (
+        "MCP / Agent Integration",
+        "MCP Integration Subtitle",
+        "MCP Allowed Root Placeholder",
+        "Select Allowed Manga Root Folder",
+        "Copy MCP Config",
+        "Preview MCP Config",
+        "MCP Integration Hint",
+        "MCP Config Copied",
+        "MCP Config Preview Title",
+        "MCP Config Preview Hint",
+        "Close",
+    )
+    locales_dir = ROOT / "desktop_qt_ui" / "locales"
+    locale_files = sorted(locales_dir.glob("*.json"))
+    assert len(locale_files) == 7
+    for loc_file in locale_files:
+        data = json.loads(loc_file.read_text(encoding="utf-8"))
+        for key in required_keys:
+            assert key in data and isinstance(data[key], str) and data[key].strip(), (
+                f"Missing or empty locale key {key!r} in {loc_file.name}"
+            )

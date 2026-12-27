@@ -30,13 +30,12 @@ SUPPORTED_PROTOCOL_VERSIONS: tuple[str, ...] = (
 
 SERVER_NAME = "manga-translator-ui"
 SERVER_INSTRUCTIONS = (
-    "Manga Translator UI headless tools for inspecting, proofreading, editing, and "
-    "re-rendering local manga translation projects without loading GPU models. "
-    "Typical workflow: (1) list_pages to see all pages and status; "
-    "(2) get_book_texts to proofread terminology and character names across the whole book; "
-    "(3) inspect_page to view structured regions and a numbered (#0, #1, ...) overlay preview; "
-    "(4) edit_regions to atomically update/delete/add regions in _translations.json; "
-    "(5) rerender_page to regenerate the output image from the existing inpainted base."
+    "Manga Translator UI headless tools for inspecting, proofreading, editing, detecting, "
+    "inpainting, translating, and re-rendering local manga projects. "
+    "Phase 1 (0 GPU VRAM): list_pages, get_book_texts, inspect_page (with #0, #1, ... overlay preview), "
+    "edit_regions (atomic lossless JSON edits), rerender_page (fast Qt offscreen re-render). "
+    "Phase 2 (AI pipeline): run_detect -> inspect_page/edit_regions (prune SFX boxes) -> "
+    "run_translate_from_boxes, re_inpaint_page (rebuild mask & inpaint after box edits), and unload_models."
 )
 
 # JSON-RPC 2.0 standard error codes
@@ -332,29 +331,64 @@ class MangaTranslatorMcpServer:
         out_stream.flush()
 
 
+def _normalize_stdio_python_executable(executable: str) -> str:
+    """Prefer console ``python.exe`` over GUI ``pythonw.exe`` on Windows (stdio requires console handles)."""
+    if not executable:
+        return executable
+    base = os.path.basename(executable).lower()
+    if base == "pythonw.exe":
+        sibling = os.path.join(os.path.dirname(executable), "python.exe")
+        if os.path.isfile(sibling):
+            return sibling
+    return executable
+
+
+def _clean_path_input(value: str) -> str:
+    return str(value or "").strip().strip('"').strip("'").strip()
+
+
 def build_client_config_snippet(
     *,
     allowed_roots: Optional[Sequence[str]] = None,
     config_path: Optional[str] = None,
     output_dir: Optional[str] = None,
+    python_executable: Optional[str] = None,
+    cwd: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Build a ready-to-paste ``mcpServers`` JSON snippet for external MCP clients."""
-    repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    repo_root = (
+        os.path.abspath(_clean_path_input(cwd))
+        if cwd
+        else os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    )
+    raw_cmd = _clean_path_input(python_executable) if python_executable else sys.executable
+    if raw_cmd and (os.path.isabs(raw_cmd) or os.sep in raw_cmd or "/" in raw_cmd):
+        command = _normalize_stdio_python_executable(os.path.abspath(raw_cmd))
+    else:
+        command = raw_cmd or "python"
+
     args = ["-m", "manga_translator.mcp_server"]
     if allowed_roots:
-        args.append("--allowed-roots")
-        args.extend(os.path.abspath(r) for r in allowed_roots)
-    if config_path:
-        args.extend(["--config", os.path.abspath(config_path)])
-    if output_dir:
-        args.extend(["--output-dir", os.path.abspath(output_dir)])
+        cleaned_roots = [
+            os.path.abspath(_clean_path_input(r))
+            for r in allowed_roots
+            if _clean_path_input(r)
+        ]
+        if cleaned_roots:
+            args.append("--allowed-roots")
+            args.extend(cleaned_roots)
+    if config_path and _clean_path_input(config_path):
+        args.extend(["--config", os.path.abspath(_clean_path_input(config_path))])
+    if output_dir and _clean_path_input(output_dir):
+        args.extend(["--output-dir", os.path.abspath(_clean_path_input(output_dir))])
     return {
         "mcpServers": {
             SERVER_NAME: {
-                "command": sys.executable,
+                "command": command,
                 "args": args,
                 "cwd": repo_root,
                 "env": {
+                    "PYTHONPATH": repo_root,
                     "PYTHONUTF8": "1",
                     "QT_QPA_PLATFORM": "offscreen",
                 },
@@ -458,9 +492,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             sys.stdout.flush()
         return 0
 
-    # Isolate stdout BEFORE importing agent_service / tqdm / Qt.
+    # Isolate stdout and match desktop_qt_ui/main.py runtime env defaults BEFORE importing agent_service / torch / Qt.
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    os.environ.setdefault("QT_IMAGEIO_MAXALLOC", "1024")
     os.environ.setdefault("TQDM_DISABLE", "1")
+    os.environ.setdefault("PYTORCH_ALLOC_CONF", "expandable_segments:True")
+    os.environ.setdefault("TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL", "1")
+    os.environ.setdefault("MIOPEN_FIND_MODE", "FAST")
+    os.environ.setdefault("MIOPEN_LOG_LEVEL", "3")
     protocol_out = _isolate_protocol_stdout()
     _configure_stderr_logging(args.log_level)
 

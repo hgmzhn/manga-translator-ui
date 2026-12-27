@@ -1558,5 +1558,16 @@
   "Translate All Detected Pages ({count})": "検出済みページをすべて翻訳（{count}）",
   "No text boxes on current page. Please run detection or add text boxes first.": "現在のページにテキスト枠がありません。先に検出を実行するか枠を追加してください。",
   "No detected pages waiting for translation in the current list.": "現在のリストに翻訳待ちの検出済みページがありません。",
-  "Editor translation completed ({count} file(s) updated).": "翻訳が完了しました（{count} 件を更新）"
+  "Editor translation completed ({count} file(s) updated).": "翻訳が完了しました（{count} 件を更新）",
+  "MCP / Agent Integration": "MCP / Agent 連携",
+  "MCP Integration Subtitle": "Antigravity・Claude Code・Cursor・Codex などの外部 AI エージェントから標準 MCP プロトコルでローカル漫画プロジェクトの確認・修正・再描画を行えます。",
+  "MCP Allowed Root Placeholder": "任意：アクセスを許可する漫画ルートフォルダを指定（空欄で制限なし）",
+  "Copy MCP Config": "MCP 設定をコピー",
+  "Preview MCP Config": "設定をプレビュー",
+  "MCP Integration Hint": "MCP は stdio でオンデマンド起動するため常駐不要です。JSON を外部エージェント設定に貼り付けて利用してください。",
+  "MCP Config Copied": "MCP 設定 JSON をクリップボードにコピーしました。",
+  "Select Allowed Manga Root Folder": "MCP に許可する漫画ルートフォルダを選択",
+  "MCP Config Preview Title": "MCP クライアント設定プレビュー",
+  "MCP Config Preview Hint": "以下の mcpServers JSON を Antigravity・Claude Code・Cursor・Codex の MCP 設定ファイルに貼り付けてください。",
+  "Close": "閉じる"
 }

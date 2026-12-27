@@ -1558,5 +1558,16 @@
   "Translate All Detected Pages ({count})": "翻译全部已检测页（{count}）",
   "No text boxes on current page. Please run detection or add text boxes first.": "当前页面没有文本框，请先运行检测或手动添加文本框。",
   "No detected pages waiting for translation in the current list.": "当前列表中没有待翻译的已检测页面。",
-  "Editor translation completed ({count} file(s) updated).": "继续翻译完成（已更新 {count} 个文件）"
+  "Editor translation completed ({count} file(s) updated).": "继续翻译完成（已更新 {count} 个文件）",
+  "MCP / Agent Integration": "MCP / Agent 集成",
+  "MCP Integration Subtitle": "让外部 AI Agent（Antigravity、Claude Code、Cursor、Codex 等）通过标准 MCP 协议直接查看、校对、修框并重渲本地漫画工程。",
+  "MCP Allowed Root Placeholder": "可选：限制允许访问的漫画根目录（留空则不限制）",
+  "Copy MCP Config": "复制 MCP 配置",
+  "Preview MCP Config": "预览配置",
+  "MCP Integration Hint": "MCP 采用 stdio 按需拉起，无需常驻开启服务；复制 JSON 粘贴到外部 Agent 客户端配置即可生效。",
+  "MCP Config Copied": "已复制 MCP 配置 JSON 到剪贴板。",
+  "Select Allowed Manga Root Folder": "选择允许 MCP 访问的漫画根目录",
+  "MCP Config Preview Title": "MCP 客户端配置预览",
+  "MCP Config Preview Hint": "将以下 mcpServers 配置粘贴到 Antigravity、Claude Code、Cursor 或 Codex 的 MCP 配置文件中即可接入。",
+  "Close": "关闭"
 }

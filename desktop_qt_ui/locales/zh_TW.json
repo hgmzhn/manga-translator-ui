@@ -1558,5 +1558,16 @@
   "Translate All Detected Pages ({count})": "翻譯全部已偵測頁（{count}）",
   "No text boxes on current page. Please run detection or add text boxes first.": "目前頁面沒有文字框，請先執行偵測或手動新增文字框。",
   "No detected pages waiting for translation in the current list.": "目前清單中沒有待翻譯的已偵測頁面。",
-  "Editor translation completed ({count} file(s) updated).": "繼續翻譯完成（已更新 {count} 個檔案）"
+  "Editor translation completed ({count} file(s) updated).": "繼續翻譯完成（已更新 {count} 個檔案）",
+  "MCP / Agent Integration": "MCP / Agent 整合",
+  "MCP Integration Subtitle": "讓外部 AI Agent（Antigravity、Claude Code、Cursor、Codex 等）透過標準 MCP 協定直接檢視、校對、修框並重新算圖本地漫畫工程。",
+  "MCP Allowed Root Placeholder": "選填：限制允許存取的漫畫根目錄（留空則不限制）",
+  "Copy MCP Config": "複製 MCP 設定",
+  "Preview MCP Config": "預覽設定",
+  "MCP Integration Hint": "MCP 採用 stdio 按需啟動，無須常駐背景服務；複製 JSON 貼到外部 Agent 用戶端設定即可生效。",
+  "MCP Config Copied": "已複製 MCP 設定 JSON 到剪貼簿。",
+  "Select Allowed Manga Root Folder": "選擇允許 MCP 存取的漫畫根目錄",
+  "MCP Config Preview Title": "MCP 用戶端設定預覽",
+  "MCP Config Preview Hint": "將以下 mcpServers 設定貼到 Antigravity、Claude Code、Cursor 或 Codex 的 MCP 設定檔中即可接入。",
+  "Close": "關閉"
 }

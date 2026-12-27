@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import json
 import os
+import sys
 from pathlib import Path
 from typing import Callable
 
@@ -12,11 +14,14 @@ from desktop_qt_ui.core.git_update_helpers import (
     remote_url,
     set_origin_url,
 )
+from manga_translator.mcp_server import build_client_config_snippet
+from manga_translator.runtime_paths import get_application_dir
 from manga_translator.utils.system_proxy import set_system_proxy_enabled
 from PyQt6.QtCore import Qt, QUrl
-from PyQt6.QtGui import QDesktopServices, QPixmap
+from PyQt6.QtGui import QDesktopServices, QFont, QPixmap
 from PyQt6.QtWidgets import (
     QApplication,
+    QFileDialog,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -31,6 +36,8 @@ from qfluentwidgets import (
     CardWidget,
     ComboBox,
     IconWidget,
+    LineEdit,
+    PlainTextEdit,
     PrimaryPushButton,
     PushButton,
     ScrollArea,
@@ -128,6 +135,127 @@ def _on_about_system_proxy_changed(self, checked: bool):
 
 def _open_about_url(self, url: str):
     QDesktopServices.openUrl(QUrl(url))
+
+
+def _resolve_mcp_python_executable(app_dir: str) -> str:
+    """Resolve the console Python interpreter path for MCP client configuration."""
+    if not getattr(sys, "frozen", False):
+        exe = sys.executable
+        if os.path.basename(exe).lower() == "pythonw.exe":
+            sibling = os.path.join(os.path.dirname(exe), "python.exe")
+            if os.path.isfile(sibling):
+                return sibling
+        return exe
+    for rel in (
+        os.path.join("packaging", "python", "python.exe"),
+        os.path.join(".venv", "Scripts", "python.exe"),
+        os.path.join(".venv", "bin", "python"),
+        os.path.join("python", "python.exe"),
+        os.path.join("python", "bin", "python"),
+    ):
+        candidate = os.path.join(app_dir, rel)
+        if os.path.isfile(candidate):
+            return candidate
+    # Frozen exe without a bundled console Python: emit generic 'python' instead of app.exe.
+    return "python"
+
+
+def _build_about_mcp_config_json(allowed_root: str = "") -> str:
+    """Build formatted ``mcpServers`` JSON for the About page copy/preview actions."""
+    app_dir = get_application_dir()
+    roots = [
+        cleaned
+        for part in str(allowed_root or "").split(os.pathsep)
+        if (cleaned := part.strip().strip('"').strip("'").strip())
+    ]
+    snippet = build_client_config_snippet(
+        allowed_roots=roots or None,
+        python_executable=_resolve_mcp_python_executable(app_dir),
+        cwd=app_dir,
+    )
+    return json.dumps(snippet, ensure_ascii=False, indent=2)
+
+
+def _reset_about_mcp_status(self):
+    if getattr(self, "_about_mcp_status_key", None) != "MCP Integration Hint":
+        self._about_mcp_status_key = "MCP Integration Hint"
+        if hasattr(self, "about_mcp_status_label"):
+            self.about_mcp_status_label.setText(self._t("MCP Integration Hint"))
+
+
+def _on_about_browse_mcp_root(self):
+    current = (
+        self.about_mcp_root_input.text().strip().strip('"').strip("'")
+        if hasattr(self, "about_mcp_root_input")
+        else ""
+    )
+    start_dir = current if (current and os.path.isdir(current)) else get_application_dir()
+    selected = QFileDialog.getExistingDirectory(
+        normalize_dialog_parent(self._dialog_parent()),
+        self._t("Select Allowed Manga Root Folder"),
+        start_dir,
+    )
+    if selected and hasattr(self, "about_mcp_root_input"):
+        self.about_mcp_root_input.setText(os.path.normpath(selected))
+
+
+def _on_about_copy_mcp_config(self) -> str:
+    allowed_root = (
+        self.about_mcp_root_input.text().strip()
+        if hasattr(self, "about_mcp_root_input")
+        else ""
+    )
+    config_json = _build_about_mcp_config_json(allowed_root)
+    clipboard = QApplication.clipboard()
+    if clipboard is not None:
+        clipboard.setText(config_json)
+        self._about_mcp_status_key = "MCP Config Copied"
+        if hasattr(self, "about_mcp_status_label"):
+            self.about_mcp_status_label.setText(self._t("MCP Config Copied"))
+    return config_json
+
+
+def _on_about_preview_mcp_config(self):
+    from qfluentwidgets import Dialog
+
+    allowed_root = (
+        self.about_mcp_root_input.text().strip()
+        if hasattr(self, "about_mcp_root_input")
+        else ""
+    )
+    config_json = _build_about_mcp_config_json(allowed_root)
+
+    parent = normalize_dialog_parent(self._dialog_parent())
+    dialog = Dialog("", "", parent)
+    try:
+        dialog.setWindowTitle(self._t("MCP Config Preview Title"))
+        dialog.titleLabel.hide()
+        dialog.contentLabel.hide()
+        dialog.textLayout.setSpacing(10)
+
+        heading = SubtitleLabel(self._t("MCP Config Preview Title"), dialog)
+        hint = BodyLabel(self._t("MCP Config Preview Hint"), dialog)
+        hint.setWordWrap(True)
+        dialog.textLayout.addWidget(heading)
+        dialog.textLayout.addWidget(hint)
+
+        editor = PlainTextEdit(dialog)
+        editor.setReadOnly(True)
+        mono = QFont("Consolas")
+        mono.setStyleHint(QFont.StyleHint.Monospace)
+        mono.setPointSize(10)
+        editor.setFont(mono)
+        editor.setPlainText(config_json)
+        editor.setMinimumHeight(240)
+        dialog.textLayout.addWidget(editor, 1)
+
+        dialog.yesButton.setText(self._t("Copy MCP Config"))
+        dialog.cancelButton.setText(self._t("Close"))
+        _apply_flexible_size(dialog, 620, 420)
+        if dialog.exec():
+            self._on_about_copy_mcp_config()
+    finally:
+        dialog.deleteLater()
 
 
 def _populate_about_theme_combo(self):
@@ -551,6 +679,9 @@ def create_about_page(self) -> QWidget:
     content.addWidget(update_card, 2, Qt.AlignmentFlag.AlignTop)
     resources = QHBoxLayout()
     resources.setSpacing(18)
+
+    left_resources = QVBoxLayout()
+    left_resources.setSpacing(18)
     directories_card, directories_layout = _create_section_card(
         self._t("Application Directories"),
         self._t("Application Directories Subtitle"),
@@ -565,7 +696,47 @@ def create_about_page(self) -> QWidget:
     _add_resource_row(self, directory_grid, 1, "Configuration Directory", "config")
     _add_resource_row(self, directory_grid, 2, "Prompts Directory", "dict")
     directories_layout.addLayout(directory_grid)
-    resources.addWidget(directories_card, 3, Qt.AlignmentFlag.AlignTop)
+    left_resources.addWidget(directories_card)
+
+    mcp_card, mcp_layout = _create_section_card(
+        self._t("MCP / Agent Integration"),
+        self._t("MCP Integration Subtitle"),
+        FIF.ROBOT,
+    )
+    self.about_mcp_card = mcp_card
+    mcp_root_row = QHBoxLayout()
+    mcp_root_row.setSpacing(8)
+    self.about_mcp_root_input = LineEdit(mcp_card)
+    self.about_mcp_root_input.setClearButtonEnabled(True)
+    self.about_mcp_root_input.setPlaceholderText(self._t("MCP Allowed Root Placeholder"))
+    self.about_mcp_root_input.textChanged.connect(lambda _text: _reset_about_mcp_status(self))
+    self.about_mcp_browse_button = PushButton(self._t("Browse..."), mcp_card)
+    self.about_mcp_browse_button.setIcon(FIF.FOLDER)
+    self.about_mcp_browse_button.clicked.connect(self._on_about_browse_mcp_root)
+    mcp_root_row.addWidget(self.about_mcp_root_input, 1)
+    mcp_root_row.addWidget(self.about_mcp_browse_button)
+    mcp_layout.addLayout(mcp_root_row)
+
+    mcp_buttons = QHBoxLayout()
+    mcp_buttons.setSpacing(8)
+    self.about_mcp_copy_button = PrimaryPushButton(self._t("Copy MCP Config"), mcp_card)
+    self.about_mcp_copy_button.setIcon(FIF.COPY)
+    self.about_mcp_copy_button.clicked.connect(self._on_about_copy_mcp_config)
+    self.about_mcp_preview_button = PushButton(self._t("Preview MCP Config"), mcp_card)
+    self.about_mcp_preview_button.setIcon(FIF.VIEW)
+    self.about_mcp_preview_button.clicked.connect(self._on_about_preview_mcp_config)
+    mcp_buttons.addWidget(self.about_mcp_copy_button)
+    mcp_buttons.addWidget(self.about_mcp_preview_button)
+    mcp_buttons.addStretch(1)
+    mcp_layout.addLayout(mcp_buttons)
+
+    self._about_mcp_status_key = "MCP Integration Hint"
+    self.about_mcp_status_label = CaptionLabel(self._t("MCP Integration Hint"), mcp_card)
+    self.about_mcp_status_label.setWordWrap(True)
+    mcp_layout.addWidget(self.about_mcp_status_label)
+    left_resources.addWidget(mcp_card)
+    left_resources.addStretch(1)
+    resources.addLayout(left_resources, 3)
 
     right_resources = QVBoxLayout()
     right_resources.setSpacing(18)
@@ -658,6 +829,11 @@ def refresh_about_page_texts(self):
             "Application Directories",
             "Application Directories Subtitle",
         ),
+        (
+            self.about_mcp_card,
+            "MCP / Agent Integration",
+            "MCP Integration Subtitle",
+        ),
         (self.about_links_card, "Web Resources", "Web Resources Subtitle"),
         (
             self.about_sponsor_card,
@@ -667,6 +843,17 @@ def refresh_about_page_texts(self):
     ):
         card._about_title_label.setText(self._t(title_key))
         card._about_subtitle_label.setText(self._t(subtitle_key))
+    if hasattr(self, "about_mcp_root_input"):
+        self.about_mcp_root_input.setPlaceholderText(self._t("MCP Allowed Root Placeholder"))
+    if hasattr(self, "about_mcp_browse_button"):
+        self.about_mcp_browse_button.setText(self._t("Browse..."))
+    if hasattr(self, "about_mcp_copy_button"):
+        self.about_mcp_copy_button.setText(self._t("Copy MCP Config"))
+    if hasattr(self, "about_mcp_preview_button"):
+        self.about_mcp_preview_button.setText(self._t("Preview MCP Config"))
+    if hasattr(self, "about_mcp_status_label"):
+        mcp_status_key = getattr(self, "_about_mcp_status_key", "MCP Integration Hint")
+        self.about_mcp_status_label.setText(self._t(mcp_status_key))
     for title_label, path_label, button, title_key in self.about_resource_rows:
         title_label.setText(self._t(title_key))
         button.setText(self._t("Open Directory"))

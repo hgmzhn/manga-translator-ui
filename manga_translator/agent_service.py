@@ -21,6 +21,8 @@ import base64
 import concurrent.futures
 import copy
 import difflib
+import gc
+import inspect
 import io
 import json
 import logging
@@ -44,7 +46,9 @@ from manga_translator.config import (
     CliConfig,
     ColorizerConfig,
     Config,
+    DetectorConfig,
     InpainterConfig,
+    OcrConfig,
     RenderConfig,
     Renderer,
     TranslatorConfig,
@@ -62,26 +66,41 @@ from manga_translator.rendering.rich_text_sync import (
     document_has_styling,
     sync_region_rich_translation,
 )
-from manga_translator.runtime_paths import get_config_path
+from manga_translator.runtime_paths import get_application_dir, get_config_path
 from manga_translator.utils import (
+    Context,
     TextBlock,
     dump_image,
     load_image,
     open_pil_image,
     save_pil_image,
 )
+from manga_translator.utils.box_workflow import (
+    encode_single_channel_mask_b64,
+    ensure_mask_raw_covers_regions,
+    parse_detected_panels,
+    resolve_saved_region_world_lines,
+)
 from manga_translator.utils.bubble import calc_region_bubble_overlap_ratio
+from manga_translator.utils.dotenv_utils import APP_DOTENV_PATH_ENV, load_app_dotenv
+from manga_translator.utils.system_proxy import set_system_proxy_enabled
 from manga_translator.utils.path_manager import (
     WORK_DIR_NAME,
     find_inpainted_path,
     find_json_path,
     find_paint_overlay_path,
     find_work_image_path,
+    get_inpainted_path,
     get_json_path,
     get_work_dir,
     resolve_original_image_path,
 )
 from manga_translator.utils.textblock import apply_saved_render_frame_to_region_dict
+from manga_translator.workflow_stages import (
+    WORKFLOW_CLI_FLAGS,
+    WorkflowMode,
+    apply_workflow_mode_to_cli,
+)
 
 logger = logging.getLogger("manga_translator.agent_service")
 
@@ -176,6 +195,19 @@ _OVERLAY_PALETTE_RGB: Tuple[Tuple[int, int, int], ...] = (
 )
 
 _SUPPORTED_EXTS = frozenset(ext.lower() for ext in SUPPORTED_IMAGE_EXTENSIONS)
+_VALID_UNLOAD_CATEGORIES = (
+    "detection",
+    "ocr",
+    "inpainting",
+    "text_color",
+    "upscaling",
+    "colorization",
+    "translation",
+    "bubble",
+    "linebreak",
+)
+_VALID_UNLOAD_CATEGORY_SET = frozenset(_VALID_UNLOAD_CATEGORIES)
+_FORBIDDEN_TRANSLATOR_PARAM_KEYS = frozenset({"save_text_file", "model_dir", "input", "dest"})
 
 # Shared single persistent worker for sync callers invoking rerender_page() from an
 # already-running asyncio event loop (keeps Qt offscreen QGuiApplication bound to one live thread).
@@ -980,6 +1012,232 @@ def _build_render_config(
     )
 
 
+def _build_full_pipeline_config(raw_config: Dict[str, Any]) -> Config:
+    """Build a full ``manga_translator.config.Config`` matching Desktop UI (``app_logic.py``)."""
+    project_root = get_application_dir()
+    explicit_keys = {"render", "upscale", "translator", "detector", "colorizer", "inpainter", "ocr", "cli"}
+    remaining_config = {
+        k: v
+        for k, v in raw_config.items()
+        if k in Config.model_fields and k not in explicit_keys and v is not None
+    }
+
+    render_dict = dict(raw_config.get("render") or {})
+    if "direction" in render_dict and render_dict["direction"] is not None:
+        dir_token = str(getattr(render_dict["direction"], "value", render_dict["direction"])).strip().lower()
+        render_dict["direction"] = _DIRECTION_TO_CONFIG.get(dir_token, "auto")
+
+    translator_dict = dict(raw_config.get("translator") or {})
+    hq_prompt_path = translator_dict.get("high_quality_prompt_path")
+    if isinstance(hq_prompt_path, str) and hq_prompt_path.strip() and not os.path.isabs(hq_prompt_path):
+        full_prompt_path = os.path.join(project_root, hq_prompt_path)
+        if os.path.exists(full_prompt_path):
+            translator_dict["high_quality_prompt_path"] = full_prompt_path
+
+    upscale_dict = dict(raw_config.get("upscale") or {})
+    if "upscale_ratio" in upscale_dict:
+        ratio_val = upscale_dict["upscale_ratio"]
+        if ratio_val in (None, "", "不使用"):
+            upscale_dict["upscale_ratio"] = None
+        elif isinstance(ratio_val, str) and ratio_val in ("x2", "x4", "DAT2 x4"):
+            upscale_dict["upscale_ratio"] = ratio_val
+        else:
+            try:
+                upscale_dict["upscale_ratio"] = int(ratio_val)
+            except (TypeError, ValueError):
+                upscale_dict["upscale_ratio"] = None
+
+    def _safe_section(cls, section_dict: Any, name: str):
+        if not isinstance(section_dict, dict):
+            return cls()
+        valid = set(cls.model_fields.keys())
+        filtered = {k: v for k, v in section_dict.items() if k in valid and v is not None}
+        try:
+            return cls(**filtered)
+        except Exception as exc:
+            # Drop only offending fields so one bad option never wipes an entire section.
+            kept: Dict[str, Any] = {}
+            for k, v in filtered.items():
+                try:
+                    cls(**{**kept, k: v})
+                    kept[k] = v
+                except Exception:
+                    logger.warning("Ignoring invalid %s.%s config value (%r)", name, k, v)
+            logger.warning("Partially recovered %s config after validation error (%s)", name, exc)
+            return cls(**kept)
+
+    cli_dict = dict(raw_config.get("cli") or {})
+    # Never invoke interactive Photoshop COM automation from headless MCP/Agent pipeline calls.
+    cli_dict["export_editable_psd"] = False
+
+    return Config(
+        render=_safe_section(RenderConfig, render_dict, "render"),
+        upscale=_safe_section(UpscaleConfig, upscale_dict, "upscale"),
+        translator=_safe_section(TranslatorConfig, translator_dict, "translator"),
+        detector=_safe_section(DetectorConfig, raw_config.get("detector"), "detector"),
+        colorizer=_safe_section(ColorizerConfig, raw_config.get("colorizer"), "colorizer"),
+        inpainter=_safe_section(InpainterConfig, raw_config.get("inpainter"), "inpainter"),
+        ocr=_safe_section(OcrConfig, raw_config.get("ocr"), "ocr"),
+        cli=_safe_section(CliConfig, cli_dict, "cli"),
+        **remaining_config,
+    )
+
+
+def _build_translator_params(
+    raw_config: Dict[str, Any],
+    *,
+    mode: WorkflowMode,
+    use_gpu: Optional[bool] = None,
+) -> Dict[str, Any]:
+    """Build ``MangaTranslator(params=...)`` dict aligned with ``app_logic.py`` and ``workflow_stages``."""
+    params: Dict[str, Any] = {
+        k: copy.deepcopy(v)
+        for k, v in raw_config.items()
+        if v is not None and k not in _FORBIDDEN_TRANSLATOR_PARAM_KEYS
+    }
+    cli_section = raw_config.get("cli")
+    cli_copy: Dict[str, Any] = (
+        {
+            k: copy.deepcopy(v)
+            for k, v in cli_section.items()
+            if v is not None and k not in _FORBIDDEN_TRANSLATOR_PARAM_KEYS
+        }
+        if isinstance(cli_section, dict)
+        else {}
+    )
+
+    apply_workflow_mode_to_cli(cli_copy, mode)
+    cli_copy["save_text"] = True
+    cli_copy["export_editable_psd"] = False
+    if use_gpu is not None:
+        cli_copy["use_gpu"] = bool(use_gpu)
+
+    # Mirror non-None cli keys onto top-level params because MangaTranslator.__init__ reads top-level params.
+    params["cli"] = cli_copy
+    for key, value in cli_copy.items():
+        if value is not None and key not in _FORBIDDEN_TRANSLATOR_PARAM_KEYS:
+            params[key] = value
+    for flag in WORKFLOW_CLI_FLAGS:
+        params[flag] = bool(cli_copy.get(flag, False))
+
+    render_section = raw_config.get("render")
+    if isinstance(render_section, dict) and render_section.get("font_family"):
+        params["font_family"] = render_section["font_family"]
+
+    params["save_text"] = True
+    params["export_editable_psd"] = False
+    if use_gpu is not None:
+        params["use_gpu"] = bool(use_gpu)
+    return params
+
+
+def _prepare_phase2_runtime_env(raw_config: Dict[str, Any]) -> None:
+    """Anchor ``.env`` to the app root and apply ``app.use_system_proxy`` for AI calls."""
+    env_path = os.path.join(get_application_dir(), ".env")
+    os.environ.setdefault(APP_DOTENV_PATH_ENV, env_path)
+    load_app_dotenv(env_path, override=False)
+    app_cfg = raw_config.get("app") if isinstance(raw_config.get("app"), dict) else {}
+    if "use_system_proxy" in app_cfg and app_cfg["use_system_proxy"] is not None:
+        try:
+            set_system_proxy_enabled(bool(app_cfg["use_system_proxy"]))
+        except Exception as exc:
+            logger.warning("Failed to apply use_system_proxy setting: %s", exc)
+
+
+async def _cleanup_translator_tasks(translator: Any) -> None:
+    """Cancel any lingering background cleanup task spawned by ``MangaTranslator``."""
+    task = getattr(translator, "_detector_cleanup_task", None)
+    if task is None:
+        return
+    if not task.done():
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:
+            logger.debug("Ignoring error while cancelling translator cleanup task: %s", exc)
+    try:
+        setattr(translator, "_detector_cleanup_task", None)
+    except Exception:
+        pass
+
+
+def _build_inpaint_world_blocks(
+    regions_data: Sequence[Dict[str, Any]],
+    cfg: Config,
+) -> Tuple[List[TextBlock], int]:
+    """Build world-space ``TextBlock``s for mask refinement & inpainting.
+
+    Mirrors ``_run_translate_from_boxes_preprocess`` by resolving rotated lines and
+    custom editor white frames into world-space polygons via ``resolve_saved_region_world_lines``.
+    """
+    blocks: list[TextBlock] = []
+    skipped = 0
+    default_target_lang = getattr(cfg.translator, "target_lang", None) or "CHS"
+    for raw_region in regions_data:
+        if not isinstance(raw_region, dict):
+            skipped += 1
+            continue
+        try:
+            world_lines, is_custom_box = resolve_saved_region_world_lines(raw_region)
+            if world_lines is None or len(world_lines) == 0:
+                skipped += 1
+                continue
+            font_size_raw = raw_region.get("font_size")
+            if isinstance(font_size_raw, (int, float)) and not isinstance(font_size_raw, bool) and float(font_size_raw) > 0:
+                font_size = int(round(float(font_size_raw)))
+            else:
+                box_h = float(np.max(world_lines[:, :, 1]) - np.min(world_lines[:, :, 1]))
+                font_size = max(12, min(int(round(box_h * 0.8)), 128))
+            src_text = str(raw_region.get("text") or "")
+            texts_raw = raw_region.get("texts")
+            texts = [str(t) for t in texts_raw] if (isinstance(texts_raw, list) and texts_raw) else [src_text]
+            block = TextBlock(
+                lines=world_lines.astype(np.float64),
+                texts=texts,
+                font_size=font_size,
+                angle=0.0,
+                target_lang=str(raw_region.get("target_lang") or default_target_lang),
+            )
+            block._is_custom_box = bool(is_custom_box)
+            blocks.append(block)
+        except Exception as exc:
+            logger.warning("Failed to resolve world box for inpainting: %s", exc)
+            skipped += 1
+            continue
+    return blocks, skipped
+
+
+def _clip_mask_to_text_blocks(
+    mask: np.ndarray,
+    text_blocks: Sequence[TextBlock],
+    *,
+    pad_px: int = 16,
+) -> np.ndarray:
+    """Keep only mask pixels inside padded polygons of current ``text_blocks``."""
+    h, w = mask.shape[:2]
+    keep = np.zeros((h, w), dtype=np.uint8)
+    for block in text_blocks:
+        lines = getattr(block, "lines", None)
+        if lines is None:
+            continue
+        try:
+            arr = np.asarray(lines, dtype=np.float64)
+            if arr.ndim == 2 and arr.shape == (4, 2):
+                arr = arr.reshape(1, 4, 2)
+            for poly in arr:
+                pts = np.round(poly).astype(np.int32).reshape((-1, 1, 2))
+                cv2.fillPoly(keep, [pts], 255)
+        except Exception:
+            continue
+    if pad_px > 0 and np.any(keep):
+        k = pad_px * 2 + 1
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+        keep = cv2.dilate(keep, kernel, iterations=1)
+    return np.where((mask > 0) & (keep > 0), 255, 0).astype(np.uint8)
+
+
 def _regions_to_text_blocks(
     regions_data: Sequence[Dict[str, Any]],
     cfg: Config,
@@ -1382,6 +1640,185 @@ AGENT_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             "required": ["image_path"],
         },
     },
+    {
+        "name": "run_detect",
+        "description": (
+            "Run the AI text detection stage only (detect_only mode) on one or more manga pages, "
+            "saving detected boxes and detector caches to _translations.json without running OCR, translation, "
+            "inpainting, or rendering. Auto-generates numbered (#0, #1, ...) overlay previews so the agent can "
+            "review boxes, delete SFX/background false positives with edit_regions, and then call run_translate_from_boxes."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "image_paths": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "minItems": 1,
+                    "description": "List of absolute paths to manga page images to detect.",
+                },
+                "output_dir": {
+                    "type": "string",
+                    "description": "Optional output directory context.",
+                },
+                "config_path": {
+                    "type": "string",
+                    "description": "Optional path to a Manga Translator UI config JSON (defaults to app config/config.json).",
+                },
+                "overwrite": {
+                    "type": "boolean",
+                    "description": "Re-detect pages that already have a detected/translated JSON (default true).",
+                    "default": True,
+                },
+                "draw_overlay": {
+                    "type": "boolean",
+                    "description": "Generate numbered (#0, #1, ...) overlay preview PNGs after detection (default true).",
+                    "default": True,
+                },
+                "use_gpu": {
+                    "type": "boolean",
+                    "description": "Optional override for GPU acceleration (defaults to config cli.use_gpu).",
+                },
+                "unload_after": {
+                    "type": "boolean",
+                    "description": "Unload cached GPU/CPU AI models immediately after completion to reclaim VRAM (default false).",
+                    "default": False,
+                },
+            },
+            "required": ["image_paths"],
+        },
+    },
+    {
+        "name": "run_translate_from_boxes",
+        "description": (
+            "Run OCR, text color estimation, translation, mask refinement, inpainting, and rendering "
+            "from existing text boxes saved in _translations.json (translate_from_boxes mode, skipping detection). "
+            "Use after run_detect + edit_regions box review."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "image_paths": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "minItems": 1,
+                    "description": "List of absolute paths to manga page images that already have _translations.json boxes.",
+                },
+                "output_dir": {
+                    "type": "string",
+                    "description": "Optional output directory for rendered translated images (must differ from raw source directory).",
+                },
+                "config_path": {
+                    "type": "string",
+                    "description": "Optional path to a Manga Translator UI config JSON (defaults to app config/config.json).",
+                },
+                "overwrite": {
+                    "type": "boolean",
+                    "description": "Overwrite existing rendered output images (default true).",
+                    "default": True,
+                },
+                "draw_overlay": {
+                    "type": "boolean",
+                    "description": "Generate numbered (#0, #1, ...) overlay preview PNGs on rendered outputs (default false).",
+                    "default": False,
+                },
+                "use_gpu": {
+                    "type": "boolean",
+                    "description": "Optional override for GPU acceleration (defaults to config cli.use_gpu).",
+                },
+                "unload_after": {
+                    "type": "boolean",
+                    "description": "Unload cached GPU/CPU AI models immediately after completion to reclaim VRAM (default false).",
+                    "default": False,
+                },
+            },
+            "required": ["image_paths"],
+        },
+    },
+    {
+        "name": "re_inpaint_page",
+        "description": (
+            "Rebuild the refined inpainting mask from a page's current _translations.json regions, "
+            "re-run inpainting (LaMa / configured inpainter) to restore deleted-box artwork or erase newly added/moved boxes, "
+            "update inpainted base image and mask_raw in JSON, and immediately re-render the output image."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "image_path": {
+                    "type": "string",
+                    "description": "Absolute path to the manga page image.",
+                },
+                "output_dir": {
+                    "type": "string",
+                    "description": "Optional output directory for the re-rendered image.",
+                },
+                "output_path": {
+                    "type": "string",
+                    "description": "Optional explicit output file path (must differ from source/inpainted/editor_base images).",
+                },
+                "config_path": {
+                    "type": "string",
+                    "description": "Optional path to a Manga Translator UI config JSON (defaults to app config/config.json).",
+                },
+                "backup": {
+                    "type": "boolean",
+                    "description": "Create/update a .bak backup of _translations.json before updating mask_raw (default true).",
+                    "default": True,
+                },
+                "use_gpu": {
+                    "type": "boolean",
+                    "description": "Optional override for GPU acceleration (defaults to config cli.use_gpu).",
+                },
+                "draw_overlay": {
+                    "type": "boolean",
+                    "description": "Also regenerate a numbered overlay preview on the newly rendered image (default false).",
+                    "default": False,
+                },
+                "include_image_data": {
+                    "type": "boolean",
+                    "description": "For MCP clients without local file reading tools, attach the newly rendered image inline as base64 PNG ImageContent (default false).",
+                    "default": False,
+                },
+                "unload_after": {
+                    "type": "boolean",
+                    "description": "Unload cached GPU/CPU AI models immediately after completion to reclaim VRAM (default false).",
+                    "default": False,
+                },
+            },
+            "required": ["image_path"],
+        },
+    },
+    {
+        "name": "unload_models",
+        "description": (
+            "Explicitly unload cached AI models (detection, OCR, inpainting, text_color, upscaling, "
+            "colorization, translation, bubble detector) and clear PyTorch CUDA/ROCm cache to reclaim GPU VRAM."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "categories": {
+                    "type": "array",
+                    "items": {
+                        "type": "string",
+                        "enum": [
+                            "detection",
+                            "ocr",
+                            "inpainting",
+                            "text_color",
+                            "upscaling",
+                            "colorization",
+                            "translation",
+                            "bubble",
+                            "linebreak",
+                        ],
+                    },
+                    "description": "Optional subset of model categories to unload (omit to unload all loaded models).",
+                },
+            },
+        },
+    },
 ]
 
 
@@ -1418,7 +1855,13 @@ class AgentPageService:
             os.path.abspath(default_output_dir) if default_output_dir else None
         )
         self._render_lock = threading.RLock()
+        self._pipeline_lock = threading.RLock()
+        self._render_lock_owner: Optional[int] = None
+        self._pipeline_lock_owner: Optional[int] = None
         self._async_render_locks: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = (
+            weakref.WeakKeyDictionary()
+        )
+        self._async_pipeline_locks: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = (
             weakref.WeakKeyDictionary()
         )
         self._async_locks_guard = threading.Lock()
@@ -1428,6 +1871,10 @@ class AgentPageService:
             "inspect_page": self.inspect_page,
             "edit_regions": self.edit_regions,
             "rerender_page": self.rerender_page,
+            "run_detect": self.run_detect,
+            "run_translate_from_boxes": self.run_translate_from_boxes,
+            "re_inpaint_page": self.re_inpaint_page,
+            "unload_models": self.unload_models,
         }
 
     @staticmethod
@@ -1474,6 +1921,28 @@ class AgentPageService:
                 lock = asyncio.Lock()
                 self._async_render_locks[loop] = lock
             return lock
+
+    def _get_async_pipeline_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        with self._async_locks_guard:
+            lock = self._async_pipeline_locks.get(loop)
+            if lock is None:
+                lock = asyncio.Lock()
+                self._async_pipeline_locks[loop] = lock
+            return lock
+
+    def _run_async_coro(self, coro_factory: Callable[[], Any]) -> Any:
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return asyncio.run(coro_factory())
+        cur_tid = threading.get_ident()
+        if self._pipeline_lock_owner == cur_tid or self._render_lock_owner == cur_tid:
+            raise RuntimeError(
+                "Cannot invoke a synchronous AgentPageService wrapper from an active event loop "
+                "thread that already owns a pipeline/render lock; await the *_async method instead."
+            )
+        return _get_sync_render_executor().submit(lambda: asyncio.run(coro_factory())).result()
 
     def tool_definitions(self) -> List[Dict[str, Any]]:
         return copy.deepcopy(AGENT_TOOL_DEFINITIONS)
@@ -2265,6 +2734,7 @@ class AgentPageService:
             target_overlay_path = os.path.join(
                 preview_dir, f"{stem}_{overlay_base_used}_overlay.png"
             )
+            self._assert_path_allowed(target_overlay_path, label="overlay_path")
             overlay_meta = _draw_numbered_overlay(
                 base_for_overlay, indexed_regions, target_overlay_path
             )
@@ -3002,17 +3472,22 @@ class AgentPageService:
                 async_lock = self._get_async_render_lock()
                 async with async_lock:
                     with self._render_lock:
-                        rendered_rgb = await dispatch_rendering(
-                            render_base_rgb,
-                            text_blocks,
-                            cfg,
-                            original_img=source_rgb,
-                            return_debug_img=False,
-                            skip_font_scaling=skip_font_scaling,
-                            skip_text_replacements=skip_text_replacements,
-                            render_alpha=render_alpha,
-                            bubble_mask=bubble_mask_arr,
-                        )
+                        prev_owner = self._render_lock_owner
+                        self._render_lock_owner = threading.get_ident()
+                        try:
+                            rendered_rgb = await dispatch_rendering(
+                                render_base_rgb,
+                                text_blocks,
+                                cfg,
+                                original_img=source_rgb,
+                                return_debug_img=False,
+                                skip_font_scaling=skip_font_scaling,
+                                skip_text_replacements=skip_text_replacements,
+                                render_alpha=render_alpha,
+                                bubble_mask=bubble_mask_arr,
+                            )
+                        finally:
+                            self._render_lock_owner = prev_owner
             else:
                 rendered_rgb = render_base_rgb
 
@@ -3062,6 +3537,7 @@ class AgentPageService:
                 stem = os.path.splitext(os.path.basename(source_path))[0]
                 preview_dir = os.path.join(get_work_dir(source_path), MCP_PREVIEWS_SUBDIR)
                 overlay_target = os.path.join(preview_dir, f"{stem}_rendered_overlay.png")
+                self._assert_path_allowed(overlay_target, label="overlay_path")
                 indexed = [
                     (idx, item)
                     for idx, item in enumerate(raw_regions)
@@ -3119,24 +3595,927 @@ class AgentPageService:
         draw_overlay: bool = False,
         include_image_data: bool = False,
     ) -> Dict[str, Any]:
-        coro_factory = lambda: self.rerender_page_async(
-            image_path=image_path,
+        return self._run_async_coro(
+            lambda: self.rerender_page_async(
+                image_path=image_path,
+                output_dir=output_dir,
+                output_path=output_path,
+                config_path=config_path,
+                auto_scale_font=auto_scale_font,
+                apply_text_replacements=apply_text_replacements,
+                draw_overlay=draw_overlay,
+                include_image_data=include_image_data,
+            )
+        )
+
+    # ─── Phase 2 Helpers & Tools (AI Pipeline & VRAM Management) ───
+
+    def _resolve_batch_image_paths(
+        self,
+        image_paths: Any,
+        *,
+        output_dir: Optional[str] = None,
+    ) -> List[str]:
+        if not isinstance(image_paths, list) or not image_paths:
+            raise ValueError("image_paths must be a non-empty list of image file paths")
+        resolved: list[str] = []
+        seen: set[str] = set()
+        for idx, raw_path in enumerate(image_paths):
+            if not isinstance(raw_path, str) or not raw_path.strip():
+                raise ValueError(f"image_paths[{idx}] must be a non-empty path string")
+            src, _ = self._resolve_source_image(raw_path, output_dir=output_dir)
+            key = _real_path_key(src)
+            if key not in seen:
+                seen.add(key)
+                resolved.append(src)
+        return resolved
+
+    def _build_batch_save_info(
+        self,
+        source_paths: Sequence[str],
+        raw_config: Dict[str, Any],
+        *,
+        output_dir: Optional[str] = None,
+        overwrite: bool = True,
+    ) -> Dict[str, Any]:
+        cli_cfg = raw_config.get("cli") if isinstance(raw_config.get("cli"), dict) else {}
+        app_cfg = raw_config.get("app") if isinstance(raw_config.get("app"), dict) else {}
+
+        raw_fmt = str(cli_cfg.get("format") or "").strip()
+        output_format = None if (not raw_fmt or raw_fmt == "不指定" or raw_fmt.lower() == "none") else raw_fmt.lower().lstrip(".")
+
+        source_dir_keys = {_real_path_key(os.path.dirname(p)) for p in source_paths}
+        resolved_dir: Optional[str] = None
+        save_to_source_dir = False
+
+        if output_dir:
+            checked_out = self._assert_path_allowed(output_dir, label="output_dir")
+            if _real_path_key(checked_out) in source_dir_keys:
+                raise ValueError(
+                    "Refusing to write translated outputs directly into the raw source directory; "
+                    "choose a separate output_dir"
+                )
+            resolved_dir = checked_out
+        elif self._default_output_dir and self._is_path_allowed(self._default_output_dir):
+            if _real_path_key(self._default_output_dir) not in source_dir_keys:
+                resolved_dir = self._default_output_dir
+        elif cli_cfg.get("save_to_source_dir", False):
+            save_to_source_dir = True
+        else:
+            configured = app_cfg.get("last_output_path")
+            if isinstance(configured, str) and configured.strip() and os.path.isdir(configured.strip()):
+                candidate_dir = os.path.abspath(configured.strip())
+                if len(source_dir_keys) == 1:
+                    book_subdir = os.path.join(candidate_dir, os.path.basename(os.path.dirname(source_paths[0])))
+                    if os.path.isdir(book_subdir):
+                        candidate_dir = book_subdir
+                if self._is_path_allowed(candidate_dir) and _real_path_key(candidate_dir) not in source_dir_keys:
+                    resolved_dir = candidate_dir
+
+        if resolved_dir is None:
+            save_to_source_dir = True
+            resolved_dir = os.path.join(get_work_dir(source_paths[0]), "result")
+
+        # Preserve subfolder structure when translating pages from multiple directories into one output_dir,
+        # preventing filename collisions (e.g. ch1/01.png and ch2/01.png).
+        input_folders: set[str] = set()
+        if not save_to_source_dir and len(source_dir_keys) > 1:
+            unique_dirs = list({os.path.normpath(os.path.dirname(p)) for p in source_paths})
+            basenames = [os.path.basename(d).casefold() for d in unique_dirs]
+            if len(set(basenames)) == len(unique_dirs):
+                input_folders = set(unique_dirs)
+            else:
+                try:
+                    input_folders = {os.path.normpath(os.path.commonpath(unique_dirs))}
+                except ValueError:
+                    input_folders = set(unique_dirs)
+
+        return {
+            "output_folder": resolved_dir,
+            "format": output_format,
+            "overwrite": bool(overwrite),
+            "input_folders": input_folders,
+            "save_to_source_dir": save_to_source_dir,
+        }
+
+    def _draw_page_overlay_safe(
+        self,
+        source_path: str,
+        *,
+        base_image_path: str,
+        overlay_suffix: str,
+        page_data: Optional[Dict[str, Any]],
+    ) -> Optional[str]:
+        if page_data is None:
+            return None
+        indexed = [
+            (idx, item)
+            for idx, item in enumerate(page_data.get("regions") or [])
+            if isinstance(item, dict)
+        ]
+        stem = os.path.splitext(os.path.basename(source_path))[0]
+        preview_dir = os.path.join(get_work_dir(source_path), MCP_PREVIEWS_SUBDIR)
+        target_overlay = os.path.join(preview_dir, f"{stem}_{overlay_suffix}_overlay.png")
+        self._assert_path_allowed(target_overlay, label="overlay_path")
+        meta = _draw_numbered_overlay(base_image_path, indexed, target_overlay)
+        return meta["overlay_path"]
+
+    # ─── Tool 6: run_detect ───
+
+    async def run_detect_async(
+        self,
+        image_paths: Sequence[str],
+        output_dir: Optional[str] = None,
+        config_path: Optional[str] = None,
+        overwrite: bool = True,
+        draw_overlay: bool = True,
+        use_gpu: Optional[bool] = None,
+        unload_after: bool = False,
+    ) -> Dict[str, Any]:
+        started = time.perf_counter()
+        overwrite_flag = _parse_bool_arg(overwrite, field_name="overwrite", default=True)
+        draw_overlay_flag = _parse_bool_arg(draw_overlay, field_name="draw_overlay", default=True)
+        use_gpu_opt = (
+            _parse_bool_arg(use_gpu, field_name="use_gpu", default=True)
+            if use_gpu is not None
+            else None
+        )
+        unload_flag = _parse_bool_arg(unload_after, field_name="unload_after", default=False)
+
+        if output_dir:
+            self._assert_path_allowed(output_dir, label="output_dir")
+        source_paths = self._resolve_batch_image_paths(image_paths, output_dir=output_dir)
+        for src in source_paths:
+            self._assert_path_allowed(get_json_path(src, create_dir=False), label="json_path")
+
+        raw_config = self._load_raw_config_dict(config_path)
+        _prepare_phase2_runtime_env(raw_config)
+        cfg = _build_full_pipeline_config(raw_config)
+        translator_params = _build_translator_params(
+            raw_config, mode=WorkflowMode.DETECT_ONLY, use_gpu=use_gpu_opt
+        )
+        # detect_only does not write rendered output images, so output_dir == source_dir must not error.
+        save_info = {
+            "output_folder": os.path.join(get_work_dir(source_paths[0]), "result"),
+            "format": None,
+            "overwrite": overwrite_flag,
+            "input_folders": set(),
+            "save_to_source_dir": True,
+        }
+
+        from manga_translator.manga_translator import MangaTranslator
+
+        async_lock = self._get_async_pipeline_lock()
+        async with async_lock:
+            with self._pipeline_lock:
+                prev_owner = self._pipeline_lock_owner
+                self._pipeline_lock_owner = threading.get_ident()
+                translator = None
+                unloaded = None
+                try:
+                    translator = MangaTranslator(params=translator_params)
+                    contexts = await translator.translate_batch(
+                        [(p, cfg) for p in source_paths],
+                        save_info=save_info,
+                    )
+
+                    ctx_by_key = {
+                        _real_path_key(getattr(c, "image_name", "") or ""): c
+                        for c in (contexts or [])
+                        if c is not None and getattr(c, "image_name", None)
+                    }
+
+                    pages_out: list[Dict[str, Any]] = []
+                    succeeded = 0
+                    skipped = 0
+                    failed = 0
+
+                    for src in source_paths:
+                        ctx = ctx_by_key.get(_real_path_key(src))
+                        ctx_skipped = bool(getattr(ctx, "skipped", False)) if ctx is not None else False
+                        ctx_error = (
+                            getattr(ctx, "translation_error", None)
+                            or getattr(ctx, "error", None)
+                        ) if ctx is not None else "Pipeline returned no result context for this page"
+                        ctx_ok = bool(getattr(ctx, "success", False)) if ctx is not None else False
+
+                        json_path, _, _, page_data, _ = self._read_page_json_safe(src)
+                        region_count = len(page_data.get("regions") or []) if page_data else 0
+                        status = (
+                            "unprocessed"
+                            if page_data is None
+                            else ("detected" if _is_detect_only_page(page_data) else "translated")
+                        )
+
+                        if ctx_skipped:
+                            skipped += 1
+                        elif ctx is None or ctx_error or (not ctx_ok and page_data is None):
+                            failed += 1
+                        else:
+                            succeeded += 1
+
+                        overlay_path = None
+                        if draw_overlay_flag and page_data is not None and not ctx_error:
+                            base_for_overlay = _resolve_valid_work_image_path(src, page_data) or src
+                            overlay_path = self._draw_page_overlay_safe(
+                                src,
+                                base_image_path=base_for_overlay,
+                                overlay_suffix="source",
+                                page_data=page_data,
+                            )
+
+                        pages_out.append(
+                            {
+                                "source_path": src,
+                                "json_path": json_path,
+                                "status": status,
+                                "region_count": region_count,
+                                "overlay_path": overlay_path,
+                                "skipped": ctx_skipped,
+                                "skip_reason": getattr(ctx, "skip_reason", None) if ctx_skipped else None,
+                                "error": str(ctx_error) if ctx_error else None,
+                            }
+                        )
+                finally:
+                    if translator is not None:
+                        await _cleanup_translator_tasks(translator)
+                    if unload_flag:
+                        unloaded = await self._unload_models_unlocked(None)
+                    self._pipeline_lock_owner = prev_owner
+
+        result: Dict[str, Any] = {
+            "total": len(source_paths),
+            "succeeded": succeeded,
+            "skipped": skipped,
+            "failed": failed,
+            "elapsed_ms": int(round((time.perf_counter() - started) * 1000)),
+            "pages": pages_out,
+        }
+        if unloaded is not None:
+            result["unloaded_models"] = unloaded["unloaded"]
+        return result
+
+    def run_detect(
+        self,
+        image_paths: Sequence[str],
+        output_dir: Optional[str] = None,
+        config_path: Optional[str] = None,
+        overwrite: bool = True,
+        draw_overlay: bool = True,
+        use_gpu: Optional[bool] = None,
+        unload_after: bool = False,
+    ) -> Dict[str, Any]:
+        return self._run_async_coro(
+            lambda: self.run_detect_async(
+                image_paths=image_paths,
+                output_dir=output_dir,
+                config_path=config_path,
+                overwrite=overwrite,
+                draw_overlay=draw_overlay,
+                use_gpu=use_gpu,
+                unload_after=unload_after,
+            )
+        )
+
+    # ─── Tool 7: run_translate_from_boxes ───
+
+    async def run_translate_from_boxes_async(
+        self,
+        image_paths: Sequence[str],
+        output_dir: Optional[str] = None,
+        config_path: Optional[str] = None,
+        overwrite: bool = True,
+        draw_overlay: bool = False,
+        use_gpu: Optional[bool] = None,
+        unload_after: bool = False,
+    ) -> Dict[str, Any]:
+        started = time.perf_counter()
+        overwrite_flag = _parse_bool_arg(overwrite, field_name="overwrite", default=True)
+        draw_overlay_flag = _parse_bool_arg(draw_overlay, field_name="draw_overlay", default=False)
+        use_gpu_opt = (
+            _parse_bool_arg(use_gpu, field_name="use_gpu", default=True)
+            if use_gpu is not None
+            else None
+        )
+        unload_flag = _parse_bool_arg(unload_after, field_name="unload_after", default=False)
+
+        source_paths = self._resolve_batch_image_paths(image_paths, output_dir=output_dir)
+        missing_json = [p for p in source_paths if not find_json_path(p)]
+        if missing_json:
+            raise FileNotFoundError(
+                f"Missing _translations.json for {len(missing_json)} page(s): {missing_json}. "
+                "Run run_detect or edit_regions(add) first."
+            )
+        for src in source_paths:
+            self._assert_path_allowed(get_json_path(src, create_dir=False), label="json_path")
+            self._assert_path_allowed(get_inpainted_path(src, create_dir=False), label="inpainted_path")
+
+        raw_config = self._load_raw_config_dict(config_path)
+        _prepare_phase2_runtime_env(raw_config)
+        cfg = _build_full_pipeline_config(raw_config)
+        translator_params = _build_translator_params(
+            raw_config, mode=WorkflowMode.TRANSLATE_FROM_BOXES, use_gpu=use_gpu_opt
+        )
+        save_info = self._build_batch_save_info(
+            source_paths, raw_config, output_dir=output_dir, overwrite=overwrite_flag
+        )
+
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from manga_translator.manga_translator import MangaTranslator
+
+        async_pipeline_lock = self._get_async_pipeline_lock()
+        async_render_lock = self._get_async_render_lock()
+        async with async_pipeline_lock:
+            async with async_render_lock:
+                with self._pipeline_lock, self._render_lock:
+                    prev_pipe_owner = self._pipeline_lock_owner
+                    prev_rend_owner = self._render_lock_owner
+                    cur_tid = threading.get_ident()
+                    self._pipeline_lock_owner = cur_tid
+                    self._render_lock_owner = cur_tid
+                    translator = None
+                    unloaded = None
+                    try:
+                        translator = MangaTranslator(params=translator_params)
+                        contexts = await translator.translate_batch(
+                            [(p, cfg) for p in source_paths],
+                            save_info=save_info,
+                        )
+
+                        ctx_by_key = {
+                            _real_path_key(getattr(c, "image_name", "") or ""): c
+                            for c in (contexts or [])
+                            if c is not None and getattr(c, "image_name", None)
+                        }
+
+                        pages_out: list[Dict[str, Any]] = []
+                        succeeded = 0
+                        skipped = 0
+                        failed = 0
+
+                        for src in source_paths:
+                            ctx = ctx_by_key.get(_real_path_key(src))
+                            ctx_skipped = bool(getattr(ctx, "skipped", False)) if ctx is not None else False
+                            ctx_error = (
+                                getattr(ctx, "translation_error", None)
+                                or getattr(ctx, "error", None)
+                            ) if ctx is not None else "Pipeline returned no result context for this page"
+                            ctx_ok = bool(getattr(ctx, "success", False)) if ctx is not None else False
+
+                            json_path, _, _, page_data, _ = self._read_page_json_safe(src)
+                            out_path = None
+                            if not ctx_error and ctx is not None:
+                                candidate_out = getattr(ctx, "output_path", None)
+                                if candidate_out and os.path.isfile(candidate_out) and self._is_path_allowed(candidate_out):
+                                    out_path = candidate_out
+                                if out_path is None:
+                                    out_path = self._find_existing_rendered_path(
+                                        src,
+                                        page_data=page_data,
+                                        output_dir=save_info.get("output_folder")
+                                        if not save_info.get("save_to_source_dir")
+                                        else None,
+                                    )
+
+                            region_count = len(page_data.get("regions") or []) if page_data else 0
+                            status = (
+                                "unprocessed"
+                                if page_data is None
+                                else ("detected" if _is_detect_only_page(page_data) else "translated")
+                            )
+
+                            if ctx_skipped:
+                                skipped += 1
+                            elif ctx is None or ctx_error or not ctx_ok:
+                                failed += 1
+                            else:
+                                succeeded += 1
+
+                            overlay_path = None
+                            if (
+                                draw_overlay_flag
+                                and not ctx_error
+                                and out_path
+                                and os.path.isfile(out_path)
+                                and page_data is not None
+                            ):
+                                overlay_path = self._draw_page_overlay_safe(
+                                    src,
+                                    base_image_path=out_path,
+                                    overlay_suffix="rendered",
+                                    page_data=page_data,
+                                )
+
+                            pages_out.append(
+                                {
+                                    "source_path": src,
+                                    "json_path": json_path,
+                                    "output_path": out_path,
+                                    "status": status,
+                                    "region_count": region_count,
+                                    "overlay_path": overlay_path,
+                                    "skipped": ctx_skipped,
+                                    "skip_reason": getattr(ctx, "skip_reason", None) if ctx_skipped else None,
+                                    "error": str(ctx_error) if ctx_error else None,
+                                }
+                            )
+                    finally:
+                        if translator is not None:
+                            await _cleanup_translator_tasks(translator)
+                        if unload_flag:
+                            unloaded = await self._unload_models_unlocked(None)
+                        self._render_lock_owner = prev_rend_owner
+                        self._pipeline_lock_owner = prev_pipe_owner
+
+        result: Dict[str, Any] = {
+            "total": len(source_paths),
+            "succeeded": succeeded,
+            "skipped": skipped,
+            "failed": failed,
+            "elapsed_ms": int(round((time.perf_counter() - started) * 1000)),
+            "pages": pages_out,
+        }
+        if unloaded is not None:
+            result["unloaded_models"] = unloaded["unloaded"]
+        return result
+
+    def run_translate_from_boxes(
+        self,
+        image_paths: Sequence[str],
+        output_dir: Optional[str] = None,
+        config_path: Optional[str] = None,
+        overwrite: bool = True,
+        draw_overlay: bool = False,
+        use_gpu: Optional[bool] = None,
+        unload_after: bool = False,
+    ) -> Dict[str, Any]:
+        return self._run_async_coro(
+            lambda: self.run_translate_from_boxes_async(
+                image_paths=image_paths,
+                output_dir=output_dir,
+                config_path=config_path,
+                overwrite=overwrite,
+                draw_overlay=draw_overlay,
+                use_gpu=use_gpu,
+                unload_after=unload_after,
+            )
+        )
+
+    # ─── Tool 8: re_inpaint_page ───
+
+    async def re_inpaint_page_async(
+        self,
+        image_path: str,
+        output_dir: Optional[str] = None,
+        output_path: Optional[str] = None,
+        config_path: Optional[str] = None,
+        backup: bool = True,
+        use_gpu: Optional[bool] = None,
+        draw_overlay: bool = False,
+        include_image_data: bool = False,
+        unload_after: bool = False,
+    ) -> Dict[str, Any]:
+        started = time.perf_counter()
+        backup_flag = _parse_bool_arg(backup, field_name="backup", default=True)
+        use_gpu_opt = (
+            _parse_bool_arg(use_gpu, field_name="use_gpu", default=True)
+            if use_gpu is not None
+            else None
+        )
+        draw_overlay_flag = _parse_bool_arg(draw_overlay, field_name="draw_overlay", default=False)
+        include_img_flag = _parse_bool_arg(
+            include_image_data, field_name="include_image_data", default=False
+        )
+        unload_flag = _parse_bool_arg(unload_after, field_name="unload_after", default=False)
+
+        source_path, rendered_hint = self._resolve_source_image(image_path, output_dir=output_dir)
+        json_path, full_doc, image_key, page_data, indent = self._read_page_json_safe(source_path)
+        if page_data is None or json_path is None or full_doc is None or image_key is None:
+            raise FileNotFoundError(
+                f"Translation JSON not found for {source_path}; run detection/translation or edit_regions first."
+            )
+        if _is_detect_only_page(page_data):
+            raise ValueError(
+                f"{source_path} is a detect_only draft; call run_translate_from_boxes instead of re_inpaint_page."
+            )
+
+        self._assert_path_allowed(json_path, label="json_path")
+        target_inpainted_path = self._assert_path_allowed(
+            get_inpainted_path(source_path, create_dir=False),
+            label="inpainted_path",
+        )
+
+        raw_config = self._load_raw_config_dict(config_path)
+        _prepare_phase2_runtime_env(raw_config)
+        cfg = _build_full_pipeline_config(raw_config)
+        # Validate and lock in target output path upfront (preserving mapped rendered_hint).
+        resolved_output = self._resolve_rerender_output_path(
+            source_path,
+            page_data=page_data,
+            raw_config=raw_config,
             output_dir=output_dir,
             output_path=output_path,
-            config_path=config_path,
-            auto_scale_font=auto_scale_font,
-            apply_text_replacements=apply_text_replacements,
-            draw_overlay=draw_overlay,
-            include_image_data=include_image_data,
+            rendered_hint=rendered_hint,
         )
-        try:
-            asyncio.get_running_loop()
-        except RuntimeError:
-            return asyncio.run(coro_factory())
 
-        # Already inside an active event loop: delegate to one persistent worker thread
-        # so offscreen Qt QGuiApplication never gets stranded on an exited ephemeral thread.
-        return _get_sync_render_executor().submit(lambda: asyncio.run(coro_factory())).result()
+        valid_work_image = _resolve_valid_work_image_path(source_path, page_data)
+        if valid_work_image and not self._is_path_allowed(valid_work_image):
+            valid_work_image = None
+        display_source_path = valid_work_image or source_path
+
+        async_lock = self._get_async_pipeline_lock()
+        async with async_lock:
+            with self._pipeline_lock:
+                prev_owner = self._pipeline_lock_owner
+                self._pipeline_lock_owner = threading.get_ident()
+                translator = None
+                unloaded = None
+                try:
+                    raw_regions = page_data.get("regions") or []
+                    # Resolve world-space rotated / custom-white-frame polygons for accurate mask & inpainting.
+                    inpaint_blocks, skipped_regions = _build_inpaint_world_blocks(raw_regions, cfg)
+
+                    inpainted_path: Optional[str] = None
+                    mask_pixels = 0
+                    backup_path: Optional[str] = None
+
+                    working_doc = copy.deepcopy(full_doc)
+                    if isinstance(working_doc.get(image_key), list):
+                        working_doc[image_key] = {"regions": working_doc[image_key]}
+                    working_page = working_doc[image_key]
+
+                    if not inpaint_blocks:
+                        # All boxes removed: delete stale inpainted base & clear mask so clean artwork is restored.
+                        existing_inp = find_inpainted_path(source_path)
+                        if existing_inp and self._is_path_allowed(existing_inp):
+                            try:
+                                os.remove(existing_inp)
+                            except FileNotFoundError:
+                                pass
+                        working_page.pop("mask_raw", None)
+                        working_page.pop("mask_is_refined", None)
+                        backup_path = _atomic_write_json(
+                            json_path, working_doc, indent=indent, backup=backup_flag
+                        )
+                    else:
+                        source_pil = open_pil_image(display_source_path, eager=True)
+                        temp_inp: Optional[str] = None
+                        try:
+                            source_rgb, source_alpha = load_image(source_pil)
+                            img_h, img_w = source_rgb.shape[:2]
+
+                            # Seed mask from detect_mask_raw (preferred) or clipped existing mask_raw.
+                            base_seed_mask = None
+                            if page_data.get("detect_mask_raw") is not None:
+                                base_seed_mask = _decode_mask_raw(page_data.get("detect_mask_raw"))
+                                if base_seed_mask is not None and base_seed_mask.shape[:2] != (img_h, img_w):
+                                    base_seed_mask = cv2.resize(
+                                        base_seed_mask, (img_w, img_h), interpolation=cv2.INTER_NEAREST
+                                    )
+                            elif page_data.get("mask_raw") is not None:
+                                old_mask = _decode_mask_raw(page_data.get("mask_raw"))
+                                if old_mask is not None:
+                                    if old_mask.shape[:2] != (img_h, img_w):
+                                        old_mask = cv2.resize(
+                                            old_mask, (img_w, img_h), interpolation=cv2.INTER_NEAREST
+                                        )
+                                    base_seed_mask = _clip_mask_to_text_blocks(old_mask, inpaint_blocks)
+
+                            seed_mask = ensure_mask_raw_covers_regions(
+                                base_seed_mask, (img_h, img_w), inpaint_blocks
+                            )
+
+                            bubble_mask = None
+                            if page_data.get("detect_bubble_mask") is not None:
+                                bubble_mask = _decode_mask_raw(page_data.get("detect_bubble_mask"))
+                                if bubble_mask is not None and bubble_mask.shape[:2] != (img_h, img_w):
+                                    bubble_mask = cv2.resize(
+                                        bubble_mask, (img_w, img_h), interpolation=cv2.INTER_NEAREST
+                                    )
+
+                            from manga_translator.manga_translator import MangaTranslator
+
+                            translator_params = _build_translator_params(
+                                raw_config, mode=WorkflowMode.INPAINT_ONLY, use_gpu=use_gpu_opt
+                            )
+                            translator = MangaTranslator(params=translator_params)
+
+                            ctx = Context()
+                            ctx.input = source_pil
+                            ctx.image_name = source_path
+                            ctx.img_rgb = source_rgb
+                            ctx.img_alpha = source_alpha
+                            ctx.text_regions = inpaint_blocks
+                            ctx.mask_raw = seed_mask
+                            ctx.bubble_mask = bubble_mask
+                            ctx.detected_panels = parse_detected_panels(page_data.get("detect_panels"))
+                            ctx.config = cfg
+                            ctx.verbose = False
+
+                            needs_bubble = (
+                                bool(getattr(cfg.ocr, "limit_mask_dilation_to_bubble_mask", False))
+                                or bool(getattr(cfg.ocr, "use_model_bubble_repair_intersection", False))
+                                or bool(getattr(cfg.inpainter, "solid_fill_pure_bubbles", False))
+                            )
+                            if ctx.bubble_mask is None and needs_bubble and hasattr(translator, "_prime_bubble_detection_cache"):
+                                try:
+                                    translator._prime_bubble_detection_cache(cfg, ctx)
+                                except Exception as bubble_exc:
+                                    logger.warning("Bubble cache priming failed during re_inpaint_page: %s", bubble_exc)
+
+                            refined_mask = await translator._run_mask_refinement(cfg, ctx)
+                            if refined_mask is None or not np.any(refined_mask):
+                                # Safe fallback clipped strictly to current world boxes so deleted boxes are never re-erased.
+                                clipped_seed = _clip_mask_to_text_blocks(seed_mask, inpaint_blocks, pad_px=0)
+                                ctx.mask_raw = ensure_mask_raw_covers_regions(
+                                    clipped_seed, (img_h, img_w), inpaint_blocks
+                                )
+                                fallback_fn = getattr(translator, "_fallback_simple_mask_dilation", None)
+                                refined_mask = fallback_fn(cfg, ctx) if callable(fallback_fn) else None
+                                if refined_mask is None or not np.any(refined_mask):
+                                    refined_mask = ctx.mask_raw
+
+                            refined_mask = np.where(np.asarray(refined_mask) > 0, 255, 0).astype(np.uint8)
+                            ctx.mask = refined_mask
+                            mask_pixels = int(np.count_nonzero(refined_mask))
+
+                            if mask_pixels > 0:
+                                inpainted_rgb = await translator._run_inpainting(cfg, ctx)
+                                if inpainted_rgb is None:
+                                    raise RuntimeError("Inpainting returned no image")
+                                inpainted_rgb = np.asarray(inpainted_rgb, dtype=np.uint8)
+                            else:
+                                inpainted_rgb = source_rgb
+
+                            inpainted_path = target_inpainted_path
+                            os.makedirs(os.path.dirname(os.path.abspath(inpainted_path)), exist_ok=True)
+                            inp_pil = Image.fromarray(inpainted_rgb)
+                            try:
+                                save_quality_val = getattr(cfg.cli, "save_quality", None)
+                                save_quality = int(save_quality_val) if save_quality_val is not None else 95
+                                fd, temp_inp = tempfile.mkstemp(
+                                    dir=os.path.dirname(os.path.abspath(inpainted_path)),
+                                    prefix=f".{os.path.basename(inpainted_path)}.",
+                                    suffix=".tmp",
+                                )
+                                os.close(fd)
+                                save_pil_image(
+                                    inp_pil,
+                                    temp_inp,
+                                    source_image=source_pil,
+                                    quality=save_quality,
+                                    format=resolve_pil_image_format(inpainted_path),
+                                )
+                                _atomic_replace_file(temp_inp, inpainted_path)
+                                temp_inp = None
+                            finally:
+                                inp_pil.close()
+
+                            encoded_mask = encode_single_channel_mask_b64(refined_mask)
+                            if encoded_mask:
+                                working_page["mask_raw"] = encoded_mask
+                                working_page["mask_is_refined"] = True
+                            backup_path = _atomic_write_json(
+                                json_path, working_doc, indent=indent, backup=backup_flag
+                            )
+                        finally:
+                            if temp_inp and os.path.exists(temp_inp):
+                                try:
+                                    os.unlink(temp_inp)
+                                except OSError:
+                                    pass
+                            try:
+                                source_pil.close()
+                            except Exception:
+                                pass
+
+                    # Immediately re-render using the fresh inpainted base & current regions/overlays
+                    rerender_res = await self.rerender_page_async(
+                        image_path=source_path,
+                        output_path=resolved_output,
+                        config_path=config_path,
+                        auto_scale_font=False,
+                        apply_text_replacements=False,
+                        draw_overlay=draw_overlay_flag,
+                        include_image_data=include_img_flag,
+                    )
+                finally:
+                    if translator is not None:
+                        await _cleanup_translator_tasks(translator)
+                    if unload_flag:
+                        unloaded = await self._unload_models_unlocked(None)
+                    self._pipeline_lock_owner = prev_owner
+
+        result: Dict[str, Any] = {
+            "source_path": source_path,
+            "json_path": json_path,
+            "inpainted_path": inpainted_path,
+            "output_path": rerender_res["output_path"],
+            "mask_pixels": mask_pixels,
+            "rendered_regions": rerender_res["rendered_regions"],
+            "skipped_regions": skipped_regions,
+            "image_size": rerender_res["image_size"],
+            "backup_path": backup_path,
+            "elapsed_ms": int(round((time.perf_counter() - started) * 1000)),
+        }
+        if "overlay_path" in rerender_res:
+            result["overlay_path"] = rerender_res["overlay_path"]
+        if "_mcp_image_paths" in rerender_res:
+            result["_mcp_image_paths"] = rerender_res["_mcp_image_paths"]
+        if unloaded is not None:
+            result["unloaded_models"] = unloaded["unloaded"]
+        return result
+
+    def re_inpaint_page(
+        self,
+        image_path: str,
+        output_dir: Optional[str] = None,
+        output_path: Optional[str] = None,
+        config_path: Optional[str] = None,
+        backup: bool = True,
+        use_gpu: Optional[bool] = None,
+        draw_overlay: bool = False,
+        include_image_data: bool = False,
+        unload_after: bool = False,
+    ) -> Dict[str, Any]:
+        return self._run_async_coro(
+            lambda: self.re_inpaint_page_async(
+                image_path=image_path,
+                output_dir=output_dir,
+                output_path=output_path,
+                config_path=config_path,
+                backup=backup,
+                use_gpu=use_gpu,
+                draw_overlay=draw_overlay,
+                include_image_data=include_image_data,
+                unload_after=unload_after,
+            )
+        )
+
+    # ─── Tool 9: unload_models ───
+
+    async def _unload_models_unlocked(
+        self,
+        categories: Optional[Sequence[str]],
+    ) -> Dict[str, Any]:
+        started = time.perf_counter()
+        if categories is None:
+            selected = list(_VALID_UNLOAD_CATEGORIES)
+        else:
+            if not isinstance(categories, list):
+                raise ValueError("categories must be a list of category names or omitted")
+            selected = []
+            for item in categories:
+                token = str(item or "").strip().lower()
+                if token not in _VALID_UNLOAD_CATEGORY_SET:
+                    raise ValueError(
+                        f"Invalid model category {item!r}; expected one of {list(_VALID_UNLOAD_CATEGORIES)}"
+                    )
+                if token not in selected:
+                    selected.append(token)
+
+        unloaded: list[str] = []
+        errors: list[str] = []
+
+        async def _drain_cache(module_name: str, cache_attr: str, prefix: str) -> None:
+            mod = sys.modules.get(module_name)
+            if mod is None:
+                return
+            cache = getattr(mod, cache_attr, None)
+            if not isinstance(cache, dict) or not cache:
+                return
+            for key in list(cache.keys()):
+                model = cache.pop(key, None)
+                if model is None:
+                    continue
+                label = f"{prefix}:{getattr(key, 'value', key)}"
+                unload_fn = getattr(model, "unload", None)
+                if callable(unload_fn):
+                    try:
+                        # OfflineTranslator.unload takes optional device; others take no args.
+                        sig = inspect.signature(unload_fn)
+                        required = [
+                            p
+                            for p in sig.parameters.values()
+                            if p.default is inspect.Parameter.empty
+                            and p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+                        ]
+                        res = unload_fn("cuda") if required else unload_fn()
+                        if inspect.isawaitable(res):
+                            await res
+                        unloaded.append(label)
+                    except Exception as exc:
+                        logger.warning("Failed unloading %s: %s", label, exc)
+                        errors.append(f"{label}: {exc}")
+                else:
+                    unloaded.append(label)
+
+        cache_map = {
+            "detection": ("manga_translator.detection", "detector_cache"),
+            "ocr": ("manga_translator.ocr", "ocr_cache"),
+            "inpainting": ("manga_translator.inpainting", "inpainter_cache"),
+            "text_color": ("manga_translator.text_color", "text_color_cache"),
+            "upscaling": ("manga_translator.upscaling", "upscaler_cache"),
+            "colorization": ("manga_translator.colorization", "colorizer_cache"),
+            "translation": ("manga_translator.translators", "translator_cache"),
+        }
+        for category in selected:
+            if category in cache_map:
+                mod_name, attr_name = cache_map[category]
+                await _drain_cache(mod_name, attr_name, category)
+            elif category == "bubble":
+                ml_mod = sys.modules.get("manga_translator.utils.mangalens_detector")
+                if ml_mod is not None:
+                    det = getattr(ml_mod, "_default_detector", None)
+                    if det is not None:
+                        try:
+                            if hasattr(det, "unload_model"):
+                                det.unload_model()
+                            setattr(ml_mod, "_default_detector", None)
+                            unloaded.append("bubble:mangalens")
+                        except Exception as exc:
+                            logger.warning("Failed unloading bubble detector: %s", exc)
+                            setattr(ml_mod, "_default_detector", None)
+                            errors.append(f"bubble:mangalens: {exc}")
+            elif category == "linebreak":
+                lb_mod = sys.modules.get("manga_translator.rendering.chinese_linebreak")
+                if lb_mod is not None:
+                    lock = getattr(lb_mod, "_load_lock", None)
+                    try:
+                        if lock is not None:
+                            lock.acquire()
+                        had_tok = getattr(lb_mod, "_tokenizer", None) is not None
+                        had_par = getattr(lb_mod, "_parser", None) is not None
+                        if had_tok:
+                            setattr(lb_mod, "_tokenizer", None)
+                            unloaded.append("linebreak:hanlp_tokenizer")
+                        if had_par:
+                            setattr(lb_mod, "_parser", None)
+                            unloaded.append("linebreak:hanlp_parser")
+                    except Exception as exc:
+                        logger.warning("Failed unloading chinese_linebreak models: %s", exc)
+                        errors.append(f"linebreak:hanlp: {exc}")
+                    finally:
+                        if lock is not None:
+                            try:
+                                lock.release()
+                            except Exception:
+                                pass
+
+        gc.collect()
+        cuda_cleared = False
+        mps_cleared = False
+        torch_mod = sys.modules.get("torch")
+        if torch_mod is not None:
+            try:
+                if torch_mod.cuda.is_available():
+                    torch_mod.cuda.empty_cache()
+                    if hasattr(torch_mod.cuda, "ipc_collect"):
+                        torch_mod.cuda.ipc_collect()
+                    torch_mod.cuda.synchronize()
+                    cuda_cleared = True
+            except Exception as exc:
+                logger.warning("Failed clearing torch CUDA cache: %s", exc)
+            try:
+                mps_backend = getattr(getattr(torch_mod, "backends", None), "mps", None)
+                if mps_backend is not None and mps_backend.is_available():
+                    mps_mod = getattr(torch_mod, "mps", None)
+                    if mps_mod is not None and hasattr(mps_mod, "empty_cache"):
+                        mps_mod.empty_cache()
+                        mps_cleared = True
+            except Exception as exc:
+                logger.warning("Failed clearing torch MPS cache: %s", exc)
+
+        result: Dict[str, Any] = {
+            "unloaded": unloaded,
+            "unloaded_count": len(unloaded),
+            "cuda_cache_cleared": cuda_cleared,
+            "mps_cache_cleared": mps_cleared,
+            "elapsed_ms": int(round((time.perf_counter() - started) * 1000)),
+        }
+        if errors:
+            result["errors"] = errors
+        return result
+
+    async def unload_models_async(
+        self,
+        categories: Optional[Sequence[str]] = None,
+    ) -> Dict[str, Any]:
+        async_lock = self._get_async_pipeline_lock()
+        async with async_lock:
+            with self._pipeline_lock:
+                prev_owner = self._pipeline_lock_owner
+                self._pipeline_lock_owner = threading.get_ident()
+                try:
+                    return await self._unload_models_unlocked(categories)
+                finally:
+                    self._pipeline_lock_owner = prev_owner
+
+    def unload_models(
+        self,
+        categories: Optional[Sequence[str]] = None,
+    ) -> Dict[str, Any]:
+        return self._run_async_coro(lambda: self.unload_models_async(categories=categories))
 
 
 __all__ = [

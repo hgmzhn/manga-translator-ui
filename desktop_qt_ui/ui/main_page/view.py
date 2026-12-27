@@ -16,7 +16,10 @@ from ui.main_page import layout as layout_parts
 from ui.main_page import runtime as main_view_runtime
 from ui.main_page.pages.about_page import (
     _on_about_branch_changed,
+    _on_about_browse_mcp_root,
+    _on_about_copy_mcp_config,
     _on_about_mirror_changed,
+    _on_about_preview_mcp_config,
     _on_about_system_proxy_changed,
     _open_about_directory,
     _open_about_url,
@@ -74,6 +77,9 @@ class MainView(QObject):
     _on_about_mirror_changed = _on_about_mirror_changed
     _on_about_branch_changed = _on_about_branch_changed
     _on_about_system_proxy_changed = _on_about_system_proxy_changed
+    _on_about_browse_mcp_root = _on_about_browse_mcp_root
+    _on_about_copy_mcp_config = _on_about_copy_mcp_config
+    _on_about_preview_mcp_config = _on_about_preview_mcp_config
     _create_env_page = create_env_page
     _create_prompt_page = create_prompt_page
     _refresh_prompt_manager = layout_parts.refresh_prompt_manager

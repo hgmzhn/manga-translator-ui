@@ -1558,5 +1558,16 @@
   "Translate All Detected Pages ({count})": "Translate All Detected Pages ({count})",
   "No text boxes on current page. Please run detection or add text boxes first.": "No text boxes on current page. Please run detection or add text boxes first.",
   "No detected pages waiting for translation in the current list.": "No detected pages waiting for translation in the current list.",
-  "Editor translation completed ({count} file(s) updated).": "Translation completed ({count} file(s) updated)."
+  "Editor translation completed ({count} file(s) updated).": "Translation completed ({count} file(s) updated).",
+  "MCP / Agent Integration": "MCP / Agent Integration",
+  "MCP Integration Subtitle": "Connect external AI agents (Antigravity, Claude Code, Cursor, Codex, etc.) via standard MCP stdio to inspect, proofread, edit, and re-render manga projects.",
+  "MCP Allowed Root Placeholder": "Optional: restrict allowed manga root folder (leave empty for unrestricted)",
+  "Copy MCP Config": "Copy MCP Config",
+  "Preview MCP Config": "Preview Config",
+  "MCP Integration Hint": "MCP runs on demand over stdio with no background daemon needed; paste the JSON into your external agent client config.",
+  "MCP Config Copied": "Copied MCP configuration JSON to clipboard.",
+  "Select Allowed Manga Root Folder": "Select Allowed Manga Root Folder",
+  "MCP Config Preview Title": "MCP Client Configuration Preview",
+  "MCP Config Preview Hint": "Paste this mcpServers JSON snippet into your Antigravity, Claude Code, Cursor, or Codex MCP configuration.",
+  "Close": "Close"
 }
