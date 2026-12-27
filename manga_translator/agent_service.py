@@ -215,6 +215,248 @@ _VALID_UNLOAD_CATEGORY_SET = frozenset(_VALID_UNLOAD_CATEGORIES)
 _FORBIDDEN_TRANSLATOR_PARAM_KEYS = frozenset({"save_text_file", "model_dir", "input", "dest"})
 _ALLOWED_OUTPUT_FORMATS = frozenset({"png", "jpg", "jpeg", "webp", "avif", "bmp", "tif", "tiff"})
 _CALLER_CONFIG_STRIPPED_TRANSLATOR_KEYS = frozenset({"user_api_base", "user_api_key", "user_api_model"})
+_SYSTEM_PROMPT_STEMS = frozenset(
+    {
+        "system_prompt_hq",
+        "system_prompt_hq_format",
+        "system_prompt_line_break",
+        "glossary_extraction_prompt",
+        "ai_ocr_prompt",
+        "ai_colorizer_prompt",
+        "ai_renderer_prompt",
+    }
+)
+_GLOSSARY_FILE_EXTENSIONS = (".yaml", ".yml", ".json")
+_GLOSSARY_CATEGORIES: Tuple[str, ...] = ("Person", "Location", "Org", "Item", "Skill", "Creature")
+_GLOSSARY_CATEGORY_MAP: Dict[str, str] = {
+    "person": "Person",
+    "location": "Location",
+    "org": "Org",
+    "organization": "Org",
+    "item": "Item",
+    "skill": "Skill",
+    "creature": "Creature",
+}
+_GLOSSARY_INVALID_NAME_CHARS = frozenset('<>:"|?*')
+
+
+def _get_glossary_dict_dir() -> str:
+    return os.path.abspath(os.path.join(get_application_dir(), "dict"))
+
+
+def _resolve_glossary_file_path(
+    name: Any,
+    *,
+    allow_default_ext: bool = False,
+    require_exists: bool = False,
+) -> Tuple[str, str]:
+    """Validate and resolve a user prompt/glossary filename strictly inside ``<app_dir>/dict``."""
+    raw = str(name or "").strip().strip('"').strip("'").strip()
+    if not raw or "\x00" in raw:
+        raise ValueError("Glossary 'name' must be a non-empty filename inside dict/")
+    # Accept convenient "dict/foo.yaml" or "dict\\foo.yaml" shorthand from config.json.
+    for prefix in ("./dict/", ".\\dict\\", "dict/", "dict\\"):
+        if raw.lower().startswith(prefix):
+            raw = raw[len(prefix):]
+            break
+    if (
+        not raw
+        or "/" in raw
+        or "\\" in raw
+        or ".." in raw
+        or raw.startswith(".")
+        or any(ch in _GLOSSARY_INVALID_NAME_CHARS for ch in raw)
+    ):
+        raise ValueError(
+            f"Invalid glossary filename {name!r}: must be a single filename inside dict/ without path separators"
+        )
+    stem, ext = os.path.splitext(raw)
+    if not stem or not stem.strip():
+        raise ValueError(f"Invalid glossary filename {name!r}: missing filename stem")
+    ext_lower = ext.lower()
+    if not ext_lower and allow_default_ext:
+        raw = f"{raw}.yaml"
+        ext_lower = ".yaml"
+    if ext_lower not in _GLOSSARY_FILE_EXTENSIONS:
+        raise ValueError(
+            f"Unsupported glossary extension for {name!r}; expected one of {list(_GLOSSARY_FILE_EXTENSIONS)}"
+        )
+    if stem.strip().lower() in _SYSTEM_PROMPT_STEMS:
+        raise PermissionError(
+            f"Access denied for {raw!r}: internal system prompt templates cannot be modified via manage_glossary"
+        )
+    dict_dir = _get_glossary_dict_dir()
+    target = os.path.abspath(os.path.join(dict_dir, raw))
+    if os.path.islink(target):
+        raise PermissionError(f"Access denied for {raw!r}: symlinked glossary files are not allowed")
+    if not _is_inside_directory(target, dict_dir):
+        raise PermissionError(f"Access denied for {name!r}: escapes dict/ directory")
+    if require_exists and not os.path.isfile(target):
+        raise FileNotFoundError(f"Glossary file not found in dict/: {raw}")
+    return raw, target
+
+
+def _resolve_active_glossary_name(raw_config: Dict[str, Any]) -> Optional[str]:
+    """Return the active user glossary filename inside ``dict/`` from ``config.json``, if any."""
+    translator_cfg = raw_config.get("translator") if isinstance(raw_config.get("translator"), dict) else {}
+    raw_path = translator_cfg.get("high_quality_prompt_path")
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return None
+    cleaned = raw_path.strip()
+    dict_dir = _get_glossary_dict_dir()
+    if os.path.isabs(cleaned):
+        candidate = os.path.abspath(cleaned)
+    else:
+        candidate = os.path.abspath(os.path.join(get_application_dir(), cleaned))
+    if not os.path.isfile(candidate) or os.path.islink(candidate):
+        return None
+    if os.path.normcase(os.path.dirname(_real_path_key(candidate))) != os.path.normcase(_real_path_key(dict_dir)):
+        return None
+    basename = os.path.basename(candidate)
+    stem, ext = os.path.splitext(basename)
+    if ext.lower() not in _GLOSSARY_FILE_EXTENSIONS or stem.lower() in _SYSTEM_PROMPT_STEMS:
+        return None
+    return basename
+
+
+def _count_glossary_terms(glossary_obj: Any) -> Tuple[Dict[str, int], int]:
+    counts: Dict[str, int] = {cat: 0 for cat in _GLOSSARY_CATEGORIES}
+    total = 0
+    if isinstance(glossary_obj, dict):
+        for key, entries in glossary_obj.items():
+            if not isinstance(entries, list):
+                continue
+            n = sum(1 for item in entries if isinstance(item, dict) and str(item.get("original") or "").strip())
+            counts[str(key)] = n
+            total += n
+    return counts, total
+
+
+def _normalize_glossary_merge_term(raw_term: Any) -> Tuple[str, str, List[Dict[str, Any]]]:
+    """Normalize shorthand or canonical glossary term into ``(category, original, aliases)``."""
+    if not isinstance(raw_term, dict):
+        raise ValueError("Each glossary term must be a JSON object")
+    original = str(raw_term.get("original") or "").strip()
+    if not original:
+        raise ValueError("Glossary term requires a non-empty 'original' string")
+    raw_category = str(raw_term.get("category") or "").strip().lower()
+    category = _GLOSSARY_CATEGORY_MAP.get(raw_category)
+    if category is None:
+        raise ValueError(
+            f"Invalid glossary category {raw_term.get('category')!r}; expected one of {list(_GLOSSARY_CATEGORIES)}"
+        )
+
+    aliases_out: List[Dict[str, Any]] = []
+    seen_keys: Dict[str, int] = {}
+
+    def _add_alias(alias_orig: str, trans_text: str) -> None:
+        a_orig = str(alias_orig or "").strip()
+        t_text = str(trans_text or "").strip()
+        if not a_orig or not t_text:
+            return
+        if a_orig in seen_keys:
+            return
+        seen_keys[a_orig] = len(aliases_out)
+        aliases_out.append({"original": a_orig, "translations": [{"text": t_text}]})
+
+    shorthand_translation = raw_term.get("translation")
+    if isinstance(shorthand_translation, str) and shorthand_translation.strip():
+        _add_alias(original, shorthand_translation)
+
+    raw_aliases = raw_term.get("aliases")
+    if raw_aliases is not None:
+        if not isinstance(raw_aliases, list):
+            raise ValueError(f"Glossary term {original!r} 'aliases' must be a list")
+        for item in raw_aliases:
+            if not isinstance(item, dict):
+                raise ValueError(f"Glossary term {original!r} alias entries must be objects")
+            a_orig = str(item.get("original") or "").strip()
+            if not a_orig:
+                continue
+            if isinstance(item.get("translation"), str) and item["translation"].strip():
+                _add_alias(a_orig, item["translation"])
+            elif isinstance(item.get("translations"), list) and item["translations"]:
+                first_tr = item["translations"][0]
+                if isinstance(first_tr, dict) and isinstance(first_tr.get("text"), str) and first_tr["text"].strip():
+                    _add_alias(a_orig, first_tr["text"])
+
+    if not aliases_out:
+        raise ValueError(
+            f"Glossary term {original!r} requires a non-empty 'translation' or canonical 'aliases'"
+        )
+    # Ensure canonical original appears first (matching merge_glossary_to_file invariant).
+    if original in seen_keys:
+        canon_idx = seen_keys[original]
+        if canon_idx != 0:
+            aliases_out.insert(0, aliases_out.pop(canon_idx))
+    else:
+        raise ValueError(
+            f"Glossary term {original!r} must include a translation for its canonical 'original'"
+        )
+    return category, original, aliases_out
+
+
+def _atomic_write_glossary_file(
+    file_path: str,
+    data: Dict[str, Any],
+    *,
+    backup: bool = True,
+) -> Optional[str]:
+    """Atomically write a YAML or JSON prompt/glossary file with optional symlink-safe ``.bak``."""
+    directory = os.path.dirname(os.path.abspath(file_path)) or "."
+    os.makedirs(directory, exist_ok=True)
+    ext = os.path.splitext(file_path)[1].lower()
+    is_yaml = ext in (".yaml", ".yml")
+
+    if is_yaml:
+        from manga_translator.translators.prompt_loader import _get_yaml
+
+        yaml_mod = _get_yaml()
+        if yaml_mod is None:
+            raise RuntimeError("PyYAML is required to write .yaml/.yml glossary files")
+        serialized = yaml_mod.dump(
+            data, allow_unicode=True, default_flow_style=False, sort_keys=False
+        )
+    else:
+        serialized = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+
+    backup_path = None
+    if backup and os.path.exists(file_path):
+        backup_path = file_path + ".bak"
+        bak_fd, temp_bak = tempfile.mkstemp(
+            dir=directory,
+            prefix=f".{os.path.basename(backup_path)}.",
+            suffix=".tmp",
+        )
+        try:
+            with open(file_path, "rb") as src_f, os.fdopen(bak_fd, "wb") as dst_f:
+                shutil.copyfileobj(src_f, dst_f)
+                dst_f.flush()
+            _atomic_replace_file(temp_bak, backup_path)
+        except BaseException:
+            try:
+                os.unlink(temp_bak)
+            except OSError:
+                pass
+            raise
+
+    fd, temp_path = tempfile.mkstemp(
+        dir=directory,
+        prefix=f".{os.path.basename(file_path)}.",
+        suffix=".tmp",
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(serialized)
+            handle.flush()
+        _atomic_replace_file(temp_path, file_path)
+    except BaseException:
+        try:
+            os.unlink(temp_path)
+        except OSError:
+            pass
+        raise
+    return backup_path
 
 
 def _sanitize_output_format(raw_fmt: Any) -> Optional[str]:
@@ -1307,13 +1549,17 @@ def _build_skip_translation_render_hints(raw_config: Dict[str, Any]) -> Dict[str
     page_font_consistency = bool(render_cfg.get("page_font_consistency", False))
     remove_linebreak_punctuation = bool(render_cfg.get("remove_linebreak_punctuation", False))
     target_lang = str(translator_cfg.get("target_lang") or "CHS")
+    active_glossary = _resolve_active_glossary_name(raw_config)
     return {
         "target_lang": target_lang,
+        "active_glossary": active_glossary,
         "disable_auto_wrap": disable_auto_wrap,
         "layout_mode": layout_mode,
         "page_font_consistency": page_font_consistency,
         "remove_linebreak_punctuation": remove_linebreak_punctuation,
         "recommended_edit_rules": (
+            "Call manage_glossary(action='list'/'read') before translating to follow the manga's "
+            "system_prompt style rules and glossary (and manage_glossary(action='merge') afterward to save new terms). "
             "Only set 'translation' in edit_regions; do NOT override native 'alignment', 'font_size', "
             "or 'font_family' unless a post-render visual inspection shows an actual defect. "
             + (
@@ -2360,6 +2606,89 @@ AGENT_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             },
         },
     },
+    {
+        "name": "manage_glossary",
+        "description": (
+            "List, read, create, or losslessly merge user prompt/glossary files (.yaml/.yml/.json) inside "
+            "the app's dict/ directory (0 GPU VRAM). Use action='list' to discover available manga glossaries "
+            "and see which one is currently active in config.json; action='read' to load system_prompt / "
+            "translation_rules and existing glossary terms before translating; action='create' to initialize "
+            "a new per-manga glossary (inheriting style rules from the active prompt by default); and "
+            "action='merge' to atomically add newly discovered character/location/org/item/skill/creature "
+            "terms without corrupting YAML/JSON formatting."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["list", "read", "merge", "create"],
+                    "description": "Operation to perform on dict/ glossary files.",
+                },
+                "name": {
+                    "type": "string",
+                    "description": (
+                        "Glossary filename inside dict/ (e.g. 'ace8.yaml' or 'book_name.json'). "
+                        "For 'read'/'merge', defaults to config.json's active high_quality_prompt_path when omitted. "
+                        "For 'create', required (defaults to '.yaml' if no extension is given)."
+                    ),
+                },
+                "terms": {
+                    "type": "array",
+                    "description": (
+                        "Terms to add/merge (required for 'merge', optional for 'create'). "
+                        "Supports shorthand {original, translation, category} or canonical aliases structure."
+                    ),
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "original": {"type": "string", "description": "Canonical source term (e.g. Japanese name)."},
+                            "translation": {"type": "string", "description": "Target language translation (shorthand)."},
+                            "category": {
+                                "type": "string",
+                                "enum": ["Person", "Location", "Org", "Item", "Skill", "Creature"],
+                                "description": "Glossary category.",
+                            },
+                            "aliases": {
+                                "type": "array",
+                                "description": "Optional alias entries ({original, translation} or {original, translations: [{text}]}).",
+                                "items": {"type": "object"},
+                            },
+                        },
+                        "required": ["original", "category"],
+                    },
+                },
+                "system_prompt": {
+                    "type": "string",
+                    "description": "For 'create': explicit translation style rules text (omit to inherit from copy_rules_from or active glossary).",
+                },
+                "copy_rules_from": {
+                    "type": "string",
+                    "description": "For 'create': existing dict/ filename whose system_prompt/translation_rules should be copied (defaults to active glossary).",
+                },
+                "update_existing": {
+                    "type": "boolean",
+                    "description": "For 'merge': when true, also update/append aliases on existing entries whose overwrite flag is false (default false, protecting manual edits).",
+                    "default": False,
+                },
+                "overwrite_file": {
+                    "type": "boolean",
+                    "description": "For 'create': allow replacing an existing glossary file (default false).",
+                    "default": False,
+                },
+                "backup": {
+                    "type": "boolean",
+                    "description": "For 'merge': create/update a .bak backup before writing (default true).",
+                    "default": True,
+                },
+                "config_path": {
+                    "type": "string",
+                    "description": "Optional Manga Translator UI config JSON path used to identify the active glossary.",
+                },
+            },
+            "required": ["action"],
+        },
+    },
 ]
 
 
@@ -2425,6 +2754,7 @@ class AgentPageService:
             "run_translate_from_boxes": self.run_translate_from_boxes,
             "re_inpaint_page": self.re_inpaint_page,
             "unload_models": self.unload_models,
+            "manage_glossary": self.manage_glossary,
         }
 
     @staticmethod
@@ -5466,6 +5796,300 @@ class AgentPageService:
         categories: Optional[Sequence[str]] = None,
     ) -> Dict[str, Any]:
         return self._run_async_coro(lambda: self.unload_models_async(categories=categories))
+
+    # ─── Tool 10: manage_glossary ───
+
+    def manage_glossary(
+        self,
+        action: str,
+        name: Optional[str] = None,
+        terms: Optional[Sequence[Dict[str, Any]]] = None,
+        system_prompt: Optional[str] = None,
+        copy_rules_from: Optional[str] = None,
+        update_existing: bool = False,
+        overwrite_file: bool = False,
+        backup: bool = True,
+        config_path: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        from manga_translator.translators.common import (
+            _glossary_match_key,
+            _merge_auto_glossary_aliases,
+        )
+        from manga_translator.translators.prompt_loader import load_prompt_file
+
+        act = str(action or "").strip().lower()
+        if act not in ("list", "read", "merge", "create"):
+            raise ValueError(
+                f"Invalid manage_glossary action {action!r}; expected 'list', 'read', 'merge', or 'create'"
+            )
+
+        raw_config = self._load_raw_config_dict(config_path)
+        active_name = _resolve_active_glossary_name(raw_config)
+        dict_dir = _get_glossary_dict_dir()
+
+        if act == "list":
+            items: List[Dict[str, Any]] = []
+            if os.path.isdir(dict_dir):
+                for entry_name in sorted(os.listdir(dict_dir), key=_natural_sort_key):
+                    stem, ext = os.path.splitext(entry_name)
+                    ext_lower = ext.lower()
+                    if ext_lower not in _GLOSSARY_FILE_EXTENSIONS:
+                        continue
+                    if stem.lower() in _SYSTEM_PROMPT_STEMS:
+                        continue
+                    full_path = os.path.abspath(os.path.join(dict_dir, entry_name))
+                    if os.path.islink(full_path) or not os.path.isfile(full_path):
+                        continue
+                    loaded = load_prompt_file(full_path)
+                    if loaded is None:
+                        items.append(
+                            {
+                                "name": entry_name,
+                                "path": full_path,
+                                "format": "yaml" if ext_lower in (".yaml", ".yml") else "json",
+                                "is_active": bool(active_name and entry_name.casefold() == active_name.casefold()),
+                                "parse_error": True,
+                            }
+                        )
+                        continue
+                    _, total_terms = _count_glossary_terms(loaded.get("glossary"))
+                    items.append(
+                        {
+                            "name": entry_name,
+                            "path": full_path,
+                            "format": "yaml" if ext_lower in (".yaml", ".yml") else "json",
+                            "is_active": bool(active_name and entry_name.casefold() == active_name.casefold()),
+                            "has_system_prompt": bool(str(loaded.get("system_prompt") or "").strip()),
+                            "has_translation_rules": bool(
+                                isinstance(loaded.get("translation_rules"), list) and loaded["translation_rules"]
+                            ),
+                            "term_count": total_terms,
+                        }
+                    )
+            return {
+                "action": "list",
+                "dict_dir": dict_dir,
+                "active_glossary": active_name,
+                "count": len(items),
+                "glossaries": items,
+            }
+
+        if act == "read":
+            target_name = name if (name is not None and str(name).strip()) else active_name
+            if not target_name:
+                raise ValueError(
+                    "Glossary 'name' is required when config.json has no active glossary in dict/; "
+                    "call manage_glossary(action='list') first."
+                )
+            resolved_name, target_path = _resolve_glossary_file_path(
+                target_name, allow_default_ext=False, require_exists=True
+            )
+            loaded = load_prompt_file(target_path)
+            if loaded is None:
+                raise ValueError(f"Failed to parse glossary file {resolved_name!r} (invalid YAML/JSON)")
+            raw_glossary = loaded.get("glossary") if isinstance(loaded.get("glossary"), dict) else {}
+            normalized_glossary: Dict[str, Any] = {cat: [] for cat in _GLOSSARY_CATEGORIES}
+            for k, v in raw_glossary.items():
+                if isinstance(v, list):
+                    normalized_glossary[str(k)] = v
+            cat_counts, total_terms = _count_glossary_terms(normalized_glossary)
+            res: Dict[str, Any] = {
+                "action": "read",
+                "name": resolved_name,
+                "path": target_path,
+                "is_active": bool(active_name and resolved_name.casefold() == active_name.casefold()),
+                "system_prompt": str(loaded.get("system_prompt") or ""),
+                "glossary": normalized_glossary,
+                "category_counts": cat_counts,
+                "total_terms": total_terms,
+            }
+            if isinstance(loaded.get("translation_rules"), list):
+                res["translation_rules"] = loaded["translation_rules"]
+            return res
+
+        if act == "create":
+            if not name or not str(name).strip():
+                raise ValueError("Glossary 'name' is required for action='create'")
+            overwrite_flag = _parse_bool_arg(overwrite_file, field_name="overwrite_file", default=False)
+            resolved_name, target_path = _resolve_glossary_file_path(
+                name, allow_default_ext=True, require_exists=False
+            )
+            normalized_terms: List[Tuple[str, str, List[Dict[str, Any]]]] = []
+            if terms is not None:
+                if not isinstance(terms, list):
+                    raise ValueError("'terms' must be a list of term objects")
+                normalized_terms = [_normalize_glossary_merge_term(t) for t in terms]
+
+            data: Dict[str, Any] = {}
+            copied_from: Optional[str] = None
+            if system_prompt is not None:
+                data["system_prompt"] = str(system_prompt)
+            else:
+                rules_source_name = (
+                    copy_rules_from
+                    if (copy_rules_from is not None and str(copy_rules_from).strip())
+                    else active_name
+                )
+                if rules_source_name:
+                    src_name, src_path = _resolve_glossary_file_path(
+                        rules_source_name,
+                        allow_default_ext=False,
+                        require_exists=bool(copy_rules_from),
+                    )
+                    if os.path.isfile(src_path):
+                        src_loaded = load_prompt_file(src_path)
+                        if isinstance(src_loaded, dict):
+                            if "system_prompt" in src_loaded and src_loaded.get("system_prompt") is not None:
+                                data["system_prompt"] = str(src_loaded["system_prompt"])
+                                copied_from = src_name
+                            if isinstance(src_loaded.get("translation_rules"), list) and src_loaded["translation_rules"]:
+                                data["translation_rules"] = copy.deepcopy(src_loaded["translation_rules"])
+                                copied_from = src_name
+                if "system_prompt" not in data and "translation_rules" not in data:
+                    data["system_prompt"] = ""
+
+            glossary_dict: Dict[str, List[Dict[str, Any]]] = {cat: [] for cat in _GLOSSARY_CATEGORIES}
+            for cat, orig, aliases in normalized_terms:
+                orig_key = _glossary_match_key(orig)
+                if not any(
+                    isinstance(e, dict) and _glossary_match_key(e.get("original")) == orig_key
+                    for e in glossary_dict[cat]
+                ):
+                    glossary_dict[cat].append(
+                        {"original": orig, "aliases": aliases, "overwrite": False}
+                    )
+            data["glossary"] = glossary_dict
+
+            with self._json_io_lock:
+                if os.path.exists(target_path) and not overwrite_flag:
+                    raise FileExistsError(
+                        f"Glossary file {resolved_name!r} already exists; pass overwrite_file=true or use action='merge'"
+                    )
+                _atomic_write_glossary_file(target_path, data, backup=False)
+
+            _, total_terms = _count_glossary_terms(glossary_dict)
+            return {
+                "action": "create",
+                "name": resolved_name,
+                "path": target_path,
+                "created": True,
+                "copied_rules_from": copied_from,
+                "has_system_prompt": bool(str(data.get("system_prompt") or "").strip()),
+                "has_translation_rules": bool(
+                    isinstance(data.get("translation_rules"), list) and data["translation_rules"]
+                ),
+                "total_terms": total_terms,
+            }
+
+        # act == "merge"
+        if not isinstance(terms, list) or not terms:
+            raise ValueError("action='merge' requires a non-empty 'terms' list")
+        update_existing_flag = _parse_bool_arg(
+            update_existing, field_name="update_existing", default=False
+        )
+        backup_flag = _parse_bool_arg(backup, field_name="backup", default=True)
+        target_name = name if (name is not None and str(name).strip()) else active_name
+        if not target_name:
+            raise ValueError(
+                "Glossary 'name' is required when config.json has no active glossary in dict/; "
+                "call manage_glossary(action='list') or action='create' first."
+            )
+        resolved_name, target_path = _resolve_glossary_file_path(
+            target_name, allow_default_ext=False, require_exists=True
+        )
+        normalized_terms = [_normalize_glossary_merge_term(t) for t in terms]
+
+        added: List[Dict[str, str]] = []
+        updated: List[Dict[str, str]] = []
+        skipped: List[Dict[str, str]] = []
+        backup_path: Optional[str] = None
+
+        with self._json_io_lock:
+            loaded = load_prompt_file(target_path)
+            if loaded is None:
+                raise ValueError(
+                    f"Cannot merge into malformed glossary file {resolved_name!r}; fix YAML/JSON syntax first"
+                )
+            data = copy.deepcopy(loaded)
+            if not isinstance(data.get("glossary"), dict):
+                data["glossary"] = {cat: [] for cat in _GLOSSARY_CATEGORIES}
+            glossary = data["glossary"]
+            for cat in _GLOSSARY_CATEGORIES:
+                if not isinstance(glossary.get(cat), list):
+                    glossary[cat] = []
+
+            for cat, orig, incoming_aliases in normalized_terms:
+                orig_key = _glossary_match_key(orig)
+                target_entry = next(
+                    (
+                        entry
+                        for entry in glossary[cat]
+                        if isinstance(entry, dict)
+                        and _glossary_match_key(entry.get("original")) == orig_key
+                    ),
+                    None,
+                )
+                if target_entry is None:
+                    glossary[cat].append(
+                        {"original": orig, "aliases": incoming_aliases, "overwrite": False}
+                    )
+                    added.append({"category": cat, "original": orig})
+                    continue
+
+                can_modify = bool(target_entry.get("overwrite") is True) or update_existing_flag
+                if not can_modify:
+                    skipped.append(
+                        {"category": cat, "original": orig, "reason": "exists_protected"}
+                    )
+                    continue
+
+                entry_changed = False
+                if update_existing_flag and not isinstance(target_entry.get("aliases"), list) and len(incoming_aliases) == 1:
+                    new_tr = incoming_aliases[0]["translations"][0]["text"]
+                    if str(target_entry.get("translation") or "").strip() != new_tr:
+                        target_entry["translation"] = new_tr
+                        entry_changed = True
+                else:
+                    entry_changed = _merge_auto_glossary_aliases(target_entry, incoming_aliases)
+                    if update_existing_flag and isinstance(target_entry.get("aliases"), list):
+                        for inc in incoming_aliases:
+                            inc_key = _glossary_match_key(inc["original"])
+                            inc_text = inc["translations"][0]["text"]
+                            for existing_alias in target_entry["aliases"]:
+                                if (
+                                    isinstance(existing_alias, dict)
+                                    and _glossary_match_key(existing_alias.get("original")) == inc_key
+                                ):
+                                    existing_trs = existing_alias.get("translations")
+                                    if isinstance(existing_trs, list) and existing_trs and isinstance(existing_trs[0], dict):
+                                        if str(existing_trs[0].get("text") or "").strip() != inc_text:
+                                            existing_trs[0]["text"] = inc_text
+                                            entry_changed = True
+                                    elif not existing_trs:
+                                        existing_alias["translations"] = [{"text": inc_text}]
+                                        entry_changed = True
+                                    break
+                if entry_changed:
+                    updated.append({"category": cat, "original": orig})
+                else:
+                    skipped.append({"category": cat, "original": orig, "reason": "unchanged"})
+
+            changed = bool(added or updated)
+            if changed:
+                backup_path = _atomic_write_glossary_file(target_path, data, backup=backup_flag)
+            _, total_terms = _count_glossary_terms(glossary)
+
+        return {
+            "action": "merge",
+            "name": resolved_name,
+            "path": target_path,
+            "changed": changed,
+            "added": added,
+            "updated": updated,
+            "skipped": skipped,
+            "total_terms": total_terms,
+            "backup_path": backup_path,
+        }
 
 
 __all__ = [

@@ -5,7 +5,7 @@
 ## 特性概览
 
 - **零额外依赖**：标准库实现 UTF-8 JSON-RPC 2.0 over stdio（OS fd 级隔离 `stdout`，不受 `colorama` / `tqdm` / Qt / Windows 代码页干扰），现有虚拟环境开箱即用。
-- **按需显存与串行队列**：Phase 1（5 个工具）0 GPU 显存占用；Phase 2（4 个 AI 管线工具）强制串行执行，并支持 `unload_after=true` 或显式调用 `unload_models` 释放 GPU 显存（适配 780M 共享显存 / 8GB 显卡）。
+- **按需显存与串行队列**：Phase 1（6 个工具）0 GPU 显存占用；Phase 2（4 个 AI 管线工具）强制串行执行，并支持 `unload_after=true` 或显式调用 `unload_models` 释放 GPU 显存（适配 780M 共享显存 / 8GB 显卡）。
 - **无损工程兼容**：完整保留 `mask_raw`、`mask_is_refined`、`detect_only`、`detect_*` 缓存、`paint_overlay`、`stamp_overlay`、`paste_overlays`、局部富文本样式（`translation_rich`）与原文件缩进，改完自动维护 `translation_map.json` 和 `last_export_dir`，永不覆写原图 / `inpainted` / `editor_base`。
 - **路径沙箱**：支持通过 `--allowed-roots` 或环境变量 `MTU_MCP_ALLOWED_ROOTS` 将文件读写严格限制在指定漫画目录内（防 `..` 越界与符号链接逃逸）。
 
@@ -33,16 +33,17 @@ python -m manga_translator.mcp_server --print-config --allowed-roots "D:/manga"
 | `--log-level LEVEL` | — | `stderr` 日志级别（默认 `WARNING`） |
 | `--print-config` | — | 打印客户端配置 JSON 并退出 |
 
-## 可用工具（共 9 个）
+## 可用工具（共 10 个）
 
-### Phase 1：精修与秒级重渲（0 GPU 显存）
+### Phase 1：精修、术语表与秒级重渲（0 GPU 显存）
 | 工具名 | 作用 |
 | :--- | :--- |
 | `list_pages` | 按自然页码顺序扫描目录，返回每页状态（`unprocessed` / `detected` / `translated`）、文本框数、蒙版/底图状态及路径（支持直接指向含 `translation_map.json` 的输出目录）。 |
-| `get_book_texts` | 一次性导出整本精简文本视图（页码 + `#id` + 原文 + `\n` 译文），极省 Token，适合整本称呼/术语/语气校对。 |
+| `get_book_texts` | 一次性导出整本精简文本视图（页码 + `#id` + 原文 + `\n` 译文 + `estimated_line_count`），极省 Token，适合整本称呼/术语/语气校对。 |
 | `inspect_page` | 读取单页结构化区域详情，并在 `manga_translator_work/mcp_previews/` 自动生成高对比度 `#0, #1, ...` 编号叠加预览图；支持 `include_image_data=true` 内联返回 base64 PNG。 |
 | `edit_regions` | 原子批量增、删、改区域（`region_id` 统一按批前索引计算）；改译文时对富文本做最小 diff 同步以保留未改动字的样式/Ruby/纵中横；支持简化 `bbox`、`#RRGGBB` / `[r,g,b]` 颜色、`replace_text` 及自动 `.bak` 备份。 |
 | `rerender_page` | 复用已有 `inpainted` 底图及画笔/印章/贴片层执行 Qt 离屏秒级重渲，像素与桌面编辑器一致，并同步更新 `translation_map.json` 与 `last_export_dir`。 |
+| `manage_glossary` | 列出（`list`）、读取（`read`）、新建（`create`）或原子合并（`merge`）`dict/` 目录下的用户提示词与术语表（`.yaml` / `.yml` / `.json`，自动排除系统内部模板并防路径逃逸），让外部 Agent 直接复用 `system_prompt` 翻译规范与术语表并在翻译后自动沉淀新词。 |
 
 ### Phase 2：分阶段 AI 管线与显存管理
 | 工具名 | 作用 |

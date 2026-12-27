@@ -636,6 +636,7 @@ def test_mcp_server_protocol_handlers_and_openai_tool_schema(tmp_path: Path):
         "run_translate_from_boxes",
         "re_inpaint_page",
         "unload_models",
+        "manage_glossary",
     ]
 
     # tools/call with include_image_data=True attaches ImageContent
@@ -2623,3 +2624,186 @@ def test_run_translate_from_boxes_skip_translation(tmp_path: Path, monkeypatch):
     assert rerender_res["used_inpainted_base"] is True
     assert rerender_res["rendered_regions"] == 1
     assert Path(rerender_res["output_path"]).is_file()
+
+
+def test_manage_glossary_list_read_create_merge_and_security(tmp_path: Path, monkeypatch):
+    import yaml
+
+    app_dir = tmp_path / "app"
+    dict_dir = app_dir / "dict"
+    dict_dir.mkdir(parents=True)
+    cfg_dir = app_dir / "config"
+    cfg_dir.mkdir(parents=True)
+
+    monkeypatch.setattr("manga_translator.agent_service.get_application_dir", lambda: str(app_dir))
+
+    # System prompt templates MUST be hidden from list and blocked from read/merge/create
+    (dict_dir / "system_prompt_hq.yaml").write_text("system_prompt: internal\n", encoding="utf-8")
+    (dict_dir / "glossary_extraction_prompt.yaml").write_text("glossary_extraction_prompt: internal\n", encoding="utf-8")
+    (dict_dir / "ai_ocr_prompt.yaml").write_text("prompt: internal\n", encoding="utf-8")
+
+    # Active YAML glossary
+    ace_data = {
+        "system_prompt": "不使用句号。\n使用直角引号「」。",
+        "glossary": {
+            "Person": [
+                {
+                    "original": "イーリス",
+                    "aliases": [{"original": "イーリス", "translations": [{"text": "伊莉丝"}]}],
+                    "overwrite": False,
+                },
+                {
+                    "original": "エリク",
+                    "aliases": [{"original": "エリク", "translations": [{"text": "埃里克"}]}],
+                    "overwrite": True,
+                },
+            ],
+            "Location": [],
+            "Org": [],
+            "Item": [],
+            "Skill": [],
+            "Creature": [],
+        },
+    }
+    (dict_dir / "ace8.yaml").write_text(
+        yaml.dump(ace_data, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    )
+
+    # Legacy JSON glossary with translation_rules
+    legacy_json = {
+        "translation_rules": ["引号使用直角引号"],
+        "glossary": {
+            "Person": [{"original": "マゾカ", "translation": "玛佐卡"}],
+            "Location": [],
+            "Org": [],
+            "Item": [],
+            "Skill": [],
+            "Creature": [],
+        },
+    }
+    (dict_dir / "legacy_book.json").write_text(
+        json.dumps(legacy_json, indent=2, ensure_ascii=False), encoding="utf-8"
+    )
+
+    # Broken YAML file is reported cleanly by list and refused by merge/read
+    (dict_dir / "broken.yaml").write_text("system_prompt: \"unterminated\n  bad: [\n", encoding="utf-8")
+
+    cfg_path = cfg_dir / "config.json"
+    cfg_path.write_text(
+        json.dumps({"translator": {"high_quality_prompt_path": "dict/ace8.yaml", "target_lang": "CHS"}}),
+        encoding="utf-8",
+    )
+
+    # Even with allowed_roots restricted to a separate manga dir, manage_glossary safely operates inside dict/
+    manga_dir = tmp_path / "manga"
+    manga_dir.mkdir()
+    service = AgentPageService(
+        allowed_roots=[str(manga_dir)],
+        default_config_path=str(cfg_path),
+    )
+
+    # 1. list
+    listed = service.call_tool("manage_glossary", {"action": "list"})
+    assert listed["active_glossary"] == "ace8.yaml"
+    names = [g["name"] for g in listed["glossaries"]]
+    assert names == ["ace8.yaml", "broken.yaml", "legacy_book.json"]
+    ace_entry = next(g for g in listed["glossaries"] if g["name"] == "ace8.yaml")
+    assert ace_entry["is_active"] is True
+    assert ace_entry["term_count"] == 2
+    assert ace_entry["has_system_prompt"] is True
+    broken_entry = next(g for g in listed["glossaries"] if g["name"] == "broken.yaml")
+    assert broken_entry["parse_error"] is True
+
+    # 2. read default active glossary & legacy JSON
+    read_active = service.manage_glossary(action="read")
+    assert read_active["name"] == "ace8.yaml"
+    assert read_active["is_active"] is True
+    assert "直角引号" in read_active["system_prompt"]
+    assert read_active["total_terms"] == 2
+
+    read_legacy = service.manage_glossary(action="read", name="dict/legacy_book.json")
+    assert read_legacy["name"] == "legacy_book.json"
+    assert read_legacy["translation_rules"] == ["引号使用直角引号"]
+    assert read_legacy["total_terms"] == 1
+
+    # 3. create inherits active system_prompt cleanly without copying old terms
+    created = service.manage_glossary(
+        action="create",
+        name="new_manga",
+        terms=[{"original": "アリス", "translation": "爱丽丝", "category": "Person"}],
+    )
+    assert created["name"] == "new_manga.yaml"
+    assert created["copied_rules_from"] == "ace8.yaml"
+    assert created["has_system_prompt"] is True
+    assert created["total_terms"] == 1
+    new_read = service.manage_glossary(action="read", name="new_manga.yaml")
+    assert new_read["system_prompt"] == ace_data["system_prompt"]
+    assert new_read["glossary"]["Person"][0]["original"] == "アリス"
+
+    # Creating existing file without overwrite_file fails
+    with pytest.raises(FileExistsError):
+        service.manage_glossary(action="create", name="new_manga.yaml")
+
+    # 4. merge: adds new term, respects overwrite=False protection, appends alias on overwrite=True, backs up
+    merged = service.manage_glossary(
+        action="merge",
+        terms=[
+            {"original": "シーラ", "translation": "希拉", "category": "Person"},
+            {"original": "イーリス", "translation": "被阻止改写", "category": "Person"},
+            {
+                "original": "エリク",
+                "translation": "埃里克",
+                "category": "Person",
+                "aliases": [{"original": "エリク様", "translation": "埃里克大人"}],
+            },
+        ],
+    )
+    assert merged["name"] == "ace8.yaml"
+    assert merged["changed"] is True
+    assert [a["original"] for a in merged["added"]] == ["シーラ"]
+    assert [u["original"] for u in merged["updated"]] == ["エリク"]
+    assert merged["skipped"] == [{"category": "Person", "original": "イーリス", "reason": "exists_protected"}]
+    assert merged["backup_path"] and Path(merged["backup_path"]).is_file()
+    assert merged["total_terms"] == 3
+
+    re_read = service.manage_glossary(action="read", name="ace8.yaml")
+    assert re_read["system_prompt"] == ace_data["system_prompt"]
+    erik = next(e for e in re_read["glossary"]["Person"] if e["original"] == "エリク")
+    assert [a["original"] for a in erik["aliases"]] == ["エリク", "エリク様"]
+
+    # update_existing=True updates legacy JSON entry cleanly
+    merged_legacy = service.manage_glossary(
+        action="merge",
+        name="legacy_book.json",
+        terms=[{"original": "マゾカ", "translation": "马佐卡", "category": "Person"}],
+        update_existing=True,
+    )
+    assert merged_legacy["changed"] is True
+    assert [u["original"] for u in merged_legacy["updated"]] == ["マゾカ"]
+    assert service.manage_glossary(action="read", name="legacy_book.json")["glossary"]["Person"][0]["translation"] == "马佐卡"
+
+    # 5. Security & validation guards
+    with pytest.raises(PermissionError, match="system prompt"):
+        service.manage_glossary(action="read", name="system_prompt_hq.yaml")
+    with pytest.raises(PermissionError, match="system prompt"):
+        service.manage_glossary(action="create", name="ai_ocr_prompt.yaml", overwrite_file=True)
+    with pytest.raises(ValueError, match="Invalid glossary filename"):
+        service.manage_glossary(action="read", name="../config/config.json")
+    with pytest.raises(ValueError, match="Invalid glossary filename"):
+        service.manage_glossary(action="create", name="sub/evil.yaml")
+    with pytest.raises(ValueError, match="Unsupported glossary extension"):
+        service.manage_glossary(action="read", name="pre_dict.txt")
+    with pytest.raises(ValueError, match="malformed"):
+        service.manage_glossary(
+            action="merge",
+            name="broken.yaml",
+            terms=[{"original": "テスト", "translation": "测试", "category": "Item"}],
+        )
+
+    # render_hints helper exposes active_glossary
+    from manga_translator.agent_service import _build_skip_translation_render_hints
+
+    hints = _build_skip_translation_render_hints(
+        {"translator": {"high_quality_prompt_path": "dict/ace8.yaml", "target_lang": "CHS"}}
+    )
+    assert hints["active_glossary"] == "ace8.yaml"
