@@ -1268,6 +1268,34 @@ def _build_render_config(
     )
 
 
+def _apply_skip_translation_overrides(raw_config: Dict[str, Any]) -> Dict[str, Any]:
+    """Return a deep copy of ``raw_config`` configured for local OCR/text-color/mask/inpainting without external translation."""
+    patched = copy.deepcopy(raw_config)
+
+    translator_cfg = dict(patched.get("translator") or {})
+    translator_cfg["translator"] = "original"
+    translator_cfg["enable_post_translation_check"] = False
+    translator_cfg["convert_to_traditional"] = False
+    translator_cfg["convert_to_simplified"] = False
+    translator_cfg["extract_glossary"] = False
+    translator_cfg["no_text_lang_skip"] = True
+    translator_cfg.pop("high_quality_prompt_path", None)
+    patched["translator"] = translator_cfg
+
+    render_cfg = dict(patched.get("render") or {})
+    # Guarantee local inpainting runs (bypassing AI renderer bypass) and skip wasted text rendering on OCR placeholders.
+    render_cfg["renderer"] = "none"
+    render_cfg["semantic_linebreak"] = False
+    patched["render"] = render_cfg
+
+    patched.pop("post_dict", None)
+    if isinstance(patched.get("cli"), dict):
+        cli_cfg = dict(patched["cli"])
+        cli_cfg.pop("post_dict", None)
+        patched["cli"] = cli_cfg
+    return patched
+
+
 def _build_full_pipeline_config(
     raw_config: Dict[str, Any],
     *,
@@ -2141,7 +2169,10 @@ AGENT_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
         "description": (
             "Run OCR, text color estimation, translation, mask refinement, inpainting, and rendering "
             "from existing text boxes saved in _translations.json (translate_from_boxes mode, skipping detection). "
-            "Use after run_detect + edit_regions box review."
+            "Use after run_detect + edit_regions box review. "
+            "Set skip_translation=true to run local OCR + text color + mask refinement + inpainting only "
+            "(zero external translation API calls), then write translations yourself via edit_regions and "
+            "render via rerender_page(auto_scale_font=true)."
         ),
         "inputSchema": {
             "type": "object",
@@ -2167,7 +2198,7 @@ AGENT_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 },
                 "draw_overlay": {
                     "type": "boolean",
-                    "description": "Generate numbered (#0, #1, ...) overlay preview PNGs on rendered outputs (default false).",
+                    "description": "Generate numbered (#0, #1, ...) overlay preview PNGs (on rendered outputs, or on source images when skip_translation=true; default false).",
                     "default": False,
                 },
                 "use_gpu": {
@@ -2177,6 +2208,17 @@ AGENT_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 "unload_after": {
                     "type": "boolean",
                     "description": "Unload cached GPU/CPU AI models immediately after completion to reclaim VRAM (default false).",
+                    "default": False,
+                },
+                "skip_translation": {
+                    "type": "boolean",
+                    "description": (
+                        "When true, skip external translation API calls and placeholder text rendering: "
+                        "run local OCR, text color estimation, mask refinement, and inpainting only "
+                        "(preserving OCR text in _translations.json so the external agent can translate "
+                        "directly via edit_regions and then call rerender_page with auto_scale_font=true). "
+                        "Default false."
+                    ),
                     "default": False,
                 },
             },
@@ -4603,6 +4645,7 @@ class AgentPageService:
         draw_overlay: bool = False,
         use_gpu: Optional[bool] = None,
         unload_after: bool = False,
+        skip_translation: bool = False,
     ) -> Dict[str, Any]:
         started = time.perf_counter()
         overwrite_flag = _parse_bool_arg(overwrite, field_name="overwrite", default=True)
@@ -4613,6 +4656,9 @@ class AgentPageService:
             else None
         )
         unload_flag = _parse_bool_arg(unload_after, field_name="unload_after", default=False)
+        skip_translation_flag = _parse_bool_arg(
+            skip_translation, field_name="skip_translation", default=False
+        )
 
         source_paths = self._resolve_batch_image_paths(image_paths, output_dir=output_dir)
         missing_json = [p for p in source_paths if not find_json_path(p)]
@@ -4631,22 +4677,27 @@ class AgentPageService:
 
         raw_config = self._load_raw_config_dict(config_path)
         _prepare_phase2_runtime_env(raw_config)
+        effective_raw_config = (
+            _apply_skip_translation_overrides(raw_config)
+            if skip_translation_flag
+            else raw_config
+        )
         path_guard = self._is_path_allowed if self._allowed_roots else None
         cfg = _build_full_pipeline_config(
-            raw_config,
+            effective_raw_config,
             mode=WorkflowMode.TRANSLATE_FROM_BOXES,
             path_allowed_fn=path_guard,
             is_caller_config=bool(config_path),
         )
         translator_params = _build_translator_params(
-            raw_config,
+            effective_raw_config,
             mode=WorkflowMode.TRANSLATE_FROM_BOXES,
             use_gpu=use_gpu_opt,
             path_allowed_fn=path_guard,
             is_caller_config=bool(config_path),
         )
         save_info = self._build_batch_save_info(
-            source_paths, raw_config, output_dir=output_dir, overwrite=overwrite_flag
+            source_paths, effective_raw_config, output_dir=output_dir, overwrite=overwrite_flag
         )
 
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -4713,19 +4764,24 @@ class AgentPageService:
                             succeeded += 1
 
                         overlay_path = None
-                        if (
-                            draw_overlay_flag
-                            and not ctx_error
-                            and out_path
-                            and os.path.isfile(out_path)
-                            and page_data is not None
-                        ):
-                            overlay_path = self._draw_page_overlay_safe(
-                                src,
-                                base_image_path=out_path,
-                                overlay_suffix="rendered",
-                                page_data=page_data,
-                            )
+                        if draw_overlay_flag and not ctx_error and page_data is not None:
+                            if skip_translation_flag:
+                                work_img = _resolve_valid_work_image_path(src, page_data)
+                                if work_img and not self._is_path_allowed(work_img):
+                                    work_img = None
+                                overlay_path = self._draw_page_overlay_safe(
+                                    src,
+                                    base_image_path=work_img or src,
+                                    overlay_suffix="source",
+                                    page_data=page_data,
+                                )
+                            elif out_path and os.path.isfile(out_path):
+                                overlay_path = self._draw_page_overlay_safe(
+                                    src,
+                                    base_image_path=out_path,
+                                    overlay_suffix="rendered",
+                                    page_data=page_data,
+                                )
 
                         pages_out.append(
                             {
@@ -4754,6 +4810,8 @@ class AgentPageService:
             "elapsed_ms": int(round((time.perf_counter() - started) * 1000)),
             "pages": pages_out,
         }
+        if skip_translation_flag:
+            result["skip_translation"] = True
         if unloaded is not None:
             result["unloaded_models"] = unloaded["unloaded"]
         return result
@@ -4767,6 +4825,7 @@ class AgentPageService:
         draw_overlay: bool = False,
         use_gpu: Optional[bool] = None,
         unload_after: bool = False,
+        skip_translation: bool = False,
     ) -> Dict[str, Any]:
         return self._run_async_coro(
             lambda: self.run_translate_from_boxes_async(
@@ -4777,6 +4836,7 @@ class AgentPageService:
                 draw_overlay=draw_overlay,
                 use_gpu=use_gpu,
                 unload_after=unload_after,
+                skip_translation=skip_translation,
             )
         )
 

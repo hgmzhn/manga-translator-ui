@@ -2440,3 +2440,144 @@ def test_swarm_p1_6_and_p1_7_locks_upscaled_overlay_font_path_and_unc_guard(tmp_
     )
     assert tuple(composed_rgb[2, 2]) == (255, 255, 255)
     assert int(ov_alpha[15, 15]) == 128
+
+
+def test_run_translate_from_boxes_skip_translation(tmp_path: Path, monkeypatch):
+    import copy
+    from types import SimpleNamespace
+    import manga_translator.manga_translator as mt_mod
+    from manga_translator.agent_service import (
+        AGENT_TOOL_DEFINITIONS,
+        _apply_skip_translation_overrides,
+    )
+    from manga_translator.config import Renderer, Translator
+    from manga_translator.utils.path_manager import get_inpainted_path
+
+    # Tool schema exposes skip_translation boolean defaulting to False
+    tr_def = next(t for t in AGENT_TOOL_DEFINITIONS if t["name"] == "run_translate_from_boxes")
+    skip_prop = tr_def["inputSchema"]["properties"]["skip_translation"]
+    assert skip_prop["type"] == "boolean"
+    assert skip_prop["default"] is False
+
+    # Pure helper leaves original raw_config untouched and disables external translation/AI renderer
+    raw_cfg = {
+        "translator": {
+            "translator": "openai_hq",
+            "target_lang": "CHS",
+            "enable_post_translation_check": True,
+            "convert_to_traditional": True,
+            "convert_to_simplified": True,
+            "extract_glossary": True,
+            "no_text_lang_skip": False,
+            "high_quality_prompt_path": "dict/prompt.yaml",
+        },
+        "render": {
+            "renderer": "openai_renderer",
+            "semantic_linebreak": True,
+        },
+        "post_dict": "dict/post.txt",
+        "cli": {"post_dict": "dict/post.txt"},
+    }
+    patched = _apply_skip_translation_overrides(raw_cfg)
+    assert raw_cfg["translator"]["translator"] == "openai_hq"
+    assert raw_cfg["render"]["renderer"] == "openai_renderer"
+    assert patched["translator"]["translator"] == "original"
+    assert patched["translator"]["enable_post_translation_check"] is False
+    assert patched["translator"]["convert_to_traditional"] is False
+    assert patched["translator"]["convert_to_simplified"] is False
+    assert patched["translator"]["extract_glossary"] is False
+    assert patched["translator"]["no_text_lang_skip"] is True
+    assert "high_quality_prompt_path" not in patched["translator"]
+    assert patched["render"]["renderer"] == "none"
+    assert patched["render"]["semantic_linebreak"] is False
+    assert "post_dict" not in patched
+    assert "post_dict" not in patched["cli"]
+
+    book_dir = tmp_path / "manga"
+    out_dir = tmp_path / "out"
+    cfg_path = tmp_path / "cfg.json"
+    cfg_path.write_text(json.dumps(raw_cfg), encoding="utf-8")
+    p1 = _make_png(book_dir / "01.png", size=(300, 400), color=(240, 240, 240))
+    _write_page_json(
+        p1,
+        [_make_region(x1=30, y1=40, x2=180, y2=120, text="", translation="")],
+        extra_page_fields={"detect_only": True},
+    )
+
+    captured = []
+
+    class FakeTranslator:
+        def __init__(self, params=None):
+            self.params = params or {}
+
+        async def translate_batch(self, items, save_info=None):
+            captured.append((copy.deepcopy(self.params), items, copy.deepcopy(save_info)))
+            out = []
+            for img_path, cfg in items:
+                out_dir.mkdir(parents=True, exist_ok=True)
+                inpainted = Path(get_inpainted_path(img_path, create_dir=True))
+                _make_png(inpainted, size=(300, 400), color=(248, 248, 248))
+                rendered = _make_png(out_dir / Path(img_path).name, size=(300, 400), color=(248, 248, 248))
+                _write_page_json(
+                    Path(img_path),
+                    [_make_region(x1=30, y1=40, x2=180, y2=120, text="おはよう", translation="おはよう")],
+                    extra_page_fields={"last_export_dir": str(out_dir)},
+                )
+                out.append(SimpleNamespace(image_name=img_path, success=True, output_path=str(rendered), skipped=False))
+            return out
+
+    monkeypatch.setattr(mt_mod, "MangaTranslator", FakeTranslator)
+
+    service = AgentPageService(allowed_roots=[str(tmp_path)])
+
+    # Non-boolean skip_translation is rejected cleanly
+    with pytest.raises(ValueError, match="skip_translation"):
+        service.call_tool(
+            "run_translate_from_boxes",
+            {"image_paths": [str(p1)], "output_dir": str(out_dir), "skip_translation": "maybe"},
+        )
+
+    res = service.call_tool(
+        "run_translate_from_boxes",
+        {
+            "image_paths": [str(p1)],
+            "output_dir": str(out_dir),
+            "config_path": str(cfg_path),
+            "draw_overlay": True,
+            "use_gpu": False,
+            "skip_translation": True,
+        },
+    )
+    assert res["skip_translation"] is True
+    assert res["succeeded"] == 1
+    assert res["failed"] == 0
+    assert res["pages"][0]["status"] == "translated"
+    assert res["pages"][0]["overlay_path"].endswith("_source_overlay.png")
+    assert Path(res["pages"][0]["overlay_path"]).is_file()
+
+    params, items, _ = captured[0]
+    passed_cfg = items[0][1]
+    assert passed_cfg.translator.translator == Translator.original
+    assert passed_cfg.translator.enable_post_translation_check is False
+    assert passed_cfg.translator.convert_to_traditional is False
+    assert passed_cfg.translator.convert_to_simplified is False
+    assert passed_cfg.translator.extract_glossary is False
+    assert passed_cfg.translator.no_text_lang_skip is True
+    assert passed_cfg.render.renderer == Renderer.none
+    assert passed_cfg.render.semantic_linebreak is False
+    assert params["translator"]["translator"] == "original"
+    assert params["render"]["renderer"] == "none"
+    assert "post_dict" not in params
+
+    # Agent writes its own translation via edit_regions and re-renders cleanly onto the inpainted base
+    edit_res = service.edit_regions(
+        str(p1),
+        operations=[{"region_id": 0, "translation": "早上好"}],
+    )
+    assert len(edit_res["updated"]) == 1
+    insp = service.inspect_page(str(p1), draw_overlay=False)
+    assert insp["regions"][0]["translation"] == "早上好"
+    rerender_res = service.rerender_page(str(p1), auto_scale_font=True)
+    assert rerender_res["used_inpainted_base"] is True
+    assert rerender_res["rendered_regions"] == 1
+    assert Path(rerender_res["output_path"]).is_file()

@@ -36,7 +36,9 @@ SERVER_INSTRUCTIONS = (
     "Phase 1 (0 GPU VRAM): list_pages, get_book_texts, inspect_page (with #0, #1, ... overlay preview), "
     "edit_regions (atomic lossless JSON edits), rerender_page (fast Qt offscreen re-render). "
     "Phase 2 (AI pipeline): run_detect -> inspect_page/edit_regions (prune SFX boxes) -> "
-    "run_translate_from_boxes, re_inpaint_page (rebuild mask & inpaint after box edits), and unload_models."
+    "run_translate_from_boxes (supports skip_translation=true for agent-native translation: "
+    "local OCR/color/mask/inpainting only -> edit_regions -> rerender_page with auto_scale_font=true), "
+    "re_inpaint_page (rebuild mask & inpaint after box edits), and unload_models."
 )
 
 # JSON-RPC 2.0 standard error codes
