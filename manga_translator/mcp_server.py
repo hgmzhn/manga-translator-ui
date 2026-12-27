@@ -37,7 +37,10 @@ SERVER_INSTRUCTIONS = (
     "edit_regions (atomic lossless JSON edits), rerender_page (fast Qt offscreen re-render). "
     "Phase 2 (AI pipeline): run_detect -> inspect_page/edit_regions (prune SFX boxes) -> "
     "run_translate_from_boxes (supports skip_translation=true for agent-native translation: "
-    "local OCR/color/mask/inpainting only -> edit_regions -> rerender_page with auto_scale_font=true and apply_text_replacements=true), "
+    "local OCR/color/mask/inpainting only -> write ONLY 'translation' via edit_regions without overriding "
+    "native alignment/font_size/font_family, using '\\n' line breaks guided by estimated_line_count when "
+    "render_hints.disable_auto_wrap=true -> rerender_page with auto_scale_font=true and apply_text_replacements=true; "
+    "only tweak individual region alignment/font_size after visually inspecting the rendered output), "
     "re_inpaint_page (rebuild mask & inpaint after box edits), and unload_models."
 )
 

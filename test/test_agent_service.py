@@ -2474,6 +2474,10 @@ def test_run_translate_from_boxes_skip_translation(tmp_path: Path, monkeypatch):
         "render": {
             "renderer": "openai_renderer",
             "semantic_linebreak": True,
+            "disable_auto_wrap": True,
+            "layout_mode": "balloon_fill",
+            "page_font_consistency": True,
+            "remove_linebreak_punctuation": True,
         },
         "post_dict": "dict/post.txt",
         "cli": {"post_dict": "dict/post.txt"},
@@ -2523,9 +2527,13 @@ def test_run_translate_from_boxes_skip_translation(tmp_path: Path, monkeypatch):
                 inpainted = Path(get_inpainted_path(img_path, create_dir=True))
                 _make_png(inpainted, size=(300, 400), color=(248, 248, 248))
                 rendered = _make_png(out_dir / Path(img_path).name, size=(300, 400), color=(248, 248, 248))
+                region_with_lines = _make_region(
+                    x1=30, y1=40, x2=180, y2=120, text="おはよう", translation="おはよう"
+                )
+                region_with_lines["estimated_line_count"] = 3
                 _write_page_json(
                     Path(img_path),
-                    [_make_region(x1=30, y1=40, x2=180, y2=120, text="おはよう", translation="おはよう")],
+                    [region_with_lines],
                     extra_page_fields={"last_export_dir": str(out_dir)},
                 )
                 out.append(SimpleNamespace(image_name=img_path, success=True, output_path=str(rendered), skipped=False))
@@ -2554,6 +2562,27 @@ def test_run_translate_from_boxes_skip_translation(tmp_path: Path, monkeypatch):
         },
     )
     assert res["skip_translation"] is True
+    hints = res["render_hints"]
+    assert hints["target_lang"] == "CHS"
+    assert hints["disable_auto_wrap"] is True
+    assert hints["layout_mode"] == "balloon_fill"
+    assert hints["page_font_consistency"] is True
+    assert hints["remove_linebreak_punctuation"] is True
+    assert hints["recommended_rerender_args"] == {
+        "auto_scale_font": True,
+        "apply_text_replacements": True,
+    }
+    assert "disable_auto_wrap=true" in hints["recommended_edit_rules"]
+    assert "alignment" in hints["recommended_edit_rules"]
+
+    from manga_translator.mcp_server import SERVER_INSTRUCTIONS
+
+    assert "apply_text_replacements=true" in SERVER_INSTRUCTIONS
+    assert "estimated_line_count" in SERVER_INSTRUCTIONS
+
+    # estimated_line_count is exposed in both get_book_texts and inspect_page
+    book_texts = service.get_book_texts(str(book_dir), output_dir=str(out_dir))
+    assert book_texts["pages"][0]["regions"][0]["estimated_line_count"] == 3
     assert res["succeeded"] == 1
     assert res["failed"] == 0
     assert res["pages"][0]["status"] == "translated"
@@ -2587,6 +2616,7 @@ def test_run_translate_from_boxes_skip_translation(tmp_path: Path, monkeypatch):
     assert len(edit_res["updated"]) == 1
     insp = service.inspect_page(str(p1), draw_overlay=False)
     assert insp["regions"][0]["translation"] == "早上好"
+    assert insp["regions"][0]["estimated_line_count"] == 3
     rerender_res = service.rerender_page(
         str(p1), auto_scale_font=True, apply_text_replacements=True
     )

@@ -1296,6 +1296,47 @@ def _apply_skip_translation_overrides(raw_config: Dict[str, Any]) -> Dict[str, A
     return patched
 
 
+def _build_skip_translation_render_hints(raw_config: Dict[str, Any]) -> Dict[str, Any]:
+    """Summarize user's native layout/wrapping config so external agents match native MTU typesetting."""
+    render_cfg = raw_config.get("render") if isinstance(raw_config.get("render"), dict) else {}
+    translator_cfg = (
+        raw_config.get("translator") if isinstance(raw_config.get("translator"), dict) else {}
+    )
+    disable_auto_wrap = bool(render_cfg.get("disable_auto_wrap", False))
+    layout_mode = str(render_cfg.get("layout_mode") or "smart_scaling")
+    page_font_consistency = bool(render_cfg.get("page_font_consistency", False))
+    remove_linebreak_punctuation = bool(render_cfg.get("remove_linebreak_punctuation", False))
+    target_lang = str(translator_cfg.get("target_lang") or "CHS")
+    return {
+        "target_lang": target_lang,
+        "disable_auto_wrap": disable_auto_wrap,
+        "layout_mode": layout_mode,
+        "page_font_consistency": page_font_consistency,
+        "remove_linebreak_punctuation": remove_linebreak_punctuation,
+        "recommended_edit_rules": (
+            "Only set 'translation' in edit_regions; do NOT override native 'alignment', 'font_size', "
+            "or 'font_family' unless a post-render visual inspection shows an actual defect. "
+            + (
+                "Because disable_auto_wrap=true, insert natural semantic '\\n' line breaks matching each "
+                "region's estimated_line_count and bubble shape (avoid splitting words mid-phrase)."
+                if disable_auto_wrap
+                else "Auto-wrap is enabled; only insert '\\n' where explicit line breaks improve readability."
+            )
+        ),
+        "recommended_rerender_args": {
+            "auto_scale_font": True,
+            "apply_text_replacements": True,
+        },
+    }
+
+
+def _extract_estimated_line_count(region: Dict[str, Any]) -> Optional[int]:
+    val = region.get("estimated_line_count")
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and int(val) >= 1:
+        return int(val)
+    return None
+
+
 def _build_full_pipeline_config(
     raw_config: Dict[str, Any],
     *,
@@ -1927,6 +1968,10 @@ AGENT_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             "Atomically and losslessly update, delete, or add text regions in a page's _translations.json. "
             "Preserves mask_raw, overlays, detect caches, and rich-text styling (via diff-sync on text edits). "
             "All region_id indices refer to the pre-edit list, so update/delete/add operations can be safely batched in one call. "
+            "IMPORTANT for writing translations (especially after run_translate_from_boxes(skip_translation=true)): "
+            "only set 'translation' and preserve MTU's native 'alignment' (vertical manga bubbles default to top-aligned 'left'), "
+            "'font_size', and 'font_family' so balloon_fill and page_font_consistency match native MTU; only override those fields "
+            "if explicitly requested or after visually inspecting a rendered defect. "
             "Call rerender_page afterward to regenerate the rendered image."
         ),
         "inputSchema": {
@@ -1983,7 +2028,7 @@ AGENT_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                             },
                             "font_size": {
                                 "type": "integer",
-                                "description": "Font size in pixels (>= 1).",
+                                "description": "Font size in pixels (>= 1). Omit during initial translation so rerender_page(auto_scale_font=true) computes native balloon_fill / page_font_consistency sizing.",
                             },
                             "fg_color": {
                                 "anyOf": [
@@ -2021,7 +2066,7 @@ AGENT_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                             "alignment": {
                                 "type": "string",
                                 "enum": ["left", "center", "right", "auto"],
-                                "description": "Text alignment.",
+                                "description": "Text alignment ('left' means top-aligned in vertical bubbles). Omit during initial translation to preserve MTU's native alignment.",
                             },
                             "font_family": {
                                 "type": "string",
@@ -2175,8 +2220,10 @@ AGENT_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             "from existing text boxes saved in _translations.json (translate_from_boxes mode, skipping detection). "
             "Use after run_detect + edit_regions box review. "
             "Set skip_translation=true to run local OCR + text color + mask refinement + inpainting only "
-            "(zero external translation API calls, preserving detect_bubble_mask for balloon_fill), then write "
-            "translations yourself via edit_regions and render via rerender_page(auto_scale_font=true, apply_text_replacements=true)."
+            "(zero external translation API calls; preserves detect_bubble_mask and returns render_hints). "
+            "Follow render_hints: write only 'translation' via edit_regions (respecting disable_auto_wrap and each region's "
+            "estimated_line_count; do not overwrite native alignment/font_size), then call "
+            "rerender_page(auto_scale_font=true, apply_text_replacements=true)."
         ),
         "inputSchema": {
             "type": "object",
@@ -3009,6 +3056,9 @@ class AgentPageService:
             summary["has_custom_white_frame"] = True
         if region.get("is_block_box"):
             summary["is_block_box"] = True
+        est_lines = _extract_estimated_line_count(region)
+        if est_lines is not None:
+            summary["estimated_line_count"] = est_lines
         return summary
 
     # ─── Tool 1: list_pages ───
@@ -3174,16 +3224,18 @@ class AgentPageService:
                                 )
                             except (TypeError, ValueError):
                                 has_rich = False
-                        regions_out.append(
-                            {
-                                "region_id": idx,
-                                "source_text": src,
-                                "translation": helpers.batch_edit_engine.region_visible_text(region),
-                                "direction": direction_norm,
-                                "font_size": region.get("font_size"),
-                                "has_rich_text": has_rich,
-                            }
-                        )
+                        region_entry: Dict[str, Any] = {
+                            "region_id": idx,
+                            "source_text": src,
+                            "translation": helpers.batch_edit_engine.region_visible_text(region),
+                            "direction": direction_norm,
+                            "font_size": region.get("font_size"),
+                            "has_rich_text": has_rich,
+                        }
+                        est_lines = _extract_estimated_line_count(region)
+                        if est_lines is not None:
+                            region_entry["estimated_line_count"] = est_lines
+                        regions_out.append(region_entry)
 
             if regions_out:
                 pages_with_regions += 1
@@ -4849,6 +4901,7 @@ class AgentPageService:
         }
         if skip_translation_flag:
             result["skip_translation"] = True
+            result["render_hints"] = _build_skip_translation_render_hints(raw_config)
         if unloaded is not None:
             result["unloaded_models"] = unloaded["unloaded"]
         return result
