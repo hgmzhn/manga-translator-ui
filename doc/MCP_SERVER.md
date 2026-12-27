@@ -50,7 +50,7 @@ python -m manga_translator.mcp_server --print-config --allowed-roots "D:/manga"
 | `run_detect` | 执行 `仅检测`（`detect_only`），将文本框与检测缓存写入 `_translations.json` 并自动生成 `#0, #1, ...` 编号叠加图，供 Agent 审框并删掉拟声词/误检框。 |
 | `run_translate_from_boxes` | 跳过检测，直接读取已审好的 `_translations.json` 文本框，续跑 OCR → 取色 → 翻译 → 蒙版精炼 → 修复 → 渲染。 |
 | `re_inpaint_page` | 在删框、移框或补框后，按当前 JSON 区域重建修复蒙版（删掉的框恢复原画、新增的框补齐掩码），重跑 LaMa / 已配修复模型更新 `inpainted` 底图与 `mask_raw`，并立即重渲成图。 |
-| `unload_models` | 显式卸载检测 / OCR / 修复 / 取色 / 超分 / 上色 / 翻译 / 气泡检测模型并清理 PyTorch CUDA/ROCm 缓存，回收 GPU 显存。 |
+| `unload_models` | 显式卸载检测 / OCR / 修复 / 取色 / 超分 / 上色 / 翻译 / 气泡检测 / 语义断句（`linebreak`）模型并清理 PyTorch CUDA/ROCm 缓存，回收 GPU 显存。 |
 
 ## 复用给内置 Agent
 

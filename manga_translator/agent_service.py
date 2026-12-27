@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import concurrent.futures
+import contextvars
 import copy
 import difflib
 import gc
@@ -35,6 +36,7 @@ import tempfile
 import threading
 import time
 import weakref
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -76,6 +78,7 @@ from manga_translator.utils import (
     save_pil_image,
 )
 from manga_translator.utils.box_workflow import (
+    decode_single_channel_mask_b64,
     encode_single_channel_mask_b64,
     ensure_mask_raw_covers_regions,
     parse_detected_panels,
@@ -107,7 +110,7 @@ from manga_translator.workflow_stages import (
 logger = logging.getLogger("manga_translator.agent_service")
 
 MCP_PREVIEWS_SUBDIR = "mcp_previews"
-_OUTSIDE_BUBBLE_FONT_OVERLAP_THRESHOLD = 0.25
+_OUTSIDE_BUBBLE_FONT_OVERLAP_THRESHOLD = 0.30
 _WINDOWS_TRANSIENT_REPLACE_WINERRORS = frozenset({5, 32})
 _ATOMIC_REPLACE_RETRY_DELAYS = (0.02, 0.05, 0.1, 0.15, 0.2, 0.3)
 
@@ -264,6 +267,56 @@ def _validate_config_auxiliary_file(
             )
     return resolved
 
+def _sanitize_font_family_value(
+    raw_value: Any,
+    *,
+    field_name: str,
+    project_root: str,
+    path_allowed_fn: Optional[Callable[[str], bool]],
+    is_caller_config: bool,
+    strict_name_only: bool = False,
+) -> str:
+    """Reject arbitrary filesystem / UNC paths smuggled in ``font_family`` fields."""
+    text = str(raw_value or "")
+    if not text.strip():
+        return text
+    cleaned = text.strip()
+    looks_like_path = (
+        "/" in cleaned
+        or "\\" in cleaned
+        or ".." in cleaned
+        or os.path.isabs(cleaned)
+        or (len(cleaned) >= 2 and cleaned[1] == ":" and cleaned[0].isalpha())
+    )
+    if not looks_like_path:
+        return text
+    if strict_name_only or is_caller_config:
+        raise ValueError(
+            f"{field_name} must be a Qt font family name, not a filesystem path: {raw_value!r}"
+        )
+    if path_allowed_fn is not None:
+        resolved = (
+            os.path.abspath(cleaned)
+            if os.path.isabs(cleaned)
+            else os.path.abspath(os.path.join(project_root, cleaned))
+        )
+        in_allowed = path_allowed_fn(resolved)
+        in_app_fonts = _is_inside_directory(resolved, os.path.join(project_root, "fonts"))
+        if not in_allowed and not in_app_fonts:
+            raise PermissionError(
+                f"Access denied for {field_name} {resolved!r}: outside allowed roots"
+            )
+    return text
+
+
+# Per-task re-entrancy guards (avoid cross-task false positives & lock-owner poisoning on cancel).
+_IN_PIPELINE_LOCK: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "_mtu_agent_in_pipeline_lock", default=False
+)
+_IN_RENDER_LOCK: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "_mtu_agent_in_render_lock", default=False
+)
+
 # Shared single persistent worker for sync callers invoking rerender_page() from an
 # already-running asyncio event loop (keeps Qt offscreen QGuiApplication bound to one live thread).
 _SYNC_RENDER_EXECUTOR_LOCK = threading.Lock()
@@ -332,12 +385,37 @@ def _get_desktop_helpers() -> _DesktopHelpers:
     return _DESKTOP_HELPERS
 
 
+def _is_unc_or_device_path(path: str) -> bool:
+    """Detect Windows UNC (``\\\\host\\share`` / ``//host/share``) and device (``\\\\?\\``, ``\\\\.\\``) paths."""
+    raw = str(path or "").strip()
+    return raw.startswith("\\\\") or raw.startswith("//")
+
+
+def _normalize_windows_real_path_key(resolved: str) -> str:
+    """Normalize extended-length ``\\\\?\\`` prefixes and bare UNC share roots for ``os.path.commonpath``."""
+    out = resolved
+    if os.name == "nt":
+        upper = out.upper()
+        if upper.startswith("\\\\?\\UNC\\"):
+            out = "\\\\" + out[8:]
+        elif out.startswith("\\\\?\\"):
+            out = out[4:]
+        if out.startswith("\\\\"):
+            # Ensure bare UNC share root \\server\share keeps trailing backslash for os.path.commonpath.
+            parts = [p for p in out[2:].split("\\") if p]
+            if len(parts) == 2 and not out.endswith("\\"):
+                out = out + "\\"
+    return os.path.normcase(out)
+
+
 def _canonical_path_key(path: str) -> str:
-    return os.path.normcase(os.path.abspath(os.path.normpath(path)))
+    return _normalize_windows_real_path_key(os.path.abspath(os.path.normpath(path)))
 
 
 def _real_path_key(path: str) -> str:
-    return os.path.normcase(os.path.realpath(os.path.abspath(os.path.normpath(path))))
+    return _normalize_windows_real_path_key(
+        os.path.realpath(os.path.abspath(os.path.normpath(path)))
+    )
 
 
 def _paths_refer_to_same_file(left: str, right: str) -> bool:
@@ -614,8 +692,24 @@ def _region_world_polygon_and_bboxes(
     """Return ``(display_quad_world, display_bbox, source_bbox)`` for a region."""
     helpers = _get_desktop_helpers()
     source_bbox = _source_bbox_from_lines(region.get("lines"))
+    safe_region = region if region.get("angle") is not None else {**region, "angle": 0.0}
     try:
-        geom = helpers.RegionGeometryState.from_region_data(region)
+        geom = helpers.RegionGeometryState.from_region_data(safe_region)
+        # Compute true rotated world source_bbox from geom.polygons_local when available.
+        world_src_pts: list[tuple[float, float]] = []
+        for poly in getattr(geom, "polygons_local", None) or ():
+            for px, py in poly:
+                wx, wy = geom.local_to_world(float(px), float(py))
+                if math.isfinite(wx) and math.isfinite(wy):
+                    world_src_pts.append((wx, wy))
+        if world_src_pts:
+            source_bbox = [
+                int(round(min(p[0] for p in world_src_pts))),
+                int(round(min(p[1] for p in world_src_pts))),
+                int(round(max(p[0] for p in world_src_pts))),
+                int(round(max(p[1] for p in world_src_pts))),
+            ]
+
         poly_local = geom.white_frame_polygon_local()
         if poly_local and len(poly_local) >= 4:
             quad_world = [
@@ -645,6 +739,49 @@ def _region_world_polygon_and_bboxes(
     return None, None, None
 
 
+def _merge_adjacent_ruby_nodes(
+    rich_doc: Any,
+    *,
+    target_ruby_texts: Optional[set[str]] = None,
+) -> Any:
+    """Merge consecutive identical ruby nodes produced when partially editing inside a ruby span."""
+    if not isinstance(rich_doc, dict) or not isinstance(rich_doc.get("blocks"), list):
+        return rich_doc
+    for block in rich_doc["blocks"]:
+        if not isinstance(block, dict) or not isinstance(block.get("inlines"), list):
+            continue
+        merged: list[Any] = []
+        for node in block["inlines"]:
+            if (
+                merged
+                and isinstance(node, dict)
+                and isinstance(merged[-1], dict)
+                and node.get("type") == "ruby"
+                and merged[-1].get("type") == "ruby"
+            ):
+                prev_ruby_str = "".join(
+                    str(r.get("text") or "")
+                    for r in (merged[-1].get("text") or [])
+                    if isinstance(r, dict)
+                )
+                cur_ruby_str = "".join(
+                    str(r.get("text") or "")
+                    for r in (node.get("text") or [])
+                    if isinstance(r, dict)
+                )
+                if (
+                    cur_ruby_str
+                    and cur_ruby_str == prev_ruby_str
+                    and (target_ruby_texts is None or cur_ruby_str in target_ruby_texts)
+                    and node.get("text") == merged[-1].get("text")
+                ):
+                    merged[-1]["base"] = list(merged[-1].get("base") or []) + list(node.get("base") or [])
+                    continue
+            merged.append(node)
+        block["inlines"] = merged
+    return rich_doc
+
+
 def _compute_text_diff_ops(pre_text: str, post_text: str) -> Optional[List[List[Any]]]:
     """Build ``sync_region_rich_translation`` ops via SequenceMatcher diff.
 
@@ -670,15 +807,10 @@ def _compute_text_diff_ops(pre_text: str, post_text: str) -> Optional[List[List[
 def _decode_mask_raw(mask_raw_data: Any) -> Optional[np.ndarray]:
     if mask_raw_data is None:
         return None
+    if isinstance(mask_raw_data, str):
+        return decode_single_channel_mask_b64(mask_raw_data)
     if isinstance(mask_raw_data, np.ndarray):
         arr = mask_raw_data.astype(np.uint8, copy=False)
-    elif isinstance(mask_raw_data, str) and mask_raw_data:
-        try:
-            buf = np.frombuffer(base64.b64decode(mask_raw_data), dtype=np.uint8)
-            arr = cv2.imdecode(buf, cv2.IMREAD_UNCHANGED)
-        except Exception as exc:
-            logger.warning("Failed to decode base64 mask_raw: %s", exc)
-            return None
     elif isinstance(mask_raw_data, list):
         arr = np.asarray(mask_raw_data, dtype=np.uint8)
     else:
@@ -789,21 +921,24 @@ def _compose_overlays_onto_base(
             alpha_base = cv2.resize(alpha_base, (w, h), interpolation=cv2.INTER_NEAREST).astype(np.float32)
         composed_rgb = base_rgb.astype(np.float32, copy=True)
         composed_alpha = alpha_base[..., None]
-        accumulated_overlay_alpha = np.zeros((h, w), dtype=np.uint8)
+        accumulated_ov_cov = np.zeros((h, w), dtype=np.float32)
         for overlay in overlays:
             if overlay.shape[:2] != (h, w):
                 overlay = cv2.resize(overlay, (w, h), interpolation=cv2.INTER_NEAREST)
-            ov_alpha_u8 = overlay[..., 3]
-            np.maximum(accumulated_overlay_alpha, ov_alpha_u8, out=accumulated_overlay_alpha)
-            overlay_alpha = ov_alpha_u8[..., None].astype(np.float32) / 255.0
+            ov_a = overlay[..., 3].astype(np.float32) / 255.0
+            accumulated_ov_cov = ov_a + accumulated_ov_cov * (1.0 - ov_a)
+            overlay_alpha = ov_a[..., None]
             base_cov = composed_alpha / 255.0
             out_alpha = overlay_alpha + base_cov * (1.0 - overlay_alpha)
             safe = np.maximum(out_alpha, 1e-6)
-            composed_rgb = (
+            blended = (
                 overlay[..., :3].astype(np.float32) * overlay_alpha
                 + composed_rgb * base_cov * (1.0 - overlay_alpha)
             ) / safe
+            # Preserve white matte where both base and overlay remain fully transparent (avoid black fringe).
+            composed_rgb = np.where(out_alpha > 1e-6, blended, composed_rgb)
             composed_alpha = out_alpha * 255.0
+        accumulated_overlay_alpha = np.clip(np.round(accumulated_ov_cov * 255.0), 0, 255).astype(np.uint8)
         return np.clip(composed_rgb, 0, 255).astype(np.uint8), accumulated_overlay_alpha
 
     composed = base_rgb.astype(np.float32, copy=True)
@@ -910,6 +1045,8 @@ def _draw_numbered_overlay(
     base_image_path: str,
     indexed_regions: Sequence[Tuple[int, Dict[str, Any]]],
     output_path: str,
+    *,
+    coord_size: Optional[Tuple[int, int]] = None,
 ) -> Dict[str, Any]:
     """Render high-contrast numbered ``#0, #1, ...`` bounding boxes onto ``base_image_path``."""
     with open_pil_image(base_image_path, eager=True) as pil_img:
@@ -918,6 +1055,12 @@ def _draw_numbered_overlay(
         canvas_rgb = np.array(canvas_rgb, dtype=np.uint8, copy=True)
 
     h, w = canvas_rgb.shape[:2]
+    scale_x = 1.0
+    scale_y = 1.0
+    if coord_size is not None and coord_size[0] > 0 and coord_size[1] > 0:
+        if (int(coord_size[0]), int(coord_size[1])) != (w, h):
+            scale_x = float(w) / float(coord_size[0])
+            scale_y = float(h) / float(coord_size[1])
     canvas_bgr = cv2.cvtColor(canvas_rgb, cv2.COLOR_RGB2BGR)
 
     scale = max(0.85, min(w, h) / 1100.0)
@@ -945,6 +1088,14 @@ def _draw_numbered_overlay(
         quad_world, display_bbox, _ = _region_world_polygon_and_bboxes(region)
         if quad_world is None or display_bbox is None:
             continue
+        if scale_x != 1.0 or scale_y != 1.0:
+            quad_world = [[p[0] * scale_x, p[1] * scale_y] for p in quad_world]
+            display_bbox = [
+                int(round(display_bbox[0] * scale_x)),
+                int(round(display_bbox[1] * scale_y)),
+                int(round(display_bbox[2] * scale_x)),
+                int(round(display_bbox[3] * scale_y)),
+            ]
 
         r, g, b = _OVERLAY_PALETTE_RGB[idx % len(_OVERLAY_PALETTE_RGB)]
         color_bgr = (b, g, r)
@@ -1027,78 +1178,100 @@ def _draw_numbered_overlay(
     }
 
 
+def _safe_config_section(cls: Any, section_dict: Any, name: str) -> Any:
+    """Validate a Pydantic config section with per-field recovery on partial invalid/null entries."""
+    if not isinstance(section_dict, dict):
+        return cls()
+    valid = set(cls.model_fields.keys())
+    filtered = {k: v for k, v in section_dict.items() if k in valid and v is not None}
+    try:
+        return cls(**filtered)
+    except Exception as exc:
+        kept: Dict[str, Any] = {}
+        for k, v in filtered.items():
+            try:
+                cls(**{**kept, k: v})
+                kept[k] = v
+            except Exception:
+                logger.warning("Ignoring invalid %s.%s config value (%r)", name, k, v)
+        logger.warning("Partially recovered %s config after validation error (%s)", name, exc)
+        return cls(**kept)
+
+
 def _build_render_config(
     raw_config: Dict[str, Any],
     *,
     skip_font_scaling: bool,
+    path_allowed_fn: Optional[Callable[[str], bool]] = None,
+    is_caller_config: bool = False,
 ) -> Config:
     """Build a ``manga_translator.config.Config`` for headless local Qt rendering."""
+    project_root = get_application_dir()
     render_dict = dict(raw_config.get("render") or {})
     if "direction" in render_dict and render_dict["direction"] is not None:
         dir_token = str(getattr(render_dict["direction"], "value", render_dict["direction"])).strip().lower()
         render_dict["direction"] = _DIRECTION_TO_CONFIG.get(dir_token, "auto")
 
+    for font_key in ("font_family", "outside_bubble_font_family"):
+        if render_dict.get(font_key) is not None:
+            render_dict[font_key] = _sanitize_font_family_value(
+                render_dict[font_key],
+                field_name=f"render.{font_key}",
+                project_root=project_root,
+                path_allowed_fn=path_allowed_fn,
+                is_caller_config=is_caller_config,
+            )
+
     # Never invoke remote AI image-generation renderers during fast local re-render.
-    renderer_val = str(render_dict.get("renderer") or "default").strip().lower()
+    raw_renderer = render_dict.get("renderer")
+    renderer_val = str(getattr(raw_renderer, "value", raw_renderer) or "default").strip().lower()
     if renderer_val in ("openai_renderer", "gemini_renderer"):
         logger.info(
             "Overriding renderer=%s to 'default' for local offscreen rerender_page",
             renderer_val,
         )
-        render_dict["renderer"] = Renderer.default
+        enforced_renderer = Renderer.default
     elif renderer_val == "none":
-        render_dict["renderer"] = Renderer.none
+        enforced_renderer = Renderer.none
     else:
-        render_dict["renderer"] = Renderer.default
+        enforced_renderer = Renderer.default
+    render_dict["renderer"] = enforced_renderer
 
-    # Preserve per-region text colors rather than overwriting with a global override.
-    render_dict["font_color"] = None
+    render_cfg = _safe_config_section(RenderConfig, render_dict, "render")
+    render_overrides: Dict[str, Any] = {
+        "renderer": enforced_renderer,
+        # Preserve per-region text colors rather than overwriting with a global override.
+        "font_color": None,
+    }
     if skip_font_scaling:
-        render_dict["disable_auto_wrap"] = True
+        render_overrides["disable_auto_wrap"] = True
         # Prevent ModelScope network downloads for semantic_linebreak when layout scaling is skipped.
-        render_dict["semantic_linebreak"] = False
-
-    valid_render_fields = set(RenderConfig.model_fields.keys())
-    clean_render = {k: v for k, v in render_dict.items() if k in valid_render_fields}
-    try:
-        render_cfg = RenderConfig(**clean_render)
-    except Exception as exc:
-        logger.warning("Falling back to default RenderConfig due to invalid render config (%s)", exc)
-        render_cfg = RenderConfig(
-            renderer=Renderer.default,
-            disable_auto_wrap=skip_font_scaling,
-            semantic_linebreak=False,
-        )
+        render_overrides["semantic_linebreak"] = False
+    render_cfg = render_cfg.model_copy(update=render_overrides)
 
     translator_raw = dict(raw_config.get("translator") or {})
     target_lang = translator_raw.get("target_lang") or "CHS"
     translator_cfg = TranslatorConfig(translator="none", target_lang=target_lang)
 
-    def _safe_subconfig(cls, section_name: str):
-        sec = raw_config.get(section_name)
-        if not isinstance(sec, dict):
-            return cls()
-        valid = set(cls.model_fields.keys())
-        filtered = {k: v for k, v in sec.items() if k in valid and v is not None}
-        try:
-            return cls(**filtered)
-        except Exception as exc:
-            logger.warning("Ignoring invalid %s config fields (%s); using defaults", section_name, exc)
-            return cls()
+    cli_dict = dict(raw_config.get("cli") or {})
+    cli_dict["replace_translation"] = False
+    cli_dict["export_editable_psd"] = False
+    cli_dict["verbose"] = False
 
     return Config(
         render=render_cfg,
         translator=translator_cfg,
         upscale=UpscaleConfig(upscale_ratio=None),
         colorizer=ColorizerConfig(colorizer="none"),
-        inpainter=_safe_subconfig(InpainterConfig, "inpainter"),
-        cli=_safe_subconfig(CliConfig, "cli"),
+        inpainter=_safe_config_section(InpainterConfig, raw_config.get("inpainter"), "inpainter"),
+        cli=_safe_config_section(CliConfig, cli_dict, "cli"),
     )
 
 
 def _build_full_pipeline_config(
     raw_config: Dict[str, Any],
     *,
+    mode: Optional[WorkflowMode] = None,
     path_allowed_fn: Optional[Callable[[str], bool]] = None,
     is_caller_config: bool = False,
 ) -> Config:
@@ -1115,8 +1288,25 @@ def _build_full_pipeline_config(
     if "direction" in render_dict and render_dict["direction"] is not None:
         dir_token = str(getattr(render_dict["direction"], "value", render_dict["direction"])).strip().lower()
         render_dict["direction"] = _DIRECTION_TO_CONFIG.get(dir_token, "auto")
+    for font_key in ("font_family", "outside_bubble_font_family"):
+        if render_dict.get(font_key) is not None:
+            render_dict[font_key] = _sanitize_font_family_value(
+                render_dict[font_key],
+                field_name=f"render.{font_key}",
+                project_root=project_root,
+                path_allowed_fn=path_allowed_fn,
+                is_caller_config=is_caller_config,
+            )
 
     translator_dict = dict(raw_config.get("translator") or {})
+    # Preserve legacy translator.use_custom_api_params before TranslatorConfig strips unknown fields.
+    if (
+        "use_custom_api_params" in translator_dict
+        and translator_dict["use_custom_api_params"] is not None
+        and "use_custom_api_params" not in remaining_config
+    ):
+        remaining_config["use_custom_api_params"] = bool(translator_dict.pop("use_custom_api_params"))
+
     if is_caller_config and path_allowed_fn is not None:
         # Prevent untrusted caller config_path from redirecting host .env API keys to another endpoint.
         for secret_key in _CALLER_CONFIG_STRIPPED_TRANSLATOR_KEYS:
@@ -1150,39 +1340,22 @@ def _build_full_pipeline_config(
             except (TypeError, ValueError):
                 upscale_dict["upscale_ratio"] = None
 
-    def _safe_section(cls, section_dict: Any, name: str):
-        if not isinstance(section_dict, dict):
-            return cls()
-        valid = set(cls.model_fields.keys())
-        filtered = {k: v for k, v in section_dict.items() if k in valid and v is not None}
-        try:
-            return cls(**filtered)
-        except Exception as exc:
-            # Drop only offending fields so one bad option never wipes an entire section.
-            kept: Dict[str, Any] = {}
-            for k, v in filtered.items():
-                try:
-                    cls(**{**kept, k: v})
-                    kept[k] = v
-                except Exception:
-                    logger.warning("Ignoring invalid %s.%s config value (%r)", name, k, v)
-            logger.warning("Partially recovered %s config after validation error (%s)", name, exc)
-            return cls(**kept)
-
     cli_dict = dict(raw_config.get("cli") or {})
+    if mode is not None:
+        apply_workflow_mode_to_cli(cli_dict, mode)
     # Never invoke interactive Photoshop COM automation or write out-of-root verbose debug dumps.
     cli_dict["export_editable_psd"] = False
     cli_dict["verbose"] = False
 
     return Config(
-        render=_safe_section(RenderConfig, render_dict, "render"),
-        upscale=_safe_section(UpscaleConfig, upscale_dict, "upscale"),
-        translator=_safe_section(TranslatorConfig, translator_dict, "translator"),
-        detector=_safe_section(DetectorConfig, raw_config.get("detector"), "detector"),
-        colorizer=_safe_section(ColorizerConfig, raw_config.get("colorizer"), "colorizer"),
-        inpainter=_safe_section(InpainterConfig, raw_config.get("inpainter"), "inpainter"),
-        ocr=_safe_section(OcrConfig, raw_config.get("ocr"), "ocr"),
-        cli=_safe_section(CliConfig, cli_dict, "cli"),
+        render=_safe_config_section(RenderConfig, render_dict, "render"),
+        upscale=_safe_config_section(UpscaleConfig, upscale_dict, "upscale"),
+        translator=_safe_config_section(TranslatorConfig, translator_dict, "translator"),
+        detector=_safe_config_section(DetectorConfig, raw_config.get("detector"), "detector"),
+        colorizer=_safe_config_section(ColorizerConfig, raw_config.get("colorizer"), "colorizer"),
+        inpainter=_safe_config_section(InpainterConfig, raw_config.get("inpainter"), "inpainter"),
+        ocr=_safe_config_section(OcrConfig, raw_config.get("ocr"), "ocr"),
+        cli=_safe_config_section(CliConfig, cli_dict, "cli"),
         **remaining_config,
     )
 
@@ -1499,7 +1672,8 @@ def _regions_to_text_blocks(
     fallback_font_family = cfg.render.font_family or ""
     outside_font_family = (getattr(cfg.render, "outside_bubble_font_family", None) or "").strip()
     default_target_lang = getattr(cfg.translator, "target_lang", None) or "CHS"
-    default_stroke_width = float(getattr(cfg.render, "stroke_width", 0.07) or 0.07)
+    raw_sw = getattr(cfg.render, "stroke_width", None)
+    default_stroke_width = float(raw_sw) if raw_sw is not None else 0.07
 
     for raw_region in regions_data:
         if not isinstance(raw_region, dict):
@@ -1560,8 +1734,16 @@ def _regions_to_text_blocks(
                 skipped += 1
                 continue
 
-            if not isinstance(region_data.get("texts"), list) or not region_data["texts"]:
-                region_data["texts"] = [region_data.get("text", "")]
+            if region_data.get("font_size") is None:
+                region_data["font_size"] = -1
+            if region_data.get("angle") is None:
+                region_data["angle"] = 0.0
+
+            raw_texts = region_data.get("texts")
+            if not isinstance(raw_texts, list) or not raw_texts:
+                region_data["texts"] = [str(region_data.get("text") or "")]
+            else:
+                region_data["texts"] = [str(t or "") for t in raw_texts]
 
             if skip_font_scaling:
                 apply_saved_render_frame_to_region_dict(region_data)
@@ -1776,9 +1958,27 @@ AGENT_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                                 "description": "Font size in pixels (>= 1).",
                             },
                             "fg_color": {
+                                "anyOf": [
+                                    {"type": "string"},
+                                    {
+                                        "type": "array",
+                                        "items": {"type": "integer", "minimum": 0, "maximum": 255},
+                                        "minItems": 3,
+                                        "maxItems": 3,
+                                    },
+                                ],
                                 "description": "Text foreground color as '#RRGGBB' or [r, g, b].",
                             },
                             "bg_color": {
+                                "anyOf": [
+                                    {"type": "string"},
+                                    {
+                                        "type": "array",
+                                        "items": {"type": "integer", "minimum": 0, "maximum": 255},
+                                        "minItems": 3,
+                                        "maxItems": 3,
+                                    },
+                                ],
                                 "description": "Text stroke/outline color as '#RRGGBB' or [r, g, b].",
                             },
                             "stroke_width": {
@@ -2041,7 +2241,7 @@ AGENT_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
         "name": "unload_models",
         "description": (
             "Explicitly unload cached AI models (detection, OCR, inpainting, text_color, upscaling, "
-            "colorization, translation, bubble detector) and clear PyTorch CUDA/ROCm cache to reclaim GPU VRAM."
+            "colorization, translation, bubble detector, linebreak) and clear PyTorch CUDA/ROCm cache to reclaim GPU VRAM."
         ),
         "inputSchema": {
             "type": "object",
@@ -2078,7 +2278,7 @@ def get_openai_tool_definitions() -> List[Dict[str, Any]]:
             "function": {
                 "name": tool["name"],
                 "description": tool["description"],
-                "parameters": tool["inputSchema"],
+                "parameters": copy.deepcopy(tool["inputSchema"]),
             },
         }
         for tool in AGENT_TOOL_DEFINITIONS
@@ -2102,8 +2302,17 @@ class AgentPageService:
         self._default_output_dir = (
             os.path.abspath(default_output_dir) if default_output_dir else None
         )
-        self._render_lock = threading.RLock()
-        self._pipeline_lock = threading.RLock()
+        # Operator-configured default_output_dir is trusted even when outside explicit allowed_roots.
+        if self._allowed_roots and self._default_output_dir:
+            out_root_key = _real_path_key(self._default_output_dir)
+            if out_root_key not in self._allowed_roots:
+                self._allowed_roots = (*self._allowed_roots, out_root_key)
+        self._allow_unc_roots: bool = any(
+            root.startswith("\\\\") for root in self._allowed_roots
+        )
+        self._render_lock = threading.Lock()
+        self._pipeline_lock = threading.Lock()
+        self._json_io_lock = threading.RLock()
         self._render_lock_owner: Optional[int] = None
         self._pipeline_lock_owner: Optional[int] = None
         self._async_render_locks: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = (
@@ -2150,9 +2359,10 @@ class AgentPageService:
         default_output_dir: Optional[str] = None,
     ) -> "AgentPageService":
         roots_arg: Optional[Sequence[str]] = allowed_roots
-        env_roots_raw = os.environ.get("MTU_MCP_ALLOWED_ROOTS")
-        if roots_arg is None and env_roots_raw is not None and env_roots_raw.strip() != "":
-            roots_arg = env_roots_raw.split(os.pathsep)
+        if roots_arg is None and "MTU_MCP_ALLOWED_ROOTS" in os.environ:
+            env_roots_raw = os.environ["MTU_MCP_ALLOWED_ROOTS"]
+            # Fail closed when MTU_MCP_ALLOWED_ROOTS is explicitly set but empty/whitespace.
+            roots_arg = env_roots_raw.split(os.pathsep) if env_roots_raw.strip() else [""]
         cfg_path = default_config_path or os.environ.get("MTU_MCP_CONFIG_PATH") or None
         out_dir = default_output_dir or os.environ.get("MTU_MCP_OUTPUT_DIR") or None
         return cls(
@@ -2179,16 +2389,85 @@ class AgentPageService:
                 self._async_pipeline_locks[loop] = lock
             return lock
 
+    @asynccontextmanager
+    async def _acquire_cross_thread_async_lock(
+        self,
+        async_lock: asyncio.Lock,
+        thread_lock: threading.Lock,
+        ctx_var: contextvars.ContextVar[bool],
+    ):
+        """Serialize both intra-loop coroutines and cross-thread callers without blocking the event loop."""
+        if ctx_var.get():
+            yield
+            return
+        async with async_lock:
+            acquired = thread_lock.acquire(blocking=False)
+            if not acquired:
+                state_lock = threading.Lock()
+                cancelled = False
+                handed_off = False
+
+                def _acquire_cancellable() -> bool:
+                    nonlocal handed_off
+                    while True:
+                        with state_lock:
+                            if cancelled:
+                                return False
+                        if thread_lock.acquire(timeout=0.05):
+                            with state_lock:
+                                if cancelled:
+                                    thread_lock.release()
+                                    return False
+                                handed_off = True
+                                return True
+
+                try:
+                    acquired = await asyncio.to_thread(_acquire_cancellable)
+                except BaseException:
+                    with state_lock:
+                        cancelled = True
+                        if handed_off:
+                            thread_lock.release()
+                            handed_off = False
+                    raise
+                if not acquired:
+                    raise asyncio.CancelledError()
+            token = ctx_var.set(True)
+            try:
+                yield
+            finally:
+                ctx_var.reset(token)
+                thread_lock.release()
+
+    def _acquire_pipeline_lock(self):
+        return self._acquire_cross_thread_async_lock(
+            self._get_async_pipeline_lock(),
+            self._pipeline_lock,
+            _IN_PIPELINE_LOCK,
+        )
+
+    def _acquire_render_lock(self):
+        return self._acquire_cross_thread_async_lock(
+            self._get_async_render_lock(),
+            self._render_lock,
+            _IN_RENDER_LOCK,
+        )
+
     def _run_async_coro(self, coro_factory: Callable[[], Any]) -> Any:
         try:
             asyncio.get_running_loop()
         except RuntimeError:
             return asyncio.run(coro_factory())
         cur_tid = threading.get_ident()
-        if self._pipeline_lock_owner == cur_tid or self._render_lock_owner == cur_tid:
+        if (
+            _IN_PIPELINE_LOCK.get()
+            or _IN_RENDER_LOCK.get()
+            or self._pipeline_lock_owner == cur_tid
+            or self._render_lock_owner == cur_tid
+        ):
             raise RuntimeError(
                 "Cannot invoke a synchronous AgentPageService wrapper from an active event loop "
-                "thread that already owns a pipeline/render lock; await the *_async method instead."
+                "task that already owns a pipeline/render lock; await the *_async method instead."
             )
         return _get_sync_render_executor().submit(lambda: asyncio.run(coro_factory())).result()
 
@@ -2211,7 +2490,11 @@ class AgentPageService:
             return False
         if not self._allowed_roots:
             return True
-        real_target = _real_path_key(path.strip())
+        cleaned = path.strip()
+        # Block Windows UNC / device paths BEFORE os.path.realpath() to avoid outbound SMB/NTLM probes.
+        if os.name == "nt" and _is_unc_or_device_path(cleaned) and not self._allow_unc_roots:
+            return False
+        real_target = _real_path_key(cleaned)
         for root in self._allowed_roots:
             try:
                 if os.path.commonpath([real_target, root]) == root:
@@ -2223,17 +2506,17 @@ class AgentPageService:
     def _assert_path_allowed(self, path: str, *, label: str = "path") -> str:
         if not isinstance(path, str) or not path.strip():
             raise ValueError(f"{label} must be a non-empty path string")
-        resolved = os.path.abspath(os.path.normpath(path.strip()))
-        if not self._is_path_allowed(resolved):
+        cleaned = path.strip()
+        if not self._is_path_allowed(cleaned):
             raise PermissionError(
-                f"Access denied for {label} {resolved!r}: outside allowed roots"
+                f"Access denied for {label} {cleaned!r}: outside allowed roots"
             )
-        return resolved
+        return os.path.abspath(os.path.normpath(cleaned))
 
     def _load_translation_map(self, folder_path: str) -> Dict[str, str]:
         """Return ``{canonical_translated_path: abs_source_path}`` from ``translation_map.json``."""
         map_path = os.path.join(folder_path, "translation_map.json")
-        if not os.path.isfile(map_path) or not self._is_path_allowed(map_path):
+        if not self._is_path_allowed(map_path) or not os.path.isfile(map_path):
             return {}
         try:
             with open(map_path, "r", encoding="utf-8") as handle:
@@ -2250,10 +2533,10 @@ class AgentPageService:
 
     def _build_reverse_translation_map(self, output_dir: Optional[str]) -> Dict[str, str]:
         """Return ``{canonical_source_path: abs_translated_path}`` restricted to allowed roots."""
-        if not output_dir or not os.path.isdir(output_dir) or not self._is_path_allowed(output_dir):
+        if not output_dir or not self._is_path_allowed(output_dir) or not os.path.isdir(output_dir):
             return {}
         map_path = os.path.join(output_dir, "translation_map.json")
-        if not os.path.isfile(map_path) or not self._is_path_allowed(map_path):
+        if not self._is_path_allowed(map_path) or not os.path.isfile(map_path):
             return {}
         try:
             with open(map_path, "r", encoding="utf-8") as handle:
@@ -2266,7 +2549,7 @@ class AgentPageService:
         for translated, source in raw_map.items():
             if isinstance(translated, str) and isinstance(source, str):
                 abs_translated = os.path.abspath(os.path.normpath(translated))
-                if os.path.isfile(abs_translated) and self._is_path_allowed(abs_translated):
+                if self._is_path_allowed(abs_translated) and os.path.isfile(abs_translated):
                     reverse[_canonical_path_key(source)] = abs_translated
         return reverse
 
@@ -2279,6 +2562,8 @@ class AgentPageService:
         if not self._is_path_allowed(out_dir):
             return
         map_path = os.path.join(out_dir, "translation_map.json")
+        if not self._is_path_allowed(map_path) or (self._allowed_roots and os.path.islink(map_path)):
+            return
         existing: Dict[str, str] = {}
         if os.path.isfile(map_path):
             try:
@@ -2315,23 +2600,24 @@ class AgentPageService:
         out_dir: str,
     ) -> None:
         """Update only ``last_export_dir`` in ``_translations.json`` without touching regions."""
-        if not json_path or not os.path.isfile(json_path) or not self._is_path_allowed(json_path):
+        if not json_path or not self._is_path_allowed(json_path) or not os.path.isfile(json_path):
             return
         norm_out_dir = os.path.normpath(os.path.abspath(out_dir))
         if _real_path_key(norm_out_dir) == _real_path_key(os.path.dirname(os.path.abspath(source_path))):
             return
         helpers = _get_desktop_helpers()
-        try:
-            full_doc, indent = helpers.batch_edit_engine.read_json_document(json_path)
-            image_key, page_data = _select_page_entry(full_doc, source_path)
-            if image_key is None or not isinstance(full_doc.get(image_key), dict) or page_data is None:
-                return
-            if page_data.get("last_export_dir") == norm_out_dir:
-                return
-            full_doc[image_key]["last_export_dir"] = norm_out_dir
-            _atomic_write_json(json_path, full_doc, indent=indent, backup=False)
-        except (OSError, ValueError) as exc:
-            logger.warning("Failed to update last_export_dir in %s: %s", json_path, exc)
+        with self._json_io_lock:
+            try:
+                full_doc, indent = helpers.batch_edit_engine.read_json_document(json_path)
+                image_key, page_data = _select_page_entry(full_doc, source_path)
+                if image_key is None or not isinstance(full_doc.get(image_key), dict) or page_data is None:
+                    return
+                if page_data.get("last_export_dir") == norm_out_dir:
+                    return
+                full_doc[image_key]["last_export_dir"] = norm_out_dir
+                _atomic_write_json(json_path, full_doc, indent=indent, backup=False)
+            except (OSError, ValueError) as exc:
+                logger.warning("Failed to update last_export_dir in %s: %s", json_path, exc)
 
     def _resolve_source_image(
         self,
@@ -2347,9 +2633,10 @@ class AgentPageService:
         # Case 1: Caller passed a translated output image located next to translation_map.json
         tmap = self._load_translation_map(os.path.dirname(checked))
         mapped_source = tmap.get(_canonical_path_key(checked))
-        if mapped_source and os.path.isfile(mapped_source):
+        if mapped_source:
             self._assert_path_allowed(mapped_source, label="mapped source image")
-            return mapped_source, checked
+            if os.path.isfile(mapped_source):
+                return mapped_source, checked
 
         # Case 2: Caller passed editor_base work image or regular source image
         source_path = os.path.abspath(os.path.normpath(resolve_original_image_path(checked)))
@@ -2413,8 +2700,8 @@ class AgentPageService:
     ) -> Optional[str]:
         if (
             rendered_hint
-            and os.path.isfile(rendered_hint)
             and self._is_path_allowed(rendered_hint)
+            and os.path.isfile(rendered_hint)
             and not _paths_refer_to_same_file(rendered_hint, source_path)
         ):
             return os.path.abspath(rendered_hint)
@@ -2422,8 +2709,8 @@ class AgentPageService:
             mapped = reverse_map.get(_canonical_path_key(source_path))
             if (
                 mapped
-                and os.path.isfile(mapped)
                 and self._is_path_allowed(mapped)
+                and os.path.isfile(mapped)
                 and not _paths_refer_to_same_file(mapped, source_path)
             ):
                 return os.path.abspath(mapped)
@@ -2452,15 +2739,17 @@ class AgentPageService:
         ]
         seen_dirs: set[str] = set()
         for directory in candidate_dirs:
+            if not self._is_path_allowed(directory):
+                continue
             dir_key = _real_path_key(directory)
-            if dir_key in seen_dirs or not os.path.isdir(directory) or not self._is_path_allowed(directory):
+            if dir_key in seen_dirs or not os.path.isdir(directory):
                 continue
             seen_dirs.add(dir_key)
             for ext in exts_to_try:
                 candidate = os.path.join(directory, f"{stem}{ext}")
                 if (
-                    os.path.isfile(candidate)
-                    and self._is_path_allowed(candidate)
+                    self._is_path_allowed(candidate)
+                    and os.path.isfile(candidate)
                     and not _paths_refer_to_same_file(candidate, source_path)
                 ):
                     return os.path.abspath(candidate)
@@ -2531,12 +2820,12 @@ class AgentPageService:
             target_dir = os.path.join(get_work_dir(source_path), "result")
         if not target_dir:
             configured = app_cfg.get("last_output_path")
-            if isinstance(configured, str) and configured.strip() and os.path.isdir(configured.strip()):
+            if isinstance(configured, str) and configured.strip():
                 candidate_dir = os.path.abspath(configured.strip())
-                book_subdir = os.path.join(candidate_dir, os.path.basename(os.path.dirname(source_path)))
-                if os.path.isdir(book_subdir):
-                    candidate_dir = book_subdir
-                if self._is_path_allowed(candidate_dir):
+                if self._is_path_allowed(candidate_dir) and os.path.isdir(candidate_dir):
+                    book_subdir = os.path.join(candidate_dir, os.path.basename(os.path.dirname(source_path)))
+                    if self._is_path_allowed(book_subdir) and os.path.isdir(book_subdir):
+                        candidate_dir = book_subdir
                     target_dir = candidate_dir
         if not target_dir:
             target_dir = os.path.join(get_work_dir(source_path), "result")
@@ -2984,7 +3273,10 @@ class AgentPageService:
             )
             self._assert_path_allowed(target_overlay_path, label="overlay_path")
             overlay_meta = _draw_numbered_overlay(
-                base_for_overlay, indexed_regions, target_overlay_path
+                base_for_overlay,
+                indexed_regions,
+                target_overlay_path,
+                coord_size=(img_w, img_h),
             )
             overlay_path = overlay_meta["overlay_path"]
 
@@ -3040,10 +3332,13 @@ class AgentPageService:
             pre_collapsed = _COLLAPSE_BREAKS_RE.sub("\n", raw_old_plain)
             post_collapsed = _COLLAPSE_BREAKS_RE.sub("\n", post_plain)
 
-            # No-op text echo: keep existing translation_rich untouched (never pass empty ops).
+            # No-op text echo: keep existing translation_rich and translation_raw untouched.
             if pre_collapsed == post_collapsed:
-                region["translation"] = storage_text
-                region["translation_raw"] = storage_text
+                if region.get("translation") != storage_text:
+                    region["translation"] = storage_text
+                    region["translation_raw"] = storage_text
+                elif "translation_raw" not in region:
+                    region["translation_raw"] = storage_text
                 return
 
             ops = _compute_text_diff_ops(pre_collapsed, post_collapsed)
@@ -3051,6 +3346,7 @@ class AgentPageService:
                 try:
                     raw_index = helpers.batch_edit_engine._collapsed_index_map(raw_old_plain)
                     carried: list[tuple] = []
+                    carried_ruby_texts: set[str] = set()
                     matcher = difflib.SequenceMatcher(None, pre_collapsed, post_collapsed, autojunk=False)
                     shift = 0
                     for tag, i1, i2, j1, j2 in matcher.get_opcodes():
@@ -3066,6 +3362,8 @@ class AgentPageService:
                                 carried.append(
                                     (i1 + shift, i1 + shift + len(inserted), style, node_type, ruby_text)
                                 )
+                                if node_type == "ruby" and ruby_text:
+                                    carried_ruby_texts.add(ruby_text)
                         shift += (j2 - j1) - (i2 - i1)
 
                     direction_norm = helpers.batch_edit_engine._region_direction(region)
@@ -3077,24 +3375,36 @@ class AgentPageService:
                         direction_value=direction_norm,
                         old_translation=str(region.get("translation", "") or ""),
                     )
+                    text_changed = region.get("translation") != storage_text
                     region["translation"] = storage_text
-                    region["translation_raw"] = storage_text
+                    if text_changed or "translation_raw" not in region:
+                        region["translation_raw"] = storage_text
                     if rich is not None:
                         region["translation_rich"] = rich
+                    else:
+                        region.pop("translation_rich", None)
+                    # Always restore carried styles even when replacing the sole styled span made rich=None.
+                    if carried:
                         helpers.batch_edit_engine._restore_replaced_styles(region, carried)
+                        if carried_ruby_texts and isinstance(region.get("translation_rich"), dict):
+                            _merge_adjacent_ruby_nodes(
+                                region["translation_rich"],
+                                target_ruby_texts=carried_ruby_texts,
+                            )
+                    if region.get("translation_rich") is not None:
                         try:
                             if is_redundant_plain_document(region.get("translation_rich"), storage_text):
                                 region.pop("translation_rich", None)
                         except (TypeError, ValueError):
                             pass
-                    else:
-                        region.pop("translation_rich", None)
                     return
                 except Exception as exc:
                     logger.warning("Rich-text diff sync failed; falling back to plain text: %s", exc)
 
+        text_changed = region.get("translation") != storage_text
         region["translation"] = storage_text
-        region["translation_raw"] = storage_text
+        if text_changed or "translation_raw" not in region:
+            region["translation_raw"] = storage_text
         region.pop("translation_rich", None)
 
     def _build_new_region(
@@ -3192,7 +3502,14 @@ class AgentPageService:
             "line_spacing": line_spacing,
             "letter_spacing": letter_spacing,
             "stroke_width": stroke_width,
-            "font_family": str(spec.get("font_family") or ""),
+            "font_family": _sanitize_font_family_value(
+                spec.get("font_family") or "",
+                field_name="add.font_family",
+                project_root=get_application_dir(),
+                path_allowed_fn=self._is_path_allowed if self._allowed_roots else None,
+                is_caller_config=bool(self._allowed_roots),
+                strict_name_only=True,
+            ),
             "prob": 1.0,
         }
         if include_white_frame:
@@ -3257,13 +3574,22 @@ class AgentPageService:
                     re.compile(pattern_str)
                 except re.error as exc:
                     raise ValueError(f"Invalid replace_text regex {pattern_str!r}: {exc}") from exc
+            raw_replace = str(rt.get("replace") or "")
+            # Normalize explicit line-break markers to '\n' so paragraph breaks render properly
+            # instead of emitting literal '[BR]' or stray '\r' into translation_rich / translation.
+            normalized_replace = re.sub(
+                r"\r\n|\r|\[BR\]|【BR】|<br\s*/?>",
+                "\n",
+                raw_replace,
+                flags=re.IGNORECASE,
+            )
             before_trans = region.get("translation")
             before_rich = copy.deepcopy(region.get("translation_rich"))
             helpers.batch_edit_engine._apply_replace_text(
                 region,
                 {
                     "pattern": pattern_str,
-                    "replace": str(rt.get("replace") or ""),
+                    "replace": normalized_replace,
                     "regex": is_regex,
                 },
             )
@@ -3303,8 +3629,10 @@ class AgentPageService:
 
         if op.get("direction") is not None:
             new_dir = _normalize_direction(op["direction"])
-            if str(region.get("direction", "")).lower() != new_dir:
+            had_detected_dir = "detected_direction" in region
+            if str(region.get("direction", "")).lower() != new_dir or had_detected_dir:
                 region["direction"] = new_dir
+                region.pop("detected_direction", None)
                 changed_fields.append("direction")
 
         if op.get("alignment") is not None:
@@ -3314,7 +3642,14 @@ class AgentPageService:
                 changed_fields.append("alignment")
 
         if op.get("font_family") is not None:
-            new_ff = str(op["font_family"])
+            new_ff = _sanitize_font_family_value(
+                op["font_family"],
+                field_name="font_family",
+                project_root=get_application_dir(),
+                path_allowed_fn=self._is_path_allowed if self._allowed_roots else None,
+                is_caller_config=bool(self._allowed_roots),
+                strict_name_only=True,
+            )
             if region.get("font_family") != new_ff:
                 region["font_family"] = new_ff
                 changed_fields.append("font_family")
@@ -3359,8 +3694,18 @@ class AgentPageService:
             region["center"] = [cx, cy]
             region["minX"] = x1
             region["minY"] = y1
-            for stale_key in ("white_frame_quad_local", "render_box_quad_local", "perspective_quad"):
+            for stale_key in (
+                "white_frame_quad_local",
+                "render_box_quad_local",
+                "perspective_quad",
+                "sub_lines",
+                "detected_direction",
+            ):
                 region.pop(stale_key, None)
+            if is_detect_only:
+                region.pop("estimated_line_count", None)
+            if op.get("angle") is None:
+                region["angle"] = 0.0
             if is_detect_only and not str(region.get("translation") or "").strip():
                 for frame_key in ("white_frame_rect_local", "render_box_rect_local", "has_custom_white_frame"):
                     region.pop(frame_key, None)
@@ -3373,6 +3718,21 @@ class AgentPageService:
         return changed_fields
 
     def edit_regions(
+        self,
+        image_path: str,
+        operations: Sequence[Dict[str, Any]],
+        output_dir: Optional[str] = None,
+        backup: bool = True,
+    ) -> Dict[str, Any]:
+        with self._json_io_lock:
+            return self._edit_regions_unlocked(
+                image_path=image_path,
+                operations=operations,
+                output_dir=output_dir,
+                backup=backup,
+            )
+
+    def _edit_regions_unlocked(
         self,
         image_path: str,
         operations: Sequence[Dict[str, Any]],
@@ -3557,10 +3917,11 @@ class AgentPageService:
         for new_region in added_regions:
             new_id = len(regions)
             regions.append(new_region)
+            _, world_bbox, src_bbox = _region_world_polygon_and_bboxes(new_region)
             added_summary.append(
                 {
                     "region_id": new_id,
-                    "bbox": _source_bbox_from_lines(new_region["lines"]),
+                    "bbox": world_bbox or src_bbox or _source_bbox_from_lines(new_region["lines"]),
                 }
             )
 
@@ -3609,6 +3970,29 @@ class AgentPageService:
         draw_overlay: bool = False,
         include_image_data: bool = False,
     ) -> Dict[str, Any]:
+        async with self._acquire_render_lock():
+            return await self._rerender_page_locked(
+                image_path=image_path,
+                output_dir=output_dir,
+                output_path=output_path,
+                config_path=config_path,
+                auto_scale_font=auto_scale_font,
+                apply_text_replacements=apply_text_replacements,
+                draw_overlay=draw_overlay,
+                include_image_data=include_image_data,
+            )
+
+    async def _rerender_page_locked(
+        self,
+        image_path: str,
+        output_dir: Optional[str] = None,
+        output_path: Optional[str] = None,
+        config_path: Optional[str] = None,
+        auto_scale_font: bool = False,
+        apply_text_replacements: bool = False,
+        draw_overlay: bool = False,
+        include_image_data: bool = False,
+    ) -> Dict[str, Any]:
         auto_scale_flag = _parse_bool_arg(auto_scale_font, field_name="auto_scale_font", default=False)
         apply_repl_flag = _parse_bool_arg(
             apply_text_replacements, field_name="apply_text_replacements", default=False
@@ -3622,7 +4006,8 @@ class AgentPageService:
         source_path, rendered_hint = self._resolve_source_image(
             image_path, output_dir=output_dir
         )
-        json_path, _, _, page_data, _ = self._read_page_json_safe(source_path)
+        with self._json_io_lock:
+            json_path, _, _, page_data, _ = self._read_page_json_safe(source_path)
         if page_data is None:
             raise FileNotFoundError(
                 f"Translation JSON not found for {source_path}; run detection/translation or edit_regions first."
@@ -3631,7 +4016,13 @@ class AgentPageService:
         raw_config = self._load_raw_config_dict(config_path)
         skip_font_scaling = not auto_scale_flag
         skip_text_replacements = not apply_repl_flag
-        cfg = _build_render_config(raw_config, skip_font_scaling=skip_font_scaling)
+        path_guard = self._is_path_allowed if self._allowed_roots else None
+        cfg = _build_render_config(
+            raw_config,
+            skip_font_scaling=skip_font_scaling,
+            path_allowed_fn=path_guard,
+            is_caller_config=bool(config_path),
+        )
 
         resolved_output = self._resolve_rerender_output_path(
             source_path,
@@ -3663,15 +4054,33 @@ class AgentPageService:
                 with open_pil_image(inpainted_path, eager=True) as inp_pil:
                     inpainted_rgb, _ = load_image(inp_pil)
                 if inpainted_rgb.shape[:2] != (img_h, img_w):
-                    logger.warning(
-                        "Resizing inpainted base %s from %s to %s",
-                        inpainted_path,
-                        inpainted_rgb.shape[:2],
-                        (img_h, img_w),
-                    )
-                    inpainted_rgb = cv2.resize(
-                        inpainted_rgb, (img_w, img_h), interpolation=cv2.INTER_LINEAR
-                    )
+                    inp_h, inp_w = inpainted_rgb.shape[:2]
+                    # On upscaled projects where editor_base is missing, regions/inpainted live in upscaled space:
+                    # upscale source_rgb/source_alpha to match inpainted instead of shrinking inpainted.
+                    if valid_work_image is None and page_data.get("upscale_ratio") and inp_h > img_h and inp_w > img_w:
+                        logger.info(
+                            "Adopting upscaled inpainted canvas %s for %s (editor_base missing)",
+                            (inp_h, inp_w),
+                            source_path,
+                        )
+                        source_rgb = cv2.resize(
+                            source_rgb, (inp_w, inp_h), interpolation=cv2.INTER_LINEAR
+                        )
+                        if source_alpha is not None:
+                            source_alpha = cv2.resize(
+                                source_alpha, (inp_w, inp_h), interpolation=cv2.INTER_LINEAR
+                            )
+                        img_h, img_w = inp_h, inp_w
+                    else:
+                        logger.warning(
+                            "Resizing inpainted base %s from %s to %s",
+                            inpainted_path,
+                            (inp_h, inp_w),
+                            (img_h, img_w),
+                        )
+                        inpainted_rgb = cv2.resize(
+                            inpainted_rgb, (img_w, img_h), interpolation=cv2.INTER_LINEAR
+                        )
                 render_base_rgb = np.array(inpainted_rgb, dtype=np.uint8, copy=True)
                 used_inpainted_base = True
             else:
@@ -3724,25 +4133,17 @@ class AgentPageService:
             if text_blocks and cfg.render.renderer != Renderer.none:
                 from manga_translator.rendering import dispatch as dispatch_rendering
 
-                async_lock = self._get_async_render_lock()
-                async with async_lock:
-                    with self._render_lock:
-                        prev_owner = self._render_lock_owner
-                        self._render_lock_owner = threading.get_ident()
-                        try:
-                            rendered_rgb = await dispatch_rendering(
-                                render_base_rgb,
-                                text_blocks,
-                                cfg,
-                                original_img=source_rgb,
-                                return_debug_img=False,
-                                skip_font_scaling=skip_font_scaling,
-                                skip_text_replacements=skip_text_replacements,
-                                render_alpha=render_alpha,
-                                bubble_mask=bubble_mask_arr,
-                            )
-                        finally:
-                            self._render_lock_owner = prev_owner
+                rendered_rgb = await dispatch_rendering(
+                    render_base_rgb,
+                    text_blocks,
+                    cfg,
+                    original_img=source_rgb,
+                    return_debug_img=False,
+                    skip_font_scaling=skip_font_scaling,
+                    skip_text_replacements=skip_text_replacements,
+                    render_alpha=render_alpha,
+                    bubble_mask=bubble_mask_arr,
+                )
             else:
                 rendered_rgb = render_base_rgb
 
@@ -4059,6 +4460,7 @@ class AgentPageService:
         path_guard = self._is_path_allowed if self._allowed_roots else None
         cfg = _build_full_pipeline_config(
             raw_config,
+            mode=WorkflowMode.DETECT_ONLY,
             path_allowed_fn=path_guard,
             is_caller_config=bool(config_path),
         )
@@ -4080,86 +4482,81 @@ class AgentPageService:
 
         from manga_translator.manga_translator import MangaTranslator
 
-        async_lock = self._get_async_pipeline_lock()
-        async with async_lock:
-            with self._pipeline_lock:
-                prev_owner = self._pipeline_lock_owner
-                self._pipeline_lock_owner = threading.get_ident()
-                translator = None
-                unloaded = None
-                try:
-                    translator = MangaTranslator(params=translator_params)
-                    contexts = await translator.translate_batch(
-                        [(p, cfg) for p in source_paths],
-                        save_info=save_info,
+        async with self._acquire_pipeline_lock():
+            translator = None
+            unloaded = None
+            try:
+                translator = MangaTranslator(params=translator_params)
+                contexts = await translator.translate_batch(
+                    [(p, cfg) for p in source_paths],
+                    save_info=save_info,
+                )
+
+                ctx_by_key = {
+                    _real_path_key(getattr(c, "image_name", "") or ""): c
+                    for c in (contexts or [])
+                    if c is not None and getattr(c, "image_name", None)
+                }
+
+                pages_out: list[Dict[str, Any]] = []
+                succeeded = 0
+                skipped = 0
+                failed = 0
+
+                for src in source_paths:
+                    ctx = ctx_by_key.get(_real_path_key(src))
+                    ctx_skipped = bool(getattr(ctx, "skipped", False)) if ctx is not None else False
+                    ctx_error = (
+                        getattr(ctx, "translation_error", None)
+                        or getattr(ctx, "error", None)
+                    ) if ctx is not None else "Pipeline returned no result context for this page"
+                    ctx_ok = bool(getattr(ctx, "success", False)) if ctx is not None else False
+
+                    json_path, _, _, page_data, _ = self._read_page_json_safe(src)
+                    region_count = len(page_data.get("regions") or []) if page_data else 0
+                    status = (
+                        "unprocessed"
+                        if page_data is None
+                        else ("detected" if _is_detect_only_page(page_data) else "translated")
                     )
 
-                    ctx_by_key = {
-                        _real_path_key(getattr(c, "image_name", "") or ""): c
-                        for c in (contexts or [])
-                        if c is not None and getattr(c, "image_name", None)
-                    }
+                    if ctx_skipped:
+                        skipped += 1
+                    elif ctx is None or ctx_error or (not ctx_ok and page_data is None):
+                        failed += 1
+                    else:
+                        succeeded += 1
 
-                    pages_out: list[Dict[str, Any]] = []
-                    succeeded = 0
-                    skipped = 0
-                    failed = 0
-
-                    for src in source_paths:
-                        ctx = ctx_by_key.get(_real_path_key(src))
-                        ctx_skipped = bool(getattr(ctx, "skipped", False)) if ctx is not None else False
-                        ctx_error = (
-                            getattr(ctx, "translation_error", None)
-                            or getattr(ctx, "error", None)
-                        ) if ctx is not None else "Pipeline returned no result context for this page"
-                        ctx_ok = bool(getattr(ctx, "success", False)) if ctx is not None else False
-
-                        json_path, _, _, page_data, _ = self._read_page_json_safe(src)
-                        region_count = len(page_data.get("regions") or []) if page_data else 0
-                        status = (
-                            "unprocessed"
-                            if page_data is None
-                            else ("detected" if _is_detect_only_page(page_data) else "translated")
+                    overlay_path = None
+                    if draw_overlay_flag and page_data is not None and not ctx_error:
+                        work_img = _resolve_valid_work_image_path(src, page_data)
+                        if work_img and not self._is_path_allowed(work_img):
+                            work_img = None
+                        base_for_overlay = work_img or src
+                        overlay_path = self._draw_page_overlay_safe(
+                            src,
+                            base_image_path=base_for_overlay,
+                            overlay_suffix="source",
+                            page_data=page_data,
                         )
 
-                        if ctx_skipped:
-                            skipped += 1
-                        elif ctx is None or ctx_error or (not ctx_ok and page_data is None):
-                            failed += 1
-                        else:
-                            succeeded += 1
-
-                        overlay_path = None
-                        if draw_overlay_flag and page_data is not None and not ctx_error:
-                            work_img = _resolve_valid_work_image_path(src, page_data)
-                            if work_img and not self._is_path_allowed(work_img):
-                                work_img = None
-                            base_for_overlay = work_img or src
-                            overlay_path = self._draw_page_overlay_safe(
-                                src,
-                                base_image_path=base_for_overlay,
-                                overlay_suffix="source",
-                                page_data=page_data,
-                            )
-
-                        pages_out.append(
-                            {
-                                "source_path": src,
-                                "json_path": json_path,
-                                "status": status,
-                                "region_count": region_count,
-                                "overlay_path": overlay_path,
-                                "skipped": ctx_skipped,
-                                "skip_reason": getattr(ctx, "skip_reason", None) if ctx_skipped else None,
-                                "error": str(ctx_error) if ctx_error else None,
-                            }
-                        )
-                finally:
-                    if translator is not None:
-                        await _cleanup_translator_tasks(translator)
-                    if unload_flag:
-                        unloaded = await self._unload_models_unlocked(None)
-                    self._pipeline_lock_owner = prev_owner
+                    pages_out.append(
+                        {
+                            "source_path": src,
+                            "json_path": json_path,
+                            "status": status,
+                            "region_count": region_count,
+                            "overlay_path": overlay_path,
+                            "skipped": ctx_skipped,
+                            "skip_reason": getattr(ctx, "skip_reason", None) if ctx_skipped else None,
+                            "error": str(ctx_error) if ctx_error else None,
+                        }
+                    )
+            finally:
+                if translator is not None:
+                    await _cleanup_translator_tasks(translator)
+                if unload_flag:
+                    unloaded = await self._unload_models_unlocked(None)
 
         result: Dict[str, Any] = {
             "total": len(source_paths),
@@ -4237,6 +4634,7 @@ class AgentPageService:
         path_guard = self._is_path_allowed if self._allowed_roots else None
         cfg = _build_full_pipeline_config(
             raw_config,
+            mode=WorkflowMode.TRANSLATE_FROM_BOXES,
             path_allowed_fn=path_guard,
             is_caller_config=bool(config_path),
         )
@@ -4254,109 +4652,99 @@ class AgentPageService:
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
         from manga_translator.manga_translator import MangaTranslator
 
-        async_pipeline_lock = self._get_async_pipeline_lock()
-        async_render_lock = self._get_async_render_lock()
-        async with async_pipeline_lock:
-            async with async_render_lock:
-                with self._pipeline_lock, self._render_lock:
-                    prev_pipe_owner = self._pipeline_lock_owner
-                    prev_rend_owner = self._render_lock_owner
-                    cur_tid = threading.get_ident()
-                    self._pipeline_lock_owner = cur_tid
-                    self._render_lock_owner = cur_tid
-                    translator = None
-                    unloaded = None
-                    try:
-                        translator = MangaTranslator(params=translator_params)
-                        contexts = await translator.translate_batch(
-                            [(p, cfg) for p in source_paths],
-                            save_info=save_info,
-                        )
+        async with self._acquire_pipeline_lock():
+            async with self._acquire_render_lock():
+                translator = None
+                unloaded = None
+                try:
+                    translator = MangaTranslator(params=translator_params)
+                    contexts = await translator.translate_batch(
+                        [(p, cfg) for p in source_paths],
+                        save_info=save_info,
+                    )
 
-                        ctx_by_key = {
-                            _real_path_key(getattr(c, "image_name", "") or ""): c
-                            for c in (contexts or [])
-                            if c is not None and getattr(c, "image_name", None)
-                        }
+                    ctx_by_key = {
+                        _real_path_key(getattr(c, "image_name", "") or ""): c
+                        for c in (contexts or [])
+                        if c is not None and getattr(c, "image_name", None)
+                    }
 
-                        pages_out: list[Dict[str, Any]] = []
-                        succeeded = 0
-                        skipped = 0
-                        failed = 0
+                    pages_out: list[Dict[str, Any]] = []
+                    succeeded = 0
+                    skipped = 0
+                    failed = 0
 
-                        for src in source_paths:
-                            ctx = ctx_by_key.get(_real_path_key(src))
-                            ctx_skipped = bool(getattr(ctx, "skipped", False)) if ctx is not None else False
-                            ctx_error = (
-                                getattr(ctx, "translation_error", None)
-                                or getattr(ctx, "error", None)
-                            ) if ctx is not None else "Pipeline returned no result context for this page"
-                            ctx_ok = bool(getattr(ctx, "success", False)) if ctx is not None else False
+                    for src in source_paths:
+                        ctx = ctx_by_key.get(_real_path_key(src))
+                        ctx_skipped = bool(getattr(ctx, "skipped", False)) if ctx is not None else False
+                        ctx_error = (
+                            getattr(ctx, "translation_error", None)
+                            or getattr(ctx, "error", None)
+                        ) if ctx is not None else "Pipeline returned no result context for this page"
+                        ctx_ok = bool(getattr(ctx, "success", False)) if ctx is not None else False
 
-                            json_path, _, _, page_data, _ = self._read_page_json_safe(src)
-                            out_path = None
-                            if not ctx_error and ctx is not None:
-                                candidate_out = getattr(ctx, "output_path", None)
-                                if candidate_out and os.path.isfile(candidate_out) and self._is_path_allowed(candidate_out):
-                                    out_path = candidate_out
-                                if out_path is None:
-                                    out_path = self._find_existing_rendered_path(
-                                        src,
-                                        page_data=page_data,
-                                        output_dir=save_info.get("output_folder")
-                                        if not save_info.get("save_to_source_dir")
-                                        else None,
-                                    )
-
-                            region_count = len(page_data.get("regions") or []) if page_data else 0
-                            status = (
-                                "unprocessed"
-                                if page_data is None
-                                else ("detected" if _is_detect_only_page(page_data) else "translated")
-                            )
-
-                            if ctx_skipped:
-                                skipped += 1
-                            elif ctx is None or ctx_error or not ctx_ok:
-                                failed += 1
-                            else:
-                                succeeded += 1
-
-                            overlay_path = None
-                            if (
-                                draw_overlay_flag
-                                and not ctx_error
-                                and out_path
-                                and os.path.isfile(out_path)
-                                and page_data is not None
-                            ):
-                                overlay_path = self._draw_page_overlay_safe(
+                        json_path, _, _, page_data, _ = self._read_page_json_safe(src)
+                        out_path = None
+                        if not ctx_error and ctx is not None:
+                            candidate_out = getattr(ctx, "output_path", None)
+                            if candidate_out and self._is_path_allowed(candidate_out) and os.path.isfile(candidate_out):
+                                out_path = candidate_out
+                            if out_path is None:
+                                out_path = self._find_existing_rendered_path(
                                     src,
-                                    base_image_path=out_path,
-                                    overlay_suffix="rendered",
                                     page_data=page_data,
+                                    output_dir=save_info.get("output_folder")
+                                    if not save_info.get("save_to_source_dir")
+                                    else None,
                                 )
 
-                            pages_out.append(
-                                {
-                                    "source_path": src,
-                                    "json_path": json_path,
-                                    "output_path": out_path,
-                                    "status": status,
-                                    "region_count": region_count,
-                                    "overlay_path": overlay_path,
-                                    "skipped": ctx_skipped,
-                                    "skip_reason": getattr(ctx, "skip_reason", None) if ctx_skipped else None,
-                                    "error": str(ctx_error) if ctx_error else None,
-                                }
+                        region_count = len(page_data.get("regions") or []) if page_data else 0
+                        status = (
+                            "unprocessed"
+                            if page_data is None
+                            else ("detected" if _is_detect_only_page(page_data) else "translated")
+                        )
+
+                        if ctx_skipped:
+                            skipped += 1
+                        elif ctx is None or ctx_error or not ctx_ok:
+                            failed += 1
+                        else:
+                            succeeded += 1
+
+                        overlay_path = None
+                        if (
+                            draw_overlay_flag
+                            and not ctx_error
+                            and out_path
+                            and os.path.isfile(out_path)
+                            and page_data is not None
+                        ):
+                            overlay_path = self._draw_page_overlay_safe(
+                                src,
+                                base_image_path=out_path,
+                                overlay_suffix="rendered",
+                                page_data=page_data,
                             )
-                    finally:
-                        if translator is not None:
-                            await _cleanup_translator_tasks(translator)
-                        if unload_flag:
-                            unloaded = await self._unload_models_unlocked(None)
-                        self._render_lock_owner = prev_rend_owner
-                        self._pipeline_lock_owner = prev_pipe_owner
+
+                        pages_out.append(
+                            {
+                                "source_path": src,
+                                "json_path": json_path,
+                                "output_path": out_path,
+                                "status": status,
+                                "region_count": region_count,
+                                "overlay_path": overlay_path,
+                                "skipped": ctx_skipped,
+                                "skip_reason": getattr(ctx, "skip_reason", None) if ctx_skipped else None,
+                                "error": str(ctx_error) if ctx_error else None,
+                            }
+                        )
+                finally:
+                    if translator is not None:
+                        await _cleanup_translator_tasks(translator)
+                    if unload_flag:
+                        unloaded = await self._unload_models_unlocked(None)
 
         result: Dict[str, Any] = {
             "total": len(source_paths),
@@ -4420,19 +4808,6 @@ class AgentPageService:
         unload_flag = _parse_bool_arg(unload_after, field_name="unload_after", default=False)
 
         source_path, rendered_hint = self._resolve_source_image(image_path, output_dir=output_dir)
-        json_path, full_doc, image_key, page_data, indent = self._read_page_json_safe(source_path)
-        if page_data is None or json_path is None or full_doc is None or image_key is None:
-            raise FileNotFoundError(
-                f"Translation JSON not found for {source_path}; run detection/translation or edit_regions first."
-            )
-        if _is_detect_only_page(page_data):
-            raise ValueError(
-                f"{source_path} is a detect_only draft; call run_translate_from_boxes instead of re_inpaint_page."
-            )
-
-        self._assert_path_allowed(json_path, label="json_path")
-        if backup_flag:
-            self._assert_path_allowed(json_path + ".bak", label="backup_path")
         target_inpainted_path = self._assert_path_allowed(
             get_inpainted_path(source_path, create_dir=False),
             label="inpainted_path",
@@ -4443,32 +4818,46 @@ class AgentPageService:
         path_guard = self._is_path_allowed if self._allowed_roots else None
         cfg = _build_full_pipeline_config(
             raw_config,
+            mode=WorkflowMode.INPAINT_ONLY,
             path_allowed_fn=path_guard,
             is_caller_config=bool(config_path),
         )
-        # Validate and lock in target output path upfront (preserving mapped rendered_hint).
-        resolved_output = self._resolve_rerender_output_path(
-            source_path,
-            page_data=page_data,
-            raw_config=raw_config,
-            output_dir=output_dir,
-            output_path=output_path,
-            rendered_hint=rendered_hint,
-        )
 
-        valid_work_image = _resolve_valid_work_image_path(source_path, page_data)
-        if valid_work_image and not self._is_path_allowed(valid_work_image):
-            valid_work_image = None
-        display_source_path = valid_work_image or source_path
-
-        async_lock = self._get_async_pipeline_lock()
-        async with async_lock:
-            with self._pipeline_lock:
-                prev_owner = self._pipeline_lock_owner
-                self._pipeline_lock_owner = threading.get_ident()
+        async with self._acquire_pipeline_lock():
+            async with self._acquire_render_lock():
                 translator = None
                 unloaded = None
                 try:
+                    with self._json_io_lock:
+                        json_path, full_doc, image_key, page_data, indent = self._read_page_json_safe(source_path)
+                    if page_data is None or json_path is None or full_doc is None or image_key is None:
+                        raise FileNotFoundError(
+                            f"Translation JSON not found for {source_path}; run detection/translation or edit_regions first."
+                        )
+                    if _is_detect_only_page(page_data):
+                        raise ValueError(
+                            f"{source_path} is a detect_only draft; call run_translate_from_boxes instead of re_inpaint_page."
+                        )
+
+                    self._assert_path_allowed(json_path, label="json_path")
+                    if backup_flag:
+                        self._assert_path_allowed(json_path + ".bak", label="backup_path")
+
+                    # Validate and lock in target output path upfront (preserving mapped rendered_hint).
+                    resolved_output = self._resolve_rerender_output_path(
+                        source_path,
+                        page_data=page_data,
+                        raw_config=raw_config,
+                        output_dir=output_dir,
+                        output_path=output_path,
+                        rendered_hint=rendered_hint,
+                    )
+
+                    valid_work_image = _resolve_valid_work_image_path(source_path, page_data)
+                    if valid_work_image and not self._is_path_allowed(valid_work_image):
+                        valid_work_image = None
+                    display_source_path = valid_work_image or source_path
+
                     raw_regions = page_data.get("regions") or []
                     # Resolve world-space rotated / custom-white-frame polygons for accurate mask & inpainting.
                     inpaint_blocks, skipped_regions = _build_inpaint_world_blocks(raw_regions, cfg)
@@ -4476,11 +4865,6 @@ class AgentPageService:
                     inpainted_path: Optional[str] = None
                     mask_pixels = 0
                     backup_path: Optional[str] = None
-
-                    working_doc = copy.deepcopy(full_doc)
-                    if isinstance(working_doc.get(image_key), list):
-                        working_doc[image_key] = {"regions": working_doc[image_key]}
-                    working_page = working_doc[image_key]
 
                     if not inpaint_blocks:
                         # All boxes removed: delete stale inpainted base & clear mask so clean artwork is restored.
@@ -4490,11 +4874,18 @@ class AgentPageService:
                                 os.remove(existing_inp)
                             except FileNotFoundError:
                                 pass
-                        working_page.pop("mask_raw", None)
-                        working_page.pop("mask_is_refined", None)
-                        backup_path = _atomic_write_json(
-                            json_path, working_doc, indent=indent, backup=backup_flag
-                        )
+                        with self._json_io_lock:
+                            fresh_path, fresh_doc, fresh_key, _, fresh_indent = self._read_page_json_safe(source_path)
+                            if fresh_path and fresh_doc is not None and fresh_key is not None:
+                                working_doc = copy.deepcopy(fresh_doc)
+                                if isinstance(working_doc.get(fresh_key), list):
+                                    working_doc[fresh_key] = {"regions": working_doc[fresh_key]}
+                                working_page = working_doc[fresh_key]
+                                working_page.pop("mask_raw", None)
+                                working_page.pop("mask_is_refined", None)
+                                backup_path = _atomic_write_json(
+                                    fresh_path, working_doc, indent=fresh_indent, backup=backup_flag
+                                )
                     else:
                         source_pil = open_pil_image(display_source_path, eager=True)
                         temp_inp: Optional[str] = None
@@ -4668,12 +5059,19 @@ class AgentPageService:
                                 inp_pil.close()
 
                             encoded_mask = encode_single_channel_mask_b64(refined_mask)
-                            if encoded_mask:
-                                working_page["mask_raw"] = encoded_mask
-                                working_page["mask_is_refined"] = True
-                            backup_path = _atomic_write_json(
-                                json_path, working_doc, indent=indent, backup=backup_flag
-                            )
+                            with self._json_io_lock:
+                                fresh_path, fresh_doc, fresh_key, _, fresh_indent = self._read_page_json_safe(source_path)
+                                if fresh_path and fresh_doc is not None and fresh_key is not None:
+                                    working_doc = copy.deepcopy(fresh_doc)
+                                    if isinstance(working_doc.get(fresh_key), list):
+                                        working_doc[fresh_key] = {"regions": working_doc[fresh_key]}
+                                    working_page = working_doc[fresh_key]
+                                    if encoded_mask:
+                                        working_page["mask_raw"] = encoded_mask
+                                        working_page["mask_is_refined"] = True
+                                    backup_path = _atomic_write_json(
+                                        fresh_path, working_doc, indent=fresh_indent, backup=backup_flag
+                                    )
                         finally:
                             if temp_inp and os.path.exists(temp_inp):
                                 try:
@@ -4700,7 +5098,6 @@ class AgentPageService:
                         await _cleanup_translator_tasks(translator)
                     if unload_flag:
                         unloaded = await self._unload_models_unlocked(None)
-                    self._pipeline_lock_owner = prev_owner
 
         result: Dict[str, Any] = {
             "source_path": source_path,
@@ -4865,10 +5262,17 @@ class AgentPageService:
         if torch_mod is not None:
             try:
                 if torch_mod.cuda.is_available():
+                    torch_mod.cuda.synchronize()
+                    if not getattr(getattr(torch_mod, "version", None), "hip", None):
+                        try:
+                            cufft_cache = getattr(getattr(torch_mod.backends, "cuda", None), "cufft_plan_cache", None)
+                            if cufft_cache is not None and hasattr(cufft_cache, "clear"):
+                                cufft_cache.clear()
+                        except Exception:
+                            pass
                     torch_mod.cuda.empty_cache()
                     if hasattr(torch_mod.cuda, "ipc_collect"):
                         torch_mod.cuda.ipc_collect()
-                    torch_mod.cuda.synchronize()
                     cuda_cleared = True
             except Exception as exc:
                 logger.warning("Failed clearing torch CUDA cache: %s", exc)
@@ -4897,15 +5301,15 @@ class AgentPageService:
         self,
         categories: Optional[Sequence[str]] = None,
     ) -> Dict[str, Any]:
-        async_lock = self._get_async_pipeline_lock()
-        async with async_lock:
-            with self._pipeline_lock:
-                prev_owner = self._pipeline_lock_owner
-                self._pipeline_lock_owner = threading.get_ident()
-                try:
+        need_render_lock = categories is None or (
+            isinstance(categories, list)
+            and any(str(c or "").strip().lower() == "linebreak" for c in categories)
+        )
+        async with self._acquire_pipeline_lock():
+            if need_render_lock:
+                async with self._acquire_render_lock():
                     return await self._unload_models_unlocked(categories)
-                finally:
-                    self._pipeline_lock_owner = prev_owner
+            return await self._unload_models_unlocked(categories)
 
     def unload_models(
         self,

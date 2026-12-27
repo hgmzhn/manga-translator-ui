@@ -14,11 +14,12 @@ Usage::
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import logging
 import os
 import sys
-from typing import Any, BinaryIO, Dict, List, Optional, Sequence
+from typing import Any, BinaryIO, Dict, List, Optional, Sequence, Set
 
 # Ordered newest-first for MCP initialize version negotiation.
 SUPPORTED_PROTOCOL_VERSIONS: tuple[str, ...] = (
@@ -134,6 +135,7 @@ class MangaTranslatorMcpServer:
         self.max_inline_image_side = int(max_inline_image_side)
         self.initialized = False
         self.negotiated_protocol_version: Optional[str] = None
+        self._known_tool_names: Optional[Set[str]] = None
 
     def handle_message(self, message: Any) -> Optional[Dict[str, Any]]:
         """Process one decoded JSON-RPC message.
@@ -245,8 +247,9 @@ class MangaTranslatorMcpServer:
         if not isinstance(arguments, dict):
             return _jsonrpc_error(req_id, ERR_INVALID_PARAMS, "tools/call 'arguments' must be an object")
 
-        known_tools = {tool["name"] for tool in self.service.tool_definitions()}
-        if tool_name not in known_tools:
+        if self._known_tool_names is None:
+            self._known_tool_names = {tool["name"] for tool in self.service.tool_definitions()}
+        if tool_name not in self._known_tool_names:
             return _jsonrpc_error(req_id, ERR_INVALID_PARAMS, f"Unknown tool: {tool_name}")
 
         try:
@@ -271,7 +274,7 @@ class MangaTranslatorMcpServer:
         content: List[Dict[str, Any]] = [
             {
                 "type": "text",
-                "text": json.dumps(payload, ensure_ascii=False, indent=2),
+                "text": json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False),
             }
         ]
 
@@ -297,10 +300,26 @@ class MangaTranslatorMcpServer:
 
         return _jsonrpc_result(req_id, {"content": content, "isError": False})
 
+    @staticmethod
+    def _is_closed_pipe_error(exc: BaseException) -> bool:
+        if isinstance(exc, BrokenPipeError):
+            return True
+        if isinstance(exc, OSError):
+            if exc.errno in (errno.EPIPE, errno.EINVAL):
+                return True
+            if getattr(exc, "winerror", None) in (109, 232):
+                return True
+        return False
+
     def serve_streams(self, in_stream: BinaryIO, out_stream: BinaryIO) -> int:
         """Read newline-delimited UTF-8 JSON-RPC messages from ``in_stream`` and write responses to ``out_stream``."""
         while True:
-            raw_line = in_stream.readline()
+            try:
+                raw_line = in_stream.readline()
+            except OSError as exc:
+                if self._is_closed_pipe_error(exc):
+                    break
+                raise
             if not raw_line:
                 break
             line_bytes = raw_line.strip()
@@ -310,16 +329,26 @@ class MangaTranslatorMcpServer:
             try:
                 text = line_bytes.decode("utf-8-sig")
                 message = json.loads(text)
-            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                self._write_frame(
-                    out_stream,
-                    _jsonrpc_error(None, ERR_PARSE_ERROR, f"Parse error: {exc}"),
-                )
+            except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+                try:
+                    self._write_frame(
+                        out_stream,
+                        _jsonrpc_error(None, ERR_PARSE_ERROR, f"Parse error: {exc}"),
+                    )
+                except OSError as write_exc:
+                    if self._is_closed_pipe_error(write_exc):
+                        break
+                    raise
                 continue
 
             response = self.handle_message(message)
             if response is not None:
-                self._write_frame(out_stream, response)
+                try:
+                    self._write_frame(out_stream, response)
+                except OSError as write_exc:
+                    if self._is_closed_pipe_error(write_exc):
+                        break
+                    raise
         return 0
 
     @staticmethod
@@ -389,8 +418,13 @@ def build_client_config_snippet(
                 "cwd": repo_root,
                 "env": {
                     "PYTHONPATH": repo_root,
+                    "MANGA_TRANSLATOR_ENV_PATH": os.path.join(repo_root, ".env"),
                     "PYTHONUTF8": "1",
                     "QT_QPA_PLATFORM": "offscreen",
+                    "PYTORCH_ALLOC_CONF": "expandable_segments:True",
+                    "TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL": "1",
+                    "MIOPEN_FIND_MODE": "FAST",
+                    "MIOPEN_LOG_LEVEL": "3",
                 },
             }
         }
@@ -503,6 +537,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     protocol_out = _isolate_protocol_stdout()
     _configure_stderr_logging(args.log_level)
 
+    # Preload torch BEFORE agent_service/PyQt6 (required on Windows to prevent WinError 1114 in c10.dll).
+    try:
+        import torch  # noqa: F401
+    except ImportError:
+        pass
+
     from manga_translator.agent_service import AgentPageService
 
     service = AgentPageService.from_env(
@@ -513,6 +553,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     server = MangaTranslatorMcpServer(service)
     try:
         return server.serve_streams(sys.stdin.buffer, protocol_out)
+    except KeyboardInterrupt:
+        return 0
     finally:
         try:
             protocol_out.close()

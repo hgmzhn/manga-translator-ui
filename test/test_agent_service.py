@@ -1100,16 +1100,22 @@ def test_p1_6_p2_2_mcp_strict_jsonrpc_logging_bom_and_string_booleans(tmp_path: 
         resp = server.handle_message(bad_msg)
         assert resp is not None and resp["error"]["code"] == -32600, bad_msg
 
-    # logging/setLevel updates manga-translator logger and rejects invalid levels
-    ok_log = server.handle_message(
-        {"jsonrpc": "2.0", "id": 10, "method": "logging/setLevel", "params": {"level": "debug"}}
-    )
-    assert ok_log["result"] == {}
-    assert logging.getLogger("manga-translator").level == logging.DEBUG
-    bad_log = server.handle_message(
-        {"jsonrpc": "2.0", "id": 11, "method": "logging/setLevel", "params": {"level": "verbose"}}
-    )
-    assert bad_log["error"]["code"] == ERR_INVALID_PARAMS
+    # logging/setLevel updates manga-translator logger and rejects invalid levels (restore levels after!)
+    tracked_loggers = ("", "manga_translator", "manga-translator")
+    saved_levels = {name: logging.getLogger(name).level for name in tracked_loggers}
+    try:
+        ok_log = server.handle_message(
+            {"jsonrpc": "2.0", "id": 10, "method": "logging/setLevel", "params": {"level": "debug"}}
+        )
+        assert ok_log["result"] == {}
+        assert logging.getLogger("manga-translator").level == logging.DEBUG
+        bad_log = server.handle_message(
+            {"jsonrpc": "2.0", "id": 11, "method": "logging/setLevel", "params": {"level": "verbose"}}
+        )
+        assert bad_log["error"]["code"] == ERR_INVALID_PARAMS
+    finally:
+        for name, level in saved_levels.items():
+            logging.getLogger(name).setLevel(level)
 
     # String boolean "false" must actually mean False (not truthy!)
     call_resp = server.handle_message(
@@ -1494,7 +1500,9 @@ def test_about_page_mcp_integration_card_copy_and_refresh(tmp_path: Path):
         assert view._about_mcp_status_key == "MCP Integration Hint"
         assert view.about_mcp_status_label.text() == "MCP Integration Hint"
     finally:
+        widget.close()
         widget.deleteLater()
+        app.processEvents()
 
 
 # ─── Round-2 Independent Review Regression Tests ───
@@ -1759,9 +1767,10 @@ def test_round2_phase2_sandbox_config_sanitization_and_runtime_env(tmp_path: Pat
         "manga_translator.agent_service.set_system_proxy_enabled",
         lambda enabled: proxy_calls.append(enabled),
     )
+    monkeypatch.setattr("manga_translator.agent_service.get_application_dir", lambda: str(tmp_path))
     monkeypatch.delenv(APP_DOTENV_PATH_ENV, raising=False)
     _prepare_phase2_runtime_env(raw_cfg)
-    assert os.environ.get(APP_DOTENV_PATH_ENV, "").endswith(".env")
+    assert os.environ.get(APP_DOTENV_PATH_ENV) == os.path.join(str(tmp_path), ".env")
     assert proxy_calls == [False]
 
 
@@ -2130,3 +2139,304 @@ def test_swarm_p0_3_and_p0_4_sandbox_escapes_blocked(tmp_path: Path, monkeypatch
     )
     with pytest.raises(PermissionError, match="paint_overlay"):
         service.rerender_page(str(p1), output_dir=str(allowed / "out"))
+
+
+# ─── Swarm Audit P1-1..P1-7 & Small P2 Regression Tests ───
+
+
+def test_swarm_p1_1_and_p1_2_bbox_clears_stale_metadata_and_richtext_sync(tmp_path: Path):
+    book_dir = tmp_path / "manga"
+    p1 = _make_png(book_dir / "01.png")
+
+    bold_red_doc = {
+        "format": "richtext.v1",
+        "blocks": [
+            {
+                "type": "paragraph",
+                "inlines": [
+                    {"type": "text", "text": "伊莉丝", "style": {"bold": True, "color": "#ff0000"}},
+                    {"type": "text", "text": "你好", "style": {}},
+                ],
+            }
+        ],
+    }
+    ruby_doc = {
+        "format": "richtext.v1",
+        "blocks": [
+            {
+                "type": "paragraph",
+                "inlines": [
+                    {
+                        "type": "ruby",
+                        "base": [{"type": "text", "text": "伊莉丝", "style": {}}],
+                        "text": [{"type": "text", "text": "イリス", "style": {}}],
+                    },
+                    {"type": "text", "text": "你好", "style": {}},
+                ],
+            }
+        ],
+    }
+
+    json_path = _write_page_json(
+        p1,
+        [
+            # Region 0: detect_only-style block box with stale sub_lines, detected_direction, angle
+            _make_region(
+                x1=10,
+                y1=10,
+                x2=90,
+                y2=90,
+                translation="A……B",
+                direction="v",
+                extra={
+                    "translation_raw": "A...B",
+                    "angle": 30.0,
+                    "is_block_box": True,
+                    "sub_lines": [[[10, 10], [50, 10], [50, 90], [10, 90]]],
+                    "detected_direction": "v",
+                    "estimated_line_count": 2,
+                },
+            ),
+            # Region 1: sole styled span
+            _make_region(translation="伊莉丝你好", extra={"translation_rich": bold_red_doc}),
+            # Region 2: ruby span
+            _make_region(translation="伊莉丝你好", extra={"translation_rich": ruby_doc}),
+        ],
+    )
+    service = AgentPageService(allowed_roots=[str(tmp_path)])
+
+    # P1-1 & P2 no-op translation_raw preservation
+    service.edit_regions(
+        str(p1),
+        operations=[
+            {"region_id": 0, "translation": "A……B", "bbox": [100, 100, 220, 180], "direction": "h"},
+        ],
+    )
+    page = next(iter(json.loads(json_path.read_text(encoding="utf-8")).values()))
+    r0 = page["regions"][0]
+    assert "sub_lines" not in r0
+    assert "detected_direction" not in r0
+    assert r0["angle"] == 0.0
+    assert r0["direction"] == "h"
+    assert r0["translation_raw"] == "A...B"
+
+    # P1-2a: replacing sole styled span must PRESERVE bold/red on replacement text
+    service.edit_regions(str(p1), operations=[{"region_id": 1, "translation": "阿丽莎你好"}])
+    page = next(iter(json.loads(json_path.read_text(encoding="utf-8")).values()))
+    r1_inlines = page["regions"][1]["translation_rich"]["blocks"][0]["inlines"]
+    styled_runs = [n for n in r1_inlines if n.get("type") == "text" and n.get("style")]
+    assert styled_runs and styled_runs[0]["text"] == "阿丽莎"
+    assert styled_runs[0]["style"].get("bold") is True
+    assert styled_runs[0]["style"].get("color") == "#ff0000"
+
+    # P1-2b: partial edit inside ruby span merges into ONE single ruby node (not 2 duplicates)
+    service.edit_regions(str(p1), operations=[{"region_id": 2, "translation": "爱丽丝你好"}])
+    page = next(iter(json.loads(json_path.read_text(encoding="utf-8")).values()))
+    r2_inlines = page["regions"][2]["translation_rich"]["blocks"][0]["inlines"]
+    ruby_nodes = [n for n in r2_inlines if n.get("type") == "ruby"]
+    assert len(ruby_nodes) == 1
+    assert "".join(b["text"] for b in ruby_nodes[0]["base"]) == "爱丽丝"
+
+    # P1-2c: replace_text with [BR] and \r\n normalizes to real paragraph breaks (no literal [BR] or \r)
+    service.edit_regions(
+        str(p1),
+        operations=[{"region_id": 1, "replace_text": {"pattern": "你好", "replace": "[BR]早安\r\n世界"}}],
+    )
+    page = next(iter(json.loads(json_path.read_text(encoding="utf-8")).values()))
+    r1 = page["regions"][1]
+    assert "\r" not in r1["translation"]
+    assert r1["translation"] == "阿丽莎[BR]早安[BR]世界"
+    blocks = r1["translation_rich"]["blocks"]
+    assert len(blocks) == 3
+    assert all("[BR]" not in str(b) for b in blocks)
+
+
+def test_swarm_p1_3_config_recovery_zero_stroke_null_fields_and_replace_translation(tmp_path: Path):
+    from manga_translator.agent_service import (
+        _build_full_pipeline_config,
+        _build_render_config,
+        _regions_to_text_blocks,
+    )
+    from manga_translator.workflow_stages import WorkflowMode
+
+    raw_cfg = {
+        "render": {
+            "font_family": "CustomKeepFont",
+            "stroke_width": 0.0,
+            "layout_mode": "invalid_legacy_mode",
+            "alignment": None,
+        },
+        "translator": {"use_custom_api_params": True},
+        "cli": {"replace_translation": True, "save_quality": 92},
+    }
+
+    # _build_render_config recovers valid fields individually & disables replace_translation
+    render_cfg = _build_render_config(raw_cfg, skip_font_scaling=True)
+    assert render_cfg.render.font_family == "CustomKeepFont"
+    assert render_cfg.render.stroke_width == 0.0
+    assert render_cfg.cli.replace_translation is False
+    assert render_cfg.cli.save_quality == 92
+
+    # _build_full_pipeline_config migrates legacy use_custom_api_params & clears stale replace_translation
+    pipe_cfg = _build_full_pipeline_config(raw_cfg, mode=WorkflowMode.TRANSLATE_FROM_BOXES)
+    assert pipe_cfg.use_custom_api_params is True
+    assert pipe_cfg.cli.replace_translation is False
+
+    # _regions_to_text_blocks preserves stroke_width=0.0 and tolerates null font_size/angle/text
+    quirky_region = _make_region(
+        translation="零描边",
+        extra={"stroke_width": None, "font_size": None, "angle": None, "text": None, "texts": []},
+    )
+    blocks, skipped = _regions_to_text_blocks([quirky_region], render_cfg, skip_font_scaling=True)
+    assert skipped == 0 and len(blocks) == 1
+    assert blocks[0].default_stroke_width == 0.0
+    assert blocks[0].angle == 0.0
+    assert blocks[0].font_size > 0
+
+
+def test_swarm_p1_4_and_p1_5_mcp_startup_env_pipe_disconnect_and_typed_schemas(tmp_path: Path):
+    import errno
+
+    # P1-4a: snippet includes MANGA_TRANSLATOR_ENV_PATH and PyTorch/ROCm env vars
+    snippet = build_client_config_snippet(allowed_roots=[str(tmp_path)], cwd=str(ROOT))
+    env_cfg = snippet["mcpServers"]["manga-translator-ui"]["env"]
+    assert env_cfg["MANGA_TRANSLATOR_ENV_PATH"] == os.path.join(os.path.abspath(str(ROOT)), ".env")
+    assert env_cfg["PYTORCH_ALLOC_CONF"] == "expandable_segments:True"
+    assert env_cfg["TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL"] == "1"
+
+    # P1-4b: importing manga_translator does NOT eagerly import torch, and sets ROCm env defaults first
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import os, sys; import manga_translator; "
+                "assert 'torch' not in sys.modules, 'torch eagerly imported'; "
+                "assert os.environ.get('MIOPEN_FIND_MODE') == 'FAST'; "
+                "print('OK')"
+            ),
+        ],
+        capture_output=True,
+        cwd=str(ROOT),
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr.decode("utf-8", errors="replace")
+    assert b"OK" in proc.stdout
+
+    # P1-5a: serve_streams exits cleanly (0) on Windows EINVAL / BrokenPipeError and returns -32700 on RecursionError
+    service = AgentPageService(allowed_roots=[str(tmp_path)])
+    server = MangaTranslatorMcpServer(service)
+
+    class BrokenWriteStream:
+        def write(self, _data):
+            raise OSError(errno.EINVAL, "Invalid argument")
+
+        def flush(self):
+            pass
+
+    ping_in = io.BytesIO(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}).encode("utf-8") + b"\n")
+    assert server.serve_streams(ping_in, BrokenWriteStream()) == 0
+
+    deep_json = b"[" * 50000 + b"]" * 50000 + b"\n"
+    out_buf = io.BytesIO()
+    assert server.serve_streams(io.BytesIO(deep_json), out_buf) == 0
+    resp = json.loads(out_buf.getvalue().decode("utf-8"))
+    assert resp["error"]["code"] == ERR_PARSE_ERROR
+
+    # P1-5b: fg_color / bg_color schemas are explicitly typed & get_openai_tool_definitions deep-copies
+    edit_tool = next(t for t in AGENT_TOOL_DEFINITIONS if t["name"] == "edit_regions")
+    op_props = edit_tool["inputSchema"]["properties"]["operations"]["items"]["properties"]
+    assert "anyOf" in op_props["fg_color"]
+    assert "anyOf" in op_props["bg_color"]
+
+    oa = get_openai_tool_definitions()
+    oa[0]["function"]["parameters"]["__mutated__"] = True
+    assert "__mutated__" not in AGENT_TOOL_DEFINITIONS[0]["inputSchema"]
+
+
+def test_swarm_p1_6_and_p1_7_locks_upscaled_overlay_font_path_and_unc_guard(tmp_path: Path, monkeypatch):
+    import asyncio
+    from manga_translator.agent_service import _compose_overlays_onto_base
+
+    allowed = tmp_path / "allowed"
+    ext_out = tmp_path / "external_out"
+    allowed.mkdir()
+    ext_out.mkdir()
+    p1 = _make_png(allowed / "01.png", size=(200, 200), color=(240, 240, 240))
+    _write_page_json(p1, [_make_region(x1=100, y1=100, x2=300, y2=300, translation="超分测试")])
+
+    # Operator default_output_dir outside allowed_roots is auto-allowed
+    service = AgentPageService(allowed_roots=[str(allowed)], default_output_dir=str(ext_out))
+    assert service._is_path_allowed(str(ext_out / "01.png")) is True
+
+    # P1-6a: cancellation inside _acquire_pipeline_lock cleanly releases lock without poisoning
+    async def _test_cancel_safety():
+        entered = asyncio.Event()
+
+        async def _holder():
+            async with service._acquire_pipeline_lock():
+                entered.set()
+                await asyncio.sleep(10)
+
+        t1 = asyncio.create_task(_holder())
+        await entered.wait()
+        t1.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t1
+
+        # Next acquirer must succeed immediately (lock released & ContextVar reset)
+        async with service._acquire_pipeline_lock():
+            pass
+
+    asyncio.run(_test_cancel_safety())
+
+    # P1-7a: upscaled editor_base (400x400) + revert_upscaling rendered image (200x200) -> scaled overlay fits 200x200
+    from manga_translator.utils.path_manager import get_work_image_path
+
+    work_img = Path(get_work_image_path(str(p1), create_dir=True))
+    _make_png(work_img, size=(400, 400), color=(250, 250, 250))
+    rendered_200 = _make_png(ext_out / "01.png", size=(200, 200), color=(255, 255, 255))
+    _write_page_json(
+        p1,
+        [_make_region(x1=100, y1=100, x2=300, y2=300, translation="超分测试")],
+        extra_page_fields={"upscale_ratio": 2, "last_export_dir": str(ext_out)},
+    )
+    insp = service.inspect_page(str(p1), draw_overlay=True, overlay_on="rendered")
+    assert insp["overlay_base_used"] == "rendered"
+    with Image.open(insp["overlay_path"]) as ov_img:
+        ov_arr = np.asarray(ov_img.convert("RGB"))
+    assert ov_arr.shape == (200, 200, 3)
+    # Scaled box [50..150, 50..150] has colored border pixels at (50, 100), not off-canvas at 300!
+    assert int(ov_arr[50, 100].min()) < 200
+
+    # P1-7b: font_family rejects filesystem / UNC paths in edit_regions
+    with pytest.raises(ValueError, match="not a filesystem path"):
+        service.edit_regions(str(p1), operations=[{"region_id": 0, "font_family": r"\\evil-host\share\font.ttf"}])
+
+    # P1-7c: UNC path blocked BEFORE os.path.realpath (no SMB probe on Windows)
+    if os.name == "nt":
+        monkeypatch.setattr(
+            "manga_translator.agent_service.os.path.realpath",
+            lambda _p: (_ for _ in ()).throw(AssertionError("realpath must not be called on UNC path")),
+        )
+        assert service._is_path_allowed(r"\\attacker.example\share\a.png") is False
+        monkeypatch.undo()
+
+    # P2 from_env fails closed on empty MTU_MCP_ALLOWED_ROOTS
+    monkeypatch.setenv("MTU_MCP_ALLOWED_ROOTS", "   ")
+    with pytest.raises(ValueError, match="no valid directory paths"):
+        AgentPageService.from_env()
+
+    # P2 RGBA overlay compositing preserves white matte on untouched transparent pixels (not black)
+    rgba_base_rgb = np.full((60, 60, 3), 255, dtype=np.uint8)
+    rgba_alpha = np.zeros((60, 60), dtype=np.uint8)
+    paint_b64 = _make_b64_rgba_overlay(60, 60, rect=(10, 10, 20, 20), rgba=(255, 0, 0, 128))
+    composed_rgb, ov_alpha = _compose_overlays_onto_base(
+        rgba_base_rgb,
+        {"paint_overlay": paint_b64},
+        str(p1),
+        source_alpha=rgba_alpha,
+    )
+    assert tuple(composed_rgb[2, 2]) == (255, 255, 255)
+    assert int(ov_alpha[15, 15]) == 128
