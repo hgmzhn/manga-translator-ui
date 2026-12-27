@@ -5,7 +5,7 @@
 ## 特性概览
 
 - **零额外依赖**：标准库实现 UTF-8 JSON-RPC 2.0 over stdio（OS fd 级隔离 `stdout`，不受 `colorama` / `tqdm` / Qt / Windows 代码页干扰），现有虚拟环境开箱即用。
-- **按需显存与串行队列**：Phase 1（6 个工具）0 GPU 显存占用；Phase 2（4 个 AI 管线工具）强制串行执行，并支持 `unload_after=true` 或显式调用 `unload_models` 释放 GPU 显存（适配 780M 共享显存 / 8GB 显卡）。
+- **按需显存、进度心跳与配置热重载**：Phase 1（6 个工具）0 GPU 显存占用；Phase 2（4 个 AI 管线工具）强制串行执行，支持 MCP 标准 `notifications/progress` 逐页/分阶段进度心跳（客户端传 `_meta.progressToken` 时防大批量超时）、`.env` 按文件 `mtime` 自动热重载（桌面端改完 API Key 无需重启 MCP，且不覆盖外部显式注入的环境变量），以及 `unload_after=true` / `unload_models` 显式释放 GPU 显存（适配 780M 共享显存 / 8GB 显卡）。
 - **无损工程兼容**：完整保留 `mask_raw`、`mask_is_refined`、`detect_only`、`detect_*` 缓存、`paint_overlay`、`stamp_overlay`、`paste_overlays`、局部富文本样式（`translation_rich`）与原文件缩进，改完自动维护 `translation_map.json` 和 `last_export_dir`，永不覆写原图 / `inpainted` / `editor_base`。
 - **路径沙箱**：支持通过 `--allowed-roots` 或环境变量 `MTU_MCP_ALLOWED_ROOTS` 将漫画与配置读写严格限制在指定目录内（防 `..` 越界与符号链接逃逸）；其中 `manage_glossary` 按设计限定在软件自身 `<app_dir>/dict/` 目录下管理用户术语表（自动排除 7 个系统内部模板且禁止符号链接），方便用户在开启 `--allowed-roots` 后仍能正常维护术语表。
 - **标准工具注解与轻量视觉**：所有工具均带 MCP `ToolAnnotations`（只读工具标 `readOnlyHint=true`，便于客户端自动放行）；`inspect_page` 支持 `crop_region_id` / `crop_bbox` 局部放大看清小字或核对溢字，内联预览默认使用白底 1280px JPEG（体积比 PNG 缩小 5~8 倍）。

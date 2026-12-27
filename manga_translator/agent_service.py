@@ -36,7 +36,7 @@ import tempfile
 import threading
 import time
 import weakref
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -85,7 +85,10 @@ from manga_translator.utils.box_workflow import (
     resolve_saved_region_world_lines,
 )
 from manga_translator.utils.bubble import calc_region_bubble_overlap_ratio
-from manga_translator.utils.dotenv_utils import APP_DOTENV_PATH_ENV, load_app_dotenv
+from manga_translator.utils.dotenv_utils import (
+    APP_DOTENV_PATH_ENV,
+    read_dotenv_file,
+)
 from manga_translator.utils.system_proxy import set_system_proxy_enabled
 from manga_translator.utils.path_manager import (
     WORK_DIR_NAME,
@@ -591,6 +594,123 @@ _IN_PIPELINE_LOCK: contextvars.ContextVar[bool] = contextvars.ContextVar(
 _IN_RENDER_LOCK: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "_mtu_agent_in_render_lock", default=False
 )
+_PROGRESS_CALLBACK: contextvars.ContextVar[
+    Optional[Callable[[float, Optional[float], Optional[str]], None]]
+] = contextvars.ContextVar("_mtu_agent_progress_callback", default=None)
+
+
+@contextmanager
+def bind_progress_callback(
+    callback: Optional[Callable[[float, Optional[float], Optional[str]], None]],
+):
+    """Bind a per-call progress reporter used by long-running Phase 2 tools (e.g. MCP notifications/progress)."""
+    token = _PROGRESS_CALLBACK.set(callback)
+    try:
+        yield
+    finally:
+        _PROGRESS_CALLBACK.reset(token)
+
+
+def _emit_progress(
+    progress: float,
+    total: Optional[float] = None,
+    message: Optional[str] = None,
+) -> None:
+    cb = _PROGRESS_CALLBACK.get()
+    if cb is None:
+        return
+    try:
+        cb(progress, total, message)
+    except Exception as exc:
+        logger.debug("Ignoring progress callback error: %s", exc)
+
+
+_PIPELINE_STAGE_FRACTIONS: Dict[str, float] = {
+    "colorizing": 0.10,
+    "upscaling": 0.15,
+    "detection": 0.25,
+    "ocr": 0.40,
+    "translating": 0.55,
+    "mask-generation": 0.70,
+    "inpainting": 0.80,
+    "rendering": 0.90,
+    "downscaling": 0.95,
+}
+
+
+def _attach_translator_progress_hooks(
+    translator: Any,
+    *,
+    tool_name: str,
+    total_pages: int,
+) -> Dict[str, Any]:
+    """Attach monotonic per-stage / per-page progress hooks onto a ``MangaTranslator`` instance."""
+    state: Dict[str, Any] = {
+        "completed": 0,
+        "last_progress": 0.0,
+        "last_file": "",
+    }
+    if _PROGRESS_CALLBACK.get() is None:
+        return state
+
+    total_f = float(max(1, total_pages))
+
+    def _on_file_completed(ctx: Any) -> None:
+        img_name = getattr(ctx, "image_name", None)
+        if img_name:
+            state["last_file"] = os.path.basename(str(img_name))
+
+    async def _on_progress(progress_state: Any, finished: bool = False) -> None:
+        text = str(progress_state or "").strip()
+        if not text:
+            return
+        if text.startswith("batch:"):
+            parts = text.split(":")
+            try:
+                completed = int(parts[1])
+                total = int(parts[3]) if len(parts) > 3 and int(parts[3]) > 0 else total_pages
+                failed = int(parts[4]) if len(parts) > 4 else 0
+                skipped = int(parts[5]) if len(parts) > 5 else 0
+            except (IndexError, ValueError):
+                return
+            state["completed"] = max(state["completed"], completed)
+            next_prog = float(min(completed, total))
+            if next_prog > state["last_progress"]:
+                state["last_progress"] = next_prog
+                suffix_parts: List[str] = []
+                if state["last_file"]:
+                    suffix_parts.append(state["last_file"])
+                if skipped:
+                    suffix_parts.append(f"{skipped} skipped")
+                if failed:
+                    suffix_parts.append(f"{failed} failed")
+                suffix = f" ({', '.join(suffix_parts)})" if suffix_parts else ""
+                _emit_progress(
+                    completed,
+                    total,
+                    f"{tool_name}: {completed}/{total} page(s){suffix}",
+                )
+            return
+
+        if text in _PIPELINE_STAGE_FRACTIONS:
+            frac = _PIPELINE_STAGE_FRACTIONS[text]
+            base = float(min(state["completed"], max(0, total_pages - 1)))
+            candidate = min(total_f - 0.01, max(state["last_progress"] + 0.02, base + frac))
+            if candidate > state["last_progress"]:
+                state["last_progress"] = round(candidate, 2)
+                _emit_progress(
+                    state["last_progress"],
+                    total_pages,
+                    f"{tool_name}: {text} ({state['completed']}/{total_pages})",
+                )
+
+    add_file_hook = getattr(translator, "add_file_completed_hook", None)
+    if callable(add_file_hook):
+        add_file_hook(_on_file_completed)
+    add_prog_hook = getattr(translator, "add_progress_hook", None)
+    if callable(add_prog_hook):
+        add_prog_hook(_on_progress)
+    return state
 
 # Shared single persistent worker for sync callers invoking rerender_page() from an
 # already-running asyncio event loop (keeps Qt offscreen QGuiApplication bound to one live thread).
@@ -1926,11 +2046,113 @@ def _build_translator_params(
     return params
 
 
+_DOTENV_RELOAD_LOCK = threading.Lock()
+_DOTENV_RELOAD_STATE: Dict[str, Any] = {
+    "path": None,
+    "signature": None,
+    "values": {},
+    "managed_keys": set(),
+}
+
+
+def _stat_dotenv_signature(env_path: str) -> Optional[Tuple[int, int]]:
+    try:
+        st = os.stat(env_path)
+        return (int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        return None
+
+
+def _sync_dotenv_file_into_environ(env_path: str) -> bool:
+    """Hot-reload ``env_path`` into ``os.environ`` whenever its ``(mtime_ns, size)`` changes.
+
+    Only updates/removes keys that were loaded from ``.env`` (never clobbering keys
+    explicitly overridden in the process environment by ``mcp_config.json`` or caller shell).
+    Returns ``True`` if ``os.environ`` was updated.
+    """
+    norm_path = os.path.abspath(os.path.normpath(env_path))
+    with _DOTENV_RELOAD_LOCK:
+        sig = _stat_dotenv_signature(norm_path)
+        same_path = _DOTENV_RELOAD_STATE["path"] == norm_path
+        if same_path and _DOTENV_RELOAD_STATE["signature"] == sig:
+            return False
+
+        prev_values: Dict[str, str] = dict(_DOTENV_RELOAD_STATE["values"]) if same_path else {}
+        managed_keys: set[str] = set(_DOTENV_RELOAD_STATE["managed_keys"]) if same_path else set()
+
+        new_values: Dict[str, str] = {}
+        if sig is not None:
+            try:
+                new_values = read_dotenv_file(norm_path)
+            except Exception as exc:
+                logger.warning("Failed to reload .env file %s: %s", norm_path, exc)
+                return False
+
+        updated = False
+        if not same_path:
+            # First time observing this .env path: identify keys that are either absent or
+            # equal to the .env value (already loaded at package import by manga_translator.__init__)
+            # so later edits to .env hot-reload them without overwriting external env overrides.
+            for key, value in new_values.items():
+                cur = os.environ.get(key)
+                if cur is None:
+                    os.environ[key] = value
+                    managed_keys.add(key)
+                    updated = True
+                elif cur == value:
+                    managed_keys.add(key)
+        else:
+            # Remove keys deleted from .env if they were file-managed and not externally modified.
+            for key, old_val in prev_values.items():
+                if key not in new_values and key in managed_keys:
+                    if os.environ.get(key) == old_val:
+                        os.environ.pop(key, None)
+                        updated = True
+                    managed_keys.discard(key)
+
+            # Apply added / modified keys from .env unless externally pinned.
+            for key, new_val in new_values.items():
+                cur = os.environ.get(key)
+                if key in managed_keys or cur is None or (key in prev_values and cur == prev_values[key]):
+                    managed_keys.add(key)
+                    if cur != new_val:
+                        os.environ[key] = new_val
+                        updated = True
+
+        _DOTENV_RELOAD_STATE["path"] = norm_path
+        _DOTENV_RELOAD_STATE["signature"] = sig
+        _DOTENV_RELOAD_STATE["values"] = dict(new_values)
+        _DOTENV_RELOAD_STATE["managed_keys"] = managed_keys
+        return updated
+
+
+def _reset_dotenv_reload_state() -> None:
+    """Reset module-level ``.env`` hot-reload state (for deterministic unit testing)."""
+    with _DOTENV_RELOAD_LOCK:
+        _DOTENV_RELOAD_STATE["path"] = None
+        _DOTENV_RELOAD_STATE["signature"] = None
+        _DOTENV_RELOAD_STATE["values"] = {}
+        _DOTENV_RELOAD_STATE["managed_keys"] = set()
+
+
+# Capture initial .env baseline right after import so edits made before the first Phase 2 call
+# are detected as modifications and hot-reloaded on the very first run.
+try:
+    _startup_env_path = os.environ.get(APP_DOTENV_PATH_ENV) or os.path.join(
+        get_application_dir(), ".env"
+    )
+    if os.path.isfile(_startup_env_path):
+        _sync_dotenv_file_into_environ(_startup_env_path)
+except Exception:
+    pass
+
+
 def _prepare_phase2_runtime_env(raw_config: Dict[str, Any]) -> None:
-    """Anchor ``.env`` to the app root and apply ``app.use_system_proxy`` for AI calls."""
-    env_path = os.path.join(get_application_dir(), ".env")
-    os.environ.setdefault(APP_DOTENV_PATH_ENV, env_path)
-    load_app_dotenv(env_path, override=False)
+    """Anchor & hot-reload ``.env`` on ``mtime`` change and apply ``app.use_system_proxy``."""
+    default_env_path = os.path.join(get_application_dir(), ".env")
+    os.environ.setdefault(APP_DOTENV_PATH_ENV, default_env_path)
+    env_path = os.environ.get(APP_DOTENV_PATH_ENV) or default_env_path
+    _sync_dotenv_file_into_environ(env_path)
     app_cfg = raw_config.get("app") if isinstance(raw_config.get("app"), dict) else {}
     if "use_system_proxy" in app_cfg and app_cfg["use_system_proxy"] is not None:
         try:
@@ -3210,7 +3432,10 @@ class AgentPageService:
                 "Cannot invoke a synchronous AgentPageService wrapper from an active event loop "
                 "task that already owns a pipeline/render lock; await the *_async method instead."
             )
-        return _get_sync_render_executor().submit(lambda: asyncio.run(coro_factory())).result()
+        ctx_copy = contextvars.copy_context()
+        return _get_sync_render_executor().submit(
+            lambda: ctx_copy.run(asyncio.run, coro_factory())
+        ).result()
 
     def tool_definitions(self) -> List[Dict[str, Any]]:
         return copy.deepcopy(AGENT_TOOL_DEFINITIONS)
@@ -5451,8 +5676,13 @@ class AgentPageService:
         async with self._acquire_pipeline_lock():
             translator = None
             unloaded = None
+            total_pages = len(source_paths)
+            _emit_progress(0, total_pages, f"run_detect: starting {total_pages} page(s)")
             try:
                 translator = MangaTranslator(params=translator_params)
+                prog_state = _attach_translator_progress_hooks(
+                    translator, tool_name="run_detect", total_pages=total_pages
+                )
                 contexts = await translator.translate_batch(
                     [(p, cfg) for p in source_paths],
                     save_info=save_info,
@@ -5517,6 +5747,12 @@ class AgentPageService:
                             "skip_reason": getattr(ctx, "skip_reason", None) if ctx_skipped else None,
                             "error": str(ctx_error) if ctx_error else None,
                         }
+                    )
+                if prog_state["last_progress"] < float(total_pages):
+                    _emit_progress(
+                        total_pages,
+                        total_pages,
+                        f"run_detect: completed ({succeeded} ok, {skipped} skipped, {failed} failed)",
                     )
             finally:
                 if translator is not None:
@@ -5637,6 +5873,13 @@ class AgentPageService:
             async with self._acquire_render_lock():
                 translator = None
                 unloaded = None
+                total_pages = len(source_paths)
+                tool_label = (
+                    "run_translate_from_boxes(skip_translation)"
+                    if skip_translation_flag
+                    else "run_translate_from_boxes"
+                )
+                _emit_progress(0, total_pages, f"{tool_label}: starting {total_pages} page(s)")
                 preserved_bubble_masks: Dict[str, Any] = {}
                 captured_bubble_masks: Dict[str, str] = {}
                 if skip_translation_flag:
@@ -5646,6 +5889,9 @@ class AgentPageService:
                             preserved_bubble_masks[_real_path_key(src)] = pre_page_data["detect_bubble_mask"]
                 try:
                     translator = MangaTranslator(params=translator_params)
+                    prog_state = _attach_translator_progress_hooks(
+                        translator, tool_name=tool_label, total_pages=total_pages
+                    )
                     # Snapshot ctx.bubble_mask before _run_text_rendering clears it to None, so even
                     # pages created without run_detect (e.g. edit_regions(add) / YOLO) retain bubble geometry.
                     if skip_translation_flag and callable(getattr(translator, "_run_text_rendering", None)):
@@ -5795,6 +6041,12 @@ class AgentPageService:
                                 "error": str(ctx_error) if ctx_error else None,
                             }
                         )
+                    if prog_state["last_progress"] < float(total_pages):
+                        _emit_progress(
+                            total_pages,
+                            total_pages,
+                            f"{tool_label}: completed ({succeeded} ok, {skipped} skipped, {failed} failed)",
+                        )
                 finally:
                     if translator is not None:
                         await _cleanup_translator_tasks(translator)
@@ -5926,6 +6178,7 @@ class AgentPageService:
                     mask_pixels = 0
                     backup_path: Optional[str] = None
 
+                    _emit_progress(0, 3, f"re_inpaint_page: refining mask ({os.path.basename(source_path)})")
                     if not inpaint_blocks:
                         # All boxes removed: delete stale inpainted base & clear mask so clean artwork is restored.
                         existing_inp = find_inpainted_path(source_path)
@@ -6113,6 +6366,7 @@ class AgentPageService:
                             ctx.mask = refined_mask
                             mask_pixels = int(np.count_nonzero(refined_mask))
 
+                            _emit_progress(1, 3, f"re_inpaint_page: inpainting ({os.path.basename(source_path)})")
                             if mask_pixels > 0:
                                 inpainted_rgb = await translator._run_inpainting(cfg, ctx)
                                 if inpainted_rgb is None:
@@ -6171,6 +6425,7 @@ class AgentPageService:
                                 pass
 
                     # Immediately re-render using the fresh inpainted base & current regions/overlays
+                    _emit_progress(2, 3, f"re_inpaint_page: re-rendering ({os.path.basename(source_path)})")
                     rerender_res = await self.rerender_page_async(
                         image_path=source_path,
                         output_path=resolved_output,
@@ -6180,6 +6435,7 @@ class AgentPageService:
                         draw_overlay=draw_overlay_flag,
                         include_image_data=include_img_flag,
                     )
+                    _emit_progress(3, 3, f"re_inpaint_page: completed ({os.path.basename(source_path)})")
                 finally:
                     if translator is not None:
                         await _cleanup_translator_tasks(translator)
@@ -6710,6 +6966,7 @@ __all__ = [
     "AGENT_TOOL_DEFINITIONS",
     "AgentPageService",
     "MCP_PREVIEWS_SUBDIR",
+    "bind_progress_callback",
     "encode_image_preview_base64",
     "get_openai_tool_definitions",
 ]

@@ -3164,3 +3164,183 @@ def test_mcp_tool_schemas_health_annotations_and_budget():
     for item in openai_defs:
         assert "annotations" not in item["function"]
         assert "parameters" in item["function"]
+
+
+def test_mcp_progress_notifications_over_streams_and_phases(tmp_path: Path, monkeypatch):
+    from types import SimpleNamespace
+    import manga_translator.manga_translator as mt_mod
+
+    book_dir = tmp_path / "manga"
+    p1 = _make_png(book_dir / "01.png", size=(240, 320))
+    p2 = _make_png(book_dir / "02.png", size=(240, 320))
+
+    class FakeProgressTranslator:
+        def __init__(self, params=None):
+            self.params = params or {}
+            self._progress_hooks = []
+            self._file_completed_hooks = []
+
+        def add_progress_hook(self, hook):
+            self._progress_hooks.append(hook)
+
+        def add_file_completed_hook(self, hook):
+            self._file_completed_hooks.append(hook)
+
+        async def translate_batch(self, items, save_info=None):
+            out = []
+            total = len(items)
+            for idx, (img_path, _cfg) in enumerate(items, start=1):
+                for ph in self._progress_hooks:
+                    await ph("detection", False)
+                _write_page_json(
+                    Path(img_path),
+                    [_make_region(text="", translation="")],
+                    extra_page_fields={"detect_only": True, "mask_raw": None, "mask_is_refined": False},
+                )
+                ctx = SimpleNamespace(image_name=img_path, success=True, skipped=False)
+                for fh in self._file_completed_hooks:
+                    fh(ctx)
+                for ph in self._progress_hooks:
+                    await ph(f"batch:{idx}:{idx}:{total}:0:0", False)
+                out.append(ctx)
+            return out
+
+    monkeypatch.setattr(mt_mod, "MangaTranslator", FakeProgressTranslator)
+
+    service = AgentPageService(allowed_roots=[str(tmp_path)])
+    server = MangaTranslatorMcpServer(service)
+
+    # 1. Over serve_streams with _meta.progressToken: notifications/progress arrive BEFORE the final response
+    req_with_token = {
+        "jsonrpc": "2.0",
+        "id": 42,
+        "method": "tools/call",
+        "params": {
+            "name": "run_detect",
+            "arguments": {"image_paths": [str(p1), str(p2)], "draw_overlay": False, "use_gpu": False},
+            "_meta": {"progressToken": "tok-detect-2"},
+        },
+    }
+    in_buf = io.BytesIO((json.dumps(req_with_token) + "\n").encode("utf-8"))
+    out_buf = io.BytesIO()
+    assert server.serve_streams(in_buf, out_buf) == 0
+
+    frames = [json.loads(line) for line in out_buf.getvalue().decode("utf-8").splitlines() if line.strip()]
+    notifs = [f for f in frames if f.get("method") == "notifications/progress"]
+    responses = [f for f in frames if f.get("id") == 42]
+    assert len(responses) == 1 and responses[0]["result"]["isError"] is False
+    # Final frame must be the JSON-RPC response, preceded by progress notifications
+    assert frames[-1]["id"] == 42
+    assert len(notifs) >= 4
+    progress_values = [n["params"]["progress"] for n in notifs]
+    assert progress_values[0] == 0
+    assert progress_values[-1] == 2
+    # Monotonically increasing progress & exact token echo
+    assert all(a < b for a, b in zip(progress_values, progress_values[1:]))
+    assert all(n["params"]["progressToken"] == "tok-detect-2" for n in notifs)
+    assert all(n["params"]["total"] == 2 for n in notifs)
+    assert any("01.png" in n["params"].get("message", "") for n in notifs)
+    assert any("detection" in n["params"].get("message", "") for n in notifs)
+
+    # 2. Without progressToken (or invalid boolean progressToken), zero notifications are emitted
+    emitted_none: list[dict] = []
+    resp_no_tok = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 43,
+            "method": "tools/call",
+            "params": {
+                "name": "run_detect",
+                "arguments": {"image_paths": [str(p1)], "draw_overlay": False, "use_gpu": False},
+                "_meta": {"progressToken": True},
+            },
+        },
+        emit_notification=emitted_none.append,
+    )
+    assert resp_no_tok["result"]["isError"] is False
+    assert emitted_none == []
+
+    # 3. re_inpaint_page emits 0..3 / 3 progress updates cleanly
+    out_dir = tmp_path / "out"
+    p_inp = _make_png(book_dir / "03.png", size=(240, 320))
+    _write_page_json(p_inp, [_make_region(translation="重修测试")])
+
+    class FakeInpaintProgressTranslator:
+        def __init__(self, params=None):
+            self.params = params or {}
+
+        async def _run_mask_refinement(self, cfg, ctx):
+            return ctx.mask_raw
+
+        async def _run_inpainting(self, cfg, ctx):
+            return ctx.img_rgb.copy()
+
+    monkeypatch.setattr(mt_mod, "MangaTranslator", FakeInpaintProgressTranslator)
+    inpaint_notifs: list[dict] = []
+    resp_inp = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 44,
+            "method": "tools/call",
+            "params": {
+                "name": "re_inpaint_page",
+                "arguments": {"image_path": str(p_inp), "output_dir": str(out_dir), "use_gpu": False},
+                "_meta": {"progressToken": 77},
+            },
+        },
+        emit_notification=inpaint_notifs.append,
+    )
+    assert resp_inp["result"]["isError"] is False
+    assert [n["params"]["progress"] for n in inpaint_notifs] == [0, 1, 2, 3]
+    assert all(n["params"]["progressToken"] == 77 and n["params"]["total"] == 3 for n in inpaint_notifs)
+
+
+def test_dotenv_hot_reload_on_mtime_preserves_external_overrides(tmp_path: Path, monkeypatch):
+    from manga_translator.agent_service import (
+        APP_DOTENV_PATH_ENV,
+        _prepare_phase2_runtime_env,
+        _reset_dotenv_reload_state,
+        _sync_dotenv_file_into_environ,
+    )
+
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        'TEST_MTU_KEY="v1"\nTEST_MTU_REMOVED="old"\nTEST_MTU_PINNED="from-file-1"\n',
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr("manga_translator.agent_service.get_application_dir", lambda: str(tmp_path))
+    monkeypatch.setenv(APP_DOTENV_PATH_ENV, str(env_file))
+    monkeypatch.delenv("TEST_MTU_KEY", raising=False)
+    monkeypatch.delenv("TEST_MTU_REMOVED", raising=False)
+    monkeypatch.delenv("TEST_MTU_ADDED", raising=False)
+    monkeypatch.setenv("TEST_MTU_PINNED", "from-shell")
+    _reset_dotenv_reload_state()
+
+    try:
+        # Initial load picks up file keys without clobbering externally pinned key
+        _prepare_phase2_runtime_env({})
+        assert os.environ.get("TEST_MTU_KEY") == "v1"
+        assert os.environ.get("TEST_MTU_REMOVED") == "old"
+        assert os.environ.get("TEST_MTU_PINNED") == "from-shell"
+
+        # Unchanged file is a fast no-op
+        assert _sync_dotenv_file_into_environ(str(env_file)) is False
+
+        # Modify .env (update key, add key, delete key, change pinned key) and advance mtime
+        env_file.write_text(
+            'TEST_MTU_KEY="v2"\nTEST_MTU_ADDED="new-val"\nTEST_MTU_PINNED="from-file-2"\n',
+            encoding="utf-8",
+        )
+        st = os.stat(env_file)
+        os.utime(env_file, ns=(st.st_atime_ns, st.st_mtime_ns + 2_000_000_000))
+
+        _prepare_phase2_runtime_env({})
+        assert os.environ.get("TEST_MTU_KEY") == "v2"
+        assert os.environ.get("TEST_MTU_ADDED") == "new-val"
+        assert "TEST_MTU_REMOVED" not in os.environ
+        assert os.environ.get("TEST_MTU_PINNED") == "from-shell"
+    finally:
+        for k in ("TEST_MTU_KEY", "TEST_MTU_REMOVED", "TEST_MTU_ADDED"):
+            os.environ.pop(k, None)
+        _reset_dotenv_reload_state()

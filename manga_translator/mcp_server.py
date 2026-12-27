@@ -19,7 +19,8 @@ import json
 import logging
 import os
 import sys
-from typing import Any, BinaryIO, Dict, List, Optional, Sequence, Set
+import threading
+from typing import Any, BinaryIO, Callable, Dict, List, Optional, Sequence, Set
 
 # Ordered newest-first for MCP initialize version negotiation.
 SUPPORTED_PROTOCOL_VERSIONS: tuple[str, ...] = (
@@ -146,8 +147,14 @@ class MangaTranslatorMcpServer:
         self.initialized = False
         self.negotiated_protocol_version: Optional[str] = None
         self._known_tool_names: Optional[Set[str]] = None
+        self._write_lock = threading.Lock()
 
-    def handle_message(self, message: Any) -> Optional[Dict[str, Any]]:
+    def handle_message(
+        self,
+        message: Any,
+        *,
+        emit_notification: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ) -> Optional[Dict[str, Any]]:
         """Process one decoded JSON-RPC message.
 
         Returns a JSON-RPC response dict for requests and malformed messages,
@@ -189,7 +196,9 @@ class MangaTranslatorMcpServer:
             if method == "tools/list":
                 return _jsonrpc_result(req_id, {"tools": self.service.tool_definitions()})
             if method == "tools/call":
-                return self._handle_tools_call(req_id, params_dict)
+                return self._handle_tools_call(
+                    req_id, params_dict, emit_notification=emit_notification
+                )
             if method == "resources/list":
                 return _jsonrpc_result(req_id, {"resources": []})
             if method == "resources/templates/list":
@@ -247,7 +256,13 @@ class MangaTranslatorMcpServer:
             logging.getLogger(logger_name).setLevel(level)
         return _jsonrpc_result(req_id, {})
 
-    def _handle_tools_call(self, req_id: Any, params: Dict[str, Any]) -> Dict[str, Any]:
+    def _handle_tools_call(
+        self,
+        req_id: Any,
+        params: Dict[str, Any],
+        *,
+        emit_notification: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ) -> Dict[str, Any]:
         tool_name = params.get("name")
         if not isinstance(tool_name, str) or not tool_name.strip():
             return _jsonrpc_error(req_id, ERR_INVALID_PARAMS, "tools/call requires string 'name'")
@@ -262,8 +277,38 @@ class MangaTranslatorMcpServer:
         if tool_name not in self._known_tool_names:
             return _jsonrpc_error(req_id, ERR_INVALID_PARAMS, f"Unknown tool: {tool_name}")
 
+        meta = params.get("_meta")
+        progress_token = meta.get("progressToken") if isinstance(meta, dict) else None
+        progress_cb: Optional[Callable[[float, Optional[float], Optional[str]], None]] = None
+        if emit_notification is not None and _is_valid_request_id(progress_token):
+            def _progress_cb(
+                progress: float,
+                total: Optional[float] = None,
+                message: Optional[str] = None,
+            ) -> None:
+                notif_params: Dict[str, Any] = {
+                    "progressToken": progress_token,
+                    "progress": progress,
+                }
+                if total is not None:
+                    notif_params["total"] = total
+                if message:
+                    notif_params["message"] = str(message)
+                emit_notification(
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "notifications/progress",
+                        "params": notif_params,
+                    }
+                )
+
+            progress_cb = _progress_cb
+
+        from manga_translator.agent_service import bind_progress_callback
+
         try:
-            raw_result = self.service.call_tool(tool_name, arguments)
+            with bind_progress_callback(progress_cb):
+                raw_result = self.service.call_tool(tool_name, arguments)
         except _tool_error_types() as exc:
             return _jsonrpc_result(
                 req_id,
@@ -351,7 +396,16 @@ class MangaTranslatorMcpServer:
                     raise
                 continue
 
-            response = self.handle_message(message)
+            def _emit_stream_notification(notif: Dict[str, Any]) -> None:
+                try:
+                    self._write_frame(out_stream, notif)
+                except OSError as notify_exc:
+                    if not self._is_closed_pipe_error(notify_exc):
+                        logger.debug("Failed writing MCP notification frame: %s", notify_exc)
+
+            response = self.handle_message(
+                message, emit_notification=_emit_stream_notification
+            )
             if response is not None:
                 try:
                     self._write_frame(out_stream, response)
@@ -361,13 +415,13 @@ class MangaTranslatorMcpServer:
                     raise
         return 0
 
-    @staticmethod
-    def _write_frame(out_stream: BinaryIO, payload: Dict[str, Any]) -> None:
+    def _write_frame(self, out_stream: BinaryIO, payload: Dict[str, Any]) -> None:
         encoded = (
             json.dumps(payload, ensure_ascii=False, allow_nan=False, separators=(",", ":")) + "\n"
         ).encode("utf-8")
-        out_stream.write(encoded)
-        out_stream.flush()
+        with self._write_lock:
+            out_stream.write(encoded)
+            out_stream.flush()
 
 
 def _normalize_stdio_python_executable(executable: str) -> str:
