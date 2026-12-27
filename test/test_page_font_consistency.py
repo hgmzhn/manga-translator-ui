@@ -702,3 +702,74 @@ def test_page_font_consistency_shifts_to_bubble_center_for_clipped_bubble_mask()
     x0, y0 = int(np.floor(poly[:, 0].min())), int(np.floor(poly[:, 1].min()))
     x1, y1 = int(np.ceil(poly[:, 0].max())), int(np.ceil(poly[:, 1].max()))
     assert np.all(mask[y0:y1, x0:x1] > 0)
+
+
+def test_page_font_consistency_does_not_snap_adjacent_box_into_neighbor_bubble():
+    """Adjacent oval bubble + narrow rectangular white box fused in bubble_mask
+    must NOT snap the narrow box onto the oval bubble's shared centroid."""
+    image = np.full((900, 700, 3), 255, dtype=np.uint8)
+    mask = np.zeros((900, 700), dtype=np.uint8)
+    # Peer bubble so page_size stays ~30
+    cv2.ellipse(mask, (560, 220), (75, 140), 0, 0, 360, 255, -1)
+    # Left oval speech bubble fused at x=378..386 with an adjacent narrow white box on the right
+    cv2.ellipse(mask, (305, 500), (76, 130), 0, 0, 360, 255, -1)
+    cv2.rectangle(mask, (378, 410), (434, 590), 255, -1)
+
+    r_peer = _make_block(525, 120, 595, 320, "其实还有[BR]一个人哦", fs=30, direction="v")
+    r_left = _make_block(260, 415, 348, 585, "竟然没有[BR]发现吗？", fs=30, direction="v")
+    r_right = _make_block(392, 430, 424, 570, "喂！快醒醒", fs=30, direction="v")
+
+    config = Config()
+    config.render.layout_mode = "balloon_fill"
+    config.render.disable_auto_wrap = True
+    config.render.page_font_consistency = True
+
+    points = rendering.resize_regions_to_font_size(
+        image,
+        [r_peer, r_left, r_right],
+        config,
+        original_img=image.copy(),
+        skip_text_replacements=True,
+        bubble_mask=mask,
+    )
+
+    poly_left = np.asarray(points[1]).reshape(-1, 2)
+    poly_right = np.asarray(points[2]).reshape(-1, 2)
+    # Right box must stay in its own right-hand rectangular box, never pulled onto r_left
+    assert float(poly_right[:, 0].mean()) >= 382.0
+    assert float(poly_left[:, 0].max()) < float(poly_right[:, 0].min()) + 2.0
+
+
+def test_page_font_consistency_bubble_center_avoids_colliding_with_adjacent_free_text():
+    """Even when a bubble has a single in-bubble region, shifting to bubble_local_center
+    must be rejected if the shifted lines would collide with an adjacent free-text block."""
+    image = np.full((900, 700, 3), 255, dtype=np.uint8)
+    mask = np.zeros((900, 700), dtype=np.uint8)
+    cv2.ellipse(mask, (480, 300), (75, 140), 0, 0, 360, 255, -1)
+    # Clipped bubble whose centroid shifts left toward x~165
+    cv2.ellipse(mask, (176, 322), (71, 140), 0, 0, 360, 255, -1)
+    mask[330:, 212:] = 0
+
+    r_peer = _make_block(445, 200, 515, 400, "我会接纳[BR]诗织小姐的灵魂", fs=25, direction="v")
+    # Adjacent free-text block sitting across the left edge of the bubble (coverage < 0.65)
+    r_free = _make_block(100, 260, 168, 380, "糟糕！", fs=25, direction="v")
+    r_clipped = _make_block(170, 212, 224, 432, "真的非常感谢你[BR]沙月", fs=25, direction="v")
+
+    config = Config()
+    config.render.layout_mode = "balloon_fill"
+    config.render.disable_auto_wrap = True
+    config.render.page_font_consistency = True
+
+    points = rendering.resize_regions_to_font_size(
+        image,
+        [r_peer, r_free, r_clipped],
+        config,
+        original_img=image.copy(),
+        skip_text_replacements=True,
+        bubble_mask=mask,
+    )
+
+    poly_free = np.asarray(points[1]).reshape(-1, 2)
+    poly_clipped = np.asarray(points[2]).reshape(-1, 2)
+    area, _ = cv2.intersectConvexConvex(poly_free.astype(np.float32), poly_clipped.astype(np.float32))
+    assert float(area) <= 1.0

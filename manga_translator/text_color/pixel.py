@@ -707,6 +707,7 @@ def _detect_enclosed_outlined(
         # `whole_enclosed` that dominates the block area and traps the actual
         # text strokes as internal holes, fooling enclosed-outline detection
         # into inverting fg/bg colors (even if `glyphs_u8` kept only counters).
+        is_enclosed_bubble_bg = False
         largest_encl_share = float(max_encl_cc_area) / float(max(1, encl_area))
         if largest_encl_share >= 0.80:
             filled_encl = _fill_holes_u8(whole_enclosed)
@@ -719,41 +720,69 @@ def _detect_enclosed_outlined(
                 if not is_enclosed_bubble_bg and span_ratio > 1.05 and encl_to_band_ratio >= 2.5:
                     if float(np.count_nonzero(band_in_block & encl_holes)) / float(band_area) >= 0.30:
                         is_enclosed_bubble_bg = True
-                if not is_enclosed_bubble_bg and local_bubble_u8 is not None:
-                    bub_bool = local_bubble_u8 > 0
-                    we_bool = whole_enclosed > 0
-                    we_in_bub = int(np.count_nonzero(we_bool & bub_bool))
-                    bub_in_blk = bub_bool & inside
-                    n_bub_in_blk = int(np.count_nonzero(bub_in_blk))
-                    if we_in_bub >= 0.70 * encl_area and n_bub_in_blk >= 24:
-                        _, blbl_b, bstats_b, _ = cv2.connectedComponentsWithStats(
-                            local_bubble_u8, connectivity=8
-                        )
-                        hit_b = set(np.unique(blbl_b[we_bool & bub_bool]).tolist())
-                        hit_b.discard(0)
-                        touched_bub_area = sum(int(bstats_b[bi, cv2.CC_STAT_AREA]) for bi in hit_b)
-                        if (
-                            touched_bub_area > 0
-                            and we_in_bub >= 0.50 * touched_bub_area
-                            and int(np.count_nonzero(we_bool & bub_in_blk)) >= 0.60 * n_bub_in_blk
-                        ):
-                            is_enclosed_bubble_bg = True
-                if is_enclosed_bubble_bg:
-                    continue
+        # Also reject enclosed bubble interior when a stroke splits a narrow speech
+        # bubble into 2+ white fragments (where largest_encl_share < 0.80 or a
+        # glyph touches the bubble wall so encl_holes < 12).
+        if not is_enclosed_bubble_bg and local_bubble_u8 is not None:
+            bub_bool = local_bubble_u8 > 0
+            we_bool = whole_enclosed > 0
+            we_in_bub = int(np.count_nonzero(we_bool & bub_bool))
+            bub_in_blk = bub_bool & inside
+            n_bub_in_blk = int(np.count_nonzero(bub_in_blk))
+            if we_in_bub >= 0.70 * encl_area and n_bub_in_blk >= 24:
+                _, blbl_b, bstats_b, _ = cv2.connectedComponentsWithStats(
+                    local_bubble_u8, connectivity=8
+                )
+                hit_b = set(np.unique(blbl_b[we_bool & bub_bool]).tolist())
+                hit_b.discard(0)
+                touched_bub_area = sum(int(bstats_b[bi, cv2.CC_STAT_AREA]) for bi in hit_b)
+                if (
+                    touched_bub_area > 0
+                    and we_in_bub >= 0.50 * touched_bub_area
+                    and int(np.count_nonzero(we_bool & bub_in_blk)) >= 0.60 * n_bub_in_blk
+                ):
+                    is_enclosed_bubble_bg = True
+        if is_enclosed_bubble_bg:
+            continue
 
         if solidities and internal_holes <= max(2, len(solidities) // 4):
             med_sol = float(np.median(solidities))
             if med_sol >= 0.80:
                 # A hollow counter inside a plain letter is the background paper
-                # showing through the hole. If the enclosed ink color differs
-                # substantially from the crop border background (e.g., black
-                # ellipsis dots "……" with white outline over mid-gray art), it
-                # cannot be hollow counters of plain white lettering.
-                border_rgb_pts = np.concatenate(
-                    [crop_rgb[0, :], crop_rgb[-1, :], crop_rgb[:, 0], crop_rgb[:, -1]],
-                    axis=0,
-                )
-                outer_bg_rgb = _dominant_rgb(border_rgb_pts)
+                # showing through the hole. Sample the immediate background paper
+                # right outside the candidate lettering (preferring the bubble's
+                # own interior when present) rather than the distant crop border,
+                # which falls outside narrow speech bubbles onto dark page art.
+                # If the enclosed ink color still differs substantially from that
+                # immediate paper (e.g., black ellipsis dots "……" with white
+                # outline over mid-gray art), it cannot be hollow counters.
+                cand_body = (whole_enclosed > 0) | band_in_block
+                near_outer_bg = (
+                    cv2.dilate(
+                        cand_body.astype(np.uint8) * 255,
+                        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11)),
+                    )
+                    > 0
+                ) & (~cand_body)
+                if local_bubble_u8 is not None:
+                    bub_near_bg = near_outer_bg & (local_bubble_u8 > 0)
+                    if int(np.count_nonzero(bub_near_bg)) >= 24:
+                        outer_bg_pts = crop_rgb[bub_near_bg]
+                    elif int(np.count_nonzero(near_outer_bg)) >= 24:
+                        outer_bg_pts = crop_rgb[near_outer_bg]
+                    else:
+                        outer_bg_pts = np.concatenate(
+                            [crop_rgb[0, :], crop_rgb[-1, :], crop_rgb[:, 0], crop_rgb[:, -1]],
+                            axis=0,
+                        )
+                elif int(np.count_nonzero(near_outer_bg)) >= 24:
+                    outer_bg_pts = crop_rgb[near_outer_bg]
+                else:
+                    outer_bg_pts = np.concatenate(
+                        [crop_rgb[0, :], crop_rgb[-1, :], crop_rgb[:, 0], crop_rgb[:, -1]],
+                        axis=0,
+                    )
+                outer_bg_rgb = _dominant_rgb(outer_bg_pts)
                 encl_matches_outer_bg = _max_channel_diff(raw_stroke_med, outer_bg_rgb) <= 55
                 if encl_matches_outer_bg:
                     dt_in_encl = cv2.distanceTransform(glyphs_u8, cv2.DIST_L2, 5)
@@ -1121,13 +1150,59 @@ def estimate_text_color(
             )
 
     # --- Stage 2: Plain lettering (or outline merged with background / with fill) ---
+    # Align with koharu_layout_highres._determine_light_ink: when the text sits
+    # inside a known speech bubble, keep paper sampling inside that bubble's own
+    # eroded interior so narrow white bubbles surrounded by dark art/hair cannot
+    # spill `around_mask` outside the bubble outline and invert fg/bg colors.
+    inner_bubble_bool: Optional[np.ndarray] = None
+    if local_bubble_u8 is not None:
+        poly_bool = poly_u8 > 0
+        n_poly = int(np.count_nonzero(poly_bool))
+        if n_poly >= 16:
+            bub_bool = local_bubble_u8 > 0
+            if float(np.count_nonzero(poly_bool & bub_bool)) >= 0.55 * float(n_poly):
+                _, blbl = cv2.connectedComponents(local_bubble_u8, connectivity=8)
+                hit_ids = set(np.unique(blbl[poly_bool & bub_bool]).tolist())
+                hit_ids.discard(0)
+                if hit_ids:
+                    own_bub_u8 = np.isin(blbl, list(hit_ids)).astype(np.uint8) * 255
+                    dt_bub = cv2.distanceTransform(own_bub_u8, cv2.DIST_L2, 3)
+                    max_dt = float(dt_bub.max())
+                    # Peel 2..6px inward to strip both the bubble outline stroke
+                    # and RF-DETR 480->1920 mask quantization overhang.
+                    inward = min(6.0, max(2.0, 0.22 * max_dt))
+                    shrunk = dt_bub > inward
+                    if int(np.count_nonzero(shrunk)) >= 64:
+                        inner_bubble_bool = shrunk
+                    elif int(np.count_nonzero(dt_bub > 1.0)) >= 48:
+                        inner_bubble_bool = dt_bub > 1.0
+                    else:
+                        inner_bubble_bool = own_bub_u8 > 0
+
     ring_r = max(3, min(10, int(round(0.22 * char_size))))
     k_ring = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * ring_r + 1, 2 * ring_r + 1))
     local_around_mask = (cv2.dilate(block_u8, k_ring) > 0) & (block_u8 == 0)
     outside_block = block_u8 == 0
-    around_mask = (
-        local_around_mask if int(np.count_nonzero(local_around_mask)) >= 24 else outside_block
-    )
+    if inner_bubble_bool is not None:
+        n_inner_bub = int(np.count_nonzero(inner_bubble_bool))
+        min_bub_ring = max(64, int(0.08 * n_inner_bub))
+        bub_local_around = local_around_mask & inner_bubble_bool
+        bub_outside = outside_block & inner_bubble_bool
+        bub_box = (poly_u8 > 0) & inner_bubble_bool
+        if int(np.count_nonzero(bub_local_around)) >= min_bub_ring:
+            around_mask = bub_local_around
+        elif int(np.count_nonzero(bub_outside)) >= min_bub_ring:
+            around_mask = bub_outside
+        elif int(np.count_nonzero(bub_box)) >= 24:
+            around_mask = bub_box
+        else:
+            around_mask = (
+                local_around_mask if int(np.count_nonzero(local_around_mask)) >= 24 else outside_block
+            )
+    else:
+        around_mask = (
+            local_around_mask if int(np.count_nonzero(local_around_mask)) >= 24 else outside_block
+        )
 
     if int(np.count_nonzero(around_mask)) >= 16:
         around_pixels = crop[around_mask]
