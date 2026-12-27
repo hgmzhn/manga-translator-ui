@@ -118,6 +118,8 @@ class _RegionPlan:
     balloon_group_id: int
     bubble_field: Optional[_BubbleDistanceField]
     anchor_mode: str
+    bubble_crop: Optional[BubbleMaskCrop] = None
+    ocr_polygon: Optional[np.ndarray] = None
     bubble_local_center: Optional[Tuple[float, float]] = None
     center_override: Optional[Tuple[float, float]] = None
     chosen_font_size: int = 12
@@ -327,6 +329,27 @@ def _bubble_crop_center(crop: Optional[BubbleMaskCrop]) -> Optional[Tuple[float,
     if m00 <= 0.0:
         return None
     return (float(crop.x0) + float(moments["m10"]) / m00, float(crop.y0) + float(moments["m01"]) / m00)
+
+
+def _plan_ocr_polygon(region: TextBlock) -> Optional[np.ndarray]:
+    """提取区域原始 OCR 框的 (N, 2) float32 凸多边形，供偏移平移前的碰撞防护使用。"""
+    try:
+        min_rect = getattr(region, "min_rect", None)
+        if min_rect is not None:
+            pts = np.asarray(min_rect, dtype=np.float32).reshape(-1, 2)
+            if pts.shape[0] >= 3 and np.all(np.isfinite(pts)):
+                return pts
+    except (TypeError, ValueError):
+        pass
+    try:
+        xyxy = getattr(region, "xyxy", None)
+        if xyxy is not None and len(xyxy) == 4:
+            x0, y0, x1, y1 = map(float, xyxy)
+            if x1 > x0 and y1 > y0:
+                return np.array([[x0, y0], [x1, y0], [x1, y1], [x0, y1]], dtype=np.float32)
+    except (TypeError, ValueError):
+        pass
+    return None
 
 
 def _measure_world_geometry(
@@ -805,6 +828,8 @@ def plan_page_font_layout(
                 balloon_group_id=group_id,
                 bubble_field=bfield,
                 anchor_mode=eff_anchor,
+                bubble_crop=rcrop if in_bubble else None,
+                ocr_polygon=_plan_ocr_polygon(region),
                 bubble_local_center=bubble_local_center,
             )
         )
@@ -815,6 +840,19 @@ def plan_page_font_layout(
 
     if not plans:
         return
+
+    # 共享气泡防吸附护栏：若某块用于计算 bubble_local_center 的气泡掩码内还包含其他文本块
+    # （例如相邻椭圆气泡与白方框在二值 bubble_mask 中粘连，或侧框边角蹭到主气泡粗掩码），
+    # 则该掩码质心属于共享区域而非本块独享中心，禁止向其平移，避免吸附重叠到隔壁对白上。
+    for p in plans:
+        if p.bubble_local_center is None or p.bubble_crop is None:
+            continue
+        for other in plans:
+            if other.index == p.index:
+                continue
+            if _ocr_box_bubble_coverage(other.region, p.bubble_crop, (img_h, img_w)) >= 0.20:
+                p.bubble_local_center = None
+                break
 
     # ------------------------------------------------------------------
     # Step 1: 计算页级基准字号 page_size（仅统计气泡内常规对白，无气泡时回退全部非 SFX 文本）
@@ -989,8 +1027,23 @@ def plan_page_font_layout(
                     if (
                         cand_fs is not None
                         and cand_dst is not None
+                        and cand_polys
                         and (not fitted_in_bubble or cand_fs > int(held_fs) + min_gain)
                     ):
+                        # 禁止平移后的文本与同页其他区域的已排多边形或原始 OCR 框发生碰撞
+                        cand_pad = float(cand_fs) * _COLLISION_INFLATE_EM
+                        collides_peer = False
+                        for other in plans:
+                            if other.index == p.index:
+                                continue
+                            peer_polys = other.line_polygons or (
+                                [other.ocr_polygon] if other.ocr_polygon is not None else []
+                            )
+                            if peer_polys and _polys_overlap(cand_polys, peer_polys, pad=cand_pad):
+                                collides_peer = True
+                                break
+                        if collides_peer:
+                            continue
                         old_fs = held_fs
                         held_fs, held_dst, held_polys = cand_fs, cand_dst, cand_polys
                         fitted_in_bubble = True
@@ -1081,12 +1134,66 @@ def plan_page_font_layout(
 
         orig_anchor = p.anchor_mode
         orig_fs = p.chosen_font_size
+        orig_center_override = p.center_override
 
         # 二分下限放开至 1px：始终找到最大的无重叠/不出界字号，避免卡在半字号导致直接保留越界原字号
         best_fs, best_dst, best_polys = _search_clear_font(
             p, orig_fs - 1, _HARD_MIN_FONT_SIZE, config, resolve_center_fn, is_clear_base
         )
         best_anchor = orig_anchor
+        best_center_override = orig_center_override
+
+        # 若当前块使用了 bubble-center 平移却引发碰撞，尝试撤回中心偏移回到原 OCR 框中心避让
+        if orig_center_override is not None:
+            p.center_override = None
+            revert_candidates = (orig_anchor, "top") if orig_anchor == "center" else (orig_anchor, "center")
+            try:
+                for rev_anchor in revert_candidates:
+                    p.anchor_mode = rev_anchor
+                    r_fs, r_dst, r_polys = _search_clear_font(
+                        p,
+                        orig_fs,
+                        _HARD_MIN_FONT_SIZE,
+                        config,
+                        resolve_center_fn,
+                        is_clear_base,
+                        try_hi_first=True,
+                    )
+                    if r_fs is not None and r_dst is not None and (best_fs is None or r_fs >= best_fs):
+                        best_fs, best_dst, best_polys = r_fs, r_dst, r_polys
+                        best_anchor = rev_anchor
+                        best_center_override = None
+                if best_fs is None and require_bubble_fit:
+                    # 极端情况：原 OCR 中心略偏出截断气泡边缘，且在偏移中心无法无碰撞缩字；
+                    # 宁可放宽严格气泡内约束回到原 OCR 中心，也绝不留在偏移位置叠压邻居。
+                    def _is_clear_no_bubble(polys: List[np.ndarray], cur_pad: float) -> bool:
+                        if not _polys_within_page(polys, img_w, img_h, margin=0.0):
+                            return False
+                        for oi, other in enumerate(plans):
+                            if oi == pi or not other.line_polygons:
+                                continue
+                            if _polys_overlap(polys, other.line_polygons, pad=cur_pad):
+                                return False
+                        return True
+
+                    for rev_anchor in revert_candidates:
+                        p.anchor_mode = rev_anchor
+                        r_fs, r_dst, r_polys = _search_clear_font(
+                            p,
+                            orig_fs,
+                            _HARD_MIN_FONT_SIZE,
+                            config,
+                            resolve_center_fn,
+                            _is_clear_no_bubble,
+                            try_hi_first=True,
+                        )
+                        if r_fs is not None and r_dst is not None and (best_fs is None or r_fs > best_fs):
+                            best_fs, best_dst, best_polys = r_fs, r_dst, r_polys
+                            best_anchor = rev_anchor
+                            best_center_override = None
+            finally:
+                p.anchor_mode = orig_anchor
+                p.center_override = orig_center_override
 
         # 自由文字/SFX 在 top 锚点下若因贴顶边或紧贴上方文字被迫大幅缩字，尝试切换 center 锚点以保留可读字号
         center_trigger = max(_MIN_FONT_SIZE, int(round(float(orig_fs) * 0.75)))
@@ -1140,13 +1247,19 @@ def plan_page_font_layout(
                     best_anchor = cand_anchor
 
         if best_fs is not None and best_dst is not None:
-            if best_anchor != orig_anchor:
+            if best_center_override != orig_center_override:
+                logger.debug(
+                    f"[PAGE_FONT] clear region={p.index}: reverted center_override, "
+                    f"anchor {orig_anchor}->{best_anchor}, {orig_fs} -> {best_fs}"
+                )
+            elif best_anchor != orig_anchor:
                 logger.debug(
                     f"[PAGE_FONT] clear region={p.index}: anchor {orig_anchor}->{best_anchor}, {orig_fs} -> {best_fs}"
                 )
             else:
                 logger.debug(f"[PAGE_FONT] clear region={p.index}: {orig_fs} -> {best_fs}")
             p.anchor_mode = best_anchor
+            p.center_override = best_center_override
             p.chosen_font_size = int(best_fs)
             p.chosen_dst_points = best_dst
             p.line_polygons = best_polys

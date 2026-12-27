@@ -711,3 +711,101 @@ def test_text_color_mode_config_validation_and_locales():
         i for i, item in enumerate(items) if isinstance(item, dict) and item.get("kind") == "divider" and item.get("title") == "Advanced"
     )
     assert items.index("ocr.text_color_mode") > advanced_idx
+
+
+def test_pixel_estimator_bubble_mask_prevents_narrow_bubble_inversion():
+    # 1. Narrow vertical white speech bubble on pitch-black background (matching
+    #    both exact and coarse +3px RF-DETR 480->1920 bubble masks, with tight,
+    #    wide-dilated, or absent page_mask) must keep black ink.
+    img = np.full((240, 180, 3), 12, dtype=np.uint8)
+    cv2.ellipse(img, (90, 120), (20, 56), 0, 0, 360, (252, 252, 252), -1)
+    cv2.ellipse(img, (90, 120), (20, 56), 0, 0, 360, (10, 10, 10), 4)
+    for y, ch in ((96, "H"), (126, "A"), (154, "O")):
+        cv2.putText(img, ch, (77, y), cv2.FONT_HERSHEY_SIMPLEX, 0.85, (10, 10, 10), 3, cv2.LINE_AA)
+    pts = np.array([[71, 68], [109, 68], [109, 168], [71, 168]], dtype=np.int32)
+    pm = np.zeros((240, 180), dtype=np.uint8)
+    for y, ch in ((96, "H"), (126, "A"), (154, "O")):
+        cv2.putText(pm, ch, (77, y), cv2.FONT_HERSHEY_SIMPLEX, 0.85, 255, 7, cv2.LINE_AA)
+    pm_koharu = cv2.dilate(pm, np.ones((9, 9), dtype=np.uint8))
+    pm_wide = cv2.dilate(pm, np.ones((17, 17), dtype=np.uint8))
+
+    bm_exact = np.zeros((240, 180), dtype=np.uint8)
+    cv2.ellipse(bm_exact, (90, 120), (18, 54), 0, 0, 360, 255, -1)
+    # Adjacent dark bubble nearby in the same bubble_mask must NOT contaminate this bubble.
+    cv2.ellipse(bm_exact, (152, 120), (22, 54), 0, 0, 360, 255, -1)
+
+    bm_coarse = np.zeros((240, 180), dtype=np.uint8)
+    cv2.ellipse(bm_coarse, (90, 120), (23, 59), 0, 0, 360, 255, -1)
+    cv2.ellipse(bm_coarse, (152, 120), (22, 54), 0, 0, 360, 255, -1)
+
+    for bm_name, bm_arg in (("exact", bm_exact), ("coarse", bm_coarse)):
+        for pm_name, pm_arg in (("none", None), ("koharu", pm_koharu), ("wide", pm_wide)):
+            est = estimate_text_color(img, pts, page_mask=pm_arg, bubble_mask=bm_arg)
+            assert _max_diff(est.fg, (10, 10, 10)) <= 25, f"{bm_name}/{pm_name} -> {est}"
+            assert _max_diff(est.bg, (252, 252, 252)) <= 25
+
+    # 2. Narrow white bubble split into 2 fragments by a horizontal stroke touching
+    #    both walls must still reject enclosed-outline inversion when bubble_mask is present.
+    img_split = img.copy()
+    cv2.line(img_split, (70, 118), (110, 118), (10, 10, 10), 4)
+    for bm_arg in (bm_exact, bm_coarse):
+        for pm_arg in (None, pm_koharu):
+            est_sp = estimate_text_color(img_split, pts, page_mask=pm_arg, bubble_mask=bm_arg)
+            assert _max_diff(est_sp.fg, (10, 10, 10)) <= 25, f"split -> {est_sp}"
+
+    # 3. Narrow black speech bubble on bright white page must keep white ink.
+    img_bk = np.full((240, 180, 3), 250, dtype=np.uint8)
+    cv2.ellipse(img_bk, (90, 120), (20, 56), 0, 0, 360, (14, 14, 14), -1)
+    for y, ch in ((96, "H"), (126, "A"), (154, "O")):
+        cv2.putText(img_bk, ch, (77, y), cv2.FONT_HERSHEY_SIMPLEX, 0.85, (250, 250, 250), 3, cv2.LINE_AA)
+    for bm_arg in (bm_exact, bm_coarse):
+        for pm_arg in (None, pm_koharu):
+            est_bk = estimate_text_color(img_bk, pts, page_mask=pm_arg, bubble_mask=bm_arg)
+            assert _max_diff(est_bk.fg, (250, 250, 250)) <= 25, f"black bubble -> {est_bk}"
+            assert _max_diff(est_bk.bg, (14, 14, 14)) <= 25
+
+    # 4. Genuine white text with black outline inside a medium white speech bubble
+    #    must remain outlined white-on-black (not suppressed by the bubble guard).
+    img_ol = np.full((200, 200, 3), 20, dtype=np.uint8)
+    cv2.ellipse(img_ol, (100, 100), (62, 74), 0, 0, 360, (252, 252, 252), -1)
+    cv2.ellipse(img_ol, (100, 100), (62, 74), 0, 0, 360, (12, 12, 12), 3)
+    g = np.zeros((200, 200), dtype=np.uint8)
+    cv2.putText(g, "B", (76, 120), cv2.FONT_HERSHEY_SIMPLEX, 1.8, 255, 11, cv2.LINE_AA)
+    halo = cv2.dilate((g > 127).astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
+    img_ol[halo > 0] = (12, 12, 12)
+    img_ol[g > 127] = (252, 252, 252)
+    ys, xs = np.nonzero(halo > 0)
+    pts_ol = np.array(
+        [[xs.min(), ys.min()], [xs.max(), ys.min()], [xs.max(), ys.max()], [xs.min(), ys.max()]],
+        dtype=np.int32,
+    )
+    bm_ol = np.zeros((200, 200), dtype=np.uint8)
+    cv2.ellipse(bm_ol, (100, 100), (60, 72), 0, 0, 360, 255, -1)
+    est_ol = estimate_text_color(img_ol, pts_ol, page_mask=halo, bubble_mask=bm_ol)
+    assert est_ol.has_outline is True
+    assert _max_diff(est_ol.fg, (252, 252, 252)) <= 20
+    assert _max_diff(est_ol.bg, (12, 12, 12)) <= 20
+
+    # 5. Plain black closed-loop characters ("O8OD" / "1回目♡"-like counters) inside a
+    #    narrow white speech bubble on a pitch-black background must NOT bypass
+    #    Stage 1's anti-counter guard just because the outer crop border is black.
+    for rx_cnt, check_nobm in ((36, False), (46, True)):
+        img_cnt = np.full((340, 220, 3), 15, dtype=np.uint8)
+        cv2.ellipse(img_cnt, (110, 170), (rx_cnt, 148), 0, 0, 360, (252, 252, 252), -1)
+        cv2.ellipse(img_cnt, (110, 170), (rx_cnt, 148), 0, 0, 360, (10, 10, 10), 4)
+        for y, ch in ((108, "O"), (166, "8"), (224, "O"), (276, "D")):
+            cv2.putText(img_cnt, ch, (90, y), cv2.FONT_HERSHEY_SIMPLEX, 1.45, (10, 10, 10), 5, cv2.LINE_AA)
+        pts_cnt = np.array([[110 - rx_cnt + 4, 62], [110 + rx_cnt - 4, 62], [110 + rx_cnt - 4, 290], [110 - rx_cnt + 4, 290]], dtype=np.int32)
+        bm_cnt = np.zeros((340, 220), dtype=np.uint8)
+        cv2.ellipse(bm_cnt, (110, 170), (rx_cnt - 2, 146), 0, 0, 360, 255, -1)
+        bm_text_only = np.zeros((340, 220), dtype=np.uint8)
+        cv2.ellipse(bm_text_only, (110, 170), (rx_cnt - 5, 142), 0, 0, 360, 255, -1)
+        pm_cnt = np.zeros((340, 220), dtype=np.uint8)
+        pm_cnt[(img_cnt[:, :, 0] < 128) & (bm_text_only > 0)] = 255
+        pm_cnt = cv2.dilate(pm_cnt, np.ones((9, 9), dtype=np.uint8))
+        bm_cases = (bm_cnt, None) if check_nobm else (bm_cnt,)
+        for bm_arg in bm_cases:
+            est_cnt = estimate_text_color(img_cnt, pts_cnt, page_mask=pm_cnt, bubble_mask=bm_arg)
+            assert not est_cnt.has_outline, f"rx={rx_cnt} bm={bm_arg is not None} -> {est_cnt}"
+            assert _max_diff(est_cnt.fg, (10, 10, 10)) <= 20
+            assert est_cnt.bg == (255, 255, 255)
