@@ -243,11 +243,14 @@ def test_update_runtime_only_selects_driver_cuda_for_torch_upgrade(monkeypatch):
 def test_cleanup_stale_torchaudio_uninstalls_and_verifies_removal(monkeypatch):
     launch = load_launch("launch_stale_torchaudio_cleanup_test")
     return_codes = iter((0, 1))
+    checked_commands = []
     uninstall_commands = []
 
-    def fake_subprocess_run(*_args, **_kwargs):
+    def fake_subprocess_run(cmd, *_args, **_kwargs):
+        checked_commands.append(cmd)
         return type("Result", (), {"returncode": next(return_codes)})()
 
+    monkeypatch.setattr(launch, "find_uv", lambda: None)
     monkeypatch.setattr(launch.subprocess, "run", fake_subprocess_run)
     monkeypatch.setattr(
         launch,
@@ -256,11 +259,13 @@ def test_cleanup_stale_torchaudio_uninstalls_and_verifies_removal(monkeypatch):
     )
 
     assert launch.cleanup_stale_torchaudio("cpu")
+    assert len(checked_commands) == 2
+    assert all("importlib.metadata" in " ".join(cmd) for cmd in checked_commands)
     assert len(uninstall_commands) == 1
     assert "-m pip uninstall torchaudio -y" in uninstall_commands[0]
 
 
-def test_cleanup_stale_torchaudio_also_cleans_rocm_package(monkeypatch):
+def test_cleanup_stale_torchaudio_uses_uv_when_available(monkeypatch):
     launch = load_launch("launch_rocm_torchaudio_cleanup_test")
     return_codes = iter((0, 1))
     uninstall_commands = []
@@ -268,6 +273,7 @@ def test_cleanup_stale_torchaudio_also_cleans_rocm_package(monkeypatch):
     def fake_subprocess_run(*_args, **_kwargs):
         return type("Result", (), {"returncode": next(return_codes)})()
 
+    monkeypatch.setattr(launch, "find_uv", lambda: '"C:\\tools\\uv.exe"')
     monkeypatch.setattr(launch.subprocess, "run", fake_subprocess_run)
     monkeypatch.setattr(
         launch,
@@ -277,7 +283,8 @@ def test_cleanup_stale_torchaudio_also_cleans_rocm_package(monkeypatch):
 
     assert launch.cleanup_stale_torchaudio("rocm10.2")
     assert len(uninstall_commands) == 1
-    assert "-m pip uninstall torchaudio -y" in uninstall_commands[0]
+    assert '"C:\\tools\\uv.exe" pip uninstall --python' in uninstall_commands[0]
+    assert uninstall_commands[0].endswith(" torchaudio")
 
 
 def test_full_update_cleans_stale_dependencies_when_everything_is_current(monkeypatch):
@@ -465,9 +472,106 @@ def test_prune_unused_rocm_device_packages_respects_user_confirmation(monkeypatc
 
     # Confirmed 'y' uninstalls only unused packages
     monkeypatch.setattr("builtins.input", lambda _prompt="": "y")
+    monkeypatch.setattr(launch, "find_uv", lambda: '"C:\\tools\\uv.exe"')
     assert launch.prune_unused_rocm_device_packages(interactive=True)
     assert len(uninstall_cmds) == 1
+    assert '"C:\\tools\\uv.exe" pip uninstall --python' in uninstall_cmds[0]
     assert "amd-torch-device-gfx1201" in uninstall_cmds[0]
     assert "amd-torch-device-gfx12-0" in uninstall_cmds[0]
     assert "amd-torch-device-gfx1103" not in uninstall_cmds[0]
     assert "amd-torch-device-gfx110x" not in uninstall_cmds[0]
+
+
+def test_build_uninstall_command_prefers_uv_and_falls_back_to_pip(monkeypatch):
+    launch = load_launch("launch_uninstall_cmd_test")
+
+    monkeypatch.setattr(launch, "find_uv", lambda: '"D:\\uv.exe"')
+    uv_cmd = launch.build_uninstall_command(["torch", "torchvision"])
+    assert uv_cmd == f'"D:\\uv.exe" pip uninstall --python "{launch.python}" torch torchvision'
+
+    monkeypatch.setattr(launch, "find_uv", lambda: None)
+    pip_cmd = launch.build_uninstall_command("torch torchvision")
+    assert pip_cmd == f'"{launch.python}" -m pip uninstall torch torchvision -y'
+
+
+def _stub_package_checker(monkeypatch):
+    import sys
+    import types
+
+    build_utils_mod = types.ModuleType("build_utils")
+    checker_mod = types.ModuleType("build_utils.package_checker")
+    checker_mod.check_reqs = lambda _pkgs: True
+    build_utils_mod.package_checker = checker_mod
+    monkeypatch.setitem(sys.modules, "build_utils", build_utils_mod)
+    monkeypatch.setitem(sys.modules, "build_utils.package_checker", checker_mod)
+
+
+def test_prepare_environment_skips_update_prompt_when_rocm102_already_installed(monkeypatch):
+    launch = load_launch("launch_rocm102_skip_prompt_test")
+    args = type("Args", (), {"requirements": "rocm10.2"})()
+
+    _stub_package_checker(monkeypatch)
+    monkeypatch.setattr(launch, "ensure_pytorch_runtime_ready", lambda: True)
+    monkeypatch.setattr(
+        launch,
+        "detect_gpu",
+        lambda: ("AMD", "AMD Radeon 780M Graphics", None, None, None, None),
+    )
+    monkeypatch.setattr(
+        launch.subprocess,
+        "run",
+        lambda *a, **kw: type(
+            "Result",
+            (),
+            {"returncode": 0, "stdout": "installed|2.15.0+rocm10.2.0 (HIP 7.17.26434)\n", "stderr": ""},
+        )(),
+    )
+    monkeypatch.setattr(
+        launch,
+        "detect_installed_pytorch_version",
+        lambda: ("AMD", "ROCm 10.2.0 / HIP 7.17.26434"),
+    )
+    monkeypatch.setattr(launch, "cleanup_stale_torchaudio", lambda _v: True)
+
+    def fail_input(_prompt=""):
+        raise AssertionError("Should not prompt when ROCm 10.2 is already installed")
+
+    monkeypatch.setattr("builtins.input", fail_input)
+
+    use_amd, gfx = launch.prepare_environment(args)
+    assert (use_amd, gfx) == (False, None)
+
+
+def test_prepare_environment_prompts_upgrade_when_legacy_rocm_installed(monkeypatch):
+    launch = load_launch("launch_rocm_legacy_prompt_test")
+    args = type("Args", (), {"requirements": "rocm10.2"})()
+    prompts = []
+
+    _stub_package_checker(monkeypatch)
+    monkeypatch.setattr(launch, "ensure_pytorch_runtime_ready", lambda: True)
+    monkeypatch.setattr(
+        launch,
+        "detect_gpu",
+        lambda: ("AMD", "AMD Radeon 780M Graphics", None, None, None, None),
+    )
+    monkeypatch.setattr(
+        launch.subprocess,
+        "run",
+        lambda *a, **kw: type(
+            "Result",
+            (),
+            {"returncode": 0, "stdout": "installed|2.9.1+rocm7.2.1 (HIP 7.2.53211)\n", "stderr": ""},
+        )(),
+    )
+    monkeypatch.setattr(
+        launch,
+        "detect_installed_pytorch_version",
+        lambda: ("AMD", "ROCm 7.2.1 / HIP 7.2.53211"),
+    )
+    monkeypatch.setattr(launch, "cleanup_stale_torchaudio", lambda _v: True)
+    monkeypatch.setattr("builtins.input", lambda prompt="": prompts.append(prompt) or "n")
+
+    use_amd, gfx = launch.prepare_environment(args)
+    assert (use_amd, gfx) == (False, None)
+    assert len(prompts) == 1
+    assert "ROCm 10.2" in prompts[0]
