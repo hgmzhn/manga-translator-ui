@@ -90,9 +90,11 @@ from manga_translator.utils.path_manager import (
     find_json_path,
     find_paint_overlay_path,
     find_work_image_path,
+    find_yolo_label_path,
     get_inpainted_path,
     get_json_path,
     get_work_dir,
+    get_work_image_path,
     resolve_original_image_path,
 )
 from manga_translator.utils.textblock import apply_saved_render_frame_to_region_dict
@@ -208,6 +210,59 @@ _VALID_UNLOAD_CATEGORIES = (
 )
 _VALID_UNLOAD_CATEGORY_SET = frozenset(_VALID_UNLOAD_CATEGORIES)
 _FORBIDDEN_TRANSLATOR_PARAM_KEYS = frozenset({"save_text_file", "model_dir", "input", "dest"})
+_ALLOWED_OUTPUT_FORMATS = frozenset({"png", "jpg", "jpeg", "webp", "avif", "bmp", "tif", "tiff"})
+_CALLER_CONFIG_STRIPPED_TRANSLATOR_KEYS = frozenset({"user_api_base", "user_api_key", "user_api_model"})
+
+
+def _sanitize_output_format(raw_fmt: Any) -> Optional[str]:
+    """Validate an output format extension strictly against an image allowlist."""
+    text = str(raw_fmt or "").strip()
+    if not text or text == "不指定" or text.lower() == "none":
+        return None
+    if "/" in text or "\\" in text or ".." in text or "\x00" in text:
+        raise ValueError(f"Unsafe output format containing path characters: {raw_fmt!r}")
+    normalized = text.lower().lstrip(".")
+    if normalized not in _ALLOWED_OUTPUT_FORMATS:
+        raise ValueError(
+            f"Unsupported output format {raw_fmt!r}; allowed formats: {sorted(_ALLOWED_OUTPUT_FORMATS)}"
+        )
+    return normalized
+
+
+def _is_inside_directory(path: str, directory: str) -> bool:
+    try:
+        return os.path.commonpath([_real_path_key(path), _real_path_key(directory)]) == _real_path_key(directory)
+    except ValueError:
+        return False
+
+
+def _validate_config_auxiliary_file(
+    raw_path: Any,
+    *,
+    field_name: str,
+    project_root: str,
+    path_allowed_fn: Optional[Callable[[str], bool]],
+    is_caller_config: bool,
+) -> Optional[str]:
+    """Resolve and sandbox-check an auxiliary config file (prompt / pre_dict / post_dict)."""
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return None
+    cleaned = raw_path.strip()
+    if os.path.isabs(cleaned):
+        resolved = os.path.abspath(cleaned)
+    else:
+        app_candidate = os.path.abspath(os.path.join(project_root, cleaned))
+        resolved = app_candidate if os.path.exists(app_candidate) else os.path.abspath(cleaned)
+    if path_allowed_fn is not None:
+        in_allowed = path_allowed_fn(resolved)
+        in_app_dict = (not is_caller_config) and _is_inside_directory(
+            resolved, os.path.join(project_root, "dict")
+        )
+        if not in_allowed and not in_app_dict:
+            raise PermissionError(
+                f"Access denied for {field_name} {resolved!r}: outside allowed roots"
+            )
+    return resolved
 
 # Shared single persistent worker for sync callers invoking rerender_page() from an
 # already-running asyncio event loop (keeps Qt offscreen QGuiApplication bound to one live thread).
@@ -346,13 +401,33 @@ def _atomic_write_json(
     backup: bool = True,
 ) -> Optional[str]:
     helpers = _get_desktop_helpers()
+    directory = os.path.dirname(os.path.abspath(json_path)) or "."
+    os.makedirs(directory, exist_ok=True)
     backup_path = None
     if backup and os.path.exists(json_path):
         backup_path = json_path + ".bak"
-        shutil.copy2(json_path, backup_path)
+        # Write backup atomically via temp + os.replace so a destination symlink is never followed.
+        bak_fd, temp_bak = tempfile.mkstemp(
+            dir=directory,
+            prefix=f".{os.path.basename(backup_path)}.",
+            suffix=".tmp",
+        )
+        try:
+            with open(json_path, "rb") as src_f, os.fdopen(bak_fd, "wb") as dst_f:
+                shutil.copyfileobj(src_f, dst_f)
+                dst_f.flush()
+            try:
+                shutil.copystat(json_path, temp_bak)
+            except OSError:
+                pass
+            _atomic_replace_file(temp_bak, backup_path)
+        except BaseException:
+            try:
+                os.unlink(temp_bak)
+            except OSError:
+                pass
+            raise
 
-    directory = os.path.dirname(os.path.abspath(json_path)) or "."
-    os.makedirs(directory, exist_ok=True)
     fd, temp_path = tempfile.mkstemp(
         dir=directory,
         prefix=f".{os.path.basename(json_path)}.",
@@ -634,10 +709,18 @@ def _decode_rgba_overlay_b64(value: Any) -> Optional[np.ndarray]:
     return None
 
 
-def _load_legacy_paint_overlay(image_path: str) -> Optional[np.ndarray]:
+def _load_legacy_paint_overlay(
+    image_path: str,
+    *,
+    path_allowed_fn: Optional[Callable[[str], bool]] = None,
+) -> Optional[np.ndarray]:
     overlay_path = find_paint_overlay_path(image_path)
     if not overlay_path:
         return None
+    if path_allowed_fn is not None and not path_allowed_fn(overlay_path):
+        raise PermissionError(
+            f"Access denied for paint_overlay {overlay_path!r}: outside allowed roots"
+        )
     try:
         with Image.open(overlay_path) as img:
             img.load()
@@ -658,6 +741,7 @@ def _compose_overlays_onto_base(
     source_path: str,
     *,
     source_alpha: Optional[np.ndarray] = None,
+    path_allowed_fn: Optional[Callable[[str], bool]] = None,
 ) -> Tuple[np.ndarray, Optional[np.ndarray]]:
     """Composite paint, stamp, and paste overlays onto render base in editor order.
 
@@ -670,7 +754,7 @@ def _compose_overlays_onto_base(
 
     paint_arr = _decode_rgba_overlay_b64(image_data.get("paint_overlay"))
     if paint_arr is None:
-        paint_arr = _load_legacy_paint_overlay(source_path)
+        paint_arr = _load_legacy_paint_overlay(source_path, path_allowed_fn=path_allowed_fn)
     if paint_arr is not None:
         overlays.append(paint_arr)
 
@@ -1012,7 +1096,12 @@ def _build_render_config(
     )
 
 
-def _build_full_pipeline_config(raw_config: Dict[str, Any]) -> Config:
+def _build_full_pipeline_config(
+    raw_config: Dict[str, Any],
+    *,
+    path_allowed_fn: Optional[Callable[[str], bool]] = None,
+    is_caller_config: bool = False,
+) -> Config:
     """Build a full ``manga_translator.config.Config`` matching Desktop UI (``app_logic.py``)."""
     project_root = get_application_dir()
     explicit_keys = {"render", "upscale", "translator", "detector", "colorizer", "inpainter", "ocr", "cli"}
@@ -1028,11 +1117,25 @@ def _build_full_pipeline_config(raw_config: Dict[str, Any]) -> Config:
         render_dict["direction"] = _DIRECTION_TO_CONFIG.get(dir_token, "auto")
 
     translator_dict = dict(raw_config.get("translator") or {})
+    if is_caller_config and path_allowed_fn is not None:
+        # Prevent untrusted caller config_path from redirecting host .env API keys to another endpoint.
+        for secret_key in _CALLER_CONFIG_STRIPPED_TRANSLATOR_KEYS:
+            translator_dict.pop(secret_key, None)
+
     hq_prompt_path = translator_dict.get("high_quality_prompt_path")
-    if isinstance(hq_prompt_path, str) and hq_prompt_path.strip() and not os.path.isabs(hq_prompt_path):
-        full_prompt_path = os.path.join(project_root, hq_prompt_path)
-        if os.path.exists(full_prompt_path):
-            translator_dict["high_quality_prompt_path"] = full_prompt_path
+    resolved_prompt = _validate_config_auxiliary_file(
+        hq_prompt_path,
+        field_name="translator.high_quality_prompt_path",
+        project_root=project_root,
+        path_allowed_fn=path_allowed_fn,
+        is_caller_config=is_caller_config,
+    )
+    if resolved_prompt is not None:
+        translator_dict["high_quality_prompt_path"] = resolved_prompt
+    if path_allowed_fn is not None and bool(translator_dict.get("extract_glossary", False)):
+        if not resolved_prompt or not path_allowed_fn(resolved_prompt):
+            # Never allow glossary extraction writes outside allowed_roots.
+            translator_dict["extract_glossary"] = False
 
     upscale_dict = dict(raw_config.get("upscale") or {})
     if "upscale_ratio" in upscale_dict:
@@ -1067,8 +1170,9 @@ def _build_full_pipeline_config(raw_config: Dict[str, Any]) -> Config:
             return cls(**kept)
 
     cli_dict = dict(raw_config.get("cli") or {})
-    # Never invoke interactive Photoshop COM automation from headless MCP/Agent pipeline calls.
+    # Never invoke interactive Photoshop COM automation or write out-of-root verbose debug dumps.
     cli_dict["export_editable_psd"] = False
+    cli_dict["verbose"] = False
 
     return Config(
         render=_safe_section(RenderConfig, render_dict, "render"),
@@ -1088,8 +1192,11 @@ def _build_translator_params(
     *,
     mode: WorkflowMode,
     use_gpu: Optional[bool] = None,
+    path_allowed_fn: Optional[Callable[[str], bool]] = None,
+    is_caller_config: bool = False,
 ) -> Dict[str, Any]:
     """Build ``MangaTranslator(params=...)`` dict aligned with ``app_logic.py`` and ``workflow_stages``."""
+    project_root = get_application_dir()
     params: Dict[str, Any] = {
         k: copy.deepcopy(v)
         for k, v in raw_config.items()
@@ -1106,9 +1213,26 @@ def _build_translator_params(
         else {}
     )
 
+    # Validate pre_dict / post_dict file references against sandbox boundaries.
+    for container in (params, cli_copy):
+        for dict_key in ("pre_dict", "post_dict"):
+            if dict_key in container:
+                resolved_dict = _validate_config_auxiliary_file(
+                    container.get(dict_key),
+                    field_name=dict_key,
+                    project_root=project_root,
+                    path_allowed_fn=path_allowed_fn,
+                    is_caller_config=is_caller_config,
+                )
+                if resolved_dict is not None:
+                    container[dict_key] = resolved_dict
+                else:
+                    container.pop(dict_key, None)
+
     apply_workflow_mode_to_cli(cli_copy, mode)
     cli_copy["save_text"] = True
     cli_copy["export_editable_psd"] = False
+    cli_copy["verbose"] = False
     if use_gpu is not None:
         cli_copy["use_gpu"] = bool(use_gpu)
 
@@ -1126,6 +1250,7 @@ def _build_translator_params(
 
     params["save_text"] = True
     params["export_editable_psd"] = False
+    params["verbose"] = False
     if use_gpu is not None:
         params["use_gpu"] = bool(use_gpu)
     return params
@@ -1236,6 +1361,129 @@ def _clip_mask_to_text_blocks(
         kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
         keep = cv2.dilate(keep, kernel, iterations=1)
     return np.where((mask > 0) & (keep > 0), 255, 0).astype(np.uint8)
+
+
+def _block_world_polygon_mask(
+    block: TextBlock,
+    img_shape: Tuple[int, int],
+) -> np.ndarray:
+    img_h, img_w = int(img_shape[0]), int(img_shape[1])
+    poly_mask = np.zeros((img_h, img_w), dtype=np.uint8)
+    lines = getattr(block, "lines", None)
+    if lines is None or img_h <= 0 or img_w <= 0:
+        return poly_mask
+    try:
+        arr = np.asarray(lines, dtype=np.float64)
+        if arr.ndim == 2 and arr.shape == (4, 2):
+            arr = arr.reshape(1, 4, 2)
+        for poly in arr:
+            pts = np.round(poly).astype(np.int32).reshape((-1, 1, 2))
+            pts[:, :, 0] = np.clip(pts[:, :, 0], 0, img_w - 1)
+            pts[:, :, 1] = np.clip(pts[:, :, 1], 0, img_h - 1)
+            cv2.fillPoly(poly_mask, [pts], 255)
+    except Exception:
+        pass
+    return poly_mask
+
+
+def _partition_refined_mask_blocks(
+    preserved_mask: np.ndarray,
+    text_blocks: Sequence[TextBlock],
+    *,
+    min_covered_pixels: int = 16,
+) -> Tuple[List[TextBlock], List[TextBlock]]:
+    """Split blocks into already-covered vs newly-added/moved/expanded blocks."""
+    img_h, img_w = preserved_mask.shape[:2]
+    covered: list[TextBlock] = []
+    uncovered: list[TextBlock] = []
+    for block in text_blocks:
+        poly_mask = _block_world_polygon_mask(block, (img_h, img_w))
+        if not np.any(poly_mask):
+            continue
+        existing_in_poly = (preserved_mask > 0) & (poly_mask > 0)
+        covered_px = int(np.count_nonzero(existing_in_poly))
+        if covered_px < min_covered_pixels:
+            uncovered.append(block)
+            continue
+        if bool(getattr(block, "_is_custom_box", False)):
+            ys, xs = np.nonzero(existing_in_poly)
+            poly_ys, poly_xs = np.nonzero(poly_mask)
+            roi_w = max(int(poly_xs.max() - poly_xs.min()) + 1, 1)
+            roi_h = max(int(poly_ys.max() - poly_ys.min()) + 1, 1)
+            pad = max(6, int(round(0.08 * min(roi_w, roi_h))))
+            mx0 = max(int(xs.min()) - pad, 0)
+            my0 = max(int(ys.min()) - pad, 0)
+            mx1 = min(int(xs.max()) + 1 + pad, img_w)
+            my1 = min(int(ys.max()) + 1 + pad, img_h)
+            covered_zone = np.zeros((img_h, img_w), dtype=bool)
+            covered_zone[my0:my1, mx0:mx1] = True
+            uncovered_wing_px = int(np.count_nonzero((poly_mask > 0) & (~covered_zone)))
+            if uncovered_wing_px >= min_covered_pixels:
+                uncovered.append(block)
+                continue
+        covered.append(block)
+    return covered, uncovered
+
+
+def _ensure_refined_mask_covers_blocks(
+    refined_mask: np.ndarray,
+    text_blocks: Sequence[TextBlock],
+    *,
+    bubble_mask: Optional[np.ndarray] = None,
+    limit_to_bubble: bool = False,
+) -> np.ndarray:
+    """Guarantee no active world block is silently dropped to 0 pixels by mask refinement."""
+    img_h, img_w = refined_mask.shape[:2]
+    out = np.where(np.asarray(refined_mask) > 0, np.uint8(255), np.uint8(0))
+    missing_blocks: list[TextBlock] = []
+    for block in text_blocks:
+        poly_mask = _block_world_polygon_mask(block, (img_h, img_w))
+        if not np.any(poly_mask):
+            continue
+        if not np.any((out > 0) & (poly_mask > 0)):
+            missing_blocks.append(block)
+    if not missing_blocks:
+        return out
+    fallback_seed = ensure_mask_raw_covers_regions(None, (img_h, img_w), missing_blocks)
+    if limit_to_bubble and bubble_mask is not None and bubble_mask.shape[:2] == (img_h, img_w):
+        clipped = np.zeros_like(fallback_seed)
+        for block in missing_blocks:
+            b_seed = ensure_mask_raw_covers_regions(None, (img_h, img_w), [block])
+            b_in_bubble = np.where((b_seed > 0) & (bubble_mask > 0), np.uint8(255), np.uint8(0))
+            np.maximum(clipped, b_in_bubble if np.any(b_in_bubble) else b_seed, out=clipped)
+        fallback_seed = clipped
+    return np.maximum(out, fallback_seed)
+
+
+def _predict_batch_output_path(source_path: str, save_info: Dict[str, Any]) -> str:
+    """Predict ``MangaTranslator._calculate_output_path`` without creating directories."""
+    parent_dir = os.path.normpath(os.path.dirname(os.path.abspath(source_path)))
+    save_to_source_dir = bool(save_info.get("save_to_source_dir", False))
+    output_folder = str(save_info.get("output_folder") or "")
+    output_format = save_info.get("format")
+    input_folders = save_info.get("input_folders") or set()
+
+    if save_to_source_dir:
+        final_output_dir = os.path.join(parent_dir, WORK_DIR_NAME, "result")
+    else:
+        final_output_dir = output_folder
+        for folder in input_folders:
+            norm_folder = os.path.normpath(str(folder))
+            if parent_dir.startswith(norm_folder):
+                rel = os.path.relpath(parent_dir, norm_folder)
+                if rel == ".":
+                    final_output_dir = os.path.join(output_folder, os.path.basename(norm_folder))
+                else:
+                    final_output_dir = os.path.join(output_folder, os.path.basename(norm_folder), rel)
+                final_output_dir = os.path.normpath(final_output_dir)
+                break
+
+    base_filename, _ = os.path.splitext(os.path.basename(source_path))
+    if output_format and str(output_format).strip() and str(output_format).lower() != "none":
+        output_filename = f"{base_filename}.{str(output_format).strip()}"
+    else:
+        output_filename = os.path.basename(source_path)
+    return os.path.abspath(os.path.join(final_output_dir, output_filename))
 
 
 def _regions_to_text_blocks(
@@ -2226,7 +2474,9 @@ class AgentPageService:
         protected = [
             ("raw source image", source_path),
             ("inpainted base image", find_inpainted_path(source_path)),
+            ("inpainted base image", get_inpainted_path(source_path, create_dir=False)),
             ("editor work image", find_work_image_path(source_path)),
+            ("editor work image", get_work_image_path(source_path, create_dir=False)),
         ]
         for label, target in protected:
             if target and _paths_refer_to_same_file(candidate_output, target):
@@ -2253,12 +2503,9 @@ class AgentPageService:
             self._assert_not_protected_project_image(resolved_out, source_path)
             return resolved_out
 
-        # Determine target format extension
-        fmt = str(cli_cfg.get("format") or "").strip().lower()
-        if not fmt or fmt == "不指定":
-            ext = src_ext.lower().lstrip(".") or "png"
-        else:
-            ext = fmt.lstrip(".")
+        # Determine target format extension (strict allowlist prevents path traversal via cli.format)
+        sanitized_fmt = _sanitize_output_format(cli_cfg.get("format"))
+        ext = sanitized_fmt or (src_ext.lower().lstrip(".") or "png")
 
         target_dir: Optional[str] = None
         if output_dir:
@@ -2269,7 +2516,7 @@ class AgentPageService:
             and not _paths_refer_to_same_file(rendered_hint, source_path)
         ):
             self._assert_not_protected_project_image(rendered_hint, source_path)
-            return os.path.abspath(rendered_hint)
+            return self._assert_path_allowed(rendered_hint, label="output_path")
         elif (
             isinstance(page_data, dict)
             and isinstance(page_data.get("last_export_dir"), str)
@@ -2302,7 +2549,7 @@ class AgentPageService:
             safe_dir = os.path.join(get_work_dir(source_path), "result")
             candidate_file = os.path.join(safe_dir, f"{stem}.{ext}")
             self._assert_not_protected_project_image(candidate_file, source_path)
-        return os.path.abspath(candidate_file)
+        return self._assert_path_allowed(candidate_file, label="output_path")
 
     def _scan_folder_images(
         self,
@@ -2361,6 +2608,7 @@ class AgentPageService:
         json_path = find_json_path(source_path)
         if not json_path:
             return None, None, None, None, 4
+        self._assert_path_allowed(json_path, label="json_path")
         data, indent = helpers.batch_edit_engine.read_json_document(json_path)
         image_key, page_data = _select_page_entry(data, source_path)
         return json_path, data, image_key, page_data, indent
@@ -3192,7 +3440,10 @@ class AgentPageService:
             with open_pil_image(source_path, eager=False) as pil_img:
                 img_w, img_h = pil_img.size
             # Never create directories before validation succeeds (_atomic_write_json creates them).
-            json_path = get_json_path(source_path, create_dir=False)
+            json_path = self._assert_path_allowed(
+                get_json_path(source_path, create_dir=False),
+                label="json_path",
+            )
             image_key = os.path.abspath(source_path)
             full_doc = {
                 image_key: {
@@ -3326,6 +3577,9 @@ class AgentPageService:
         backup_path = None
         if changed:
             assert json_path is not None
+            self._assert_path_allowed(json_path, label="json_path")
+            if backup_flag:
+                self._assert_path_allowed(json_path + ".bak", label="backup_path")
             backup_path = _atomic_write_json(
                 json_path, working_doc, indent=indent, backup=backup_flag
             )
@@ -3432,6 +3686,7 @@ class AgentPageService:
                 page_data,
                 source_path,
                 source_alpha=source_alpha,
+                path_allowed_fn=self._is_path_allowed if self._allowed_roots else None,
             )
 
             mask_arr = _decode_mask_raw(page_data.get("mask_raw"))
@@ -3641,12 +3896,12 @@ class AgentPageService:
         cli_cfg = raw_config.get("cli") if isinstance(raw_config.get("cli"), dict) else {}
         app_cfg = raw_config.get("app") if isinstance(raw_config.get("app"), dict) else {}
 
-        raw_fmt = str(cli_cfg.get("format") or "").strip()
-        output_format = None if (not raw_fmt or raw_fmt == "不指定" or raw_fmt.lower() == "none") else raw_fmt.lower().lstrip(".")
+        output_format = _sanitize_output_format(cli_cfg.get("format"))
 
         source_dir_keys = {_real_path_key(os.path.dirname(p)) for p in source_paths}
         resolved_dir: Optional[str] = None
         save_to_source_dir = False
+        explicit_output_dir = bool(output_dir)
 
         if output_dir:
             checked_out = self._assert_path_allowed(output_dir, label="output_dir")
@@ -3677,12 +3932,29 @@ class AgentPageService:
             resolved_dir = os.path.join(get_work_dir(source_paths[0]), "result")
 
         # Preserve subfolder structure when translating pages from multiple directories into one output_dir,
-        # preventing filename collisions (e.g. ch1/01.png and ch2/01.png).
+        # preventing filename collisions (e.g. ch1/01.png and ch2/01.png) and avoiding non-deterministic
+        # set iteration when directories are nested or share string prefixes.
         input_folders: set[str] = set()
         if not save_to_source_dir and len(source_dir_keys) > 1:
-            unique_dirs = list({os.path.normpath(os.path.dirname(p)) for p in source_paths})
+            unique_dirs = sorted({os.path.normpath(os.path.dirname(p)) for p in source_paths})
             basenames = [os.path.basename(d).casefold() for d in unique_dirs]
-            if len(set(basenames)) == len(unique_dirs):
+            has_duplicate_basenames = len(set(basenames)) != len(unique_dirs)
+            has_nested_or_prefix = False
+            for i, d_a in enumerate(unique_dirs):
+                for d_b in unique_dirs[i + 1 :]:
+                    if d_b.startswith(d_a) or d_a.startswith(d_b):
+                        has_nested_or_prefix = True
+                        break
+                    try:
+                        k_a, k_b = _real_path_key(d_a), _real_path_key(d_b)
+                        if os.path.commonpath([k_a, k_b]) in (k_a, k_b):
+                            has_nested_or_prefix = True
+                            break
+                    except ValueError:
+                        pass
+                if has_nested_or_prefix:
+                    break
+            if not has_duplicate_basenames and not has_nested_or_prefix:
                 input_folders = set(unique_dirs)
             else:
                 try:
@@ -3690,13 +3962,43 @@ class AgentPageService:
                 except ValueError:
                     input_folders = set(unique_dirs)
 
-        return {
+        save_info: Dict[str, Any] = {
             "output_folder": resolved_dir,
             "format": output_format,
             "overwrite": bool(overwrite),
             "input_folders": input_folders,
             "save_to_source_dir": save_to_source_dir,
         }
+
+        def _validate_all_predicted_outputs(info: Dict[str, Any]) -> None:
+            for src in source_paths:
+                pred_out = _predict_batch_output_path(src, info)
+                self._assert_path_allowed(pred_out, label="output_path")
+                if self._allowed_roots and os.path.islink(pred_out):
+                    raise PermissionError(f"Refusing to write through symlink output_path: {pred_out!r}")
+                self._assert_not_protected_project_image(pred_out, src)
+                map_path = os.path.join(os.path.dirname(pred_out), "translation_map.json")
+                self._assert_path_allowed(map_path, label="translation_map")
+                if self._allowed_roots and os.path.islink(map_path):
+                    raise PermissionError(f"Refusing to write through symlink translation_map: {map_path!r}")
+
+        try:
+            _validate_all_predicted_outputs(save_info)
+        except (ValueError, PermissionError):
+            if explicit_output_dir or save_to_source_dir:
+                raise
+            # Implicit default/last output path collided with a protected image or left allowed_roots:
+            # fall back safely to per-source manga_translator_work/result.
+            save_info = {
+                "output_folder": os.path.join(get_work_dir(source_paths[0]), "result"),
+                "format": output_format,
+                "overwrite": bool(overwrite),
+                "input_folders": set(),
+                "save_to_source_dir": True,
+            }
+            _validate_all_predicted_outputs(save_info)
+
+        return save_info
 
     def _draw_page_overlay_safe(
         self,
@@ -3747,12 +4049,25 @@ class AgentPageService:
         source_paths = self._resolve_batch_image_paths(image_paths, output_dir=output_dir)
         for src in source_paths:
             self._assert_path_allowed(get_json_path(src, create_dir=False), label="json_path")
+            self._assert_path_allowed(get_work_image_path(src, create_dir=False), label="work_image_path")
+            yolo_path = find_yolo_label_path(src)
+            if yolo_path:
+                self._assert_path_allowed(yolo_path, label="yolo_label_path")
 
         raw_config = self._load_raw_config_dict(config_path)
         _prepare_phase2_runtime_env(raw_config)
-        cfg = _build_full_pipeline_config(raw_config)
+        path_guard = self._is_path_allowed if self._allowed_roots else None
+        cfg = _build_full_pipeline_config(
+            raw_config,
+            path_allowed_fn=path_guard,
+            is_caller_config=bool(config_path),
+        )
         translator_params = _build_translator_params(
-            raw_config, mode=WorkflowMode.DETECT_ONLY, use_gpu=use_gpu_opt
+            raw_config,
+            mode=WorkflowMode.DETECT_ONLY,
+            use_gpu=use_gpu_opt,
+            path_allowed_fn=path_guard,
+            is_caller_config=bool(config_path),
         )
         # detect_only does not write rendered output images, so output_dir == source_dir must not error.
         save_info = {
@@ -3816,7 +4131,10 @@ class AgentPageService:
 
                         overlay_path = None
                         if draw_overlay_flag and page_data is not None and not ctx_error:
-                            base_for_overlay = _resolve_valid_work_image_path(src, page_data) or src
+                            work_img = _resolve_valid_work_image_path(src, page_data)
+                            if work_img and not self._is_path_allowed(work_img):
+                                work_img = None
+                            base_for_overlay = work_img or src
                             overlay_path = self._draw_page_overlay_safe(
                                 src,
                                 base_image_path=base_for_overlay,
@@ -3907,14 +4225,27 @@ class AgentPageService:
                 "Run run_detect or edit_regions(add) first."
             )
         for src in source_paths:
+            existing_json = find_json_path(src)
+            if existing_json:
+                self._assert_path_allowed(existing_json, label="json_path")
             self._assert_path_allowed(get_json_path(src, create_dir=False), label="json_path")
             self._assert_path_allowed(get_inpainted_path(src, create_dir=False), label="inpainted_path")
+            self._assert_path_allowed(get_work_image_path(src, create_dir=False), label="work_image_path")
 
         raw_config = self._load_raw_config_dict(config_path)
         _prepare_phase2_runtime_env(raw_config)
-        cfg = _build_full_pipeline_config(raw_config)
+        path_guard = self._is_path_allowed if self._allowed_roots else None
+        cfg = _build_full_pipeline_config(
+            raw_config,
+            path_allowed_fn=path_guard,
+            is_caller_config=bool(config_path),
+        )
         translator_params = _build_translator_params(
-            raw_config, mode=WorkflowMode.TRANSLATE_FROM_BOXES, use_gpu=use_gpu_opt
+            raw_config,
+            mode=WorkflowMode.TRANSLATE_FROM_BOXES,
+            use_gpu=use_gpu_opt,
+            path_allowed_fn=path_guard,
+            is_caller_config=bool(config_path),
         )
         save_info = self._build_batch_save_info(
             source_paths, raw_config, output_dir=output_dir, overwrite=overwrite_flag
@@ -4100,6 +4431,8 @@ class AgentPageService:
             )
 
         self._assert_path_allowed(json_path, label="json_path")
+        if backup_flag:
+            self._assert_path_allowed(json_path + ".bak", label="backup_path")
         target_inpainted_path = self._assert_path_allowed(
             get_inpainted_path(source_path, create_dir=False),
             label="inpainted_path",
@@ -4107,7 +4440,12 @@ class AgentPageService:
 
         raw_config = self._load_raw_config_dict(config_path)
         _prepare_phase2_runtime_env(raw_config)
-        cfg = _build_full_pipeline_config(raw_config)
+        path_guard = self._is_path_allowed if self._allowed_roots else None
+        cfg = _build_full_pipeline_config(
+            raw_config,
+            path_allowed_fn=path_guard,
+            is_caller_config=bool(config_path),
+        )
         # Validate and lock in target output path upfront (preserving mapped rendered_hint).
         resolved_output = self._resolve_rerender_output_path(
             source_path,
@@ -4164,9 +4502,16 @@ class AgentPageService:
                             source_rgb, source_alpha = load_image(source_pil)
                             img_h, img_w = source_rgb.shape[:2]
 
-                            # Seed mask from detect_mask_raw (preferred) or clipped existing mask_raw.
+                            # Seed mask from detect_mask_raw (preferred) or existing mask_raw.
+                            has_detect_mask_raw = page_data.get("detect_mask_raw") is not None
+                            already_refined_only = (
+                                not has_detect_mask_raw
+                                and page_data.get("mask_raw") is not None
+                                and bool(page_data.get("mask_is_refined", False))
+                            )
+                            old_mask = None
                             base_seed_mask = None
-                            if page_data.get("detect_mask_raw") is not None:
+                            if has_detect_mask_raw:
                                 base_seed_mask = _decode_mask_raw(page_data.get("detect_mask_raw"))
                                 if base_seed_mask is not None and base_seed_mask.shape[:2] != (img_h, img_w):
                                     base_seed_mask = cv2.resize(
@@ -4174,16 +4519,12 @@ class AgentPageService:
                                     )
                             elif page_data.get("mask_raw") is not None:
                                 old_mask = _decode_mask_raw(page_data.get("mask_raw"))
-                                if old_mask is not None:
-                                    if old_mask.shape[:2] != (img_h, img_w):
-                                        old_mask = cv2.resize(
-                                            old_mask, (img_w, img_h), interpolation=cv2.INTER_NEAREST
-                                        )
+                                if old_mask is not None and old_mask.shape[:2] != (img_h, img_w):
+                                    old_mask = cv2.resize(
+                                        old_mask, (img_w, img_h), interpolation=cv2.INTER_NEAREST
+                                    )
+                                if old_mask is not None and not already_refined_only:
                                     base_seed_mask = _clip_mask_to_text_blocks(old_mask, inpaint_blocks)
-
-                            seed_mask = ensure_mask_raw_covers_regions(
-                                base_seed_mask, (img_h, img_w), inpaint_blocks
-                            )
 
                             bubble_mask = None
                             if page_data.get("detect_bubble_mask") is not None:
@@ -4196,7 +4537,11 @@ class AgentPageService:
                             from manga_translator.manga_translator import MangaTranslator
 
                             translator_params = _build_translator_params(
-                                raw_config, mode=WorkflowMode.INPAINT_ONLY, use_gpu=use_gpu_opt
+                                raw_config,
+                                mode=WorkflowMode.INPAINT_ONLY,
+                                use_gpu=use_gpu_opt,
+                                path_allowed_fn=path_guard,
+                                is_caller_config=bool(config_path),
                             )
                             translator = MangaTranslator(params=translator_params)
 
@@ -4206,14 +4551,14 @@ class AgentPageService:
                             ctx.img_rgb = source_rgb
                             ctx.img_alpha = source_alpha
                             ctx.text_regions = inpaint_blocks
-                            ctx.mask_raw = seed_mask
                             ctx.bubble_mask = bubble_mask
                             ctx.detected_panels = parse_detected_panels(page_data.get("detect_panels"))
                             ctx.config = cfg
                             ctx.verbose = False
 
+                            limit_to_bubble = bool(getattr(cfg.ocr, "limit_mask_dilation_to_bubble_mask", False))
                             needs_bubble = (
-                                bool(getattr(cfg.ocr, "limit_mask_dilation_to_bubble_mask", False))
+                                limit_to_bubble
                                 or bool(getattr(cfg.ocr, "use_model_bubble_repair_intersection", False))
                                 or bool(getattr(cfg.inpainter, "solid_fill_pure_bubbles", False))
                             )
@@ -4223,17 +4568,68 @@ class AgentPageService:
                                 except Exception as bubble_exc:
                                     logger.warning("Bubble cache priming failed during re_inpaint_page: %s", bubble_exc)
 
-                            refined_mask = await translator._run_mask_refinement(cfg, ctx)
-                            if refined_mask is None or not np.any(refined_mask):
-                                # Safe fallback clipped strictly to current world boxes so deleted boxes are never re-erased.
-                                clipped_seed = _clip_mask_to_text_blocks(seed_mask, inpaint_blocks, pad_px=0)
-                                ctx.mask_raw = ensure_mask_raw_covers_regions(
-                                    clipped_seed, (img_h, img_w), inpaint_blocks
+                            if already_refined_only and old_mask is not None:
+                                # Existing mask_raw is already refined/dilated (detect_mask_raw absent):
+                                # preserve clipped pixels for already-covered boxes (prevents double dilation
+                                # and prevents complete_mask from dropping rotated boxes), and refine only
+                                # newly added / moved / expanded boxes.
+                                preserved_mask = _clip_mask_to_text_blocks(old_mask, inpaint_blocks, pad_px=0)
+                                _, uncovered_blocks = _partition_refined_mask_blocks(preserved_mask, inpaint_blocks)
+                                if uncovered_blocks:
+                                    uncovered_existing = _clip_mask_to_text_blocks(
+                                        old_mask, uncovered_blocks, pad_px=0
+                                    )
+                                    uncovered_seed = ensure_mask_raw_covers_regions(
+                                        uncovered_existing, (img_h, img_w), uncovered_blocks
+                                    )
+                                    ctx.text_regions = uncovered_blocks
+                                    ctx.mask_raw = uncovered_seed
+                                    new_refined = await translator._run_mask_refinement(cfg, ctx)
+                                    if new_refined is None or not np.any(new_refined):
+                                        fallback_fn = getattr(translator, "_fallback_simple_mask_dilation", None)
+                                        new_refined = fallback_fn(cfg, ctx) if callable(fallback_fn) else None
+                                        if new_refined is None or not np.any(new_refined):
+                                            new_refined = uncovered_seed
+                                    new_refined = _ensure_refined_mask_covers_blocks(
+                                        new_refined,
+                                        uncovered_blocks,
+                                        bubble_mask=ctx.bubble_mask,
+                                        limit_to_bubble=limit_to_bubble,
+                                    )
+                                    refined_mask = np.maximum(preserved_mask, new_refined)
+                                    ctx.text_regions = inpaint_blocks
+                                    ctx.mask_raw = np.maximum(preserved_mask, uncovered_seed)
+                                else:
+                                    refined_mask = preserved_mask
+                                    ctx.mask_raw = preserved_mask
+                                refined_mask = _ensure_refined_mask_covers_blocks(
+                                    refined_mask,
+                                    inpaint_blocks,
+                                    bubble_mask=ctx.bubble_mask,
+                                    limit_to_bubble=limit_to_bubble,
                                 )
-                                fallback_fn = getattr(translator, "_fallback_simple_mask_dilation", None)
-                                refined_mask = fallback_fn(cfg, ctx) if callable(fallback_fn) else None
+                            else:
+                                seed_mask = ensure_mask_raw_covers_regions(
+                                    base_seed_mask, (img_h, img_w), inpaint_blocks
+                                )
+                                ctx.mask_raw = seed_mask
+                                refined_mask = await translator._run_mask_refinement(cfg, ctx)
                                 if refined_mask is None or not np.any(refined_mask):
-                                    refined_mask = ctx.mask_raw
+                                    # Safe fallback clipped strictly to current world boxes so deleted boxes are never re-erased.
+                                    clipped_seed = _clip_mask_to_text_blocks(seed_mask, inpaint_blocks, pad_px=0)
+                                    ctx.mask_raw = ensure_mask_raw_covers_regions(
+                                        clipped_seed, (img_h, img_w), inpaint_blocks
+                                    )
+                                    fallback_fn = getattr(translator, "_fallback_simple_mask_dilation", None)
+                                    refined_mask = fallback_fn(cfg, ctx) if callable(fallback_fn) else None
+                                    if refined_mask is None or not np.any(refined_mask):
+                                        refined_mask = ctx.mask_raw
+                                refined_mask = _ensure_refined_mask_covers_blocks(
+                                    refined_mask,
+                                    inpaint_blocks,
+                                    bubble_mask=ctx.bubble_mask,
+                                    limit_to_bubble=limit_to_bubble,
+                                )
 
                             refined_mask = np.where(np.asarray(refined_mask) > 0, 255, 0).astype(np.uint8)
                             ctx.mask = refined_mask

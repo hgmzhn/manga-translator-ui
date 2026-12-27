@@ -829,11 +829,6 @@ def refresh_about_page_texts(self):
             "Application Directories",
             "Application Directories Subtitle",
         ),
-        (
-            self.about_mcp_card,
-            "MCP / Agent Integration",
-            "MCP Integration Subtitle",
-        ),
         (self.about_links_card, "Web Resources", "Web Resources Subtitle"),
         (
             self.about_sponsor_card,
@@ -843,6 +838,9 @@ def refresh_about_page_texts(self):
     ):
         card._about_title_label.setText(self._t(title_key))
         card._about_subtitle_label.setText(self._t(subtitle_key))
+    if hasattr(self, "about_mcp_card"):
+        self.about_mcp_card._about_title_label.setText(self._t("MCP / Agent Integration"))
+        self.about_mcp_card._about_subtitle_label.setText(self._t("MCP Integration Subtitle"))
     if hasattr(self, "about_mcp_root_input"):
         self.about_mcp_root_input.setPlaceholderText(self._t("MCP Allowed Root Placeholder"))
     if hasattr(self, "about_mcp_browse_button"):

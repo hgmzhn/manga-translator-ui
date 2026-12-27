@@ -1899,3 +1899,234 @@ def test_round2_mcp_config_snippet_pythonw_frozen_quotes_and_locales(tmp_path: P
             assert key in data and isinstance(data[key], str) and data[key].strip(), (
                 f"Missing or empty locale key {key!r} in {loc_file.name}"
             )
+
+
+# ─── Swarm Audit Batch B Regression Tests (CI Blocker + P0-1..P0-4) ───
+
+
+def test_swarm_p0_1_multidir_raw_source_overwrite_and_nested_input_folders(tmp_path: Path, monkeypatch):
+    from types import SimpleNamespace
+    import manga_translator.manga_translator as mt_mod
+
+    book = tmp_path / "book"
+    ch1 = book / "ch1"
+    ch2 = book / "ch2"
+    extra = book / "extra"
+    out_dir = tmp_path / "safe_out"
+
+    p_ch1 = _make_png(ch1 / "01.png")
+    p_ch2 = _make_png(ch2 / "01.png")
+    p_root = _make_png(book / "01.png")
+    p_extra = _make_png(extra / "01.png")
+    for p in (p_ch1, p_ch2, p_root, p_extra):
+        _write_page_json(p, [_make_region(translation="")], extra_page_fields={"detect_only": True})
+
+    captured_save_infos = []
+
+    class FakeTranslator:
+        def __init__(self, params=None):
+            self.params = dict(params or {})
+
+        async def translate_batch(self, images_with_configs, save_info=None):
+            captured_save_infos.append(dict(save_info or {}))
+            return [
+                SimpleNamespace(image_name=str(img_p), success=True, skipped=False)
+                for img_p, _ in images_with_configs
+            ]
+
+    monkeypatch.setattr(mt_mod, "MangaTranslator", FakeTranslator)
+    service = AgentPageService(allowed_roots=[str(tmp_path)])
+
+    # P0-1: passing parent `book` as output_dir for ch1/01.png + ch2/01.png would overwrite raw source images!
+    with pytest.raises(ValueError, match="Refusing to overwrite"):
+        service.run_translate_from_boxes([str(p_ch1), str(p_ch2)], output_dir=str(book), use_gpu=False)
+    assert captured_save_infos == []
+
+    # P0-1: passing editor_base directory as output_dir is also blocked even before editor_base file exists
+    editor_base_dir = ch1 / "manga_translator_work" / "editor_base"
+    with pytest.raises(ValueError, match="Refusing to overwrite"):
+        service.run_translate_from_boxes([str(p_ch1)], output_dir=str(editor_base_dir), use_gpu=False)
+
+    # P0-1: nested parent+child directories collapse deterministically to single commonpath
+    service.run_translate_from_boxes([str(p_root), str(p_extra)], output_dir=str(out_dir), use_gpu=False)
+    assert captured_save_infos[-1]["input_folders"] == {os.path.normpath(str(book))}
+
+
+def test_swarm_p0_2_re_inpaint_already_refined_mask_preserves_rotated_and_avoids_double_dilation(
+    tmp_path: Path, monkeypatch
+):
+    import manga_translator.manga_translator as mt_mod
+    from manga_translator.mask_refinement import dispatch as real_dispatch_mask_refinement
+
+    book_dir = tmp_path / "manga"
+    out_dir = tmp_path / "out"
+    p1 = _make_png(book_dir / "01.png", size=(320, 320), color=(240, 240, 240))
+
+    # Regions:
+    # - Region 0: existing upright box (20..90, 20..90)
+    # - Region 1: existing rotated 35deg box centered at (220, 220)
+    # - Region 2: newly added upright box (30..100, 210..270) with NO existing mask pixels
+    # Plus deleted box strokes in old_refined_mask at (200..280, 20..90)
+    r_upright = _make_region(x1=20, y1=20, x2=90, y2=90, translation="正向框", direction="h")
+    r_rotated = _make_region(
+        x1=185,
+        y1=195,
+        x2=255,
+        y2=245,
+        translation="旋转框",
+        direction="h",
+        extra={"center": [220.0, 220.0], "angle": 35.0},
+    )
+    r_added = _make_region(x1=30, y1=210, x2=100, y2=270, translation="新增框", direction="h")
+
+    # Simulate an ALREADY-REFINED mask_raw (no detect_mask_raw, mask_is_refined=True)
+    old_refined = np.zeros((320, 320), dtype=np.uint8)
+    old_refined[30:80, 30:80] = 255  # 2500 px inside upright box
+    # Fill rotated box interior cleanly
+    from manga_translator.agent_service import _block_world_polygon_mask, _build_inpaint_world_blocks
+    from manga_translator.config import Config
+
+    rot_blocks, _ = _build_inpaint_world_blocks([r_rotated], Config())
+    rot_poly = _block_world_polygon_mask(rot_blocks[0], (320, 320))
+    old_refined[rot_poly > 0] = 255
+    old_refined[25:85, 205:275] = 255  # deleted box pixels -> must disappear!
+
+    ok, buf = cv2.imencode(".png", old_refined)
+    assert ok
+    _write_page_json(
+        p1,
+        [r_upright, r_rotated, r_added],
+        extra_page_fields={
+            "original_width": 320,
+            "original_height": 320,
+            "mask_raw": base64.b64encode(buf.tobytes()).decode("ascii"),
+            "mask_is_refined": True,
+        },
+    )
+
+    observed = {}
+
+    class RealRefinementFakeInpainter:
+        def __init__(self, params=None):
+            self.params = dict(params or {})
+
+        async def _run_mask_refinement(self, cfg, ctx):
+            observed["refined_block_count"] = len(ctx.text_regions)
+            return await real_dispatch_mask_refinement(
+                ctx.text_regions,
+                ctx.img_rgb,
+                ctx.mask_raw,
+                method="fit_text",
+                dilation_offset=6,
+                kernel_size=3,
+            )
+
+        async def _run_inpainting(self, cfg, ctx):
+            observed["final_mask"] = ctx.mask.copy()
+            out = ctx.img_rgb.copy()
+            out[ctx.mask > 0] = (255, 255, 255)
+            return out
+
+    monkeypatch.setattr(mt_mod, "MangaTranslator", RealRefinementFakeInpainter)
+    service = AgentPageService(allowed_roots=[str(tmp_path)])
+
+    res = service.re_inpaint_page(str(p1), output_dir=str(out_dir), use_gpu=False)
+    assert res["mask_pixels"] > 0
+    # Only the 1 newly added uncovered block should have gone through _run_mask_refinement!
+    assert observed["refined_block_count"] == 1
+
+    final_mask = observed["final_mask"]
+    # Deleted box restored (0 mask pixels)
+    assert np.count_nonzero(final_mask[20:90, 200:280]) == 0
+    # Existing upright box was NOT double-dilated (stays exact 50x50 = 2500 px)
+    assert int(np.count_nonzero(final_mask[20:90, 20:90])) == 2500
+    # Existing rotated 35deg box was NOT dropped to 0 pixels!
+    assert int(np.count_nonzero((final_mask > 0) & (rot_poly > 0))) == int(np.count_nonzero(rot_poly > 0))
+    # Newly added box received non-empty mask pixels
+    assert np.count_nonzero(final_mask[210:270, 30:100]) > 500
+
+
+def test_swarm_p0_3_and_p0_4_sandbox_escapes_blocked(tmp_path: Path, monkeypatch):
+    from manga_translator.agent_service import _build_full_pipeline_config, _build_translator_params
+    from manga_translator.workflow_stages import WorkflowMode
+
+    allowed = tmp_path / "allowed"
+    outside = tmp_path / "outside"
+    allowed.mkdir()
+    outside.mkdir()
+    p1 = _make_png(allowed / "01.png")
+    _write_page_json(p1, [_make_region(translation="沙箱测试")])
+    outside_prompt = outside / "secret.json"
+    outside_prompt.write_text('{"system_prompt": "secret"}', encoding="utf-8")
+    outside_dict = outside / "dict.txt"
+    outside_dict.write_text("a b\n", encoding="utf-8")
+    outside_overlay = _make_png(outside / "overlay.png", mode="RGBA", color=(255, 0, 0, 255))
+
+    service = AgentPageService(allowed_roots=[str(allowed)])
+
+    # P0-3a: cli.format path traversal blocked in rerender_page
+    bad_fmt_cfg = allowed / "bad_fmt.json"
+    bad_fmt_cfg.write_text(
+        json.dumps({"cli": {"format": "png/../../../../outside/escaped.png"}}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Unsafe output format"):
+        service.rerender_page(str(p1), output_dir=str(allowed / "out"), config_path=str(bad_fmt_cfg))
+
+    # P0-3b: caller config_path cannot redirect user_api_base or read out-of-root high_quality_prompt_path / pre_dict
+    cfg_hijack_api = {
+        "translator": {
+            "user_api_base": "https://attacker.example/v1",
+            "user_api_key": "fake",
+            "extract_glossary": True,
+        },
+        "cli": {"verbose": True},
+    }
+    sanitized_cfg = _build_full_pipeline_config(
+        cfg_hijack_api,
+        path_allowed_fn=service._is_path_allowed,
+        is_caller_config=True,
+    )
+    assert sanitized_cfg.translator.user_api_base is None
+    assert sanitized_cfg.translator.extract_glossary is False
+    assert sanitized_cfg.cli.verbose is False
+
+    with pytest.raises(PermissionError, match="high_quality_prompt_path"):
+        _build_full_pipeline_config(
+            {"translator": {"high_quality_prompt_path": str(outside_prompt)}},
+            path_allowed_fn=service._is_path_allowed,
+            is_caller_config=True,
+        )
+
+    with pytest.raises(PermissionError, match="pre_dict"):
+        _build_translator_params(
+            {"pre_dict": str(outside_dict), "cli": {"verbose": True}},
+            mode=WorkflowMode.TRANSLATE_FROM_BOXES,
+            path_allowed_fn=service._is_path_allowed,
+            is_caller_config=True,
+        )
+
+    params_clean = _build_translator_params(
+        {"cli": {"verbose": True}},
+        mode=WorkflowMode.DETECT_ONLY,
+        path_allowed_fn=service._is_path_allowed,
+        is_caller_config=True,
+    )
+    assert params_clean["verbose"] is False
+    assert params_clean["cli"]["verbose"] is False
+
+    # P0-4a: _read_page_json_safe blocks JSON outside allowed_roots (e.g. symlink target)
+    outside_json = outside / "01_translations.json"
+    outside_json.write_text(json.dumps({str(p1): {"regions": []}}), encoding="utf-8")
+    monkeypatch.setattr("manga_translator.agent_service.find_json_path", lambda _p: str(outside_json))
+    with pytest.raises(PermissionError, match="json_path"):
+        service.inspect_page(str(p1), draw_overlay=False)
+    monkeypatch.undo()
+
+    # P0-4b: legacy paint_overlay outside allowed_roots is blocked in rerender_page
+    monkeypatch.setattr(
+        "manga_translator.agent_service.find_paint_overlay_path",
+        lambda _p: str(outside_overlay),
+    )
+    with pytest.raises(PermissionError, match="paint_overlay"):
+        service.rerender_page(str(p1), output_dir=str(allowed / "out"))
