@@ -2099,7 +2099,11 @@ AGENT_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 },
                 "apply_text_replacements": {
                     "type": "boolean",
-                    "description": "When true, re-run text replacement rules during rendering (default false).",
+                    "description": (
+                        "When true, run text_replacements.yaml and rich_text_rules.yaml (e.g. vertical ellipsis, "
+                        "rotated tildes, TCY '！？') during rendering. Set true on the first render after "
+                        "skip_translation=true + edit_regions; default false for post-render tweaks."
+                    ),
                     "default": False,
                 },
                 "draw_overlay": {
@@ -2171,8 +2175,8 @@ AGENT_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             "from existing text boxes saved in _translations.json (translate_from_boxes mode, skipping detection). "
             "Use after run_detect + edit_regions box review. "
             "Set skip_translation=true to run local OCR + text color + mask refinement + inpainting only "
-            "(zero external translation API calls), then write translations yourself via edit_regions and "
-            "render via rerender_page(auto_scale_font=true)."
+            "(zero external translation API calls, preserving detect_bubble_mask for balloon_fill), then write "
+            "translations yourself via edit_regions and render via rerender_page(auto_scale_font=true, apply_text_replacements=true)."
         ),
         "inputSchema": {
             "type": "object",
@@ -2215,9 +2219,9 @@ AGENT_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                     "description": (
                         "When true, skip external translation API calls and placeholder text rendering: "
                         "run local OCR, text color estimation, mask refinement, and inpainting only "
-                        "(preserving OCR text in _translations.json so the external agent can translate "
-                        "directly via edit_regions and then call rerender_page with auto_scale_font=true). "
-                        "Default false."
+                        "(preserving OCR text and detect_bubble_mask in _translations.json so the external agent can "
+                        "translate directly via edit_regions and then call rerender_page with auto_scale_font=true "
+                        "and apply_text_replacements=true). Default false."
                     ),
                     "default": False,
                 },
@@ -4707,6 +4711,12 @@ class AgentPageService:
             async with self._acquire_render_lock():
                 translator = None
                 unloaded = None
+                preserved_bubble_masks: Dict[str, Any] = {}
+                if skip_translation_flag:
+                    for src in source_paths:
+                        _, _, _, pre_page_data, _ = self._read_page_json_safe(src)
+                        if isinstance(pre_page_data, dict) and pre_page_data.get("detect_bubble_mask"):
+                            preserved_bubble_masks[_real_path_key(src)] = pre_page_data["detect_bubble_mask"]
                 try:
                     translator = MangaTranslator(params=translator_params)
                     contexts = await translator.translate_batch(
@@ -4726,7 +4736,8 @@ class AgentPageService:
                     failed = 0
 
                     for src in source_paths:
-                        ctx = ctx_by_key.get(_real_path_key(src))
+                        src_key = _real_path_key(src)
+                        ctx = ctx_by_key.get(src_key)
                         ctx_skipped = bool(getattr(ctx, "skipped", False)) if ctx is not None else False
                         ctx_error = (
                             getattr(ctx, "translation_error", None)
@@ -4734,7 +4745,33 @@ class AgentPageService:
                         ) if ctx is not None else "Pipeline returned no result context for this page"
                         ctx_ok = bool(getattr(ctx, "success", False)) if ctx is not None else False
 
-                        json_path, _, _, page_data, _ = self._read_page_json_safe(src)
+                        json_path, full_doc, image_key, page_data, indent = self._read_page_json_safe(src)
+                        # Preserve detect_bubble_mask across skip_translation so deferred
+                        # rerender_page(auto_scale_font=True) still has bubble geometry for balloon_fill.
+                        if (
+                            skip_translation_flag
+                            and not ctx_error
+                            and json_path
+                            and full_doc is not None
+                            and image_key is not None
+                            and isinstance(page_data, dict)
+                            and not page_data.get("detect_bubble_mask")
+                        ):
+                            ctx_bubble = getattr(ctx, "bubble_mask", None) if ctx is not None else None
+                            bubble_b64 = (
+                                encode_single_channel_mask_b64(ctx_bubble)
+                                if ctx_bubble is not None
+                                else None
+                            ) or preserved_bubble_masks.get(src_key)
+                            if bubble_b64:
+                                with self._json_io_lock:
+                                    working_doc = copy.deepcopy(full_doc)
+                                    if isinstance(working_doc.get(image_key), dict):
+                                        working_doc[image_key]["detect_bubble_mask"] = bubble_b64
+                                        _atomic_write_json(
+                                            json_path, working_doc, indent=indent, backup=False
+                                        )
+                                        page_data = working_doc[image_key]
                         out_path = None
                         if not ctx_error and ctx is not None:
                             candidate_out = getattr(ctx, "output_path", None)

@@ -2498,10 +2498,15 @@ def test_run_translate_from_boxes_skip_translation(tmp_path: Path, monkeypatch):
     cfg_path = tmp_path / "cfg.json"
     cfg_path.write_text(json.dumps(raw_cfg), encoding="utf-8")
     p1 = _make_png(book_dir / "01.png", size=(300, 400), color=(240, 240, 240))
+    from manga_translator.utils.box_workflow import encode_single_channel_mask_b64
+
+    bubble_mask_arr = np.zeros((400, 300), dtype=np.uint8)
+    bubble_mask_arr[20:140, 20:200] = 255
+    bubble_mask_b64 = encode_single_channel_mask_b64(bubble_mask_arr)
     _write_page_json(
         p1,
         [_make_region(x1=30, y1=40, x2=180, y2=120, text="", translation="")],
-        extra_page_fields={"detect_only": True},
+        extra_page_fields={"detect_only": True, "detect_bubble_mask": bubble_mask_b64},
     )
 
     captured = []
@@ -2569,6 +2574,11 @@ def test_run_translate_from_boxes_skip_translation(tmp_path: Path, monkeypatch):
     assert params["render"]["renderer"] == "none"
     assert "post_dict" not in params
 
+    # detect_bubble_mask from run_detect is preserved in JSON for deferred balloon_fill rerender
+    saved_doc = json.loads(Path(res["pages"][0]["json_path"]).read_text(encoding="utf-8"))
+    saved_page = next(iter(saved_doc.values()))
+    assert saved_page.get("detect_bubble_mask") == bubble_mask_b64
+
     # Agent writes its own translation via edit_regions and re-renders cleanly onto the inpainted base
     edit_res = service.edit_regions(
         str(p1),
@@ -2577,7 +2587,9 @@ def test_run_translate_from_boxes_skip_translation(tmp_path: Path, monkeypatch):
     assert len(edit_res["updated"]) == 1
     insp = service.inspect_page(str(p1), draw_overlay=False)
     assert insp["regions"][0]["translation"] == "早上好"
-    rerender_res = service.rerender_page(str(p1), auto_scale_font=True)
+    rerender_res = service.rerender_page(
+        str(p1), auto_scale_font=True, apply_text_replacements=True
+    )
     assert rerender_res["used_inpainted_base"] is True
     assert rerender_res["rendered_regions"] == 1
     assert Path(rerender_res["output_path"]).is_file()
