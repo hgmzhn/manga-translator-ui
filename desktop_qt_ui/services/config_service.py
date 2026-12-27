@@ -333,21 +333,30 @@ class ConfigService(QObject):
             for key, value in env_vars.items():
                 merged_env_vars[key] = str(value or "")
 
-        checks = [
-            (
-                "translator",
-                "translator",
-                getattr(config.translator, "translator", None),
-            ),
-            ("ocr", "ocr", getattr(config.ocr, "ocr", None)),
-            ("colorizer", "colorizer", getattr(config.colorizer, "colorizer", None)),
-            ("render", "renderer", getattr(config.render, "renderer", None)),
-        ]
+        from manga_translator.workflow_stages import resolve_workflow_plan
 
-        if bool(getattr(config.ocr, "use_hybrid_ocr", False)):
+        required_sections = resolve_workflow_plan(config).required_api_sections
+        checks = []
+        if "translation" in required_sections:
             checks.append(
-                ("ocr", "secondary_ocr", getattr(config.ocr, "secondary_ocr", None))
+                (
+                    "translator",
+                    "translator",
+                    getattr(config.translator, "translator", None),
+                )
             )
+        if "ocr" in required_sections:
+            checks.append(("ocr", "ocr", getattr(config.ocr, "ocr", None)))
+            if bool(getattr(config.ocr, "use_hybrid_ocr", False)):
+                checks.append(
+                    ("ocr", "secondary_ocr", getattr(config.ocr, "secondary_ocr", None))
+                )
+        if "color" in required_sections:
+            checks.append(
+                ("colorizer", "colorizer", getattr(config.colorizer, "colorizer", None))
+            )
+        if "render" in required_sections:
+            checks.append(("render", "renderer", getattr(config.render, "renderer", None)))
 
         missing: List[Dict[str, Any]] = []
         for section, setting, selected_value in checks:

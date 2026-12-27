@@ -880,3 +880,259 @@ def test_translate_from_boxes_refines_estimated_line_count_after_ocr(tmp_path):
     assert 20 <= by_text[ocr_by_slot[4]].font_size <= 50
 
     assert CommonTranslator._resolve_region_line_count(by_text[ocr_by_slot[5]]) == 1
+
+
+def test_editor_save_with_painted_mask_clears_detect_only_while_empty_mask_keeps_it(tmp_path):
+    from manga_translator.utils.box_workflow import encode_single_channel_mask_b64
+    from services.export_service import ExportService
+    from services.file_list_data_service import is_detect_only_json
+
+    img_path = tmp_path / "draft_mask.png"
+    Image.fromarray(np.full((80, 80, 3), 255, dtype=np.uint8)).save(img_path)
+    json_path = Path(get_json_path(str(img_path), create_dir=True))
+    detect_mask = np.zeros((80, 80), dtype=np.uint8)
+    detect_mask[10:20, 10:20] = 255
+    json_path.write_text(
+        json.dumps(
+            {
+                str(img_path): {
+                    "detect_only": True,
+                    "detect_mask_raw": encode_single_channel_mask_b64(detect_mask),
+                    "regions": [
+                        {
+                            "lines": [_make_rect_pts(10, 10, 40, 30).tolist()],
+                            "center": [25.0, 20.0],
+                            "angle": 0.0,
+                            "text": "",
+                            "translation": "",
+                        }
+                    ],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    export_service = ExportService()
+    regions = [
+        {
+            "lines": [_make_rect_pts(10, 10, 40, 30).tolist()],
+            "center": [25.0, 20.0],
+            "angle": 0.0,
+            "text": "",
+            "translation": "",
+        }
+    ]
+
+    # Saving with an all-zero mask keeps the detect-only draft intact without writing empty mask_raw.
+    export_service.save_editor_project(
+        str(img_path), regions, np.zeros((80, 80), dtype=np.uint8), config={}
+    )
+    saved_zero = next(iter(json.loads(json_path.read_text(encoding="utf-8")).values()))
+    assert saved_zero.get("detect_only") is True
+    assert "mask_raw" not in saved_zero
+    assert saved_zero.get("detect_mask_raw")
+    assert is_detect_only_json(str(json_path)) is True
+
+    # Painting a real mask (even before entering any translation) clears detect_only on disk.
+    painted_mask = np.zeros((80, 80), dtype=np.uint8)
+    painted_mask[15:30, 15:35] = 255
+    export_service.save_editor_project(str(img_path), regions, painted_mask, config={})
+    saved_painted = next(iter(json.loads(json_path.read_text(encoding="utf-8")).values()))
+    assert "mask_raw" in saved_painted
+    assert saved_painted.get("detect_only") is not True
+    assert "detect_only" not in saved_painted
+    assert is_detect_only_json(str(json_path)) is False
+
+
+def test_translate_from_boxes_upscale_ratio_reference_and_font_size_rescaling(tmp_path):
+    # Case 1: Saved JSON already recorded upscale_ratio=2 without detect_mask_raw;
+    # resuming at 200x200 (2x of 100x100) must NOT double-scale boxes to 4x.
+    img_path = tmp_path / "upscaled_no_mask.png"
+    Image.fromarray(np.full((200, 200, 3), 255, dtype=np.uint8)).save(img_path)
+    json_path = Path(get_json_path(str(img_path), create_dir=True))
+    box_2x = _make_rect_pts(40, 40, 120, 90).tolist()
+    json_path.write_text(
+        json.dumps(
+            {
+                str(img_path): {
+                    "detect_only": True,
+                    "original_width": 100,
+                    "original_height": 100,
+                    "upscale_ratio": "x2",
+                    "regions": [
+                        {
+                            "lines": [box_2x],
+                            "center": [80.0, 65.0],
+                            "angle": 0.0,
+                            "font_size": 24,
+                            "text": "こんにちは",
+                            "translation": "",
+                        }
+                    ],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    translator = MangaTranslator(params={"translate_from_boxes": True, "use_gpu": False})
+    cfg = Config()
+    img = Image.open(img_path)
+    img.name = str(img_path)
+    try:
+        ctx = asyncio.run(translator._translate_until_translation(img, cfg))
+    finally:
+        img.close()
+
+    assert len(ctx.text_regions) == 1
+    assert np.allclose(ctx.text_regions[0].lines[0], _make_rect_pts(40, 40, 120, 90), atol=1.0)
+    assert ctx.text_regions[0].font_size == 24
+
+    # Case 2: Saved at 100x100 (1x, no upscale_ratio), resumed at 200x200 (2x):
+    # non-custom box font_size scales proportionally in both preset_text and OCR paths.
+    img_path2 = tmp_path / "rescaled_font.png"
+    Image.fromarray(np.full((200, 200, 3), 255, dtype=np.uint8)).save(img_path2)
+    json_path2 = Path(get_json_path(str(img_path2), create_dir=True))
+    json_path2.write_text(
+        json.dumps(
+            {
+                str(img_path2): {
+                    "detect_only": True,
+                    "original_width": 100,
+                    "original_height": 100,
+                    "regions": [
+                        {
+                            "lines": [_make_rect_pts(10, 10, 50, 30).tolist()],
+                            "center": [30.0, 20.0],
+                            "angle": 0.0,
+                            "font_size": 16,
+                            "text": "プリセット",
+                            "translation": "",
+                        },
+                        {
+                            "lines": [_make_rect_pts(10, 45, 50, 65).tolist()],
+                            "center": [30.0, 55.0],
+                            "angle": 0.0,
+                            "font_size": 18,
+                            "text": "",
+                            "translation": "",
+                        },
+                    ],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    async def fake_ocr(self, config, ctx):
+        for tl in ctx.textlines:
+            tl.text = "テスト"
+            tl.prob = 0.99
+        return ctx.textlines
+
+    async def fake_color(self, config, ctx):
+        for tl in ctx.textlines:
+            tl.fg_r, tl.fg_g, tl.fg_b = 0, 0, 0
+            tl.bg_r, tl.bg_g, tl.bg_b = 255, 255, 255
+        return ctx.textlines
+
+    img2 = Image.open(img_path2)
+    img2.name = str(img_path2)
+    try:
+        with patch.object(MangaTranslator, "_run_ocr", fake_ocr), patch.object(
+            MangaTranslator, "_run_text_color", fake_color
+        ):
+            ctx2 = asyncio.run(translator._translate_until_translation(img2, cfg))
+    finally:
+        img2.close()
+
+    by_text = {r.text: r for r in ctx2.text_regions}
+    assert by_text["プリセット"].font_size == 32
+    assert by_text["テスト"].font_size == 36
+
+
+@pytest.mark.parametrize("translator_kind", [Translator.openai, Translator.openai_hq])
+def test_translate_from_boxes_writes_back_detect_only_json_when_save_text_disabled(
+    tmp_path, translator_kind
+):
+    from services.file_list_data_service import is_detect_only_json
+
+    img_path = tmp_path / f"page_no_save_text_{translator_kind.value}.png"
+    out_dir = tmp_path / f"out_{translator_kind.value}"
+    out_dir.mkdir()
+    Image.fromarray(np.full((100, 100, 3), 255, dtype=np.uint8)).save(img_path)
+
+    json_path = Path(get_json_path(str(img_path), create_dir=True))
+    json_path.write_text(
+        json.dumps(
+            {
+                str(img_path): {
+                    "detect_only": True,
+                    "original_width": 100,
+                    "original_height": 100,
+                    "regions": [
+                        {
+                            "lines": [_make_rect_pts(15, 20, 85, 55).tolist()],
+                            "center": [50.0, 37.5],
+                            "angle": 0.0,
+                            "font_size": 20,
+                            "text": "こんにちは",
+                            "translation": "",
+                        }
+                    ],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert is_detect_only_json(str(json_path)) is True
+
+    async def fake_translate_batch(self, preprocessed_contexts, batch_size):
+        for ctx, _cfg in preprocessed_contexts:
+            for region in ctx.text_regions or []:
+                region.translation = "你好"
+        return preprocessed_contexts
+
+    async def fake_batch_translate_texts(self, texts, config, ctx, **kwargs):
+        return ["你好" for _ in texts]
+
+    async def fake_complete(self, ctx, config):
+        ctx.mask = np.zeros((100, 100), dtype=np.uint8)
+        ctx.img_inpainted = np.full((100, 100, 3), 255, dtype=np.uint8)
+        ctx.result = Image.fromarray(ctx.img_inpainted)
+        return ctx
+
+    translator = MangaTranslator(
+        params={
+            "translate_from_boxes": True,
+            "save_text": False,
+            "use_gpu": False,
+        }
+    )
+    cfg = Config()
+    cfg.translator.translator = translator_kind
+    save_info = {
+        "output_folder": str(out_dir),
+        "format": None,
+        "overwrite": True,
+        "input_folders": set(),
+    }
+
+    with patch.object(
+        MangaTranslator, "_batch_translate_contexts", fake_translate_batch
+    ), patch.object(
+        MangaTranslator, "_batch_translate_texts", fake_batch_translate_texts
+    ), patch.object(
+        MangaTranslator, "_complete_translation_pipeline", fake_complete
+    ):
+        results = asyncio.run(
+            translator.translate_batch([(str(img_path), cfg)], batch_size=1, save_info=save_info)
+        )
+
+    assert len(results) == 1
+    assert getattr(results[0], "translation_error", None) is None
+    assert is_detect_only_json(str(json_path)) is False
+    updated = next(iter(json.loads(json_path.read_text(encoding="utf-8")).values()))
+    assert "detect_only" not in updated
+    assert updated["regions"][0]["translation"] == "你好"

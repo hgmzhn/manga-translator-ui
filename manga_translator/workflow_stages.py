@@ -231,6 +231,11 @@ WORKFLOW_SPECS: Tuple[WorkflowSpec, ...] = (
         cli_flag="replace_translation",
         stages=frozenset(
             {
+                PipelineStage.COLORIZE,
+                PipelineStage.UPSCALE,
+                PipelineStage.DETECT,
+                PipelineStage.OCR,
+                PipelineStage.TEXT_COLOR,
                 PipelineStage.REPLACE_TRANSLATION,
                 PipelineStage.MASK_REFINEMENT,
                 PipelineStage.INPAINT,
@@ -322,6 +327,20 @@ class WorkflowPlan:
 
     def has_stage(self, stage: PipelineStage) -> bool:
         return stage in self.stages
+
+    @property
+    def required_api_sections(self) -> FrozenSet[str]:
+        """Return API validation sections active for this workflow's stages."""
+        sections = set()
+        if self.has_stage(PipelineStage.TRANSLATE):
+            sections.add("translation")
+        if self.has_stage(PipelineStage.OCR):
+            sections.add("ocr")
+        if self.has_stage(PipelineStage.COLORIZE):
+            sections.add("color")
+        if self.has_stage(PipelineStage.RENDER):
+            sections.add("render")
+        return frozenset(sections)
 
     @property
     def prompt_open_in_editor(self) -> bool:

@@ -680,10 +680,11 @@ class ExportService:
             if preserve_existing_preprocess_flags
             else {}
         )
+        has_effective_mask = mask is not None and bool(np.any(mask))
         is_detect_only_draft = bool(
             preserve_existing_preprocess_flags
             and existing_image_data.get("detect_only")
-            and mask is None
+            and not has_effective_mask
             and not any(
                 isinstance(r, dict) and str(r.get("translation") or "").strip()
                 for r in (regions_data or [])
@@ -722,18 +723,13 @@ class ExportService:
                 formatted_data[image_key]["colorizer"] = colorizer
                 self.logger.info(f"Recording colorization information in JSON: colorizer={colorizer}")
 
-        if preserve_existing_preprocess_flags:
-            self._preserve_existing_preprocess_flags(
-                formatted_data[image_key], existing_image_data
-            )
-
         if last_export_dir:
             formatted_data[image_key]["last_export_dir"] = os.path.normpath(
                 last_export_dir
             )
 
-        # 如果有蒙版数据，则添加到JSON中
-        if mask is not None:
+        # 如果有蒙版数据，则添加到JSON中（仅检测草稿且蒙版为空时不写入空 mask_raw，避免误触发修补）
+        if mask is not None and (has_effective_mask or not is_detect_only_draft):
             self.logger.info("Including precomputed mask (edited refined mask) in exported JSON.")
             # 使用base64编码保存蒙版，避免JSON文件过大
             import base64
@@ -748,6 +744,12 @@ class ExportService:
             )
             self.logger.info(
                 "Mask saved as base64 and marked as refined; backend will skip mask refinement"
+            )
+
+        # 必须在写入 mask_raw 之后再决定是否保留 detect_only，防止涂蒙版后保存仍残留 detect_only: true
+        if preserve_existing_preprocess_flags:
+            self._preserve_existing_preprocess_flags(
+                formatted_data[image_key], existing_image_data
             )
         if skip_text_replacements:
             formatted_data[image_key]["skip_text_replacements"] = True

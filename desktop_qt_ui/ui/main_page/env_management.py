@@ -1395,8 +1395,30 @@ def _collect_required_api_candidate_groups(self, section_key: str) -> dict[tuple
     return groups
 
 
-def validate_api_candidate_availability(self) -> bool:
+def validate_api_candidate_availability(self, *, required_sections=None) -> bool:
     from PyQt6.QtWidgets import QMessageBox
+
+    if required_sections is None:
+        try:
+            from manga_translator.workflow_stages import resolve_workflow_plan
+
+            cfg = (
+                self.config_service.get_config()
+                if getattr(self, "config_service", None) is not None
+                else None
+            )
+            sections_to_check = (
+                resolve_workflow_plan(cfg).required_api_sections
+                if cfg is not None
+                else frozenset(("translation", "ocr", "color", "render"))
+            )
+        except Exception:
+            sections_to_check = frozenset(("translation", "ocr", "color", "render"))
+    else:
+        sections_to_check = frozenset(required_sections)
+
+    if not sections_to_check:
+        return True
 
     flush_all_pending_env_vars(self)
     if hasattr(self, "_refresh_env_api_groups"):
@@ -1405,6 +1427,8 @@ def validate_api_candidate_availability(self) -> bool:
     blocked: list[str] = []
     blocked_groups: list[tuple[str, str]] = []
     for section_key in ("translation", "ocr", "color", "render"):
+        if section_key not in sections_to_check:
+            continue
         required_groups = _collect_required_api_candidate_groups(self, section_key)
         if not required_groups:
             continue
