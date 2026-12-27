@@ -266,3 +266,102 @@ def test_preload_stages_only_prepare_required_models(monkeypatch):
     assert "prepare_ocr" in resume_called
     assert "prepare_inpainting" in resume_called
     assert "prepare_translation" in resume_called
+
+
+def test_required_api_sections_and_stage_aware_validation(monkeypatch):
+    from desktop_qt_ui.app_logic import MainAppLogic
+    from desktop_qt_ui.services.config_service import ConfigService
+    from desktop_qt_ui.ui.main_page import env_management
+
+    assert resolve_workflow_plan({"cli": {}}).required_api_sections == frozenset(
+        {"translation", "ocr", "color", "render"}
+    )
+    assert resolve_workflow_plan({"cli": {"detect_only": True}}).required_api_sections == frozenset(
+        {"color"}
+    )
+    assert resolve_workflow_plan(
+        {"cli": {"translate_from_boxes": True}}
+    ).required_api_sections == frozenset({"translation", "ocr", "color", "render"})
+    assert resolve_workflow_plan(
+        {"cli": {"translate_json_only": True}}
+    ).required_api_sections == frozenset({"translation"})
+    assert resolve_workflow_plan(
+        {"cli": {"template": True, "save_text": True}}
+    ).required_api_sections == frozenset({"ocr", "color"})
+    assert resolve_workflow_plan(
+        {"cli": {"template": True, "save_text": True, "export_from_local_json": True}}
+    ).required_api_sections == frozenset()
+    assert resolve_workflow_plan(
+        {"cli": {"load_text": True}}
+    ).required_api_sections == frozenset({"color", "render"})
+    assert resolve_workflow_plan(
+        {"cli": {"replace_translation": True}}
+    ).required_api_sections == frozenset({"ocr", "color", "render"})
+
+    # ConfigService fallback validator skips translator/ocr in detect_only, but keeps AI colorizer.
+    svc = ConfigService.__new__(ConfigService)
+    svc.load_env_vars = lambda: {}
+    cfg = AppSettings()
+    cfg.translator.translator = "openai_hq"
+    cfg.ocr.ocr = "openai_ocr"
+    cfg.colorizer.colorizer = "none"
+
+    apply_workflow_mode_to_cli(cfg, WorkflowMode.NORMAL)
+    missing_normal = {item["section"] for item in svc.get_missing_runtime_api_requirements(cfg, {})}
+    assert missing_normal == {"translator", "ocr"}
+
+    apply_workflow_mode_to_cli(cfg, WorkflowMode.DETECT_ONLY)
+    assert svc.get_missing_runtime_api_requirements(cfg, {}) == []
+
+    cfg.colorizer.colorizer = "openai_colorizer"
+    missing_detect_color = {
+        item["section"] for item in svc.get_missing_runtime_api_requirements(cfg, {})
+    }
+    assert missing_detect_color == {"colorizer"}
+
+    apply_workflow_mode_to_cli(cfg, WorkflowMode.TRANSLATE_FROM_BOXES)
+    missing_resume = {item["section"] for item in svc.get_missing_runtime_api_requirements(cfg, {})}
+    assert missing_resume == {"translator", "ocr", "colorizer"}
+
+    # MainView candidate validator honors required_sections passed by _validate_runtime_api_requirements.
+    checked_sections = []
+    monkeypatch.setattr(env_management, "flush_all_pending_env_vars", lambda _self: None)
+    monkeypatch.setattr(
+        env_management,
+        "_collect_required_api_candidate_groups",
+        lambda _self, section_key: (
+            checked_sections.append(section_key) or (
+                {("translation", "openai"): "OpenAI"} if section_key == "translation" else {}
+            )
+        ),
+    )
+    monkeypatch.setattr(env_management, "_collect_api_test_items", lambda _self, _section_key: [])
+
+    fake_view = SimpleNamespace(
+        controller=SimpleNamespace(_ui_log=lambda *_a, **_kw: None),
+        _dialog_parent=lambda: None,
+        _t=lambda key, **_kw: key,
+    )
+    fake_view._validate_api_candidate_availability = (
+        lambda *, required_sections=None: env_management.validate_api_candidate_availability(
+            fake_view, required_sections=required_sections
+        )
+    )
+    controller = SimpleNamespace(main_view=fake_view)
+
+    detect_cfg = AppSettings()
+    apply_workflow_mode_to_cli(detect_cfg, WorkflowMode.DETECT_ONLY)
+    assert MainAppLogic._validate_runtime_api_requirements(controller, detect_cfg) is True
+    assert checked_sections == ["color"]
+
+    # Even if main view's global config were detect_only, passing a translate_from_boxes task config
+    # validates translation/ocr/color/render.
+    checked_sections.clear()
+    monkeypatch.setattr(
+        "PyQt6.QtWidgets.QMessageBox.warning",
+        lambda *_a, **_kw: None,
+    )
+    resume_cfg = AppSettings()
+    apply_workflow_mode_to_cli(resume_cfg, WorkflowMode.TRANSLATE_FROM_BOXES)
+    assert MainAppLogic._validate_runtime_api_requirements(controller, resume_cfg) is False
+    assert checked_sections == ["translation", "ocr", "color", "render"]

@@ -160,6 +160,8 @@
     "colorize_only": false,
     "upscale_only": false,
     "inpaint_only": false,
+    "detect_only": false,
+    "translate_from_boxes": false,
     "save_to_source_dir": false,
     "export_editable_psd": false,
     "psd_script_only": false,

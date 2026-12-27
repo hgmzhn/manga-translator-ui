@@ -3634,6 +3634,28 @@ class MangaTranslator:
         return ctx
 
     @staticmethod
+    def _parse_saved_upscale_ratio(raw_ratio: Any) -> float:
+        """Parse JSON-stored upscale_ratio (number or mangajanai label) into a numeric scale."""
+        if raw_ratio is None or isinstance(raw_ratio, bool):
+            return 1.0
+        if isinstance(raw_ratio, (int, float)):
+            return float(raw_ratio) if raw_ratio > 0 else 1.0
+        if isinstance(raw_ratio, str):
+            text = raw_ratio.strip().lower()
+            if not text or text in ("none", "不使用", "0"):
+                return 1.0
+            if "x2" in text:
+                return 2.0
+            if "x4" in text:
+                return 4.0
+            try:
+                val = float(text.lstrip("x"))
+                return val if val > 0 else 1.0
+            except ValueError:
+                return 1.0
+        return 1.0
+
+    @staticmethod
     def _parse_saved_rgb(raw_value: Any, fallback: Tuple[int, int, int]) -> Tuple[int, int, int]:
         if isinstance(raw_value, (list, tuple)) and len(raw_value) == 3:
             try:
@@ -3746,6 +3768,7 @@ class MangaTranslator:
         raw_regions = payload.get("regions") or []
         base_mask_raw = payload.get("detect_mask_raw")
         from_detect_only = bool(payload.get("detect_only", False))
+        ctx._from_detect_only_json = from_detect_only
 
         # Align saved box coordinates if upscale settings changed between detect_only and resume.
         scale_x, scale_y = 1.0, 1.0
@@ -3756,7 +3779,9 @@ class MangaTranslator:
             ow = payload.get("original_width")
             oh = payload.get("original_height")
             if isinstance(ow, (int, float)) and isinstance(oh, (int, float)) and ow > 0 and oh > 0:
-                ref_w, ref_h = int(ow), int(oh)
+                saved_ratio = self._parse_saved_upscale_ratio(payload.get("upscale_ratio"))
+                ref_w = int(round(float(ow) * saved_ratio))
+                ref_h = int(round(float(oh) * saved_ratio))
         if ref_w and ref_h and (abs(ref_w - img_w) > 2 or abs(ref_h - img_h) > 2):
             scale_x = float(img_w) / float(ref_w)
             scale_y = float(img_h) / float(ref_h)
@@ -3941,7 +3966,10 @@ class MangaTranslator:
                         est_fs = min(est_fs, raw_fs * min(scale_x, scale_y))
                     font_size = max(int(round(est_fs)), 12)
                 else:
-                    font_size = int(round(raw_fs))
+                    if scale_x != 1.0 or scale_y != 1.0:
+                        font_size = max(int(round(raw_fs * min(scale_x, scale_y))), 12)
+                    else:
+                        font_size = int(round(raw_fs))
             else:
                 entries = grouped_ocr.get(spec_idx) or []
                 matched_tls = [tl for _, tl in entries if (getattr(tl, 'text', '') or '').strip()]
@@ -3965,7 +3993,10 @@ class MangaTranslator:
                 raw_fs = float(raw.get("font_size") or -1)
                 raw_is_block = bool(raw.get("is_block_box", False))
                 if raw_fs > 0 and not is_custom_box:
-                    font_size = int(round(raw_fs))
+                    if scale_x != 1.0 or scale_y != 1.0:
+                        font_size = max(int(round(raw_fs * min(scale_x, scale_y))), 12)
+                    else:
+                        font_size = int(round(raw_fs))
                 else:
                     est_fs = float(np.mean([float(getattr(tl, 'font_size', 20)) for tl in matched_tls]))
                     if raw_fs > 0 and raw_is_block:
@@ -5770,8 +5801,15 @@ class MangaTranslator:
                             except Exception as save_err:
                                 logger.error(f"Error saving standard batch result for {os.path.basename(ctx.image_name)}: {save_err}")
 
-                        # 只在save_text或text_output_file启用时保存JSON（包括空的text_regions）
-                        if not getattr(ctx, 'skipped', False) and (self.save_text or self.text_output_file) and hasattr(ctx, 'text_regions') and ctx.text_regions is not None and hasattr(ctx, 'image_name') and ctx.image_name:
+                        # 只在save_text或text_output_file启用、或从 detect_only 草稿续翻完成时保存JSON（避免残留 detect_only: true）
+                        if (
+                            not getattr(ctx, 'skipped', False)
+                            and (self.save_text or self.text_output_file or getattr(ctx, '_from_detect_only_json', False))
+                            and hasattr(ctx, 'text_regions')
+                            and ctx.text_regions is not None
+                            and hasattr(ctx, 'image_name')
+                            and ctx.image_name
+                        ):
                             # 使用循环变量中的config，而不是从ctx中获取
                             self._save_text_to_file(ctx.image_name, ctx, config)
 
@@ -7454,8 +7492,15 @@ class MangaTranslator:
                             logger.error(traceback.format_exc())
                     # --- END SAVE LOGIC ---
 
-                    # 只在save_text或text_output_file启用时保存JSON（包括空的text_regions）
-                    if not getattr(ctx, 'skipped', False) and (self.save_text or self.text_output_file) and hasattr(ctx, 'text_regions') and ctx.text_regions is not None and hasattr(ctx, 'image_name') and ctx.image_name:
+                    # 只在save_text或text_output_file启用、或从 detect_only 草稿续翻完成时保存JSON（避免残留 detect_only: true）
+                    if (
+                        not getattr(ctx, 'skipped', False)
+                        and (self.save_text or self.text_output_file or getattr(ctx, '_from_detect_only_json', False))
+                        and hasattr(ctx, 'text_regions')
+                        and ctx.text_regions is not None
+                        and hasattr(ctx, 'image_name')
+                        and ctx.image_name
+                    ):
                         # 使用循环变量中的config，而不是从ctx中获取
                         self._save_text_to_file(ctx.image_name, ctx, config)
 

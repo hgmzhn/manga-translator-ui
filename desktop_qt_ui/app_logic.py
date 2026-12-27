@@ -248,12 +248,14 @@ class MainAppLogic(QObject):
         return section_label
 
     def _validate_runtime_api_requirements(self, config) -> bool:
+        import inspect
         from PyQt6.QtWidgets import QMessageBox
         from manga_translator.workflow_stages import resolve_workflow_plan
 
-        if resolve_workflow_plan(config).local_json_export:
+        workflow_plan = resolve_workflow_plan(config)
+        required_sections = workflow_plan.required_api_sections
+        if not required_sections:
             return True
-
 
         api_candidate_validator = getattr(
             getattr(self, "main_view", None),
@@ -261,6 +263,21 @@ class MainAppLogic(QObject):
             None,
         )
         if callable(api_candidate_validator):
+            try:
+                params = inspect.signature(api_candidate_validator).parameters
+                accepts_sections = (
+                    "required_sections" in params
+                    or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD
+                        for p in params.values()
+                    )
+                )
+            except (TypeError, ValueError):
+                accepts_sections = False
+            if accepts_sections:
+                return bool(
+                    api_candidate_validator(required_sections=required_sections)
+                )
             return bool(api_candidate_validator())
 
         env_vars = self._collect_runtime_env_values()
