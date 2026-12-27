@@ -13,7 +13,11 @@
 ## 快速接入
 
 ### 方式一：桌面端一键复制（推荐）
-打开桌面软件左侧底部的 **「关于」** 页，在 **「MCP / Agent 集成」** 卡片中（可选）选择允许访问的漫画根目录，点击 **「复制 MCP 配置」**（或 **「预览配置」**），将生成的 JSON 粘贴到外部 Agent 客户端配置即可。
+打开桌面软件左侧底部的 **「关于」** 页，在 **「MCP / Agent 集成」** 卡片中（可选）选择允许访问的漫画根目录：
+- 点击 **「复制 AI 安装引导词」**，直接粘贴发给 Antigravity / Claude Code / Cursor / Codex，让 AI 自动合并写入本机 MCP 配置（自动保留已有其他 MCP 并在需要时转换为 TOML/`servers` 格式），并提示你刷新生效；
+- 或点击 **「复制 MCP 配置」** / **「预览配置」**，手动将精简后的 `mcpServers` JSON 粘贴到客户端配置文件。
+
+> 启动所需的 Qt 离屏与 PyTorch/ROCm/MIOpen 默认环境变量会由 `manga_translator.mcp_server` 自动设置，因此生成的 JSON 仅保留 `PYTHONPATH`、`MANGA_TRANSLATOR_ENV_PATH` 与 `PYTHONUTF8`。
 
 ### 方式二：命令行生成配置
 在项目根目录运行：
@@ -43,7 +47,7 @@ python -m manga_translator.mcp_server --print-config --allowed-roots "D:/manga"
 | `get_book_texts` | 一次性导出整本精简文本视图（页码 + `#id` + 原文 + `\n` 译文 + `estimated_line_count`），极省 Token，适合整本称呼/术语/语气校对。 |
 | `inspect_page` | 读取单页结构化区域详情，并在 `manga_translator_work/mcp_previews/` 自动生成高对比度 `#0, #1, ...` 编号叠加预览图；支持 `crop_region_id` / `crop_bbox` 局部裁剪放大（长边 1280px，看清极小字/注音/气泡溢字）以及 `include_image_data=true` 内联返回轻量 JPEG。 |
 | `edit_regions` | 原子批量增、删、改区域（`region_id` 统一按批前索引计算）；改译文时对富文本做最小 diff 同步以保留未改动字的样式/Ruby/纵中横；支持简化 `bbox`、`#RRGGBB` / `[r,g,b]` 颜色、`replace_text` 及自动 `.bak` 备份。 |
-| `rerender_page` | 复用已有 `inpainted` 底图及画笔/印章/贴片层执行 Qt 离屏秒级重渲，像素与桌面编辑器一致；当 `auto_scale_font=true` 或 `apply_text_replacements=true` 时自动把算出的字号、气泡渲染框、替换文本与富文本样式无损回写 `_translations.json`（与桌面编辑器和后续局部重渲完全同步），并同步更新 `translation_map.json` 与 `last_export_dir`。 |
+| `rerender_page` | 复用已有 `inpainted` 底图及画笔/印章/贴片层执行 Qt 离屏秒级重渲，像素与桌面编辑器一致；当 `auto_scale_font=true` 或 `apply_text_replacements=true` 时自动把算出的字号、气泡渲染框、替换文本与富文本样式无损回写 `_translations.json`（与桌面编辑器和后续局部重渲完全同步），并同步更新 `translation_map.json` 与 `last_export_dir`；若配置的主字体/框外字体或区域字体缺失并回退到默认字体，会在返回结果中通过 `missing_fonts` 与 `warnings` 明确告警。 |
 | `manage_glossary` | 列出（`list`）、读取（`read`）、新建（`create`）或原子合并（`merge`）`<app_dir>/dict/` 目录下的用户提示词与术语表（`.yaml` / `.yml` / `.json`，自动排除系统内部模板并防路径逃逸/符号链接），让外部 Agent 直接复用 `system_prompt` 翻译规范与术语表并在翻译后自动沉淀新词。 |
 
 ### Phase 2：分阶段 AI 管线与显存管理

@@ -34,20 +34,42 @@ SERVER_NAME = "manga-translator-ui"
 SERVER_INSTRUCTIONS = (
     "Manga Translator UI headless tools for inspecting, proofreading, editing, detecting, "
     "inpainting, translating, and re-rendering local manga projects. "
-    "Phase 1 (0 GPU VRAM): list_pages, get_book_texts, inspect_page (with #0, #1, ... overlay preview "
-    "and optional crop_region_id/crop_bbox zoom for reading small text or checking bubble overflow), "
-    "edit_regions (atomic lossless JSON edits), rerender_page (fast Qt offscreen re-render; persists "
-    "computed font_size/render_box/replacements back to JSON when auto_scale_font or apply_text_replacements is true), "
-    "manage_glossary (list/read/create/merge user prompt & glossary files in dict/). "
-    "Phase 2 (AI pipeline): run_detect -> inspect_page/edit_regions (prune SFX boxes) -> "
-    "run_translate_from_boxes (supports skip_translation=true for agent-native translation: "
-    "local OCR/color/mask/inpainting only -> call manage_glossary(action='list'/'read') to follow "
-    "system_prompt style rules and existing glossary terms -> write ONLY 'translation' via edit_regions "
-    "without overriding native alignment/font_size/font_family, using '\\n' line breaks guided by "
-    "estimated_line_count when render_hints.disable_auto_wrap=true -> rerender_page with "
-    "auto_scale_font=true and apply_text_replacements=true -> manage_glossary(action='merge') to save "
-    "new terms; only tweak individual region alignment/font_size after visually inspecting the rendered output), "
-    "re_inpaint_page (rebuild mask & inpaint after box edits), and unload_models."
+    "WORKFLOW CONFIRMATION RULE: When a user asks to translate a folder without specifying "
+    "mode/glossary/SFX preferences, do NOT jump straight into Phase 2 AI tools. First run "
+    "0-VRAM discovery with list_pages and manage_glossary(action='list'), then ask ONCE concisely "
+    "to confirm: (1) translation engine: Agent-native visual translation (skip_translation=true) "
+    "vs MTU built-in translator (skip_translation=false); (2) glossary/prompt in dict/: reuse an "
+    "existing file, create a new per-book glossary via manage_glossary(action='create', copy_rules_from=...), "
+    "or none (NEVER silently reuse config.json's previous-book active glossary without asking); "
+    "(3) SFX/handwritten policy (prune all SFX / keep major SFX & handwritten side notes / translate all) "
+    "and scope (pilot the first 2-3 pages to confirm style/typesetting first, or run the whole book). "
+    "Skip asking if the user already stated these choices explicitly. "
+    "Phase 1 (0 GPU VRAM): list_pages, get_book_texts, inspect_page (numbered #0, #1, ... overlay "
+    "and crop_region_id/crop_bbox zoom for small text or overflow), edit_regions (atomic lossless edits), "
+    "rerender_page (fast Qt offscreen render; persists layout/replacements when auto_scale_font or "
+    "apply_text_replacements is true; always check returned 'missing_fonts'/'warnings' and alert the "
+    "user immediately if a configured font fell back), manage_glossary (list/read/create/merge dict/ files). "
+    "Phase 2 (AI pipeline): run_detect -> two-way box review with inspect_page/edit_regions "
+    "(BOTH delete false positives/unwanted SFX AND scan every panel for missed dialogue, jagged/handwritten "
+    "small speech bubbles, and truncated edge boxes to add/expand via edit_regions; distinguish small "
+    "character dialogue bubbles from pure SFX) -> run_translate_from_boxes: "
+    "(A) MTU built-in translator: skip_translation=false runs full OCR/color/translate/inpaint/render, "
+    "then visually review and polish with inspect_page/edit_regions/rerender_page; "
+    "(B) Agent-native visual translation: skip_translation=true runs local OCR/color/mask/inpaint only -> "
+    "follow confirmed glossary/system_prompt rules via manage_glossary(action='read') -> write ONLY "
+    "'translation' via edit_regions without overriding native alignment/font_size/font_family (inserting "
+    "'\\n' guided by estimated_line_count when render_hints.disable_auto_wrap=true) -> rerender_page with "
+    "auto_scale_font=true and apply_text_replacements=true -> visually inspect rendered pages (fixing color "
+    "inversions/overlaps/missing fonts) -> proactively save established names/terms via "
+    "manage_glossary(action='create'/'merge') when a book glossary is active (NEVER merge book-specific "
+    "terms into a generic/empty template like prompt_example*; create a dedicated per-book glossary with "
+    "copy_rules_from instead). "
+    "Use re_inpaint_page after box edits on already-inpainted pages, and unload_models when finished. "
+    "FINAL SUMMARY RULE: When reporting completion, always explicitly state without waiting to be asked: "
+    "(1) translation source (Agent-native skip_translation=true with 0 external API vs MTU built-in "
+    "skip_translation=false), (2) which dict/ prompt/glossary was used and whether new terms were "
+    "created/merged (or why none were written), (3) boxes deleted/added, visual fixes, and any "
+    "missing_fonts/warnings, and (4) output folder path and VRAM unload status."
 )
 
 # JSON-RPC 2.0 standard error codes
@@ -484,15 +506,45 @@ def build_client_config_snippet(
                     "PYTHONPATH": repo_root,
                     "MANGA_TRANSLATOR_ENV_PATH": os.path.join(repo_root, ".env"),
                     "PYTHONUTF8": "1",
-                    "QT_QPA_PLATFORM": "offscreen",
-                    "PYTORCH_ALLOC_CONF": "expandable_segments:True",
-                    "TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL": "1",
-                    "MIOPEN_FIND_MODE": "FAST",
-                    "MIOPEN_LOG_LEVEL": "3",
                 },
             }
         }
     }
+
+
+def build_ai_install_prompt(
+    *,
+    allowed_roots: Optional[Sequence[str]] = None,
+    config_path: Optional[str] = None,
+    output_dir: Optional[str] = None,
+    python_executable: Optional[str] = None,
+    cwd: Optional[str] = None,
+    language: str = "zh",
+) -> str:
+    """Build a ready-to-paste setup prompt wrapping the MCP config for AI agents."""
+    snippet = build_client_config_snippet(
+        allowed_roots=allowed_roots,
+        config_path=config_path,
+        output_dir=output_dir,
+        python_executable=python_executable,
+        cwd=cwd,
+    )
+    config_json = json.dumps(snippet, ensure_ascii=False, indent=2)
+    lang = str(language or "zh").strip().lower()
+    if lang.startswith("zh"):
+        return (
+            "请帮我把下面的 Manga Translator UI MCP 服务器配置合并安装到当前客户端的 MCP 配置文件中"
+            "（保留我已有的其他 MCP 服务器，不要覆盖；如果当前客户端使用 TOML 或其他顶层键名格式如 servers，请自动转换）。\n"
+            "配置完成后，请告诉我如何刷新或重启以使之生效，以及如何确认它的 10 个工具已成功加载：\n\n"
+            f"```json\n{config_json}\n```"
+        )
+    return (
+        "Please merge the following Manga Translator UI MCP server configuration into this client's "
+        "MCP config file (keep my existing MCP servers intact; convert automatically if this client "
+        "uses TOML or a different top-level key such as 'servers').\n"
+        "After saving, tell me how to refresh/restart so it takes effect and how to verify all 10 tools are loaded:\n\n"
+        f"```json\n{config_json}\n```"
+    )
 
 
 def _configure_stderr_logging(level_name: str) -> None:

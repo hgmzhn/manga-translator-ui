@@ -2347,6 +2347,49 @@ def _ensure_refined_mask_covers_blocks(
     return np.maximum(out, fallback_seed)
 
 
+_MISSING_FONT_LOG_RE = re.compile(
+    r"^Qt font family not found:\s*(.+?);\s*using\s+(.+)$"
+)
+
+
+@contextmanager
+def _capture_missing_font_fallbacks():
+    """Capture unique ``(requested_font, fallback_font)`` pairs emitted by Qt text_render."""
+    missing: list[Tuple[str, str]] = []
+    seen: set[Tuple[str, str]] = set()
+
+    class _MissingFontHandler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            try:
+                msg = record.getMessage()
+            except Exception:
+                return
+            match = _MISSING_FONT_LOG_RE.match(msg.strip())
+            if not match:
+                return
+            pair = (match.group(1).strip(), match.group(2).strip())
+            if pair[0] and pair not in seen:
+                seen.add(pair)
+                missing.append(pair)
+
+    fonts_logger = logging.getLogger("manga_translator.rendering.text_render._fonts")
+    handler = _MissingFontHandler(level=logging.WARNING)
+    prev_level = fonts_logger.level
+    prev_propagate = fonts_logger.propagate
+    raised_level = fonts_logger.getEffectiveLevel() > logging.WARNING
+    fonts_logger.addHandler(handler)
+    if raised_level:
+        fonts_logger.setLevel(logging.WARNING)
+        fonts_logger.propagate = False
+    try:
+        yield missing
+    finally:
+        fonts_logger.removeHandler(handler)
+        if raised_level:
+            fonts_logger.setLevel(prev_level)
+            fonts_logger.propagate = prev_propagate
+
+
 def _predict_batch_output_path(source_path: str, save_info: Dict[str, Any]) -> str:
     """Predict ``MangaTranslator._calculate_output_path`` without creating directories."""
     parent_dir = os.path.normpath(os.path.dirname(os.path.abspath(source_path)))
@@ -2860,7 +2903,9 @@ AGENT_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             "(plus paint/stamp/paste overlays) and current _translations.json. Uses 0 GPU VRAM and matches the "
             "desktop editor's output pixel-for-pixel. When auto_scale_font=true or apply_text_replacements=true, "
             "persists the finalized font_size, render_box, text replacements, and rich-text styling back to "
-            "_translations.json so desktop editor and follow-up partial re-renders stay in sync. Never overwrites the raw source image."
+            "_translations.json so desktop editor and follow-up partial re-renders stay in sync. Returns "
+            "'missing_fonts' and 'warnings' if any configured/region font family was not found and fell back to "
+            "the default font. Never overwrites the raw source image."
         ),
         "annotations": {
             "title": "Re-render Page Offscreen",
@@ -5164,20 +5209,23 @@ class AgentPageService:
 
             os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+            missing_fonts: list[Tuple[str, str]] = []
             if text_blocks and cfg.render.renderer != Renderer.none:
                 from manga_translator.rendering import dispatch as dispatch_rendering
 
-                rendered_rgb = await dispatch_rendering(
-                    render_base_rgb,
-                    text_blocks,
-                    cfg,
-                    original_img=source_rgb,
-                    return_debug_img=False,
-                    skip_font_scaling=skip_font_scaling,
-                    skip_text_replacements=skip_text_replacements,
-                    render_alpha=render_alpha,
-                    bubble_mask=bubble_mask_arr,
-                )
+                with _capture_missing_font_fallbacks() as captured_missing_fonts:
+                    rendered_rgb = await dispatch_rendering(
+                        render_base_rgb,
+                        text_blocks,
+                        cfg,
+                        original_img=source_rgb,
+                        return_debug_img=False,
+                        skip_font_scaling=skip_font_scaling,
+                        skip_text_replacements=skip_text_replacements,
+                        render_alpha=render_alpha,
+                        bubble_mask=bubble_mask_arr,
+                    )
+                missing_fonts = list(captured_missing_fonts)
             else:
                 rendered_rgb = render_base_rgb
 
@@ -5277,8 +5325,21 @@ class AgentPageService:
                 "image_size": [img_w, img_h],
                 "elapsed_ms": elapsed_ms,
             }
+            warnings_list: list[str] = []
             if warning_msg:
-                result["warning"] = warning_msg
+                warnings_list.append(warning_msg)
+            if missing_fonts:
+                fonts_dir = os.path.abspath(os.path.join(get_application_dir(), "fonts"))
+                result["missing_fonts"] = [
+                    {"requested": req, "fallback": fb} for req, fb in missing_fonts
+                ]
+                for req, fb in missing_fonts:
+                    warnings_list.append(
+                        f"Font '{req}' was not found in {fonts_dir} (or system fonts) and fell back to '{fb}'."
+                    )
+            if warnings_list:
+                result["warnings"] = warnings_list
+                result["warning"] = "; ".join(warnings_list)
             if overlay_path:
                 result["overlay_path"] = overlay_path
             if include_img_flag:

@@ -1478,6 +1478,7 @@ def test_about_page_mcp_integration_card_copy_and_refresh(tmp_path: Path):
         _on_about_system_proxy_changed = about_mod._on_about_system_proxy_changed
         _on_about_browse_mcp_root = about_mod._on_about_browse_mcp_root
         _on_about_copy_mcp_config = about_mod._on_about_copy_mcp_config
+        _on_about_copy_mcp_ai_prompt = about_mod._on_about_copy_mcp_ai_prompt
         _on_about_preview_mcp_config = about_mod._on_about_preview_mcp_config
 
     view = DummyMainView()
@@ -1486,6 +1487,7 @@ def test_about_page_mcp_integration_card_copy_and_refresh(tmp_path: Path):
         assert hasattr(view, "about_mcp_card")
         assert hasattr(view, "about_mcp_root_input")
         assert hasattr(view, "about_mcp_copy_button")
+        assert hasattr(view, "about_mcp_copy_prompt_button")
         assert hasattr(view, "about_mcp_preview_button")
 
         view.about_mcp_root_input.setText(str(tmp_path))
@@ -1496,9 +1498,15 @@ def test_about_page_mcp_integration_card_copy_and_refresh(tmp_path: Path):
         if app.clipboard() is not None:
             assert app.clipboard().text() == copied
 
+        copied_prompt = view._on_about_copy_mcp_ai_prompt()
+        assert copied in copied_prompt
+        assert view._about_mcp_status_key == "MCP AI Prompt Copied"
+        if app.clipboard() is not None:
+            assert app.clipboard().text() == copied_prompt
+
         # Re-translating all texts must succeed cleanly and keep status key
         about_mod.refresh_about_page_texts(view)
-        assert view.about_mcp_status_label.text() == "MCP Config Copied"
+        assert view.about_mcp_status_label.text() == "MCP AI Prompt Copied"
 
         # Editing allowed root resets copied status back to hint
         view.about_mcp_root_input.setText(str(tmp_path / "other"))
@@ -2302,12 +2310,22 @@ def test_swarm_p1_3_config_recovery_zero_stroke_null_fields_and_replace_translat
 def test_swarm_p1_4_and_p1_5_mcp_startup_env_pipe_disconnect_and_typed_schemas(tmp_path: Path):
     import errno
 
-    # P1-4a: snippet includes MANGA_TRANSLATOR_ENV_PATH and PyTorch/ROCm env vars
+    # P1-4a: snippet includes minimal essential outer env vars without redundant ROCm/Qt defaults
     snippet = build_client_config_snippet(allowed_roots=[str(tmp_path)], cwd=str(ROOT))
     env_cfg = snippet["mcpServers"]["manga-translator-ui"]["env"]
-    assert env_cfg["MANGA_TRANSLATOR_ENV_PATH"] == os.path.join(os.path.abspath(str(ROOT)), ".env")
-    assert env_cfg["PYTORCH_ALLOC_CONF"] == "expandable_segments:True"
-    assert env_cfg["TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL"] == "1"
+    assert env_cfg == {
+        "PYTHONPATH": os.path.abspath(str(ROOT)),
+        "MANGA_TRANSLATOR_ENV_PATH": os.path.join(os.path.abspath(str(ROOT)), ".env"),
+        "PYTHONUTF8": "1",
+    }
+    for redundant_key in (
+        "QT_QPA_PLATFORM",
+        "PYTORCH_ALLOC_CONF",
+        "TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL",
+        "MIOPEN_FIND_MODE",
+        "MIOPEN_LOG_LEVEL",
+    ):
+        assert redundant_key not in env_cfg
 
     # P1-4b: importing manga_translator does NOT eagerly import torch, and sets ROCm env defaults first
     proc = subprocess.run(
@@ -3344,3 +3362,84 @@ def test_dotenv_hot_reload_on_mtime_preserves_external_overrides(tmp_path: Path,
         for k in ("TEST_MTU_KEY", "TEST_MTU_REMOVED", "TEST_MTU_ADDED"):
             os.environ.pop(k, None)
         _reset_dotenv_reload_state()
+
+
+def test_rerender_page_reports_missing_font_fallback_warnings(tmp_path: Path):
+    src = tmp_path / "001.png"
+    out_dir = tmp_path / "out"
+    Image.new("RGB", (240, 240), (255, 255, 255)).save(src)
+    inp = Path(get_inpainted_path(str(src), create_dir=True))
+    Image.new("RGB", (240, 240), (255, 255, 255)).save(inp)
+
+    json_path = Path(get_json_path(str(src), create_dir=True))
+    missing_family = "DefinitelyMissingMangaFontXYZ::Bold"
+    doc = {
+        str(src): {
+            "regions": [
+                {
+                    "lines": [[[30, 30], [180, 30], [180, 120], [30, 120]]],
+                    "text": "テスト",
+                    "texts": ["テスト"],
+                    "translation": "测试文本",
+                    "font_size": 24,
+                    "font_family": missing_family,
+                    "fg_colors": [0, 0, 0],
+                    "bg_colors": [255, 255, 255],
+                    "direction": "h",
+                    "alignment": "center",
+                    "angle": 0,
+                    "target_lang": "CHS",
+                }
+            ],
+            "original_width": 240,
+            "original_height": 240,
+        }
+    }
+    json_path.write_text(json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    cfg_path = tmp_path / "cfg.json"
+    cfg_path.write_text(
+        json.dumps({"render": {"renderer": "default", "font_family": "Arial"}, "cli": {"format": "png"}}),
+        encoding="utf-8",
+    )
+
+    service = AgentPageService(allowed_roots=[str(tmp_path)], default_config_path=str(cfg_path))
+    res = service.rerender_page(str(src), output_dir=str(out_dir), auto_scale_font=False)
+    assert os.path.isfile(res["output_path"])
+    assert "missing_fonts" in res
+    assert any(item["requested"] == missing_family for item in res["missing_fonts"])
+    assert "warnings" in res and any(missing_family in w for w in res["warnings"])
+    assert missing_family in res.get("warning", "")
+
+
+def test_mcp_instructions_confirmation_two_way_review_and_ai_setup_prompt_locales(tmp_path: Path):
+    from manga_translator.mcp_server import SERVER_INSTRUCTIONS, build_ai_install_prompt
+
+    # SERVER_INSTRUCTIONS includes pre-flight confirmation, two-way box review, and font warning guidance
+    assert "WORKFLOW CONFIRMATION RULE" in SERVER_INSTRUCTIONS
+    assert "skip_translation=false" in SERVER_INSTRUCTIONS
+    assert "skip_translation=true" in SERVER_INSTRUCTIONS
+    assert "missed dialogue" in SERVER_INSTRUCTIONS
+    assert "missing_fonts" in SERVER_INSTRUCTIONS
+    assert "NEVER silently reuse" in SERVER_INSTRUCTIONS
+    assert "FINAL SUMMARY RULE" in SERVER_INSTRUCTIONS
+    assert "NEVER merge book-specific" in SERVER_INSTRUCTIONS
+
+    # build_ai_install_prompt embeds valid JSON snippet in both zh and en
+    for lang in ("zh", "en"):
+        prompt = build_ai_install_prompt(allowed_roots=[str(tmp_path)], cwd=str(ROOT), language=lang)
+        assert '"manga-translator-ui"' in prompt
+        assert "TORCH_ROCM" not in prompt
+
+    # All desktop locale files define the new AI setup prompt keys with valid {config_json} placeholder
+    locales_dir = ROOT / "desktop_qt_ui" / "locales"
+    required_keys = {
+        "Copy AI Setup Prompt",
+        "MCP AI Prompt Copied",
+        "MCP AI Install Prompt Template",
+    }
+    for path in sorted(locales_dir.glob("*.json")):
+        data = json.loads(path.read_text(encoding="utf-8"))
+        assert required_keys.issubset(data.keys()), f"Missing keys in {path.name}"
+        rendered = data["MCP AI Install Prompt Template"].format(config_json='{"ok": true}')
+        assert '{"ok": true}' in rendered, f"Placeholder missing in {path.name}"

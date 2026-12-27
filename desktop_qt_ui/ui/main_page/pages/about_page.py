@@ -215,6 +215,25 @@ def _on_about_copy_mcp_config(self) -> str:
     return config_json
 
 
+def _on_about_copy_mcp_ai_prompt(self) -> str:
+    allowed_root = (
+        self.about_mcp_root_input.text().strip()
+        if hasattr(self, "about_mcp_root_input")
+        else ""
+    )
+    config_json = _build_about_mcp_config_json(allowed_root)
+    prompt_text = self._t("MCP AI Install Prompt Template", config_json=config_json)
+    if config_json not in prompt_text:
+        prompt_text = f"{prompt_text}\n\n```json\n{config_json}\n```"
+    clipboard = QApplication.clipboard()
+    if clipboard is not None:
+        clipboard.setText(prompt_text)
+        self._about_mcp_status_key = "MCP AI Prompt Copied"
+        if hasattr(self, "about_mcp_status_label"):
+            self.about_mcp_status_label.setText(self._t("MCP AI Prompt Copied"))
+    return prompt_text
+
+
 def _on_about_preview_mcp_config(self):
     from qfluentwidgets import Dialog
 
@@ -722,10 +741,18 @@ def create_about_page(self) -> QWidget:
     self.about_mcp_copy_button = PrimaryPushButton(self._t("Copy MCP Config"), mcp_card)
     self.about_mcp_copy_button.setIcon(FIF.COPY)
     self.about_mcp_copy_button.clicked.connect(self._on_about_copy_mcp_config)
+    self.about_mcp_copy_prompt_button = PushButton(
+        self._t("Copy AI Setup Prompt"), mcp_card
+    )
+    self.about_mcp_copy_prompt_button.setIcon(FIF.CHAT)
+    self.about_mcp_copy_prompt_button.clicked.connect(
+        self._on_about_copy_mcp_ai_prompt
+    )
     self.about_mcp_preview_button = PushButton(self._t("Preview MCP Config"), mcp_card)
     self.about_mcp_preview_button.setIcon(FIF.VIEW)
     self.about_mcp_preview_button.clicked.connect(self._on_about_preview_mcp_config)
     mcp_buttons.addWidget(self.about_mcp_copy_button)
+    mcp_buttons.addWidget(self.about_mcp_copy_prompt_button)
     mcp_buttons.addWidget(self.about_mcp_preview_button)
     mcp_buttons.addStretch(1)
     mcp_layout.addLayout(mcp_buttons)
@@ -847,6 +874,8 @@ def refresh_about_page_texts(self):
         self.about_mcp_browse_button.setText(self._t("Browse..."))
     if hasattr(self, "about_mcp_copy_button"):
         self.about_mcp_copy_button.setText(self._t("Copy MCP Config"))
+    if hasattr(self, "about_mcp_copy_prompt_button"):
+        self.about_mcp_copy_prompt_button.setText(self._t("Copy AI Setup Prompt"))
     if hasattr(self, "about_mcp_preview_button"):
         self.about_mcp_preview_button.setText(self._t("Preview MCP Config"))
     if hasattr(self, "about_mcp_status_label"):
