@@ -238,6 +238,16 @@ _GLOSSARY_CATEGORY_MAP: Dict[str, str] = {
     "creature": "Creature",
 }
 _GLOSSARY_INVALID_NAME_CHARS = frozenset('<>:"|?*')
+_WINDOWS_RESERVED_DEVICE_STEMS = frozenset(
+    {
+        "con",
+        "prn",
+        "aux",
+        "nul",
+        *(f"com{i}" for i in range(1, 10)),
+        *(f"lpt{i}" for i in range(1, 10)),
+    }
+)
 
 
 def _get_glossary_dict_dir() -> str:
@@ -265,14 +275,20 @@ def _resolve_glossary_file_path(
         or "\\" in raw
         or ".." in raw
         or raw.startswith(".")
-        or any(ch in _GLOSSARY_INVALID_NAME_CHARS for ch in raw)
+        or raw != raw.rstrip(". ")
+        or any(ord(ch) < 32 or ch in _GLOSSARY_INVALID_NAME_CHARS for ch in raw)
     ):
         raise ValueError(
             f"Invalid glossary filename {name!r}: must be a single filename inside dict/ without path separators"
         )
     stem, ext = os.path.splitext(raw)
-    if not stem or not stem.strip():
-        raise ValueError(f"Invalid glossary filename {name!r}: missing filename stem")
+    if not stem or not stem.strip() or stem != stem.rstrip(". "):
+        raise ValueError(f"Invalid glossary filename {name!r}: missing or invalid filename stem")
+    device_stem = stem.split(".", 1)[0].strip().lower()
+    if device_stem in _WINDOWS_RESERVED_DEVICE_STEMS:
+        raise ValueError(
+            f"Invalid glossary filename {name!r}: reserved Windows device name is not allowed"
+        )
     ext_lower = ext.lower()
     if not ext_lower and allow_default_ext:
         raw = f"{raw}.yaml"
@@ -304,19 +320,36 @@ def _resolve_active_glossary_name(raw_config: Dict[str, Any]) -> Optional[str]:
         return None
     cleaned = raw_path.strip()
     dict_dir = _get_glossary_dict_dir()
+    candidates: List[str] = []
     if os.path.isabs(cleaned):
-        candidate = os.path.abspath(cleaned)
+        base_candidate = os.path.abspath(cleaned)
+        candidates.append(base_candidate)
     else:
-        candidate = os.path.abspath(os.path.join(get_application_dir(), cleaned))
-    if not os.path.isfile(candidate) or os.path.islink(candidate):
-        return None
-    if os.path.normcase(os.path.dirname(_real_path_key(candidate))) != os.path.normcase(_real_path_key(dict_dir)):
-        return None
-    basename = os.path.basename(candidate)
-    stem, ext = os.path.splitext(basename)
-    if ext.lower() not in _GLOSSARY_FILE_EXTENSIONS or stem.lower() in _SYSTEM_PROMPT_STEMS:
-        return None
-    return basename
+        candidates.append(os.path.abspath(os.path.join(get_application_dir(), cleaned)))
+        if "/" not in cleaned and "\\" not in cleaned:
+            candidates.append(os.path.abspath(os.path.join(dict_dir, cleaned)))
+
+    # Match prompt_loader.load_custom_prompt extension fallback (.yaml/.yml/.json).
+    expanded_candidates: List[str] = []
+    for cand in candidates:
+        expanded_candidates.append(cand)
+        base, ext = os.path.splitext(cand)
+        for alt_ext in _GLOSSARY_FILE_EXTENSIONS:
+            if alt_ext != ext.lower():
+                expanded_candidates.append(base + alt_ext)
+
+    dict_dir_key = os.path.normcase(_real_path_key(dict_dir))
+    for candidate in expanded_candidates:
+        if not os.path.isfile(candidate) or os.path.islink(candidate):
+            continue
+        if os.path.normcase(os.path.dirname(_real_path_key(candidate))) != dict_dir_key:
+            continue
+        basename = os.path.basename(candidate)
+        stem, ext = os.path.splitext(basename)
+        if ext.lower() not in _GLOSSARY_FILE_EXTENSIONS or stem.lower() in _SYSTEM_PROMPT_STEMS:
+            continue
+        return basename
+    return None
 
 
 def _count_glossary_terms(glossary_obj: Any) -> Tuple[Dict[str, int], int]:
@@ -1227,6 +1260,11 @@ def _select_page_entry(
 def _is_detect_only_page(page_data: Dict[str, Any]) -> bool:
     if not bool(page_data.get("detect_only", False)):
         return False
+    # Align with ExportService (beta dc722e92): a non-empty refined mask clears detect_only state.
+    if page_data.get("mask_raw") is not None:
+        decoded_mask = _decode_mask_raw(page_data.get("mask_raw"))
+        if decoded_mask is not None and bool(np.any(decoded_mask)):
+            return False
     regions = page_data.get("regions") or []
     for region in regions:
         if isinstance(region, dict):
@@ -1250,29 +1288,99 @@ def _resolve_valid_work_image_path(
     return work_image_path if (has_upscale or has_colorizer) else None
 
 
+def _resolve_region_coord_size(
+    source_path: str,
+    page_data: Optional[Dict[str, Any]],
+    *,
+    work_image_path: Optional[str] = None,
+    inpainted_path: Optional[str] = None,
+) -> Tuple[int, int]:
+    """Resolve the pixel coordinate space ``(width, height)`` of ``page_data['regions']``."""
+    if work_image_path and os.path.isfile(work_image_path):
+        with open_pil_image(work_image_path, eager=False) as pil_img:
+            return pil_img.size
+
+    with open_pil_image(source_path, eager=False) as pil_img:
+        src_w, src_h = pil_img.size
+
+    if isinstance(page_data, dict) and page_data.get("upscale_ratio"):
+        if inpainted_path and os.path.isfile(inpainted_path):
+            with open_pil_image(inpainted_path, eager=False) as inp_img:
+                inp_w, inp_h = inp_img.size
+            if inp_w > src_w and inp_h > src_h:
+                return inp_w, inp_h
+        for mask_key in ("mask_raw", "detect_mask_raw"):
+            if page_data.get(mask_key) is not None:
+                m = _decode_mask_raw(page_data.get(mask_key))
+                if m is not None and m.ndim == 2 and m.shape[1] > src_w and m.shape[0] > src_h:
+                    return int(m.shape[1]), int(m.shape[0])
+    return src_w, src_h
+
+
+def _composite_pil_over_white(img: Image.Image) -> Image.Image:
+    """Flatten RGBA/LA/P+transparency onto a solid white RGB canvas (no black fringe)."""
+    if img.mode == "RGB":
+        return img.copy()
+    if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+        rgba = img.convert("RGBA")
+        try:
+            white = Image.new("RGB", rgba.size, (255, 255, 255))
+            white.paste(rgba, mask=rgba.split()[3])
+            return white
+        finally:
+            rgba.close()
+    return img.convert("RGB")
+
+
 def encode_image_preview_base64(
     image_path: str,
     *,
-    max_side: int = 1600,
+    max_side: int = 1280,
+    image_format: str = "jpeg",
+    jpeg_quality: int = 88,
+    upscale_to_max_side: bool = False,
 ) -> Dict[str, Any]:
-    """Encode an image as PNG base64 (downscaled if larger than ``max_side``)."""
+    """Encode an image as base64 JPEG (default, compact) or PNG for multimodal MCP preview."""
+    fmt = str(image_format or "jpeg").strip().lower()
+    if fmt in ("jpg", "jpeg"):
+        pil_fmt = "JPEG"
+        mime_type = "image/jpeg"
+    elif fmt == "png":
+        pil_fmt = "PNG"
+        mime_type = "image/png"
+    else:
+        raise ValueError(f"Unsupported preview image_format {image_format!r}; expected 'jpeg' or 'png'")
+
     with open_pil_image(image_path, eager=True) as img:
         orig_w, orig_h = img.size
-        work = img.convert("RGB") if img.mode not in ("RGB", "RGBA") else img.copy()
+        if pil_fmt == "JPEG":
+            work = _composite_pil_over_white(img)
+        else:
+            work = img.convert("RGB") if img.mode not in ("RGB", "RGBA") else img.copy()
     try:
-        if max_side > 0 and max(work.size) > max_side:
-            scale = max_side / float(max(work.size))
-            new_size = (
-                max(1, int(round(work.size[0] * scale))),
-                max(1, int(round(work.size[1] * scale))),
-            )
-            resized = work.resize(new_size, Image.Resampling.LANCZOS)
-            work.close()
-            work = resized
+        cur_max = max(work.size)
+        if max_side > 0 and cur_max > 0:
+            if cur_max > max_side:
+                scale = max_side / float(cur_max)
+            elif upscale_to_max_side and cur_max < max_side:
+                scale = min(4.0, max_side / float(cur_max))
+            else:
+                scale = 1.0
+            if scale != 1.0:
+                new_size = (
+                    max(1, int(round(work.size[0] * scale))),
+                    max(1, int(round(work.size[1] * scale))),
+                )
+                resized = work.resize(new_size, Image.Resampling.LANCZOS)
+                work.close()
+                work = resized
         buf = io.BytesIO()
-        work.save(buf, format="PNG", optimize=True)
+        if pil_fmt == "JPEG":
+            work.save(buf, format="JPEG", quality=int(jpeg_quality), optimize=True)
+        else:
+            work.save(buf, format="PNG", optimize=True)
         return {
-            "mime_type": "image/png",
+            "mime_type": mime_type,
             "data_base64": base64.b64encode(buf.getvalue()).decode("ascii"),
             "width": work.size[0],
             "height": work.size[1],
@@ -1281,6 +1389,80 @@ def encode_image_preview_base64(
         }
     finally:
         work.close()
+
+
+def _save_zoomed_crop_preview(
+    base_image_path: str,
+    crop_bbox_coord: Tuple[float, float, float, float],
+    output_path: str,
+    *,
+    coord_size: Optional[Tuple[int, int]] = None,
+    target_max_side: int = 1280,
+) -> Dict[str, Any]:
+    """Crop ``crop_bbox_coord`` from ``base_image_path``, zoom up to ``target_max_side``, and save as JPEG."""
+    with open_pil_image(base_image_path, eager=True) as pil_img:
+        rgb = _composite_pil_over_white(pil_img)
+    try:
+        w, h = rgb.size
+        scale_x = 1.0
+        scale_y = 1.0
+        if coord_size is not None and coord_size[0] > 0 and coord_size[1] > 0:
+            if (int(coord_size[0]), int(coord_size[1])) != (w, h):
+                scale_x = float(w) / float(coord_size[0])
+                scale_y = float(h) / float(coord_size[1])
+
+        x1 = max(0, min(w - 1, int(math.floor(crop_bbox_coord[0] * scale_x))))
+        y1 = max(0, min(h - 1, int(math.floor(crop_bbox_coord[1] * scale_y))))
+        x2 = max(0, min(w, int(math.ceil(crop_bbox_coord[2] * scale_x))))
+        y2 = max(0, min(h, int(math.ceil(crop_bbox_coord[3] * scale_y))))
+        if x2 - x1 < 2 or y2 - y1 < 2:
+            raise ValueError(
+                f"Crop region {list(crop_bbox_coord)} lies outside image bounds ({w}x{h})"
+            )
+
+        cropped = rgb.crop((x1, y1, x2, y2))
+        try:
+            cw, ch = cropped.size
+            cur_max = max(cw, ch)
+            if target_max_side > 0 and cur_max > 0:
+                scale = (
+                    target_max_side / float(cur_max)
+                    if cur_max > target_max_side
+                    else min(4.0, target_max_side / float(cur_max))
+                )
+                if abs(scale - 1.0) > 1e-3:
+                    resized = cropped.resize(
+                        (max(1, int(round(cw * scale))), max(1, int(round(ch * scale)))),
+                        Image.Resampling.LANCZOS,
+                    )
+                    cropped.close()
+                    cropped = resized
+
+            os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
+            fd, temp_path = tempfile.mkstemp(
+                dir=os.path.dirname(os.path.abspath(output_path)),
+                prefix=f".{os.path.basename(output_path)}.",
+                suffix=".tmp",
+            )
+            os.close(fd)
+            try:
+                cropped.save(temp_path, format="JPEG", quality=90, optimize=True)
+                _atomic_replace_file(temp_path, output_path)
+            except BaseException:
+                try:
+                    os.unlink(temp_path)
+                except OSError:
+                    pass
+                raise
+            return {
+                "crop_path": os.path.abspath(output_path),
+                "crop_bbox_used": [x1, y1, x2, y2],
+                "crop_image_size": [cropped.size[0], cropped.size[1]],
+            }
+        finally:
+            cropped.close()
+    finally:
+        rgb.close()
 
 
 def _draw_numbered_overlay(
@@ -1788,7 +1970,7 @@ def _build_inpaint_world_blocks(
     blocks: list[TextBlock] = []
     skipped = 0
     default_target_lang = getattr(cfg.translator, "target_lang", None) or "CHS"
-    for raw_region in regions_data:
+    for orig_idx, raw_region in enumerate(regions_data):
         if not isinstance(raw_region, dict):
             skipped += 1
             continue
@@ -1990,7 +2172,7 @@ def _regions_to_text_blocks(
     raw_sw = getattr(cfg.render, "stroke_width", None)
     default_stroke_width = float(raw_sw) if raw_sw is not None else 0.07
 
-    for raw_region in regions_data:
+    for orig_idx, raw_region in enumerate(regions_data):
         if not isinstance(raw_region, dict):
             skipped += 1
             continue
@@ -2098,6 +2280,7 @@ def _regions_to_text_blocks(
                 elif fallback_font_family:
                     block.font_family = fallback_font_family
 
+            block._agent_region_idx = orig_idx
             blocks.append(block)
         except Exception as exc:
             logger.warning("Failed to convert region to TextBlock during rerender: %s", exc)
@@ -2105,6 +2288,57 @@ def _regions_to_text_blocks(
             continue
 
     return blocks, skipped
+
+
+def _compute_render_box_rect_local_from_block(
+    block: TextBlock,
+    region: Dict[str, Any],
+) -> Optional[List[float]]:
+    """Convert ``block.dst_points`` into ``render_box_rect_local`` matching ``TextBlock.to_dict``."""
+    dst_points = getattr(block, "dst_points", None)
+    if dst_points is None:
+        return None
+    try:
+        pts_world = np.asarray(dst_points, dtype=np.float64).reshape(-1, 2)
+        if len(pts_world) < 4 or not np.all(np.isfinite(pts_world[:4])):
+            return None
+        center = region.get("center")
+        if (
+            isinstance(center, (list, tuple))
+            and len(center) == 2
+            and all(isinstance(v, (int, float)) and math.isfinite(float(v)) for v in center)
+        ):
+            center_x, center_y = float(center[0]), float(center[1])
+        else:
+            lines_arr = np.asarray(region.get("lines") or [], dtype=np.float32).reshape(-1, 2)
+            if len(lines_arr) >= 3:
+                (center_x, center_y), _, _ = cv2.minAreaRect(lines_arr)
+            elif len(lines_arr) > 0:
+                center_x = float(np.mean(lines_arr[:, 0]))
+                center_y = float(np.mean(lines_arr[:, 1]))
+            else:
+                return None
+
+        angle = float(region.get("angle") or 0.0)
+        angle_rad = math.radians(angle)
+        cos_a, sin_a = math.cos(angle_rad), math.sin(angle_rad)
+        local_pts = np.array(
+            [
+                ((wx - center_x) * cos_a + (wy - center_y) * sin_a, -(wx - center_x) * sin_a + (wy - center_y) * cos_a)
+                for wx, wy in pts_world[:4]
+            ],
+            dtype=np.float64,
+        )
+        cpx = float(np.mean(local_pts[:, 0]))
+        cpy = float(np.mean(local_pts[:, 1]))
+        width = float(np.hypot(local_pts[1, 0] - local_pts[0, 0], local_pts[1, 1] - local_pts[0, 1]))
+        height = float(np.hypot(local_pts[3, 0] - local_pts[0, 0], local_pts[3, 1] - local_pts[0, 1]))
+        if width > 0.0 and height > 0.0:
+            hw, hh = width / 2.0, height / 2.0
+            return [cpx - hw, cpy - hh, cpx + hw, cpy + hh]
+    except Exception:
+        pass
+    return None
 
 
 # ─── Unified Tool Definitions (shared by MCP & future in-app Agent) ───
@@ -2117,6 +2351,13 @@ AGENT_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             "with its workflow status ('unprocessed', 'detected', or 'translated'), "
             "region counts, mask/inpainted availability, and file paths."
         ),
+        "annotations": {
+            "title": "List Manga Pages",
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2144,6 +2385,13 @@ AGENT_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             "and plain-newline translation) across all pages in a manga folder. "
             "Optimized for cross-page character name, terminology, and tone consistency proofreading with minimal tokens."
         ),
+        "annotations": {
+            "title": "Export Book Texts",
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2174,9 +2422,17 @@ AGENT_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
         "description": (
             "Inspect a single manga page in detail: returns all structured regions (region_id, source_text, "
             "translation, bbox, font_size, fg_color, bg_color, stroke_width, direction, alignment, font_family, "
-            "angle, spacing) plus paths to the source/rendered/inpainted images and an auto-generated "
-            "high-contrast numbered overlay preview (#0, #1, ...) so multimodal agents can match each box visually."
+            "angle, spacing) plus paths to the source/rendered/inpainted images, an auto-generated "
+            "high-contrast numbered overlay preview (#0, #1, ...), and optional zoomed crop views "
+            "(crop_region_id or crop_bbox) to inspect small text or bubble overflow up close."
         ),
+        "annotations": {
+            "title": "Inspect Page & Regions",
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2196,12 +2452,23 @@ AGENT_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 "overlay_on": {
                     "type": "string",
                     "enum": ["auto", "rendered", "source", "inpainted"],
-                    "description": "Which base image to draw numbered boxes on (default 'auto': 'rendered' if available else 'source').",
+                    "description": "Which base image to draw numbered boxes (or crop zoom) on (default 'auto': 'rendered' if available else 'source').",
                     "default": "auto",
+                },
+                "crop_region_id": {
+                    "type": "integer",
+                    "description": "Optional 0-based region_id to crop with surrounding context and zoom up to 1280px for reading tiny text or verifying bubble fit.",
+                },
+                "crop_bbox": {
+                    "type": "array",
+                    "items": {"type": "number"},
+                    "minItems": 4,
+                    "maxItems": 4,
+                    "description": "Optional page-pixel bounding box [x1, y1, x2, y2] to crop and zoom up to 1280px (mutually exclusive with crop_region_id).",
                 },
                 "include_image_data": {
                     "type": "boolean",
-                    "description": "For MCP clients without local file reading tools, also attach the overlay/base image inline as base64 PNG ImageContent (default false).",
+                    "description": "For MCP clients without local file reading tools, also attach the crop/overlay/base image inline as a compact base64 JPEG ImageContent (default false).",
                     "default": False,
                 },
             },
@@ -2220,6 +2487,13 @@ AGENT_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             "if explicitly requested or after visually inspecting a rendered defect. "
             "Call rerender_page afterward to regenerate the rendered image."
         ),
+        "annotations": {
+            "title": "Edit Text Regions",
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": False,
+            "openWorldHint": False,
+        },
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2362,8 +2636,17 @@ AGENT_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
         "description": (
             "Fast local CPU/Qt-offscreen re-render of a single manga page from its existing inpainted base image "
             "(plus paint/stamp/paste overlays) and current _translations.json. Uses 0 GPU VRAM and matches the "
-            "desktop editor's output pixel-for-pixel. Never overwrites the raw source image."
+            "desktop editor's output pixel-for-pixel. When auto_scale_font=true or apply_text_replacements=true, "
+            "persists the finalized font_size, render_box, text replacements, and rich-text styling back to "
+            "_translations.json so desktop editor and follow-up partial re-renders stay in sync. Never overwrites the raw source image."
         ),
+        "annotations": {
+            "title": "Re-render Page Offscreen",
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2404,7 +2687,7 @@ AGENT_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 },
                 "include_image_data": {
                     "type": "boolean",
-                    "description": "For MCP clients without local file reading tools, attach the newly rendered image inline as base64 PNG ImageContent (default false).",
+                    "description": "For MCP clients without local file reading tools, attach the newly rendered image inline as a compact base64 JPEG ImageContent (default false).",
                     "default": False,
                 },
             },
@@ -2419,6 +2702,13 @@ AGENT_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             "inpainting, or rendering. Auto-generates numbered (#0, #1, ...) overlay previews so the agent can "
             "review boxes, delete SFX/background false positives with edit_regions, and then call run_translate_from_boxes."
         ),
+        "annotations": {
+            "title": "Run Text Detection",
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2466,11 +2756,18 @@ AGENT_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             "from existing text boxes saved in _translations.json (translate_from_boxes mode, skipping detection). "
             "Use after run_detect + edit_regions box review. "
             "Set skip_translation=true to run local OCR + text color + mask refinement + inpainting only "
-            "(zero external translation API calls; preserves detect_bubble_mask and returns render_hints). "
+            "(zero external translation API calls; writes no blank output image; preserves detect_bubble_mask and returns render_hints). "
             "Follow render_hints: write only 'translation' via edit_regions (respecting disable_auto_wrap and each region's "
             "estimated_line_count; do not overwrite native alignment/font_size), then call "
             "rerender_page(auto_scale_font=true, apply_text_replacements=true)."
         ),
+        "annotations": {
+            "title": "Translate from Boxes",
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": False,
+            "openWorldHint": True,
+        },
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2529,6 +2826,13 @@ AGENT_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             "re-run inpainting (LaMa / configured inpainter) to restore deleted-box artwork or erase newly added/moved boxes, "
             "update inpainted base image and mask_raw in JSON, and immediately re-render the output image."
         ),
+        "annotations": {
+            "title": "Re-inpaint Page",
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2564,7 +2868,7 @@ AGENT_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 },
                 "include_image_data": {
                     "type": "boolean",
-                    "description": "For MCP clients without local file reading tools, attach the newly rendered image inline as base64 PNG ImageContent (default false).",
+                    "description": "For MCP clients without local file reading tools, attach the newly rendered image inline as a compact base64 JPEG ImageContent (default false).",
                     "default": False,
                 },
                 "unload_after": {
@@ -2582,6 +2886,13 @@ AGENT_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             "Explicitly unload cached AI models (detection, OCR, inpainting, text_color, upscaling, "
             "colorization, translation, bubble detector, linebreak) and clear PyTorch CUDA/ROCm cache to reclaim GPU VRAM."
         ),
+        "annotations": {
+            "title": "Unload AI Models",
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2617,6 +2928,13 @@ AGENT_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             "action='merge' to atomically add newly discovered character/location/org/item/skill/creature "
             "terms without corrupting YAML/JSON formatting."
         ),
+        "annotations": {
+            "title": "Manage Prompt Glossaries",
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": False,
+            "openWorldHint": False,
+        },
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -3599,12 +3917,22 @@ class AgentPageService:
         output_dir: Optional[str] = None,
         draw_overlay: bool = True,
         overlay_on: str = "auto",
+        crop_region_id: Optional[int] = None,
+        crop_bbox: Optional[Sequence[float]] = None,
         include_image_data: bool = False,
     ) -> Dict[str, Any]:
         draw_overlay_flag = _parse_bool_arg(draw_overlay, field_name="draw_overlay", default=True)
         include_img_flag = _parse_bool_arg(
             include_image_data, field_name="include_image_data", default=False
         )
+        if crop_region_id is not None and crop_bbox is not None:
+            raise ValueError("Specify at most one of 'crop_region_id' or 'crop_bbox'")
+        if crop_region_id is not None and (isinstance(crop_region_id, bool) or not isinstance(crop_region_id, int)):
+            raise ValueError(f"crop_region_id must be an integer, got {crop_region_id!r}")
+        parsed_crop_bbox = (
+            _parse_bbox(crop_bbox, field_name="crop_bbox") if crop_bbox is not None else None
+        )
+
         source_path, rendered_hint = self._resolve_source_image(
             image_path, output_dir=output_dir
         )
@@ -3636,8 +3964,12 @@ class AgentPageService:
         )
 
         display_source_path = work_image_path or source_path
-        with open_pil_image(display_source_path, eager=False) as pil_img:
-            img_w, img_h = pil_img.size
+        img_w, img_h = _resolve_region_coord_size(
+            source_path,
+            page_data,
+            work_image_path=work_image_path,
+            inpainted_path=inpainted_path,
+        )
 
         indexed_regions: list[Tuple[int, Dict[str, Any]]] = []
         status = "unprocessed"
@@ -3662,51 +3994,96 @@ class AgentPageService:
             for idx, region in indexed_regions
         ]
 
+        # Select clean view base shared by numbered overlay and optional crop zoom.
+        note: Optional[str] = None
+        if overlay_mode == "auto":
+            if rendered_path and status != "detected":
+                view_base_path = rendered_path
+                view_base_used = "rendered"
+            else:
+                view_base_path = display_source_path
+                view_base_used = "source"
+        elif overlay_mode == "rendered":
+            if rendered_path:
+                view_base_path = rendered_path
+                view_base_used = "rendered"
+            else:
+                view_base_path = display_source_path
+                view_base_used = "source"
+                note = "Rendered image not found; used source image instead."
+        elif overlay_mode == "inpainted":
+            if inpainted_path:
+                view_base_path = inpainted_path
+                view_base_used = "inpainted"
+            else:
+                view_base_path = display_source_path
+                view_base_used = "source"
+                note = "Inpainted image not found; used source image instead."
+        else:
+            view_base_path = display_source_path
+            view_base_used = "source"
+
+        stem = os.path.splitext(os.path.basename(source_path))[0]
+        preview_dir = os.path.join(get_work_dir(source_path), MCP_PREVIEWS_SUBDIR)
+
         overlay_path: Optional[str] = None
         overlay_base_used: Optional[str] = None
-        note: Optional[str] = None
-
         if draw_overlay_flag:
-            if overlay_mode == "auto":
-                if rendered_path and status != "detected":
-                    base_for_overlay = rendered_path
-                    overlay_base_used = "rendered"
-                else:
-                    base_for_overlay = display_source_path
-                    overlay_base_used = "source"
-            elif overlay_mode == "rendered":
-                if rendered_path:
-                    base_for_overlay = rendered_path
-                    overlay_base_used = "rendered"
-                else:
-                    base_for_overlay = display_source_path
-                    overlay_base_used = "source"
-                    note = "Rendered image not found; drew overlay on source image instead."
-            elif overlay_mode == "inpainted":
-                if inpainted_path:
-                    base_for_overlay = inpainted_path
-                    overlay_base_used = "inpainted"
-                else:
-                    base_for_overlay = display_source_path
-                    overlay_base_used = "source"
-                    note = "Inpainted image not found; drew overlay on source image instead."
-            else:
-                base_for_overlay = display_source_path
-                overlay_base_used = "source"
-
-            stem = os.path.splitext(os.path.basename(source_path))[0]
-            preview_dir = os.path.join(get_work_dir(source_path), MCP_PREVIEWS_SUBDIR)
+            overlay_base_used = view_base_used
             target_overlay_path = os.path.join(
                 preview_dir, f"{stem}_{overlay_base_used}_overlay.png"
             )
             self._assert_path_allowed(target_overlay_path, label="overlay_path")
             overlay_meta = _draw_numbered_overlay(
-                base_for_overlay,
+                view_base_path,
                 indexed_regions,
                 target_overlay_path,
                 coord_size=(img_w, img_h),
             )
             overlay_path = overlay_meta["overlay_path"]
+
+        crop_path: Optional[str] = None
+        crop_bbox_used: Optional[List[int]] = None
+        if crop_region_id is not None or parsed_crop_bbox is not None:
+            if crop_region_id is not None:
+                matched_region = next(
+                    (reg for r_idx, reg in indexed_regions if r_idx == crop_region_id),
+                    None,
+                )
+                if matched_region is None:
+                    raise ValueError(
+                        f"crop_region_id={crop_region_id} not found on page (region_count={len(indexed_regions)})"
+                    )
+                _, disp_box, src_box = _region_world_polygon_and_bboxes(matched_region)
+                raw_box = (src_box or disp_box) if view_base_used == "source" else (disp_box or src_box)
+                if raw_box is None:
+                    raise ValueError(f"Region #{crop_region_id} has no valid bounding box to crop")
+                bw = max(1, raw_box[2] - raw_box[0])
+                bh = max(1, raw_box[3] - raw_box[1])
+                pad = max(36, int(round(0.35 * max(bw, bh))))
+                crop_coord = (
+                    float(max(0, raw_box[0] - pad)),
+                    float(max(0, raw_box[1] - pad)),
+                    float(min(img_w, raw_box[2] + pad)),
+                    float(min(img_h, raw_box[3] + pad)),
+                )
+                crop_filename = f"{stem}_{view_base_used}_crop_r{crop_region_id}.jpg"
+            else:
+                assert parsed_crop_bbox is not None
+                crop_coord = parsed_crop_bbox
+                crop_filename = f"{stem}_{view_base_used}_crop.jpg"
+
+            target_crop_path = os.path.join(preview_dir, crop_filename)
+            self._assert_path_allowed(target_crop_path, label="crop_path")
+            crop_meta = _save_zoomed_crop_preview(
+                view_base_path,
+                crop_coord,
+                target_crop_path,
+                coord_size=(img_w, img_h),
+                target_max_side=1280,
+            )
+            crop_path = crop_meta["crop_path"]
+            crop_bbox_used = crop_meta["crop_bbox_used"]
 
         result: Dict[str, Any] = {
             "name": os.path.basename(source_path),
@@ -3725,10 +4102,14 @@ class AgentPageService:
             "overlay_base_used": overlay_base_used,
             "regions": regions_summary,
         }
+        if crop_path is not None:
+            result["crop_path"] = crop_path
+            result["crop_bbox_used"] = crop_bbox_used
+            result["crop_base_used"] = view_base_used
         if note:
             result["note"] = note
         if include_img_flag:
-            preview_target = overlay_path or rendered_path or display_source_path
+            preview_target = crop_path or overlay_path or rendered_path or display_source_path
             result["_mcp_image_paths"] = [preview_target]
         return result
 
@@ -4353,14 +4734,14 @@ class AgentPageService:
                 }
             )
 
-        # Update detect_only flag if translations were introduced on a detect-only page
+        # Clear detect_only flag (removing the key, aligned with ExportService / backend) when translations are introduced.
         if working_page.get("detect_only"):
             has_any_translation = any(
                 isinstance(r, dict) and str(r.get("translation") or "").strip()
                 for r in regions
             )
             if has_any_translation:
-                working_page["detect_only"] = False
+                working_page.pop("detect_only", None)
 
         changed = bool(updated_summary or delete_ids or added_summary or creating_new_json)
         backup_path = None
@@ -4611,9 +4992,33 @@ class AgentPageService:
             _atomic_replace_file(temp_out, resolved_output)
             temp_out = None
 
-            # Keep translation_map.json and last_export_dir in sync with the desktop app
+            # Keep translation_map.json and _translations.json in sync with the desktop app.
+            # When auto_scale_font or apply_text_replacements ran, persist finalized font sizes,
+            # bubble render boxes, text replacements, and rich-text rules losslessly back to JSON
+            # so desktop editor and subsequent partial rerenders stay pixel-consistent.
             self._update_translation_map_entry(resolved_output, source_path)
-            if out_dir:
+            synced_to_json = False
+            should_sync_layout = (
+                (not skip_font_scaling or not skip_text_replacements)
+                and bool(text_blocks)
+                and cfg.render.renderer != Renderer.none
+            )
+            if should_sync_layout and json_path and self._is_path_allowed(json_path) and os.path.isfile(json_path):
+                synced_to_json = self._sync_rendered_blocks_to_json(
+                    json_path,
+                    source_path,
+                    text_blocks,
+                    expected_region_count=len(raw_regions),
+                    sync_layout=not skip_font_scaling,
+                    sync_replacements=not skip_text_replacements,
+                    out_dir=out_dir or None,
+                )
+                if synced_to_json:
+                    with self._json_io_lock:
+                        _, _, _, refreshed_page, _ = self._read_page_json_safe(source_path)
+                    if isinstance(refreshed_page, dict) and isinstance(refreshed_page.get("regions"), list):
+                        raw_regions = refreshed_page["regions"]
+            elif out_dir:
                 self._update_last_export_dir_metadata(json_path, source_path, out_dir)
 
             overlay_path: Optional[str] = None
@@ -4631,6 +5036,7 @@ class AgentPageService:
                     resolved_output,
                     indexed,
                     overlay_target,
+                    coord_size=(img_w, img_h),
                 )
                 overlay_path = overlay_meta["overlay_path"]
 
@@ -4642,6 +5048,7 @@ class AgentPageService:
                 "used_inpainted_base": used_inpainted_base,
                 "rendered_regions": len(text_blocks),
                 "skipped_regions": skipped_regions,
+                "synced_to_json": synced_to_json,
                 "image_size": [img_w, img_h],
                 "elapsed_ms": elapsed_ms,
             }
@@ -4667,6 +5074,123 @@ class AgentPageService:
                 source_pil.close()
             except Exception:
                 pass
+
+    def _sync_rendered_blocks_to_json(
+        self,
+        json_path: str,
+        source_path: str,
+        text_blocks: Sequence[TextBlock],
+        *,
+        expected_region_count: int,
+        sync_layout: bool,
+        sync_replacements: bool,
+        out_dir: Optional[str] = None,
+    ) -> bool:
+        """Persist finalized font sizing, render boxes, and text/rich-text replacements back to JSON."""
+        helpers = _get_desktop_helpers()
+        with self._json_io_lock:
+            try:
+                full_doc, indent = helpers.batch_edit_engine.read_json_document(json_path)
+                image_key, page_data = _select_page_entry(full_doc, source_path)
+                if image_key is None or page_data is None:
+                    return False
+                working_doc = copy.deepcopy(full_doc)
+                if isinstance(working_doc.get(image_key), list):
+                    working_doc[image_key] = {"regions": working_doc[image_key]}
+                working_page = working_doc[image_key]
+                regions = working_page.get("regions")
+                if not isinstance(regions, list) or len(regions) != expected_region_count:
+                    return False
+
+                changed = False
+                for block in text_blocks:
+                    reg_idx = getattr(block, "_agent_region_idx", None)
+                    if reg_idx is None or not (0 <= reg_idx < len(regions)):
+                        continue
+                    region = regions[reg_idx]
+                    if not isinstance(region, dict):
+                        continue
+
+                    if sync_layout:
+                        final_fs = getattr(block, "font_size", None)
+                        if isinstance(final_fs, (int, float)) and not isinstance(final_fs, bool) and int(round(final_fs)) > 0:
+                            fs_int = int(round(final_fs))
+                            if region.get("font_size") != fs_int:
+                                region["font_size"] = fs_int
+                                changed = True
+                        final_ff = str(getattr(block, "font_family", "") or "").strip()
+                        if final_ff and not str(region.get("font_family") or "").strip():
+                            region["font_family"] = final_ff
+                            changed = True
+                        if (
+                            not region.get("has_custom_white_frame")
+                            and region.get("perspective_quad") is None
+                        ):
+                            render_box = _compute_render_box_rect_local_from_block(block, region)
+                            if render_box is not None and region.get("render_box_rect_local") != render_box:
+                                region["render_box_rect_local"] = render_box
+                                changed = True
+
+                    if sync_layout or sync_replacements:
+                        block_trans = getattr(block, "translation", None)
+                        if isinstance(block_trans, str):
+                            storage_trans = helpers.plain_text_to_storage_text(
+                                helpers.storage_text_to_editor_text(block_trans)
+                            )
+                            if region.get("translation") != storage_trans:
+                                region["translation"] = storage_trans
+                                changed = True
+                        else:
+                            storage_trans = str(region.get("translation") or "")
+
+                        block_raw = getattr(block, "translation_raw", None)
+                        if isinstance(block_raw, str) and block_raw:
+                            storage_raw = helpers.plain_text_to_storage_text(
+                                helpers.storage_text_to_editor_text(block_raw)
+                            )
+                            if region.get("translation_raw") != storage_raw:
+                                region["translation_raw"] = storage_raw
+                                changed = True
+
+                        if sync_replacements:
+                            block_rich = getattr(block, "translation_rich", None)
+                            if block_rich is not None:
+                                try:
+                                    is_redundant = is_redundant_plain_document(block_rich, storage_trans)
+                                except (TypeError, ValueError):
+                                    is_redundant = True
+                                if not is_redundant:
+                                    copied_rich = copy.deepcopy(block_rich)
+                                    if region.get("translation_rich") != copied_rich:
+                                        region["translation_rich"] = copied_rich
+                                        changed = True
+
+                if sync_layout and working_page.get("skip_font_scaling") is not True:
+                    working_page["skip_font_scaling"] = True
+                    changed = True
+                if sync_replacements and working_page.get("skip_text_replacements") is not True:
+                    working_page["skip_text_replacements"] = True
+                    changed = True
+                if working_page.get("detect_only") and any(
+                    isinstance(r, dict) and str(r.get("translation") or "").strip()
+                    for r in regions
+                ):
+                    working_page.pop("detect_only", None)
+                    changed = True
+                if out_dir:
+                    norm_out_dir = os.path.normpath(os.path.abspath(out_dir))
+                    if _real_path_key(norm_out_dir) != _real_path_key(
+                        os.path.dirname(os.path.abspath(source_path))
+                    ) and working_page.get("last_export_dir") != norm_out_dir:
+                        working_page["last_export_dir"] = norm_out_dir
+                        changed = True
+
+                if changed:
+                    _atomic_write_json(json_path, working_doc, indent=indent, backup=False)
+                return changed
+            except (OSError, ValueError) as exc:
+                logger.warning("Failed to sync rendered layout to JSON %s: %s", json_path, exc)
+                return False
 
     def rerender_page(
         self,
@@ -4844,11 +5368,25 @@ class AgentPageService:
             for idx, item in enumerate(page_data.get("regions") or [])
             if isinstance(item, dict)
         ]
+        work_img = _resolve_valid_work_image_path(source_path, page_data)
+        if work_img and not self._is_path_allowed(work_img):
+            work_img = None
+        inp_img = find_inpainted_path(source_path)
+        if inp_img and not self._is_path_allowed(inp_img):
+            inp_img = None
+        coord_size = _resolve_region_coord_size(
+            source_path,
+            page_data,
+            work_image_path=work_img,
+            inpainted_path=inp_img,
+        )
         stem = os.path.splitext(os.path.basename(source_path))[0]
         preview_dir = os.path.join(get_work_dir(source_path), MCP_PREVIEWS_SUBDIR)
         target_overlay = os.path.join(preview_dir, f"{stem}_{overlay_suffix}_overlay.png")
         self._assert_path_allowed(target_overlay, label="overlay_path")
-        meta = _draw_numbered_overlay(base_image_path, indexed, target_overlay)
+        meta = _draw_numbered_overlay(
+            base_image_path, indexed, target_overlay, coord_size=coord_size
+        )
         return meta["overlay_path"]
 
     # ─── Tool 6: run_detect ───
@@ -5082,9 +5620,15 @@ class AgentPageService:
             path_allowed_fn=path_guard,
             is_caller_config=bool(config_path),
         )
-        save_info = self._build_batch_save_info(
-            source_paths, effective_raw_config, output_dir=output_dir, overwrite=overwrite_flag
-        )
+        if skip_translation_flag:
+            if output_dir:
+                self._assert_path_allowed(output_dir, label="output_dir")
+            # Do not write a blank textless inpainted image into output_dir or pollute translation_map.json.
+            save_info = None
+        else:
+            save_info = self._build_batch_save_info(
+                source_paths, effective_raw_config, output_dir=output_dir, overwrite=overwrite_flag
+            )
 
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
         from manga_translator.manga_translator import MangaTranslator
@@ -5094,6 +5638,7 @@ class AgentPageService:
                 translator = None
                 unloaded = None
                 preserved_bubble_masks: Dict[str, Any] = {}
+                captured_bubble_masks: Dict[str, str] = {}
                 if skip_translation_flag:
                     for src in source_paths:
                         _, _, _, pre_page_data, _ = self._read_page_json_safe(src)
@@ -5101,6 +5646,22 @@ class AgentPageService:
                             preserved_bubble_masks[_real_path_key(src)] = pre_page_data["detect_bubble_mask"]
                 try:
                     translator = MangaTranslator(params=translator_params)
+                    # Snapshot ctx.bubble_mask before _run_text_rendering clears it to None, so even
+                    # pages created without run_detect (e.g. edit_regions(add) / YOLO) retain bubble geometry.
+                    if skip_translation_flag and callable(getattr(translator, "_run_text_rendering", None)):
+                        orig_run_text_rendering = translator._run_text_rendering
+
+                        async def _capture_bubble_before_render(run_cfg, run_ctx, *args, **kwargs):
+                            bm = getattr(run_ctx, "bubble_mask", None)
+                            img_name = getattr(run_ctx, "image_name", None)
+                            if bm is not None and img_name:
+                                encoded_bm = encode_single_channel_mask_b64(bm)
+                                if encoded_bm:
+                                    captured_bubble_masks[_real_path_key(img_name)] = encoded_bm
+                            return await orig_run_text_rendering(run_cfg, run_ctx, *args, **kwargs)
+
+                        translator._run_text_rendering = _capture_bubble_before_render
+
                     contexts = await translator.translate_batch(
                         [(p, cfg) for p in source_paths],
                         save_info=save_info,
@@ -5125,11 +5686,18 @@ class AgentPageService:
                             getattr(ctx, "translation_error", None)
                             or getattr(ctx, "error", None)
                         ) if ctx is not None else "Pipeline returned no result context for this page"
-                        ctx_ok = bool(getattr(ctx, "success", False)) if ctx is not None else False
 
                         json_path, full_doc, image_key, page_data, indent = self._read_page_json_safe(src)
-                        # Preserve detect_bubble_mask across skip_translation so deferred
-                        # rerender_page(auto_scale_font=True) still has bubble geometry for balloon_fill.
+                        # In skip_translation mode, save_info=None skips _save_and_cleanup_context (so ctx.success
+                        # may remain unset even though inpainting + _save_text_to_file succeeded).
+                        ctx_ok = bool(getattr(ctx, "success", False)) if ctx is not None else False
+                        if skip_translation_flag and ctx is not None and not ctx_error:
+                            ctx_ok = ctx_ok or bool(getattr(ctx, "json_path", None) or page_data is not None)
+
+                        # Post-process skip_translation JSON:
+                        # 1) Restore/persist detect_bubble_mask for deferred balloon_fill rerender.
+                        # 2) Clear false skip_text_replacements=True stamped by _save_text_to_file on Renderer.none
+                        #    and keep skip_font_scaling=False until the final translated render runs.
                         if (
                             skip_translation_flag
                             and not ctx_error
@@ -5137,25 +5705,37 @@ class AgentPageService:
                             and full_doc is not None
                             and image_key is not None
                             and isinstance(page_data, dict)
-                            and not page_data.get("detect_bubble_mask")
                         ):
                             ctx_bubble = getattr(ctx, "bubble_mask", None) if ctx is not None else None
                             bubble_b64 = (
-                                encode_single_channel_mask_b64(ctx_bubble)
-                                if ctx_bubble is not None
-                                else None
-                            ) or preserved_bubble_masks.get(src_key)
-                            if bubble_b64:
+                                captured_bubble_masks.get(src_key)
+                                or (
+                                    encode_single_channel_mask_b64(ctx_bubble)
+                                    if ctx_bubble is not None
+                                    else None
+                                )
+                                or preserved_bubble_masks.get(src_key)
+                            )
+                            needs_bubble_write = bool(bubble_b64 and not page_data.get("detect_bubble_mask"))
+                            needs_flag_fix = (
+                                page_data.get("skip_text_replacements") is not False
+                                or page_data.get("skip_font_scaling") is not False
+                            )
+                            if needs_bubble_write or needs_flag_fix:
                                 with self._json_io_lock:
                                     working_doc = copy.deepcopy(full_doc)
                                     if isinstance(working_doc.get(image_key), dict):
-                                        working_doc[image_key]["detect_bubble_mask"] = bubble_b64
+                                        if needs_bubble_write:
+                                            working_doc[image_key]["detect_bubble_mask"] = bubble_b64
+                                        working_doc[image_key]["skip_text_replacements"] = False
+                                        working_doc[image_key]["skip_font_scaling"] = False
                                         _atomic_write_json(
                                             json_path, working_doc, indent=indent, backup=False
                                         )
                                         page_data = working_doc[image_key]
+
                         out_path = None
-                        if not ctx_error and ctx is not None:
+                        if not skip_translation_flag and not ctx_error and ctx is not None:
                             candidate_out = getattr(ctx, "output_path", None)
                             if candidate_out and self._is_path_allowed(candidate_out) and os.path.isfile(candidate_out):
                                 out_path = candidate_out
@@ -5164,7 +5744,7 @@ class AgentPageService:
                                     src,
                                     page_data=page_data,
                                     output_dir=save_info.get("output_folder")
-                                    if not save_info.get("save_to_source_dir")
+                                    if (save_info and not save_info.get("save_to_source_dir"))
                                     else None,
                                 )
 
@@ -5372,6 +5952,33 @@ class AgentPageService:
                         try:
                             source_rgb, source_alpha = load_image(source_pil)
                             img_h, img_w = source_rgb.shape[:2]
+
+                            # On upscaled projects where editor_base is missing, regions/masks live in upscaled space:
+                            # adopt the upscaled canvas size (matching rerender_page) so boxes aren't clipped to 1x.
+                            if valid_work_image is None and page_data.get("upscale_ratio"):
+                                existing_inp_for_size = find_inpainted_path(source_path)
+                                if existing_inp_for_size and not self._is_path_allowed(existing_inp_for_size):
+                                    existing_inp_for_size = None
+                                coord_w, coord_h = _resolve_region_coord_size(
+                                    source_path,
+                                    page_data,
+                                    work_image_path=None,
+                                    inpainted_path=existing_inp_for_size,
+                                )
+                                if coord_w > img_w and coord_h > img_h:
+                                    logger.info(
+                                        "Adopting upscaled canvas %s during re_inpaint_page for %s (editor_base missing)",
+                                        (coord_h, coord_w),
+                                        source_path,
+                                    )
+                                    source_rgb = cv2.resize(
+                                        source_rgb, (coord_w, coord_h), interpolation=cv2.INTER_LINEAR
+                                    )
+                                    if source_alpha is not None:
+                                        source_alpha = cv2.resize(
+                                            source_alpha, (coord_w, coord_h), interpolation=cv2.INTER_LINEAR
+                                        )
+                                    img_h, img_w = coord_h, coord_w
 
                             # Seed mask from detect_mask_raw (preferred) or existing mask_raw.
                             has_detect_mask_raw = page_data.get("detect_mask_raw") is not None
@@ -6018,6 +6625,7 @@ class AgentPageService:
                 if not isinstance(glossary.get(cat), list):
                     glossary[cat] = []
 
+            created_this_call: set[Tuple[str, str]] = set()
             for cat, orig, incoming_aliases in normalized_terms:
                 orig_key = _glossary_match_key(orig)
                 target_entry = next(
@@ -6033,10 +6641,16 @@ class AgentPageService:
                     glossary[cat].append(
                         {"original": orig, "aliases": incoming_aliases, "overwrite": False}
                     )
+                    created_this_call.add((cat, orig_key))
                     added.append({"category": cat, "original": orig})
                     continue
 
-                can_modify = bool(target_entry.get("overwrite") is True) or update_existing_flag
+                is_same_batch_new = (cat, orig_key) in created_this_call
+                can_modify = (
+                    is_same_batch_new
+                    or bool(target_entry.get("overwrite") is True)
+                    or update_existing_flag
+                )
                 if not can_modify:
                     skipped.append(
                         {"category": cat, "original": orig, "reason": "exists_protected"}
@@ -6069,9 +6683,9 @@ class AgentPageService:
                                         existing_alias["translations"] = [{"text": inc_text}]
                                         entry_changed = True
                                     break
-                if entry_changed:
+                if entry_changed and not is_same_batch_new:
                     updated.append({"category": cat, "original": orig})
-                else:
+                elif not entry_changed and not is_same_batch_new:
                     skipped.append({"category": cat, "original": orig, "reason": "unchanged"})
 
             changed = bool(added or updated)

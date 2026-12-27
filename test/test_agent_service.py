@@ -260,11 +260,15 @@ def test_inspect_page_generates_numbered_overlay_and_reads_editor_colors(tmp_pat
     assert ov_arr.shape[:2] == (500, 400)
     assert int(ov_arr.max()) > 200  # bright white halo & labels drawn on dark background
 
-    # Preview base64 encoding respects max_side
+    # Preview base64 encoding respects max_side and defaults to compact JPEG (PNG still opt-in)
     encoded = encode_image_preview_base64(inspected["overlay_path"], max_side=250)
-    assert encoded["mime_type"] == "image/png"
+    assert encoded["mime_type"] == "image/jpeg"
     assert max(encoded["width"], encoded["height"]) == 250
     assert len(base64.b64decode(encoded["data_base64"])) > 100
+    encoded_png = encode_image_preview_base64(
+        inspected["overlay_path"], max_side=250, image_format="png"
+    )
+    assert encoded_png["mime_type"] == "image/png"
 
 
 # ─── edit_regions: lossless, rich text, atomic batch, bbox, detect_only ───
@@ -655,7 +659,7 @@ def test_mcp_server_protocol_handlers_and_openai_tool_schema(tmp_path: Path):
     content = call_resp["result"]["content"]
     assert content[0]["type"] == "text"
     assert content[1]["type"] == "image"
-    assert content[1]["mimeType"] == "image/png"
+    assert content[1]["mimeType"] == "image/jpeg"
     assert len(base64.b64decode(content[1]["data"])) > 100
 
     # Tool error returns isError=True without crashing server
@@ -997,7 +1001,7 @@ def test_p1_4_p1_7_p1_8_p2_4_validation_parity_and_legacy_json(tmp_path: Path):
         service.edit_regions(str(p_new), operations=[{"add": {"bbox": [10, 10, 80, 80], "fontSize": 24}}])
     assert not (book_dir / "manga_translator_work").exists()
 
-    # Initializing new JSON with translated add sets detect_only=False and includes white frame
+    # Initializing new JSON with translated add removes detect_only (aligned with ExportService) and includes white frame
     init_res = service.edit_regions(
         str(p_new),
         operations=[{"add": {"bbox": [40, 40, 220, 160], "translation": "新框译文", "bg_color": "#ffffff"}}],
@@ -1005,7 +1009,7 @@ def test_p1_4_p1_7_p1_8_p2_4_validation_parity_and_legacy_json(tmp_path: Path):
     assert init_res["changed"] is True
     new_doc = json.loads(Path(init_res["json_path"]).read_text(encoding="utf-8"))
     new_page = next(iter(new_doc.values()))
-    assert new_page["detect_only"] is False
+    assert "detect_only" not in new_page
     assert new_page["regions"][0]["has_custom_white_frame"] is True
 
     # P1-7 & null source_text safety: null source_text does NOT wipe existing OCR text
@@ -1525,7 +1529,7 @@ def test_round2_re_inpaint_world_lines_empty_fallback_bubble_panels_and_mapped_o
     _write_page_json(
         p1,
         [_make_region(text="", translation="")],
-        extra_page_fields={"detect_only": True},
+        extra_page_fields={"detect_only": True, "mask_raw": None, "mask_is_refined": False},
     )
     service = AgentPageService(allowed_roots=[str(tmp_path)])
     with pytest.raises(ValueError, match="detect_only"):
@@ -2520,14 +2524,27 @@ def test_run_translate_from_boxes_skip_translation(tmp_path: Path, monkeypatch):
         def __init__(self, params=None):
             self.params = params or {}
 
+        async def _run_text_rendering(self, cfg, ctx, *args, **kwargs):
+            # Mirror MangaTranslator._run_text_rendering: clears ctx.bubble_mask to None before returning!
+            ctx.bubble_mask = None
+            return np.full((400, 300, 3), 248, dtype=np.uint8)
+
         async def translate_batch(self, items, save_info=None):
             captured.append((copy.deepcopy(self.params), items, copy.deepcopy(save_info)))
             out = []
             for img_path, cfg in items:
-                out_dir.mkdir(parents=True, exist_ok=True)
                 inpainted = Path(get_inpainted_path(img_path, create_dir=True))
                 _make_png(inpainted, size=(300, 400), color=(248, 248, 248))
-                rendered = _make_png(out_dir / Path(img_path).name, size=(300, 400), color=(248, 248, 248))
+                ctx = SimpleNamespace(
+                    image_name=img_path,
+                    bubble_mask=bubble_mask_arr.copy(),
+                    skipped=False,
+                    json_path=get_json_path(img_path, create_dir=False),
+                )
+                # Simulate _run_text_rendering wiping ctx.bubble_mask and _save_text_to_file
+                # falsely stamping skip_text_replacements=True when Renderer.none returns an array.
+                await self._run_text_rendering(cfg, ctx)
+                assert ctx.bubble_mask is None
                 region_with_lines = _make_region(
                     x1=30, y1=40, x2=180, y2=120, text="おはよう", translation="おはよう"
                 )
@@ -2535,9 +2552,13 @@ def test_run_translate_from_boxes_skip_translation(tmp_path: Path, monkeypatch):
                 _write_page_json(
                     Path(img_path),
                     [region_with_lines],
-                    extra_page_fields={"last_export_dir": str(out_dir)},
+                    extra_page_fields={
+                        "skip_text_replacements": True,
+                        "skip_font_scaling": True,
+                    },
                 )
-                out.append(SimpleNamespace(image_name=img_path, success=True, output_path=str(rendered), skipped=False))
+                # Mirror real translate_batch when save_info=None: ctx.success is not set by _save_and_cleanup_context.
+                out.append(ctx)
             return out
 
     monkeypatch.setattr(mt_mod, "MangaTranslator", FakeTranslator)
@@ -2551,10 +2572,18 @@ def test_run_translate_from_boxes_skip_translation(tmp_path: Path, monkeypatch):
             {"image_paths": [str(p1)], "output_dir": str(out_dir), "skip_translation": "maybe"},
         )
 
+    # Also test a page WITHOUT pre-existing detect_bubble_mask (e.g. created by edit_regions(add))
+    p2 = _make_png(book_dir / "02.png", size=(300, 400), color=(240, 240, 240))
+    _write_page_json(
+        p2,
+        [_make_region(x1=30, y1=40, x2=180, y2=120, text="", translation="")],
+        extra_page_fields={"detect_only": True, "mask_raw": None, "mask_is_refined": False},
+    )
+
     res = service.call_tool(
         "run_translate_from_boxes",
         {
-            "image_paths": [str(p1)],
+            "image_paths": [str(p1), str(p2)],
             "output_dir": str(out_dir),
             "config_path": str(cfg_path),
             "draw_overlay": True,
@@ -2584,13 +2613,17 @@ def test_run_translate_from_boxes_skip_translation(tmp_path: Path, monkeypatch):
     # estimated_line_count is exposed in both get_book_texts and inspect_page
     book_texts = service.get_book_texts(str(book_dir), output_dir=str(out_dir))
     assert book_texts["pages"][0]["regions"][0]["estimated_line_count"] == 3
-    assert res["succeeded"] == 1
+    assert res["succeeded"] == 2
     assert res["failed"] == 0
     assert res["pages"][0]["status"] == "translated"
+    # P1-2: skip_translation passes save_info=None, never writes blank images into out_dir, and reports output_path=None
+    assert res["pages"][0]["output_path"] is None
+    assert not out_dir.exists()
     assert res["pages"][0]["overlay_path"].endswith("_source_overlay.png")
     assert Path(res["pages"][0]["overlay_path"]).is_file()
 
-    params, items, _ = captured[0]
+    params, items, passed_save_info = captured[0]
+    assert passed_save_info is None
     passed_cfg = items[0][1]
     assert passed_cfg.translator.translator == Translator.original
     assert passed_cfg.translator.enable_post_translation_check is False
@@ -2604,10 +2637,14 @@ def test_run_translate_from_boxes_skip_translation(tmp_path: Path, monkeypatch):
     assert params["render"]["renderer"] == "none"
     assert "post_dict" not in params
 
-    # detect_bubble_mask from run_detect is preserved in JSON for deferred balloon_fill rerender
-    saved_doc = json.loads(Path(res["pages"][0]["json_path"]).read_text(encoding="utf-8"))
-    saved_page = next(iter(saved_doc.values()))
-    assert saved_page.get("detect_bubble_mask") == bubble_mask_b64
+    # Both p1 (pre-existing) AND p2 (freshly captured before _run_text_rendering cleared ctx.bubble_mask)
+    # preserve detect_bubble_mask and have skip_text_replacements=False / skip_font_scaling=False!
+    for page_entry in res["pages"]:
+        saved_doc = json.loads(Path(page_entry["json_path"]).read_text(encoding="utf-8"))
+        saved_page = next(iter(saved_doc.values()))
+        assert saved_page.get("detect_bubble_mask") == bubble_mask_b64
+        assert saved_page.get("skip_text_replacements") is False
+        assert saved_page.get("skip_font_scaling") is False
 
     # Agent writes its own translation via edit_regions and re-renders cleanly onto the inpainted base
     edit_res = service.edit_regions(
@@ -2619,10 +2656,11 @@ def test_run_translate_from_boxes_skip_translation(tmp_path: Path, monkeypatch):
     assert insp["regions"][0]["translation"] == "早上好"
     assert insp["regions"][0]["estimated_line_count"] == 3
     rerender_res = service.rerender_page(
-        str(p1), auto_scale_font=True, apply_text_replacements=True
+        str(p1), output_dir=str(out_dir), auto_scale_font=True, apply_text_replacements=True
     )
     assert rerender_res["used_inpainted_base"] is True
     assert rerender_res["rendered_regions"] == 1
+    assert rerender_res["synced_to_json"] is True
     assert Path(rerender_res["output_path"]).is_file()
 
 
@@ -2807,3 +2845,322 @@ def test_manage_glossary_list_read_create_merge_and_security(tmp_path: Path, mon
         {"translator": {"high_quality_prompt_path": "dict/ace8.yaml", "target_lang": "CHS"}}
     )
     assert hints["active_glossary"] == "ace8.yaml"
+
+
+def test_rerender_page_persists_auto_scale_and_replacements_to_json(tmp_path: Path, monkeypatch):
+    import manga_translator.rendering as rendering_mod
+
+    book_dir = tmp_path / "manga"
+    out_dir = tmp_path / "out"
+    p1 = _make_png(book_dir / "01.png", size=(400, 500), color=(240, 240, 240))
+    _make_png(Path(get_inpainted_path(str(p1), create_dir=True)), size=(400, 500), color=(248, 248, 248))
+
+    json_path = _write_page_json(
+        p1,
+        [
+            _make_region(
+                x1=80.0,
+                y1=100.0,
+                x2=200.0,
+                y2=320.0,
+                text="テスト……！？",
+                translation="测试……！？",
+                font_size=20,
+                direction="v",
+                extra={"font_family": ""},
+            )
+        ],
+        extra_page_fields={
+            "skip_font_scaling": False,
+            "skip_text_replacements": False,
+        },
+    )
+
+    styled_rich = {
+        "version": 1,
+        "blocks": [
+            {
+                "inlines": [
+                    {"type": "run", "text": "测试︙︙"},
+                    {"type": "tcy", "text": "！？"},
+                ]
+            }
+        ],
+    }
+
+    async def fake_dispatch(
+        img,
+        text_regions,
+        config=None,
+        original_img=None,
+        return_debug_img=False,
+        skip_font_scaling=False,
+        skip_text_replacements=False,
+        render_alpha=None,
+        bubble_mask=None,
+        bubble_seams=None,
+    ):
+        for r in text_regions:
+            if not skip_font_scaling:
+                r.font_size = 44
+                r.font_family = "Source Han Sans K"
+                r.dst_points = np.array([[[90.0, 110.0], [190.0, 110.0], [190.0, 310.0], [90.0, 310.0]]])
+            if not skip_text_replacements:
+                r.translation_raw = "测试……！？"
+                r.translation = "测试︙︙！？"
+                r.translation_rich = styled_rich
+        return img.copy()
+
+    monkeypatch.setattr(rendering_mod, "dispatch", fake_dispatch)
+    service = AgentPageService(allowed_roots=[str(tmp_path)])
+
+    # Default rerender (both False) does NOT mutate region fields in JSON
+    r_noop = service.rerender_page(str(p1), output_dir=str(out_dir))
+    assert r_noop["synced_to_json"] is False
+    before_page = next(iter(json.loads(json_path.read_text(encoding="utf-8")).values()))
+    assert before_page["regions"][0]["font_size"] == 20
+    assert before_page["regions"][0]["translation"] == "测试……！？"
+
+    # Initial render with auto_scale_font=True + apply_text_replacements=True persists layout & rich text to JSON
+    r_sync = service.rerender_page(
+        str(p1),
+        output_dir=str(out_dir),
+        auto_scale_font=True,
+        apply_text_replacements=True,
+    )
+    assert r_sync["synced_to_json"] is True
+    after_page = next(iter(json.loads(json_path.read_text(encoding="utf-8")).values()))
+    reg = after_page["regions"][0]
+    assert reg["font_size"] == 44
+    assert reg["font_family"] == "Source Han Sans K"
+    assert reg["translation"] == "测试︙︙！？"
+    assert reg["translation_raw"] == "测试……！？"
+    assert reg["translation_rich"] == styled_rich
+    assert isinstance(reg.get("render_box_rect_local"), list) and len(reg["render_box_rect_local"]) == 4
+    assert after_page["skip_font_scaling"] is True
+    assert after_page["skip_text_replacements"] is True
+    assert after_page["last_export_dir"] == os.path.normpath(str(out_dir))
+    # Preserves mask_raw losslessly
+    assert after_page["mask_raw"] == before_page["mask_raw"]
+
+    # Follow-up default rerender preserves persisted 44px & rich text without reverting!
+    r_follow = service.rerender_page(str(p1), output_dir=str(out_dir))
+    assert r_follow["synced_to_json"] is False
+    final_page = next(iter(json.loads(json_path.read_text(encoding="utf-8")).values()))
+    assert final_page["regions"][0]["font_size"] == 44
+    assert final_page["regions"][0]["translation_rich"] == styled_rich
+
+
+def test_inspect_page_crop_zoom_jpeg_matte_and_upscaled_re_inpaint(tmp_path: Path, monkeypatch):
+    import manga_translator.manga_translator as mt_mod
+
+    book_dir = tmp_path / "manga"
+    out_dir = tmp_path / "out"
+    # RGBA source with transparent background + vivid blue small region to verify white matte & zoom
+    p1 = book_dir / "rgba_page.png"
+    p1.parent.mkdir(parents=True, exist_ok=True)
+    rgba = Image.new("RGBA", (800, 1000), (0, 0, 0, 0))
+    arr = np.array(rgba)
+    arr[120:200, 140:220] = (30, 80, 220, 255)
+    Image.fromarray(arr, mode="RGBA").save(p1, format="PNG")
+    _write_page_json(
+        p1,
+        [_make_region(x1=140.0, y1=120.0, x2=220.0, y2=200.0, text="小字", translation="小字译文")],
+        extra_page_fields={"original_width": 800, "original_height": 1000},
+    )
+
+    service = AgentPageService(allowed_roots=[str(tmp_path)])
+    server = MangaTranslatorMcpServer(service)
+
+    # 1. crop_region_id zooms small region up cleanly and attaches JPEG inline when include_image_data=True
+    insp = service.inspect_page(
+        str(p1), draw_overlay=False, overlay_on="source", crop_region_id=0, include_image_data=True
+    )
+    assert insp["crop_base_used"] == "source"
+    assert Path(insp["crop_path"]).is_file()
+    assert insp["crop_path"].endswith("_source_crop_r0.jpg")
+    assert insp["_mcp_image_paths"] == [insp["crop_path"]]
+    with Image.open(insp["crop_path"]) as crop_img:
+        # Small ~152x152 padded crop is zoomed up (capped at 4x) and white-matted (not black)
+        assert max(crop_img.size) >= 500
+        corner_px = crop_img.getpixel((2, 2))
+        assert min(corner_px) > 240  # transparent area composited over white
+
+    # 2. MCP tools/call returns compact image/jpeg ImageContent for crop_bbox
+    resp = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "tools/call",
+            "params": {
+                "name": "inspect_page",
+                "arguments": {
+                    "image_path": str(p1),
+                    "draw_overlay": False,
+                    "overlay_on": "source",
+                    "crop_bbox": [100, 100, 300, 260],
+                    "include_image_data": True,
+                },
+            },
+        }
+    )
+    assert resp["result"]["isError"] is False
+    assert resp["result"]["content"][1]["mimeType"] == "image/jpeg"
+
+    # 3. Validation guards on crop params
+    with pytest.raises(ValueError, match="at most one"):
+        service.inspect_page(str(p1), crop_region_id=0, crop_bbox=[10, 10, 100, 100])
+    with pytest.raises(ValueError, match="not found"):
+        service.inspect_page(str(p1), crop_region_id=9)
+    with pytest.raises(ValueError, match="outside image bounds"):
+        service.inspect_page(str(p1), crop_bbox=[900, 1100, 950, 1150])
+
+    # 4. Upscaled project without editor_base: _draw_page_overlay_safe scales 2x boxes onto 1x output,
+    #    and re_inpaint_page adopts 2x canvas size instead of clipping regions to 1x!
+    p_up = _make_png(book_dir / "up.png", size=(200, 200), color=(230, 230, 230))
+    _make_png(Path(get_inpainted_path(str(p_up), create_dir=True)), size=(400, 400), color=(240, 240, 240))
+    reverted_out = _make_png(out_dir / "up.png", size=(200, 200), color=(20, 20, 20))
+    _write_page_json(
+        p_up,
+        [_make_region(x1=240.0, y1=240.0, x2=360.0, y2=360.0, translation="右下角超分框")],
+        extra_page_fields={
+            "original_width": 200,
+            "original_height": 200,
+            "upscale_ratio": 2,
+            "mask_raw": _make_b64_mask(400, 400, rect=(240, 240, 360, 360)),
+            "mask_is_refined": True,
+        },
+    )
+    _, _, _, up_page_data, _ = service._read_page_json_safe(str(p_up))
+    ov_path = service._draw_page_overlay_safe(
+        str(p_up), base_image_path=str(reverted_out), overlay_suffix="rendered", page_data=up_page_data
+    )
+    with Image.open(ov_path) as ov_img:
+        ov_arr = np.asarray(ov_img)
+    # 2x box [240..360] scaled by 0.5 lands at [120..180] on the 200x200 reverted output
+    assert ov_arr.shape[:2] == (200, 200)
+    assert int(ov_arr[115:185, 115:185].max()) > 200
+
+    observed_inpaint_shapes = []
+
+    class FakeUpscaleTranslator:
+        def __init__(self, params=None):
+            self.params = params or {}
+
+        async def _run_mask_refinement(self, cfg, ctx):
+            return ctx.mask_raw
+
+        async def _run_inpainting(self, cfg, ctx):
+            observed_inpaint_shapes.append(ctx.img_rgb.shape[:2])
+            return ctx.img_rgb.copy()
+
+    monkeypatch.setattr(mt_mod, "MangaTranslator", FakeUpscaleTranslator)
+    re_res = service.re_inpaint_page(str(p_up), output_dir=str(out_dir), use_gpu=False)
+    assert observed_inpaint_shapes == [(400, 400)]
+    assert re_res["image_size"] == [400, 400]
+
+
+def test_detect_only_mask_alignment_and_glossary_edge_cases(tmp_path: Path, monkeypatch):
+    import yaml
+    from manga_translator.agent_service import (
+        _is_detect_only_page,
+        _resolve_active_glossary_name,
+    )
+
+    # P2-4: non-empty mask_raw clears detect_only state (aligned with beta dc722e92 ExportService)
+    assert _is_detect_only_page({"detect_only": True, "regions": [{"translation": ""}]}) is True
+    assert (
+        _is_detect_only_page(
+            {
+                "detect_only": True,
+                "mask_raw": _make_b64_mask(80, 80, rect=(10, 10, 30, 30)),
+                "regions": [{"translation": ""}],
+            }
+        )
+        is False
+    )
+    # All-zero mask still remains detect_only
+    zero_mask = np.zeros((80, 80), dtype=np.uint8)
+    ok, zbuf = cv2.imencode(".png", zero_mask)
+    assert ok
+    zero_b64 = base64.b64encode(zbuf.tobytes()).decode("ascii")
+    assert (
+        _is_detect_only_page(
+            {"detect_only": True, "mask_raw": zero_b64, "regions": [{"translation": ""}]}
+        )
+        is True
+    )
+
+    # P2-5: bare filename, extension fallback, Windows reserved device names, and same-batch duplicate merge
+    app_dir = tmp_path / "app"
+    dict_dir = app_dir / "dict"
+    dict_dir.mkdir(parents=True)
+    (dict_dir / "book.yaml").write_text(
+        yaml.dump({"system_prompt": "规则", "glossary": {"Person": []}}, allow_unicode=True),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("manga_translator.agent_service.get_application_dir", lambda: str(app_dir))
+
+    # Bare filename without dict/ prefix resolves cleanly
+    assert _resolve_active_glossary_name({"translator": {"high_quality_prompt_path": "book.yaml"}}) == "book.yaml"
+    # Extension fallback (config points to legacy book.json while book.yaml exists)
+    assert _resolve_active_glossary_name({"translator": {"high_quality_prompt_path": "dict/book.json"}}) == "book.yaml"
+
+    service = AgentPageService()
+    for bad_name in ("CON.yaml", "nul.json", "com1.yaml", "aux.yml", "trail .yaml", "bad\x01.yaml"):
+        with pytest.raises(ValueError, match="Invalid glossary filename"):
+            service.manage_glossary(action="create", name=bad_name)
+
+    # Same-batch duplicate original merges both aliases into the newly created entry cleanly
+    merged = service.manage_glossary(
+        action="merge",
+        name="book.yaml",
+        terms=[
+            {"original": "アリス", "translation": "爱丽丝", "category": "Person"},
+            {
+                "original": "アリス",
+                "translation": "爱丽丝",
+                "category": "Person",
+                "aliases": [{"original": "アリスちゃん", "translation": "小爱丽丝"}],
+            },
+        ],
+    )
+    assert merged["changed"] is True
+    assert len(merged["added"]) == 1
+    assert merged["skipped"] == []
+    read_back = service.manage_glossary(action="read", name="book.yaml")
+    alice = read_back["glossary"]["Person"][0]
+    assert [a["original"] for a in alice["aliases"]] == ["アリス", "アリスちゃん"]
+
+
+def test_mcp_tool_schemas_health_annotations_and_budget():
+    # Inspired by Koharu's schema & context-budget guards:
+    # 1. Every tool schema is fully inlined (no $ref), has object properties (LM Studio compat),
+    #    carries standard MCP ToolAnnotations, and stays within a compact token budget.
+    serialized_total = 0
+    read_only_tools = {"list_pages", "get_book_texts", "inspect_page"}
+
+    for tool in AGENT_TOOL_DEFINITIONS:
+        name = tool["name"]
+        schema = tool["inputSchema"]
+        schema_str = json.dumps(schema, ensure_ascii=False)
+        assert '"$ref"' not in schema_str, f"{name} contains $ref"
+        assert schema.get("type") == "object"
+        assert isinstance(schema.get("properties"), dict), f"{name} missing properties dict"
+
+        ann = tool.get("annotations")
+        assert isinstance(ann, dict), f"{name} missing MCP annotations"
+        assert isinstance(ann.get("title"), str) and ann["title"]
+        for key in ("readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"):
+            assert isinstance(ann.get(key), bool), f"{name} missing bool annotation {key}"
+        assert ann["readOnlyHint"] is (name in read_only_tools), f"{name} readOnlyHint mismatch"
+        serialized_total += len(tool["description"]) + len(schema_str)
+
+    assert serialized_total < 32_000, f"Tool definitions bloated to {serialized_total} chars"
+
+    # OpenAI function-calling export cleanly excludes MCP-only annotations
+    openai_defs = get_openai_tool_definitions()
+    assert len(openai_defs) == len(AGENT_TOOL_DEFINITIONS)
+    for item in openai_defs:
+        assert "annotations" not in item["function"]
+        assert "parameters" in item["function"]

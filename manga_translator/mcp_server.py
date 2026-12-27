@@ -33,8 +33,10 @@ SERVER_NAME = "manga-translator-ui"
 SERVER_INSTRUCTIONS = (
     "Manga Translator UI headless tools for inspecting, proofreading, editing, detecting, "
     "inpainting, translating, and re-rendering local manga projects. "
-    "Phase 1 (0 GPU VRAM): list_pages, get_book_texts, inspect_page (with #0, #1, ... overlay preview), "
-    "edit_regions (atomic lossless JSON edits), rerender_page (fast Qt offscreen re-render), "
+    "Phase 1 (0 GPU VRAM): list_pages, get_book_texts, inspect_page (with #0, #1, ... overlay preview "
+    "and optional crop_region_id/crop_bbox zoom for reading small text or checking bubble overflow), "
+    "edit_regions (atomic lossless JSON edits), rerender_page (fast Qt offscreen re-render; persists "
+    "computed font_size/render_box/replacements back to JSON when auto_scale_font or apply_text_replacements is true), "
     "manage_glossary (list/read/create/merge user prompt & glossary files in dict/). "
     "Phase 2 (AI pipeline): run_detect -> inspect_page/edit_regions (prune SFX boxes) -> "
     "run_translate_from_boxes (supports skip_translation=true for agent-native translation: "
@@ -136,7 +138,7 @@ class MangaTranslatorMcpServer:
         service: Any,
         *,
         version: Optional[str] = None,
-        max_inline_image_side: int = 1600,
+        max_inline_image_side: int = 1280,
     ) -> None:
         self.service = service
         self.version = version or _read_project_version()
