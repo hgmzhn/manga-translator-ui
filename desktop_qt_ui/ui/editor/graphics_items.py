@@ -812,6 +812,26 @@ class RegionTextItem(QGraphicsItemGroup):
         surface = _fluent_surface(246)
         handle_shadow = _shadow_color(120)
 
+        if self.is_perspective():
+            # 透视变形模式：用暖橙色菱形四角手柄与普通矩形缩放手柄明确区分，提示四角可自由拉伸
+            diamond_r = half * 1.18
+            persp_color = QColor(245, 130, 0, 245)
+            for p in self._white_corner_points():
+                diamond = QPolygonF(
+                    [
+                        QPointF(p.x(), p.y() - diamond_r),
+                        QPointF(p.x() + diamond_r, p.y()),
+                        QPointF(p.x(), p.y() + diamond_r),
+                        QPointF(p.x() - diamond_r, p.y()),
+                    ]
+                )
+                painter.setBrush(QBrush(surface))
+                painter.setPen(_editor_pen(handle_shadow, pw * 2.4))
+                painter.drawPolygon(diamond)
+                painter.setPen(_editor_pen(persp_color, pw * 1.45))
+                painter.drawPolygon(diamond)
+            return
+
         for p in self._white_corner_points():
             rect = QRectF(p.x() - half, p.y() - half, hs, hs)
             painter.setBrush(QBrush(surface))

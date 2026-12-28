@@ -1230,17 +1230,8 @@ class GraphicsViewInputMixin:
         self._update_cursor()
         self._emit_view_state_changed()
 
-    def contextMenuEvent(self, event):
-        # 仿制印章模式下右键用于取样，完全屏蔽右键菜单
-        if self._active_tool == "clone":
-            event.accept()
-            return
-        # menu.exec 会抓走鼠标，进行中交互的 release 必然丢失：先统一丢弃
-        self._cancel_active_interaction(commit=False)
-        selected_regions = self.model.get_selection()
+    def _populate_context_menu(self, menu, selected_regions) -> None:
         selection_count = len(selected_regions)
-        menu = RoundMenu(parent=self)
-
         translate = getattr(self.editor_view, "_t", lambda key, **kwargs: key)
 
         def add_item(text: str, slot):
@@ -1261,6 +1252,21 @@ class GraphicsViewInputMixin:
             add_item(f"📋 {translate('Copy Region')}", self._copy_selected_region)
             if selection_count == 1:
                 add_item(f"🎨 {translate('Paste Style')}", self._paste_region_style)
+
+            has_rect, has_perspective = self.get_selected_perspective_state()
+            if has_rect or has_perspective:
+                menu.addSeparator()
+                if has_rect:
+                    add_item(
+                        f"📐 {translate('Convert Text Box to Perspective')}",
+                        self._convert_selected_to_perspective,
+                    )
+                if has_perspective:
+                    add_item(
+                        f"⬜ {translate('Reset Text Box to Rectangle')}",
+                        self._reset_selected_to_rect,
+                    )
+
             menu.addSeparator()
 
             add_item(
@@ -1273,7 +1279,34 @@ class GraphicsViewInputMixin:
             menu.addSeparator()
             add_item(f"🔄 {translate('Refresh View')}", self._refresh_view)
 
+    def contextMenuEvent(self, event):
+        # 仿制印章模式下右键用于取样，完全屏蔽右键菜单
+        if self._active_tool == "clone":
+            event.accept()
+            return
+        # menu.exec 会抓走鼠标，进行中交互的 release 必然丢失：先统一丢弃
+        self._cancel_active_interaction(commit=False)
+        selected_regions = self.model.get_selection()
+        menu = RoundMenu(parent=self)
+        self._populate_context_menu(menu, selected_regions)
         menu.exec(event.globalPos())
+
+    def _convert_selected_to_perspective(self):
+        if not self.convert_selected_to_perspective():
+            return
+        translate = getattr(self.editor_view, "_t", lambda key, **kwargs: key)
+        get_toast = getattr(self.controller, "get_toast_manager", None)
+        toast_manager = get_toast() if callable(get_toast) else None
+        if toast_manager is not None:
+            toast_manager.show_info(
+                translate(
+                    "Perspective warp active: drag the 4 diamond corners freely; right-click to reset to rectangle"
+                ),
+                2800,
+            )
+
+    def _reset_selected_to_rect(self):
+        self.reset_selected_to_rect()
 
     def _ocr_selected_regions(self):
         selected_regions = self.model.get_selection()
