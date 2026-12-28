@@ -3650,7 +3650,11 @@ def test_manage_glossary_yaml_literal_block_and_server_instructions_updates(tmp_
     reloaded = service.manage_glossary(action="read", name="book_rules.yaml")
     assert reloaded["system_prompt"] == multiline_prompt
 
-    # SERVER_INSTRUCTIONS includes reading-order region_id note, dense-page source check, and rewrapped_regions
+    # SERVER_INSTRUCTIONS includes reading-order region_id note, dense-page source check,
+    # rewrapped_regions, and semantic SFX/panting guardrails (no back-filling filtered SFX)
     assert "re-sorts region_id" in SERVER_INSTRUCTIONS
     assert "rewrapped_regions" in SERVER_INSTRUCTIONS
     assert "copyright/credits/TOC" in SERVER_INSTRUCTIONS
+    assert "judge by MEANING rather than bubble borders" in SERVER_INSTRUCTIONS
+    assert "NEVER back-fill filtered sibling SFX bubbles" in SERVER_INSTRUCTIONS
+    assert "manual desktop editing" in SERVER_INSTRUCTIONS
