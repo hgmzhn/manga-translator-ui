@@ -1,6 +1,6 @@
 ---
 title: Mode-Specific Workflows and Template Alignment
-description: Configure nine translation workflows, their inputs and outputs, stage coverage, conflicts, and Replace Translation paste alignment
+description: Configure eleven translation workflows, their inputs and outputs, stage coverage, conflicts, and Replace Translation paste alignment
 pageId: desktop.settings.mode-specific
 lang: en-US
 outline: [2, 4]
@@ -9,7 +9,7 @@ lastUpdated: true
 
 # Mode-Specific Workflows and Template Alignment
 
-This guide covers the nine workflows on the translation page and the template-alignment parameters under “Mode Specific → Replace Translation”. It does not repeat upscale/colorization fields (see [Upscale and Colorization](./upscale-and-colorization.md)) or general stage parameters. Workflow choices are `cli` branches; template alignment is a `render` branch. The GUI clears all eight workflow flags before setting the selected one, so selecting one mode is exclusive; manually combining flags is not a supported contract.
+This guide covers the eleven workflows on the translation page and the template-alignment parameters under “Mode Specific → Replace Translation”. It does not repeat upscale/colorization fields (see [Upscale and Colorization](./upscale-and-colorization.md)) or general stage parameters. Workflow choices are `cli` branches; template alignment is a `render` branch. The GUI clears all ten workflow flags before setting the selected one, so selecting one mode is exclusive; manually combining flags is not a supported contract.
 
 ## Change it in the desktop app
 
@@ -17,7 +17,7 @@ Choose a mode from the “Translation Workflow Mode:” combo box. The change is
 
 “Enable Direct Paste Mode” and “Paste Mode Mask Dilation Pixels” are under Settings → Mode Specific → Replace Translation. The first is a toggle; the second is an integer, with `0` disabling dilation.
 
-## Nine workflows and boundaries
+## Eleven workflows and boundaries
 
 The usual order is conditional colorization → conditional upscaling → detection → OCR → text-line merging → translation → mask refinement → inpainting → typesetting/rendering.
 
@@ -32,6 +32,8 @@ The usual order is conditional colorization → conditional upscaling → detect
 | Upscale Only | Main image | Main image and conditional editor-base image | Conditional colorization → conditional upscaling; skips text chain; does not automatically disable the selected colorizer; concurrency disabled |
 | Inpaint Only | Main image and detector | Main image | Conditional preprocessing → detection → literal `TEXT` regions → merge → mask → inpaint; skips OCR/translation/rendering; concurrency disabled |
 | Replace Translation | Raw image and same-name translated image at `manga_translator_work/translated_images/<stem><ext>` | Main image; normal re-rendering may write JSON/inpainted image | Detect/OCR/merge both images → scale and match regions at IoU `0.3` → inpaint → paste or re-render; no translation service; concurrency disabled |
+| Detect Only | Main image and detector | Project JSON marked `detect_only: true` (boxes + cached detection masks); conditional editor-base image | Conditional colorize/upscale → detect → merge → write JSON; skips OCR/color/translation/inpaint/render; single-item batch; concurrency disabled |
+| Translate from Existing Boxes | Main image and existing project JSON | Main image, inpainted image, updated JSON (clears `detect_only`) | Conditional colorize/upscale → load JSON boxes/masks → OCR → color → translate → mask → inpaint → render; skips detection; supports HQ batching; concurrency disabled |
 
 If `output_format` is missing or invalid, the template falls back to `json`; the new JSON work directory is preferred over the legacy image-directory location. Upscale Only does not automatically disable the colorizer, and Export Original Text additionally requires `save_text=true`.
 
@@ -75,6 +77,14 @@ Select “Inpaint Only” to run detection, mask refinement, and inpainting and 
 
 Select “Replace Translation” to apply translations from a translated image to the corresponding regions of a raw image: both images are detected and OCR-processed, regions are matched at IoU `0.3` after scaling, and the matched raw regions are inpainted and pasted or re-rendered; no translation service is called. A same-name translated image under `manga_translator_work/translated_images/` is required. Direct paste does not write JSON, inpainted images, or PSD. Default: `false` (disabled; the default mode is Normal Translation).
 
+#### Detect Only {#cli-detect-only}
+
+Select “Detect Only” to run conditional preprocessing, text detection, and text-line merging only, saving boxes and cached raw/bubble/panel masks to a project JSON marked `detect_only: true`. OCR, translation, mask refinement, inpainting, rendering, and main output images are skipped, and no translation or OCR API key is required. After completion, you can open the results directly in the editor to review boxes; see [Detect Only](../../workflows/detect-only.md). Default: `false` (disabled; the default mode is Normal Translation).
+
+#### Translate from Existing Boxes {#cli-translate-from-boxes}
+
+Select “Translate from Existing Boxes” to skip text detection, load reviewed boxes and cached masks from existing project JSON, and run OCR, text color extraction, translation, mask refinement, inpainting, and rendering. When resuming from a `detect_only` draft, JSON is written back unconditionally to clear the flag. You can also trigger it from the editor toolbar’s “Resume Translation” button; see [Translate from Existing Boxes](../../workflows/translate-from-boxes.md). Default: `false` (disabled; the default mode is Normal Translation).
+
 #### Enable Direct Paste Mode {#render-enable-template-alignment}
 
 Under Settings → Mode Specific → Replace Translation. When enabled, text is extracted with the translated-image mask, the repaired raw-image area is cleared, and the result is composited; when disabled, the common renderer re-typesets the matched regions. Only Replace Translation consumes this switch, and enabled mode skips JSON, inpainted-image, and PSD saves. Default: `false`.
@@ -98,6 +108,8 @@ flowchart TD
     B -->|upscale_only| U["Conditional colorization → conditional upscale → output"]
     B -->|inpaint_only| P["Detect → TEXT regions → mask → inpaint"]
     B -->|replace_translation| R["Raw + same-name translated image → two-image OCR → match → inpaint → paste/re-render"]
+    B -->|detect_only| DO["Conditional colorize/upscale → detect → merge → write detect_only JSON"]
+    B -->|translate_from_boxes| TFB["Load JSON boxes/masks → OCR → translate → mask → inpaint → render"]
 ```
 
 ### Direct paste and re-render {#paste-branches}

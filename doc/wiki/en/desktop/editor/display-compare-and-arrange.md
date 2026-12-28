@@ -9,15 +9,16 @@ lastUpdated: true
 
 # Display, Compare, and Arrange
 
-Use this page when you need to check whether translated text hides the original artwork, verify inpainting/cleanup results, or arrange multiple text regions into aligned rows and columns. It documents switching canvas display modes, enabling the two-panel original comparison, and aligning or distributing selected regions. This guide focuses on “how it is displayed” and “how it is arranged”; the toolbar menu structure, zoom scaling, and the five editor toggles live in [Editor Toolbar and Menus](./toolbar-and-menus.md), region selection and dragging in [Canvas Tools and Selection](./canvas-tools-and-selection.md), and text/style editing in [Text Properties](./text-properties.md) and [Style Properties](./style-properties.md).
+Use this page when you need to check whether translated text hides the original artwork, verify inpainting/cleanup results, or arrange multiple text regions into aligned rows and columns. It documents switching canvas display modes, enabling the two-panel original comparison, and aligning or distributing selected regions. This guide focuses on “how it is displayed” and “how it is arranged”; the toolbar menu structure, zoom scaling, and the ten editor toggles live in [Editor Toolbar and Menus](./toolbar-and-menus.md), region selection and dragging in [Canvas Tools and Selection](./canvas-tools-and-selection.md), and text/style editing in [Text Properties](./text-properties.md) and [Style Properties](./style-properties.md).
 
 ## What you can do
 
 - “Display Mode” is an exclusive radio selection that changes only the visibility of the text-region overlays on the canvas (text, box outlines, white frame). It never modifies region data and is not an export parameter.
+- In “Show Boxes Only” mode or on “Detected” (detect-only, untranslated) pages, unselected text boxes automatically render in high-visibility style, and tiny boxes smaller than `28 px` on screen receive an expanded warm-orange outer locator ring so small detections are easy to spot during proofreading.
 - “Compare with Original (Two Panels)” adds a read-only original-image preview to the left of the editing canvas; the right canvas renders in “Show Text and Boxes” mode so you can view the original and the current edit at the same time.
 - The “Original Image Opacity:” slider controls only the transparency of the original-image overlay on the canvas, letting you switch between “view the inpainted/cleaned result” and “view the original”. It is not an export parameter.
 - “Arrange” only moves selected text regions (it updates each region `center`); it never changes text content, style, or region size.
-- This guide does not cover menu expansion, shortcuts, zoom scaling, or persistence of the five toggles (see [Editor Toolbar and Menus](./toolbar-and-menus.md)), nor mask/brush/clone-stamp tools (see [Mask, Paint, and Clone Stamp](./mask-paint-and-clone-stamp.md)).
+- This guide does not cover menu expansion, shortcuts, zoom scaling, or persistence of the ten toggles (see [Editor Toolbar and Menus](./toolbar-and-menus.md)), nor mask/brush/clone-stamp tools (see [Mask, Paint, and Clone Stamp](./mask-paint-and-clone-stamp.md)).
 
 ## Use it in the editor
 
@@ -32,7 +33,7 @@ Use this page when you need to check whether translated text hides the original 
 
 1. Open “Display Mode” and choose “Compare with Original (Two Panels)”.
 2. The editing canvas stays on the right and a read-only original preview appears on the left; the right canvas automatically renders in “Show Text and Boxes” mode.
-3. The two panels share zoom and pan: scrolling to zoom or middle-dragging on the canvas moves the left preview in sync.
+3. The two panels share zoom and pan: wheel zooming/scrolling, middle-dragging, `Space + Left-click` dragging, or fitting to width in Long-Strip Mode on the canvas moves the left preview in sync.
 4. Reopen “Display Mode” and pick another option to leave comparison; the left panel hides.
 
 ### Adjust original image opacity
@@ -51,7 +52,7 @@ Use this page when you need to check whether translated text hides the original 
 
 ### Fit the canvas to the window
 
-Click “Fit to Window” on the toolbar to scale the current image to fill the canvas viewport while keeping its aspect ratio. It only changes the view, never region data; zoom scaling and wheel-zoom details live in [Editor Toolbar and Menus](./toolbar-and-menus.md).
+Click “Fit to Window” on the toolbar to scale the current image to fill the canvas viewport while keeping its aspect ratio; when “Long-Strip Mode (Wheel Scroll / Alt+Wheel Zoom)” is enabled, its hint changes to “Fit Width (Long-Strip Mode)” and clicking fits viewport width and jumps to the top of the page. Both only change the view, never region data; zoom scaling and wheel-behavior details live in [Editor Toolbar and Menus](./toolbar-and-menus.md).
 
 ## How changes are saved
 
@@ -75,6 +76,8 @@ flowchart TD
 
 Display modes only toggle overlay visibility; the base image and region data never change.
 
+In “Show Boxes Only” (`box_only`) mode or when the current page is in the “Detected” (`detect_only`, detected but not yet translated) state, unselected text boxes automatically switch to high-visibility proofreading rendering: a semi-transparent accent tint (`alpha=36`), a white outer halo, and a crisp solid accent border. Any unselected box whose rendered width or height on screen is smaller than `28 px` also gets a rounded warm-orange outer locator ring (at least `28×28 px` on screen) so tiny detections stand out even when zoomed out on a full page or webtoon strip. Translated pages in “Show Text and Boxes” (`full`) mode keep the lighter dashed outline so it does not distract from rendered text.
+
 ### How the compare panel stays in sync {#compare-sync}
 
 The compare panel `OriginalCompareView` is a read-only `QGraphicsView`: `setInteractive(False)`, it never takes focus, and it has no scroll bars. On document load the original image is read in the background (`_load_compare_image` loads the raw `source_path`; when the source and display image share the same path it reuses the display image). Images larger than 3,000,000 pixels are downsampled before display. Every canvas zoom/pan emits `view_state_changed` (transform + scene center), and the compare view aligns its viewport with the same transform and center; when switching images the new original is cached as pending and flushed only while comparison is visible.
@@ -86,7 +89,7 @@ flowchart LR
     C --> D["Show left compare container"]
     C --> E["Flush pending original image"]
     C --> F["Sync canvas transform and scene center"]
-    G["Canvas wheel zoom / middle-drag pan"] --> H["view_state_changed"]
+    G["Canvas wheel zoom/scroll & middle/Space pan"] --> H["view_state_changed"]
     H --> I["Compare view sync_view_state"]
 ```
 

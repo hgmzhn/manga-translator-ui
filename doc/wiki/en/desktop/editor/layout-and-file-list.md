@@ -15,8 +15,8 @@ Top-bar menus and persistent controls are covered in [Toolbar and Menus](./toolb
 
 ## What you can do {#feature-boundary}
 
-- This guide covers the editor view's entry points, layout zones, and the right file/page list: add files, add folder, clear list, drag-and-drop, tree expansion, per-row removal, translated/untranslated status, current-page selection, and A/D page switching.
-- It does not cover the three top-bar dropdown menus, persistent controls, or the five editor toggles and their persistence (see [Toolbar and Menus](./toolbar-and-menus.md)); canvas zoom, tools, and selection (see [Canvas Tools and Selection](./canvas-tools-and-selection.md)); or left region-list content editing (see [Region List and Text Editing](./region-list-and-text-editing.md)).
+- This guide covers the editor view's entry points, layout zones, and the right file/page list: add files, add folder, clear list, drag-and-drop, tree expansion, per-row removal, translated/detected/untranslated status, current-page selection, and A/D page switching.
+- It does not cover the three top-bar dropdown menus, persistent controls, or the ten editor toggles and their persistence (see [Toolbar and Menus](./toolbar-and-menus.md)); canvas zoom, tools, and selection (see [Canvas Tools and Selection](./canvas-tools-and-selection.md)); or left region-list content editing (see [Region List and Text Editing](./region-list-and-text-editing.md)).
 - The editor file list shares the same background catalog service as the main-page list, but at runtime they are two independent lists: removing a single file on the main page does not sync to the editor, and only a full "Clear List" on the main page clears the editor.
 - Only one image is edited at a time; every image row in the file list is a "page", and clicking a row or pressing a shortcut loads that row into the canvas immediately.
 
@@ -26,7 +26,7 @@ Top-bar menus and persistent controls are covered in [Toolbar and Menus](./toolb
 
 1. Click "Editor View" at the bottom of the left navigation: it only switches the view without reloading the file list; if there are no files yet, the list shows the empty-state hint.
 2. Double-click any image in the file list of the "Translation Interface": the editor opens and loads that image directly.
-3. After a translation task finishes, click "Yes" in the "Task Completed" confirmation dialog: the editor opens the source image that corresponds to the results. The prompt appears only when the configuration is not in an incompatible mode such as `translate_json_only`, `template`, `generate_and_export`, `colorize_only`, `upscale_only`, or `inpaint_only`; `replace_translation` or `load_text` modes always prompt.
+3. After a translation or detection task finishes, click "Yes" in the completion confirmation dialog: the editor opens the source image that corresponds to the results. The prompt appears for Normal Translation, Replace Translation, Import Translation and Render, Detect Only (asking whether to open results in the editor to review boxes), and Translate from Existing Boxes; incompatible modes such as `translate_json_only`, `template`, `generate_and_export`, `colorize_only`, `upscale_only`, and `inpaint_only` do not prompt.
 
 When the file list is empty, a placeholder hint is shown; while the background scan runs, "正在加载文件列表..." is displayed; when scanning or parsing fails, the error message is shown in red text.
 
@@ -36,7 +36,7 @@ The editor view is a vertical stack of the top toolbar and a horizontal splitter
 
 | Zone | Contents | Layout behavior |
 | --- | --- | --- |
-| Top toolbar | The "Menu", "Display Mode", and "Arrange" dropdowns, plus the persistent "Fit to Window" and "Original Image Opacity:" controls | Fixed height `56` px; does not scroll with content |
+| Top toolbar | The "Menu", "Display Mode", and "Arrange" dropdowns, the "Save", "Export Image", and "Resume Translation" buttons, plus the persistent "Fit to Window", "Long-Strip Mode", and "Original Image Opacity:" controls | Fixed height `56` px; does not scroll with content |
 | Left panel | Two route tabs, "Editable Translation" and "Property Editor"; "Property Editor" is shown by default | Minimum width `280` px, draggable; the property editor contains text, style, actions, and image-editing sections |
 | Center | The canvas `GraphicsView`; the original-image two-panel compare preview container | Splitter stretch factor `1`, grows with the window; the compare preview is hidden by default and sits next to the canvas when "Display Mode → Compare with Original (Two Panels)" is enabled |
 | Right panel | "Add Files", "Add Folder", and "Clear List" buttons plus the file tree | Width `220`–`300` px; fixed and does not stretch with the window |
@@ -48,7 +48,7 @@ The editor view is a vertical stack of the top toolbar and a horizontal splitter
 3. Click "Clear List": removes every file, clears the canvas, and releases the image cache.
 4. Drag and drop files or folders onto the list: equivalent to "Add Files"/"Add Folder".
 5. Press `Ctrl+V` (`Command+V` on macOS) while the list is focused to paste images/folders copied in Explorer (`Ctrl+C`) or Finder (`Command+C`); it behaves exactly like adding them.
-6. Each row shows a 40×40 thumbnail (or a folder/archive/document icon before it is ready), the file name, a status dot with "Translated" or "Untranslated", and a trailing `×` remove button. Folder nodes expand into a tree, and child images use the same translated/untranslated coloring.
+6. Each row shows a 40×40 thumbnail (or a folder/archive/document icon before it is ready), the file name, a status dot with green "Translated", blue "Detected", or gray "Untranslated", and a trailing `×` remove button. Folder nodes expand into a tree, and child images use the same three-state coloring.
 7. Click an image row: it becomes the current page and loads into the canvas; clicking a folder row only expands/collapses it and does not switch pages.
 
 ### Select and switch pages {#switch-page}
@@ -68,7 +68,7 @@ The editor view is a vertical stack of the top toolbar and a horizontal splitter
 - Supported image extensions come from `manga_translator/image_formats.py#SUPPORTED_IMAGE_EXTENSIONS`: `.png`, `.jpg`, `.jpeg`, `.jfif`, `.webp`, `.avif`, `.bmp`, `.tiff`, `.tif`, `.heic`, `.heif`.
 - Sorting uses natural ordering on file names (digit runs compare numerically, the rest compares case-folded text).
 - Thumbnails load asynchronously for visible rows (40×40, `QImageReader` first with a PIL fallback) and are cached in memory (up to 200 entries); row data comes only from the in-memory snapshot, and the GUI thread never touches the disk.
-- Whether an image row shows "Translated" is decided by whether the file is associated with `*_translations.json` metadata (`json_path`), not by the image content.
+- The three image-row states are determined by the associated `*_translations.json` metadata (`json_path`): gray "Untranslated" when no JSON is found, blue "Detected" when the JSON carries `detect_only: true`, and green "Translated" for normal translated JSON. When the editor toolbar’s “Resume Translation” or a background translation task completes on a detected draft, the row refreshes from "Detected" to "Translated" and the current page hot-reloads automatically.
 
 ### Page load and switch flow {#load-and-switch-flow}
 
