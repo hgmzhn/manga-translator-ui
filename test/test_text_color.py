@@ -809,3 +809,58 @@ def test_pixel_estimator_bubble_mask_prevents_narrow_bubble_inversion():
             assert not est_cnt.has_outline, f"rx={rx_cnt} bm={bm_arg is not None} -> {est_cnt}"
             assert _max_diff(est_cnt.fg, (10, 10, 10)) <= 20
             assert est_cnt.bg == (255, 255, 255)
+
+
+def test_pixel_estimator_recovers_colored_text_hidden_by_border_escaping_gutter():
+    # 1. Coral-red text (mid luma ~137) with white outline spanning a white speech
+    #    bubble (top-left), pitch-black webtoon gutter (top-right), and warm-orange
+    #    panel art (bottom). 2-class grayscale Otsu splits the black gutter from
+    #    everything else; peeling the border-escaping black slab must recover the
+    #    coral-red fill and white outline instead of returning black ink.
+    img = np.zeros((220, 280, 3), dtype=np.uint8)
+    cv2.ellipse(img, (75, 45), (115, 95), 0, 0, 360, (254, 254, 254), -1)
+    img[145:, :] = (232, 168, 92)
+
+    glyph = np.zeros((220, 280), dtype=np.uint8)
+    cv2.putText(glyph, "Your face", (64, 118), cv2.FONT_HERSHEY_SIMPLEX, 0.95, 255, 3, cv2.LINE_AA)
+    cv2.putText(glyph, "is so red...", (58, 158), cv2.FONT_HERSHEY_SIMPLEX, 0.95, 255, 3, cv2.LINE_AA)
+    outline = cv2.dilate(
+        (glyph > 127).astype(np.uint8) * 255,
+        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)),
+    )
+    img[outline > 0] = (255, 252, 248)
+    img[glyph > 127] = (210, 105, 90)
+
+    pts = np.array([[52, 86], [236, 86], [236, 174], [52, 174]], dtype=np.float32)
+    pm_rect = np.zeros((220, 280), dtype=np.uint8)
+    pm_rect[88:172, 54:234] = 255
+    for pm_arg in (None, pm_rect):
+        est = estimate_text_color(img, pts, page_mask=pm_arg, font_size=26.0)
+        assert est.has_outline is True, f"pm={pm_arg is not None} -> {est}"
+        assert _max_diff(est.fg, (210, 105, 90)) <= 25, f"pm={pm_arg is not None} -> {est}"
+        assert _max_diff(est.bg, (255, 252, 248)) <= 25, f"pm={pm_arg is not None} -> {est}"
+
+    # 2. Mirror tri-modal scene: medium-bright green text on dark art invaded by
+    #    a pure-white panel gutter on the right must still recover green ink.
+    mir = np.full((180, 260, 3), 24, dtype=np.uint8)
+    mir[:, 175:] = 254
+    mir[125:, :] = (80, 60, 50)
+    cv2.putText(mir, "WOW!", (40, 105), cv2.FONT_HERSHEY_SIMPLEX, 1.5, (14, 14, 14), 11, cv2.LINE_AA)
+    cv2.putText(mir, "WOW!", (40, 105), cv2.FONT_HERSHEY_SIMPLEX, 1.5, (150, 210, 95), 4, cv2.LINE_AA)
+    est_mir = estimate_text_color(
+        mir,
+        np.array([[32, 55], [205, 55], [205, 125], [32, 125]], dtype=np.float32),
+        font_size=36.0,
+    )
+    assert _max_diff(est_mir.fg, (150, 210, 95)) <= 30, f"mirror -> {est_mir}"
+
+    # 3. Adversarial guard: a large black glyph flush with the page edge over a
+    #    two-tone gray/white background must keep black ink (never peel the glyph).
+    adv = np.full((120, 160, 3), 245, dtype=np.uint8)
+    adv[:60, :] = 175
+    cv2.putText(adv, "A", (0, 95), cv2.FONT_HERSHEY_SIMPLEX, 3.4, (12, 12, 12), 14, cv2.LINE_AA)
+    est_adv = estimate_text_color(
+        adv,
+        np.array([[0, 0], [110, 0], [110, 105], [0, 105]], dtype=np.float32),
+    )
+    assert _max_diff(est_adv.fg, (12, 12, 12)) <= 25, f"page-edge black -> {est_adv}"

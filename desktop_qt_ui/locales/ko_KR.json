@@ -646,6 +646,7 @@
   "Fit to Window": "창에 맞추기",
   "Fit Width (Long-Strip Mode)": "너비에 맞추기 (웹툰 모드)",
   "Long-Strip Mode": "웹툰 모드 (휠 스크롤 / Alt+휠 확대·축소)",
+  "Long-strip image detected. Click the Long-Strip Mode button on the toolbar for fit-width scrolling.": "세로 긴 이미지가 감지되었습니다. 상단 툴바의 '웹툰 모드' 버튼으로 너비 맞춤 및 휠 스크롤을 사용할 수 있습니다",
   "Display Mode:": "표시 모드:",
   "Menu": "메뉴",
   "Display Mode": "표시 모드",

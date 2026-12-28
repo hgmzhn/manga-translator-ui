@@ -308,9 +308,67 @@ def test_long_strip_toolbar_config_and_locales():
     locales_dir = Path(__file__).resolve().parents[1] / "desktop_qt_ui" / "locales"
     locale_files = sorted(locales_dir.glob("*.json"))
     assert len(locale_files) == 7
+    hint_key = (
+        "Long-strip image detected. Click the Long-Strip Mode button on the toolbar for fit-width scrolling."
+    )
     for locale_path in locale_files:
         data = json.loads(locale_path.read_text(encoding="utf-8"))
         assert data.get("Long-Strip Mode"), f"Missing Long-Strip Mode in {locale_path.name}"
         assert data.get("Fit Width (Long-Strip Mode)"), (
             f"Missing Fit Width (Long-Strip Mode) in {locale_path.name}"
         )
+        assert data.get(hint_key), f"Missing long-strip hint key in {locale_path.name}"
+
+
+def test_long_strip_one_time_hint_detection_and_no_auto_toggle():
+    from types import SimpleNamespace
+
+    from desktop_qt_ui.ui.editor.view import EditorView
+
+    # 普通单页、四格与小尺寸竖条图不应触发提示
+    assert EditorView._is_long_strip_image(Image.new("RGB", (1600, 2300))) is False
+    assert EditorView._is_long_strip_image(Image.new("RGB", (1000, 2100))) is False
+    assert EditorView._is_long_strip_image(Image.new("RGB", (300, 1200))) is False
+    # 典型韩漫/长条图应命中
+    assert EditorView._is_long_strip_image(Image.new("RGB", (800, 4000))) is True
+
+    toasts: list[tuple[str, int]] = []
+
+    class _Toast:
+        def show_info(self, text: str, duration: int = 2000):
+            toasts.append((text, duration))
+
+    stub = SimpleNamespace(
+        _long_strip_mode=False,
+        _long_strip_hint_shown=False,
+        controller=SimpleNamespace(get_toast_manager=lambda: _Toast()),
+        _t=lambda key, **kw: key,
+        _is_long_strip_image=EditorView._is_long_strip_image,
+    )
+
+    # 1) 普通单页不弹提示
+    normal_layers = SimpleNamespace(source_image=Image.new("RGB", (1600, 2300)))
+    assert EditorView._maybe_show_long_strip_hint(stub, normal_layers) is False
+    assert toasts == []
+
+    # 2) 首次打开条漫弹出一次轻提示，且不自动改动 _long_strip_mode
+    strip_layers = SimpleNamespace(source_image=Image.new("RGB", (800, 4000)))
+    assert EditorView._maybe_show_long_strip_hint(stub, strip_layers) is True
+    assert len(toasts) == 1
+    assert stub._long_strip_mode is False
+    assert stub._long_strip_hint_shown is True
+
+    # 3) 同一会话再次打开另一张条漫不再重复提示
+    assert EditorView._maybe_show_long_strip_hint(stub, strip_layers) is False
+    assert len(toasts) == 1
+
+    # 4) 已开启长条模式时不弹提示
+    stub_enabled = SimpleNamespace(
+        _long_strip_mode=True,
+        _long_strip_hint_shown=False,
+        controller=SimpleNamespace(get_toast_manager=lambda: _Toast()),
+        _t=lambda key, **kw: key,
+        _is_long_strip_image=EditorView._is_long_strip_image,
+    )
+    assert EditorView._maybe_show_long_strip_hint(stub_enabled, strip_layers) is False
+    assert len(toasts) == 1

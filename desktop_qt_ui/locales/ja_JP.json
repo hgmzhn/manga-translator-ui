@@ -646,6 +646,7 @@
   "Fit to Window": "ウィンドウに合わせる",
   "Fit Width (Long-Strip Mode)": "幅に合わせる（縦長モード）",
   "Long-Strip Mode": "縦長モード（ホイールでスクロール / Alt+ホイールで拡大縮小）",
+  "Long-strip image detected. Click the Long-Strip Mode button on the toolbar for fit-width scrolling.": "縦長画像を検出しました。ツールバーの「縦長モード」で幅合わせ・ホイールスクロールに切り替えられます",
   "Display Mode:": "表示モード：",
   "Menu": "メニュー",
   "Display Mode": "表示モード",
