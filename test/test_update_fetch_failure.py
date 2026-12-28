@@ -168,6 +168,41 @@ def test_check_all_updates_does_not_detect_driver_cuda(tmp_path, monkeypatch, ca
     assert result[4:] == ("cuda12.6", [])
     assert "目标依赖方案" not in out
 
+
+def test_check_all_updates_marks_code_update_needed_on_cross_branch_switch(
+    tmp_path, monkeypatch, capsys
+):
+    launch = load_module("launch_branch_switch_test", "packaging/launch.py")
+
+    packaging_dir = tmp_path / "packaging"
+    packaging_dir.mkdir()
+    (packaging_dir / "VERSION").write_text("3.0.5", encoding="utf-8")
+
+    monkeypatch.setattr(launch, "PATH_ROOT", tmp_path)
+    monkeypatch.setattr(launch, "PYPROJECT_FILE", tmp_path / "missing-pyproject.toml")
+    monkeypatch.setattr(launch, "ensure_git_safe_directory", lambda: None)
+    monkeypatch.setattr(launch, "UPDATE_BRANCH_OVERRIDE", "main")
+    monkeypatch.setattr(launch, "get_current_branch", lambda: ("beta", False))
+    monkeypatch.setattr(launch, "get_mirror_display_name", lambda *args, **kwargs: "GitHub")
+    monkeypatch.setattr(launch, "get_requirements_file_from_env", lambda: (None, None, None))
+
+    def fake_run(cmd, *args, **kwargs):
+        if cmd[1:3] == ["fetch", "origin"]:
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        if cmd[1:3] == ["show", "origin/main:packaging/VERSION"]:
+            return SimpleNamespace(returncode=0, stdout="3.0.5\n", stderr="")
+        if cmd[1:3] in (["rev-parse", "HEAD"], ["rev-parse", "origin/main"]):
+            return SimpleNamespace(returncode=0, stdout="same1234\n", stderr="")
+        raise AssertionError(f"unexpected subprocess call: {cmd}")
+
+    monkeypatch.setattr(launch.subprocess, "run", fake_run)
+
+    result = launch.check_all_updates()
+    out = capsys.readouterr().out
+
+    assert result[0] is True
+    assert "切换分支 (beta -> main)" in out
+
 def test_pydensecrf_clone_disables_git_credential_prompts(tmp_path, monkeypatch):
     builder = load_module(
         "pydensecrf_git_prompt_test",

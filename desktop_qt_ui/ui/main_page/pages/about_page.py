@@ -97,6 +97,12 @@ def _on_about_mirror_changed(self, index: int):
 
 BRANCH_LABEL_KEYS = ("Main Branch", "Beta Branch")
 BRANCH_VALUES = ("main", "beta")
+BRANCH_LABELS = dict(zip(BRANCH_VALUES, BRANCH_LABEL_KEYS))
+
+
+def format_branch_label(translate: Callable[..., str], branch: str) -> str:
+    label_key = BRANCH_LABELS.get(branch)
+    return translate(label_key) if label_key else branch
 
 
 def detect_initial_update_branch(root: Path | None = None) -> str:
@@ -699,6 +705,11 @@ def refresh_about_page_texts(self):
             render_kwargs["name"] = self.about_update_mirror_combo.currentText()
         elif status_key == "Update Branch Changed" and hasattr(self, "about_update_branch_combo"):
             render_kwargs["name"] = self.about_update_branch_combo.currentText()
+        elif status_key == "Branch Switch Available Status":
+            latest_info = getattr(self, "_latest_update_info", None)
+            target_branch = getattr(latest_info, "target_branch", "") if latest_info else ""
+            if target_branch:
+                render_kwargs["branch"] = format_branch_label(self._t, target_branch)
         self.about_update_status.setText(self._t(status_key, **render_kwargs))
 
 
@@ -732,22 +743,36 @@ class UpdateDialog:
         from PyQt6.QtWidgets import QTextBrowser
         from qfluentwidgets import Dialog
 
+        is_branch_switch = bool(getattr(info, "is_branch_switch", False))
+
         dialog = Dialog("", "", parent)
-        dialog.setWindowTitle(translate("Update Available"))
+        dialog.setWindowTitle(
+            translate("Switch Update Branch" if is_branch_switch else "Update Available")
+        )
         dialog.titleLabel.hide()
         dialog.contentLabel.hide()
         dialog.textLayout.setSpacing(8)
 
-        heading = SubtitleLabel(translate("New Version Available"), dialog)
+        heading = SubtitleLabel(
+            translate("Switch Update Branch" if is_branch_switch else "New Version Available"),
+            dialog,
+        )
         heading.setWordWrap(True)
-        summary = BodyLabel(
-            translate(
+        if is_branch_switch:
+            summary_text = translate(
+                "Update Branch Switch Summary",
+                current_branch=format_branch_label(translate, info.current_branch),
+                target_branch=format_branch_label(translate, info.target_branch),
+                current=info.current_version,
+                latest=info.latest_version,
+            )
+        else:
+            summary_text = translate(
                 "Update Version Summary",
                 current=info.current_version,
                 latest=info.latest_version,
-            ),
-            dialog,
-        )
+            )
+        summary = BodyLabel(summary_text, dialog)
         summary.setWordWrap(True)
         dialog.textLayout.addWidget(heading)
         dialog.textLayout.addWidget(summary)
@@ -758,15 +783,20 @@ class UpdateDialog:
             and info.latest_commit
             and (commits_differ or info.commits_behind > 0)
         ):
-            commit_summary = CaptionLabel(
-                translate(
+            if info.commits_behind > 0:
+                commit_text = translate(
                     "Update Commit Summary",
                     current=info.current_commit[:12],
                     latest=info.latest_commit[:12],
                     count=info.commits_behind,
-                ),
-                dialog,
-            )
+                )
+            else:
+                commit_text = translate(
+                    "Update Commit Switch Summary",
+                    current=info.current_commit[:12],
+                    latest=info.latest_commit[:12],
+                )
+            commit_summary = CaptionLabel(commit_text, dialog)
             commit_summary.setWordWrap(True)
             dialog.textLayout.addWidget(commit_summary)
 
@@ -797,7 +827,8 @@ class UpdateDialog:
         dialog.cancelButton.setText(translate("Later"))
         if on_update is not None:
             update_button = PrimaryPushButton(
-                translate("Update Now"), dialog.buttonGroup
+                translate("Switch Now" if is_branch_switch else "Update Now"),
+                dialog.buttonGroup,
             )
             update_button.clicked.connect(
                 lambda: dialog.accept() if on_update() else None
