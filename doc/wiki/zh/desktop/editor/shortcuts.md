@@ -18,8 +18,9 @@ lastUpdated: true
 - 编辑器键盘快捷键全部由 `desktop_qt_ui/ui/editor/shortcut_manager.py#EditorShortcutManager` 注册，工具栏不注册 `QAction` 快捷键，只在“导出图片”“撤销”“重做”菜单项后追加提示文字。
 - `Undo`、`Redo`、`Copy`、`Paste`、`Select All`、`Delete` 使用 `QKeySequence.StandardKey` 注册；在 Windows 上的主绑定分别为 `Ctrl+Z`、`Ctrl+Y`、`Ctrl+C`、`Ctrl+V`、`Ctrl+A`、`Del`。实际显示会随 Qt 平台映射。
 - `Ctrl+Q` 导出、`V` 切换选中文本框的横排/竖排、`1`/`2`/`3` 切换图像编辑页、`Q`/`W`/`E` 切换当前页工具、`A`/`D` 切换图片是固定字面量，不随平台变化；页签上的数字仅通过悬浮提示显示。
-- 滚轮组合通过安装在画布 viewport 上的事件过滤器处理：`Shift+滚轮` 调整当前活动工具（画笔或橡皮擦）大小，任意含 `Ctrl` 的滚轮组合调整选中区域字号，普通滚轮交给 `GraphicsView` 缩放画布。
-- `Escape` 或画布失焦会取消进行中的框选、绘制、文本框、仿制、区域拖动或中键平移，不提交任何修改。
+- 滚轮组合通过安装在画布 viewport 上的事件过滤器处理：`Shift+滚轮` 调整当前活动工具（画笔或橡皮擦）大小，任意含 `Ctrl` 的滚轮组合调整选中区域字号；其余滚轮事件交给 `GraphicsView`：常规模式下普通滚轮缩放、`Alt+滚轮` 垂直滚动，开启长条模式后普通滚轮垂直滚动、`Alt+滚轮` 缩放。
+- 在画布获焦时，按住 `空格 + 左键拖动` 可随时平移画布（包括蒙版画笔、橡皮擦、彩色画笔、仿制印章或绘制文本框工具激活期间），不影响文本控件内正常输入空格。
+- `Escape` 或画布失焦会取消进行中的框选、绘制、文本框、仿制、区域拖动以及中键/`空格+左键`平移，不提交任何修改。
 - 快捷键分派优先级从高到低为：焦点在其他顶层窗口（例如浮动富文本窗口）→ 焦点在主窗口文本控件 → 焦点在画布。完整冲突规则见[运行机理](#runtime-behavior)。
 
 ## 在编辑器中操作 {#ui-operations}
@@ -50,6 +51,7 @@ lastUpdated: true
 | `E` | 输入字符 `e` | 选择当前页第三个工具（橡皮擦） |
 | `A` | 输入字符 `a` | 文件列表选择上一张图片 |
 | `D` | 输入字符 `d` | 文件列表选择下一张图片 |
+| `空格 + 左键拖动` | 输入空格 | 按住空格并左键拖动画布平移（由 `GraphicsView` 处理，画笔/蒙版/印章等工具下同样可用） |
 
 ### 滚轮组合 {#wheel-combos}
 
@@ -57,7 +59,8 @@ lastUpdated: true
 | --- | --- | --- |
 | `Shift + 滚轮` | 调整当前活动工具（画笔或橡皮擦）大小，每格 ±1 | 钳制在 `5`–`200`；事件被吞掉，不缩放画布 |
 | 任意含 `Ctrl` 的滚轮组合 | 按 ±5%（最小 1）调整所有选中区域字号 | 无选区时也吞掉事件，不穿透成画布缩放 |
-| 普通滚轮 | 以鼠标点为锚缩放画布 | 倍率钳制在 `0.05`–`50.0`，由 `GraphicsView.wheelEvent()` 处理 |
+| 普通滚轮 | 常规模式：以鼠标点为锚缩放画布；长条模式：垂直滚动画布 | 缩放倍率钳制在 `0.05`–`50.0`；长条模式下鼠标有级滚轮按视口比例步进，触控板像素级/横向手势交给 Qt 原生平滑滚动 |
+| `Alt + 滚轮` | 常规模式：垂直滚动画布；长条模式：以鼠标点为锚缩放画布 | 兼容 Windows/Qt 将 `Alt + 纵轮` 映射为横向 `angleDelta.x()` 的行为；缩放倍率同样钳制在 `0.05`–`50.0` |
 
 ## 修改如何保存 {#runtime-behavior}
 
@@ -89,14 +92,14 @@ flowchart LR
     W["画布 viewport 滚轮事件"] --> F{"EditorShortcutManager.eventFilter"}
     F -->|Shift| B["调整共享画笔大小<br/>每格 ±1，钳制 5–200，吞掉"]
     F -->|含 Ctrl| C["调整选中区域字号<br/>±5%（最小 1），无选区也吞掉"]
-    F -->|其它| Z["不拦截<br/>GraphicsView.wheelEvent<br/>按 1.15 倍缩放画布"]
+    F -->|其它| Z["不拦截<br/>GraphicsView.wheelEvent<br/>常规：裸滚轮缩放 / Alt 纵滚<br/>长条：裸滚轮纵滚 / Alt 缩放"]
 ```
 
 `Shift` 分支以“修饰键等于 Shift”判断，`Ctrl` 分支以“包含 Ctrl”判断，因此 `Ctrl+Shift+滚轮` 也走调字号。属性面板的滑条、数值框和下拉框在未获得键盘焦点时不吞滚轮，让父滚动区域接管；`CustomSlider` 仅在持焦点时用滚轮改值。
 
 ### Escape 与画布失焦 {#escape-and-focus-out}
 
-画布有进行中的交互（框选、绘制、文本框、仿制、区域拖动或中键平移）时，按 `Escape` 会调用 `_cancel_active_interaction(commit=False)` 丢弃这些交互，不提交修改；`focusOutEvent`（模态框、窗口失活、焦点转移）也走同样的丢弃路径，防止丢失 `mouseRelease` 后框选矩形或绘制预览残留在场景里。
+画布有进行中的交互（框选、绘制、文本框、仿制、区域拖动，以及中键或`空格+左键`平移）时，按 `Escape` 会调用 `_cancel_active_interaction(commit=False)` 丢弃这些交互，不提交修改；`focusOutEvent`（模态框、窗口失活、焦点转移）也会复位空格平移状态并走同样的丢弃路径，防止丢失 `mouseRelease` 或 `keyRelease` 后框选矩形、绘制预览或手形光标残留在场景里。
 
 ## 限制与注意事项 {#dependencies-and-conflicts}
 

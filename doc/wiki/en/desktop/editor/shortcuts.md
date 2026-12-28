@@ -19,6 +19,9 @@ The full operations of the toolbar and menus, canvas tools, region list, propert
 - `Undo`, `Redo`, `Copy`, `Paste`, `Select All`, and `Delete` are registered with `QKeySequence.StandardKey`; on Windows the primary bindings are `Ctrl+Z`, `Ctrl+Y`, `Ctrl+C`, `Ctrl+V`, `Ctrl+A`, and `Del`. The displayed mapping follows the Qt platform.
 - `Ctrl+S` saves project data without rendering; `Ctrl+Q` renders the current snapshot without saving project data; `Ctrl+Shift+R` toggles the floating rich-text editor and works while that tool window has focus.
 - `V` toggles selected text boxes between horizontal and vertical, `1`/`2`/`3` switch the Image Editing tab, `Q`/`W`/`E` choose the three tools on the current tab, and `A`/`D` navigate images. These literal shortcuts are forwarded as ordinary characters while a text widget has focus. The tab numbers are shown in hover hints rather than in the tab labels.
+- Wheel combinations are filtered on the canvas viewport: `Shift + wheel` adjusts the active tool's size (brush or eraser), any `Ctrl`-containing wheel combo resizes selected-region fonts, and remaining wheel events reach `GraphicsView`: plain wheel zooms and `Alt + wheel` scrolls vertically in normal mode, while Long-Strip Mode (`app.editor_long_strip_mode`) swaps them so plain wheel scrolls vertically and `Alt + wheel` zooms.
+- While the canvas has focus, holding `Space + Left-click drag` pans the canvas even while mask brush, eraser, color brush, clone stamp, or text-box drawing tools are active, without interfering with typing spaces in text widgets.
+- Pressing `Escape` or losing canvas focus cancels any in-progress box select, stroke, text-box draw, clone stamp, region drag, or middle-button/`Space + Left-click` pan without committing.
 
 ## Use it in the editor {#ui-operations}
 
@@ -44,6 +47,7 @@ The following table lists every keyboard shortcut actually registered by `_setup
 | `E` | Types the character `e` | Chooses the third tool (Eraser) on the current tab |
 | `A` | Types the character `a` | Selects the previous image in the file list |
 | `D` | Types the character `d` | Selects the next image in the file list |
+| `Space + Left-click drag` | Types a space | Pans the canvas while held (handled by `GraphicsView`; works even with brush/mask/clone tools active) |
 
 ### Wheel combos {#wheel-combos}
 
@@ -51,7 +55,8 @@ The following table lists every keyboard shortcut actually registered by `_setup
 | --- | --- | --- |
 | `Shift + wheel` | Changes the active tool's size (brush or eraser) by ±1 per notch | Clamped to `5`–`200`; the event is swallowed and does not zoom the canvas |
 | Any `Ctrl`-containing wheel combo | Changes the font size of all selected regions by ±5% (minimum 1) | Swallowed even with no selection; never falls through to canvas zoom |
-| Plain wheel | Zooms the canvas anchored at the mouse position | Scale clamped to `0.05`–`50.0`, handled by `GraphicsView.wheelEvent()` |
+| Plain wheel | Normal mode: zooms the canvas anchored at the mouse position; Long-Strip Mode: scrolls vertically | Zoom scale clamped to `0.05`–`50.0`; in Long-Strip Mode notched mouse wheels step proportionally to viewport height, while trackpad pixel-delta and horizontal gestures use native Qt smooth scrolling |
+| `Alt + wheel` | Normal mode: scrolls vertically; Long-Strip Mode: zooms the canvas anchored at the mouse position | Handles Windows/Qt mapping `Alt + vertical wheel` into `angleDelta.x()`; zoom scale is also clamped to `0.05`–`50.0` |
 
 ## How changes are saved {#runtime-behavior}
 
@@ -83,14 +88,14 @@ flowchart LR
     W["Canvas viewport wheel event"] --> F{"EditorShortcutManager.eventFilter"}
     F -->|Shift| B["Change shared brush size<br/>±1 per notch, clamp 5–200, swallow"]
     F -->|contains Ctrl| C["Change selected-region font size<br/>±5% (min 1), swallowed even without selection"]
-    F -->|other| Z["Not intercepted<br/>GraphicsView.wheelEvent<br/>zoom canvas by 1.15"]
+    F -->|other| Z["Not intercepted<br/>GraphicsView.wheelEvent<br/>Normal: plain zoom / Alt scroll<br/>Long-Strip: plain scroll / Alt zoom"]
 ```
 
 The `Shift` branch matches “modifiers equal Shift”; the `Ctrl` branch matches “contains Ctrl”, so `Ctrl+Shift+wheel` also resizes fonts. Property-panel sliders, spin boxes, and dropdowns do not swallow the wheel without keyboard focus and let the parent scroll area take over; `CustomSlider` changes its value only while focused.
 
 ### Escape and canvas focus loss {#escape-and-focus-out}
 
-When the canvas has an in-progress interaction (box selection, drawing, text box, clone stamp, region drag, or middle-button pan), pressing `Escape` calls `_cancel_active_interaction(commit=False)` to discard it without committing; `focusOutEvent` (modal dialogs, window deactivation, or focus transfer) uses the same discard path so a lost `mouseRelease` cannot leave a stray box-selection rectangle or drawing preview on the scene.
+When the canvas has an in-progress interaction (box selection, drawing, text box, clone stamp, region drag, or middle-button/`Space + Left-click` pan), pressing `Escape` calls `_cancel_active_interaction(commit=False)` to discard it without committing; `focusOutEvent` (modal dialogs, window deactivation, or focus transfer) also resets the Space-pan key state and runs the same discard path so a lost `mouseRelease` or `keyRelease` cannot leave a stray box-selection rectangle, drawing preview, or hand cursor on the scene.
 
 ## Limitations and notes {#dependencies-and-conflicts}
 

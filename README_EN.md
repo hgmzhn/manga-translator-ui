@@ -106,10 +106,11 @@ If this tool has helped you, you can **[support the author](#support-author)**! 
 - 📐 **Text editing** - Edit translations and adjust size, color, stroke, and spacing per box
 - 🖌️ **Mask editing** - Includes brush, eraser, and clone-stamp tools
 - 🔍 **Original comparison** - Compare the edited page side by side with the original
+- 📜 **Long-strip mode & high-visibility review** - One-click fit-width-top browsing with vertical wheel scrolling; “Detected” and “Show Boxes Only” modes render high-visibility boxes with an outer locator ring for tiny detections
 - 📏 **Multi-selection layout** - Align text boxes and distribute spacing
 - ⏪ **Undo / redo** - Maintains a complete operation history
-- ⌨️ **Keyboard shortcuts** - `A/D` navigate images, `V` toggles selected text boxes between horizontal and vertical, `1/2/3` switch the Mask/Paint/Clone Stamp tabs, `Q/W/E` choose the three tools on the current tab, `Ctrl+A` selects all regions, `Ctrl+S` saves project data, `Ctrl+Q` exports the image, and `Ctrl+Shift+R` shows/hides the floating rich-text editor
-- 🖱️ **Mouse-wheel shortcuts** - Resize text boxes and brushes with modifier keys
+- ⌨️ **Keyboard shortcuts** - `A/D` navigate images, `V` toggles selected text boxes between horizontal and vertical, `1/2/3` switch the Mask/Paint/Clone Stamp tabs, `Q/W/E` choose the three tools on the current tab, `Space + Left-click drag` pans the canvas, `Ctrl+A` selects all regions, `Ctrl+S` saves project data, `Ctrl+Q` exports the image, and `Ctrl+Shift+R` shows/hides the floating rich-text editor
+- 🖱️ **Mouse-wheel shortcuts** - `Ctrl+wheel` resizes selected text-box fonts, `Shift+wheel` adjusts brush/eraser size, and `Alt+wheel` scrolls vertically (or zooms in Long-Strip Mode)
 
 ### Batch and Automation
 

@@ -16,7 +16,7 @@ Top-bar menus and persistent controls are covered in [Toolbar and Menus](./toolb
 ## What you can do {#feature-boundary}
 
 - This guide covers the editor view's entry points, layout zones, and the right file/page list: add files, add folder, clear list, drag-and-drop, tree expansion, per-row removal, translated/untranslated status, current-page selection, and A/D page switching.
-- It does not cover the three top-bar dropdown menus, persistent controls, or the five editor toggles and their persistence (see [Toolbar and Menus](./toolbar-and-menus.md)); canvas zoom, tools, and selection (see [Canvas Tools and Selection](./canvas-tools-and-selection.md)); or left region-list content editing (see [Region List and Text Editing](./region-list-and-text-editing.md)).
+- It does not cover the three top-bar dropdown menus, persistent controls, or the ten editor toggles and their persistence (see [Toolbar and Menus](./toolbar-and-menus.md)); canvas zoom, tools, and selection (see [Canvas Tools and Selection](./canvas-tools-and-selection.md)); or left region-list content editing (see [Region List and Text Editing](./region-list-and-text-editing.md)).
 - The editor file list shares the same background catalog service as the main-page list, but at runtime they are two independent lists: removing a single file on the main page does not sync to the editor, and only a full "Clear List" on the main page clears the editor.
 - Only one image is edited at a time; every image row in the file list is a "page", and clicking a row or pressing a shortcut loads that row into the canvas immediately.
 
