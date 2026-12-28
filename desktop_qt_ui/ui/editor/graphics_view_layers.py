@@ -83,8 +83,11 @@ class GraphicsViewLayersMixin:
             self.scene.setSceneRect(QRectF())
             return
         rect = self._image_item.sceneBoundingRect()
-        margin_x = max(rect.width() * 0.25, 64.0)
-        margin_y = max(rect.height() * 0.25, 64.0)
+        # 普通页保持 25% 外扩；超长条图按短边封顶，避免上下各出现数千像素空白死区
+        base_span = min(rect.width(), rect.height())
+        max_margin = max(base_span * 0.5, 400.0)
+        margin_x = min(max(rect.width() * 0.25, 64.0), max_margin)
+        margin_y = min(max(rect.height() * 0.25, 64.0), max_margin)
         self.scene.setSceneRect(rect.adjusted(-margin_x, -margin_y, margin_x, margin_y))
 
     def on_display_layers_changed(self, layers):
@@ -143,11 +146,7 @@ class GraphicsViewLayersMixin:
             if source_changed:
                 self._apply_image_scene_rect()
                 if is_new_document and self._image_item is not None:
-                    self.fitInView(
-                        self._image_item,
-                        Qt.AspectRatioMode.KeepAspectRatio,
-                    )
-                    self._emit_view_state_changed()
+                    self.fit_to_window()
         finally:
             self.setUpdatesEnabled(True)
             self.viewport().update()
@@ -196,6 +195,7 @@ class GraphicsViewLayersMixin:
 
         for item in self.scene.items():
             if isinstance(item, RegionTextItem):
+                item.prepareGeometryChange()
                 if mode == "full":
                     item.setVisible(True)
                     item.set_text_visible(True)

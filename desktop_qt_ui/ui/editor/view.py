@@ -118,6 +118,7 @@ class EditorView(QWidget):
     EDITOR_SETTING_DEFAULTS = {
         "editor_snap_enabled": False,
         "editor_center_scale_enabled": False,
+        "editor_long_strip_mode": False,
         "editor_rich_text_popup_enabled": True,
         "editor_rich_text_popup_pinned": False,
         "editor_auto_save_on_switch": True,
@@ -147,6 +148,7 @@ class EditorView(QWidget):
         editor_settings = self._read_editor_settings()
         self._snap_enabled = editor_settings["editor_snap_enabled"]
         self._center_scale_enabled = editor_settings["editor_center_scale_enabled"]
+        self._long_strip_mode = editor_settings["editor_long_strip_mode"]
         self._rich_text_popup_enabled = editor_settings[
             "editor_rich_text_popup_enabled"
         ]
@@ -189,6 +191,7 @@ class EditorView(QWidget):
             self,
             snap_enabled=self._snap_enabled,
             center_scale_enabled=self._center_scale_enabled,
+            long_strip_mode=self._long_strip_mode,
             rich_text_popup_enabled=self._rich_text_popup_enabled,
             rich_text_popup_pinned=self._rich_text_popup_pinned,
             auto_save_on_switch=editor_settings["editor_auto_save_on_switch"],
@@ -274,6 +277,15 @@ class EditorView(QWidget):
                 self.toolbar.set_center_scale_enabled(enabled)
             if self.graphics_view is not None:
                 self.graphics_view.set_center_scale_enabled(enabled)
+        elif key == "editor_long_strip_mode":
+            changed = enabled != self._long_strip_mode
+            self._long_strip_mode = enabled
+            if self.toolbar is not None:
+                self.toolbar.set_long_strip_mode(enabled)
+            if self.graphics_view is not None:
+                self.graphics_view.set_long_strip_mode(
+                    enabled, apply_fit=changed and enabled
+                )
         elif key == "editor_rich_text_popup_enabled":
             changed = enabled != self._rich_text_popup_enabled
             self._rich_text_popup_enabled = enabled
@@ -1099,6 +1111,7 @@ class EditorView(QWidget):
         for signal, key in (
             (self.toolbar.snap_enabled_changed, "editor_snap_enabled"),
             (self.toolbar.center_scale_enabled_changed, "editor_center_scale_enabled"),
+            (self.toolbar.long_strip_mode_changed, "editor_long_strip_mode"),
             (self.toolbar.auto_save_on_switch_changed, "editor_auto_save_on_switch"),
             (
                 self.toolbar.auto_export_on_switch_changed,
@@ -1297,6 +1310,7 @@ class EditorView(QWidget):
         )
         self.graphics_view.set_snap_enabled(self._snap_enabled)
         self.graphics_view.set_center_scale_enabled(self._center_scale_enabled)
+        self.graphics_view.set_long_strip_mode(self._long_strip_mode)
         self.original_compare_view.set_source_view(self.graphics_view)
         edit_canvas_layout.addWidget(self.graphics_view)
         # Keep QObject ownership under the editor page (theme refresh/lifetime),

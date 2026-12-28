@@ -22,6 +22,7 @@ from qfluentwidgets import (
     RoundMenu,
     SingleDirectionScrollArea,
     Slider,
+    ToggleToolButton,
     ToolButton,
     VerticalSeparator,
 )
@@ -151,6 +152,7 @@ class EditorToolbar(CardWidget):
     distribute_requested = pyqtSignal(str)
     snap_enabled_changed = pyqtSignal(bool)
     center_scale_enabled_changed = pyqtSignal(bool)
+    long_strip_mode_changed = pyqtSignal(bool)
     perspective_convert_requested = pyqtSignal()
     perspective_reset_requested = pyqtSignal()
     rich_text_popup_enabled_changed = pyqtSignal(bool)
@@ -171,6 +173,7 @@ class EditorToolbar(CardWidget):
         auto_export_on_switch: bool = True,
         suppress_unsaved_warning: bool = False,
         center_scale_enabled: bool = False,
+        long_strip_mode: bool = False,
         auto_rich_text_rules: bool = True,
         delete_and_recover: bool = False,
     ):
@@ -190,6 +193,7 @@ class EditorToolbar(CardWidget):
         self._last_selection_count = 0
         self._snap_enabled = bool(snap_enabled)
         self._center_scale_enabled = bool(center_scale_enabled)
+        self._long_strip_mode = bool(long_strip_mode)
         self._rich_text_popup_enabled = bool(rich_text_popup_enabled)
         self._rich_text_popup_pinned = bool(rich_text_popup_pinned)
         self._auto_save_on_switch = bool(auto_save_on_switch)
@@ -282,11 +286,17 @@ class EditorToolbar(CardWidget):
 
         layout.addWidget(self._create_separator())
 
-        # --- 常驻: 适应窗口 ---
+        # --- 常驻: 适应窗口 / 适应宽度 + 长条模式一键切换 ---
         self.fit_window_button = ToolButton()
         self.fit_window_button.setIcon(FIF.FIT_PAGE)
-        set_hover_hint(self.fit_window_button, self._t("Fit to Window"))
+        self._update_fit_window_hint()
         layout.addWidget(self.fit_window_button)
+
+        self.long_strip_mode_button = ToggleToolButton()
+        self.long_strip_mode_button.setIcon(FIF.SCROLL)
+        self.long_strip_mode_button.setChecked(self._long_strip_mode)
+        set_hover_hint(self.long_strip_mode_button, self._t("Long-Strip Mode"))
+        layout.addWidget(self.long_strip_mode_button)
 
         layout.addWidget(self._create_separator())
 
@@ -352,6 +362,17 @@ class EditorToolbar(CardWidget):
         self.zoom_out_action = Action(FIF.ZOOM_OUT, self._t("Zoom Out (-)"))
         self.zoom_out_action.triggered.connect(self.zoom_out_requested)
         menu.addAction(self.zoom_out_action)
+
+        self.long_strip_mode_action = Action(
+            FIF.SCROLL,
+            self._t("Long-Strip Mode"),
+        )
+        self.long_strip_mode_action.setCheckable(True)
+        self.long_strip_mode_action.setChecked(self._long_strip_mode)
+        self.long_strip_mode_action.triggered.connect(
+            self._on_long_strip_mode_action_triggered
+        )
+        menu.addAction(self.long_strip_mode_action)
 
         menu.addSeparator()
         self.snap_action = Action(
@@ -651,6 +672,41 @@ class EditorToolbar(CardWidget):
     def is_center_scale_enabled(self) -> bool:
         return self._center_scale_enabled
 
+    def _update_fit_window_hint(self):
+        if not hasattr(self, "fit_window_button"):
+            return
+        hint_key = "Fit Width (Long-Strip Mode)" if self._long_strip_mode else "Fit to Window"
+        set_hover_hint(self.fit_window_button, self._t(hint_key))
+
+    def _on_long_strip_mode_action_triggered(self, checked: bool = False):
+        self.set_long_strip_mode(checked, emit=True)
+
+    def set_long_strip_mode(self, enabled: bool, emit: bool = False):
+        """同步长条漫模式开关；外部配置同步时默认不回发信号。"""
+        enabled = bool(enabled)
+        changed = enabled != self._long_strip_mode
+        self._long_strip_mode = enabled
+
+        action = getattr(self, "long_strip_mode_action", None)
+        if action is not None and action.isChecked() != enabled:
+            action.blockSignals(True)
+            action.setChecked(enabled)
+            action.blockSignals(False)
+
+        button = getattr(self, "long_strip_mode_button", None)
+        if button is not None and button.isChecked() != enabled:
+            button.blockSignals(True)
+            button.setChecked(enabled)
+            button.blockSignals(False)
+
+        self._update_fit_window_hint()
+
+        if emit and changed:
+            self.long_strip_mode_changed.emit(enabled)
+
+    def is_long_strip_mode(self) -> bool:
+        return self._long_strip_mode
+
     def _on_rich_text_popup_action_triggered(self, checked: bool = False):
         if not checked:
             self.set_rich_text_popup_pinned(False, emit=True)
@@ -870,6 +926,9 @@ class EditorToolbar(CardWidget):
 
     def _connect_signals(self):
         self.fit_window_button.clicked.connect(self.fit_window_requested)
+        self.long_strip_mode_button.toggled.connect(
+            self._on_long_strip_mode_action_triggered
+        )
         self.original_image_alpha_slider.valueChanged.connect(
             self.original_image_alpha_changed
         )
@@ -941,7 +1000,8 @@ class EditorToolbar(CardWidget):
         self.arrange_button.setText(self._t("Arrange"))
         self.save_button.setText(self._t("Save"))
         self.export_button.setText(self._t("Export Image"))
-        set_hover_hint(self.fit_window_button, self._t("Fit to Window"))
+        self._update_fit_window_hint()
+        set_hover_hint(self.long_strip_mode_button, self._t("Long-Strip Mode"))
         self.opacity_label.setText(self._t("Original Image Opacity:"))
         self._build_menus()
         self._sync_content_width()

@@ -510,6 +510,7 @@ class ConfigService(QObject):
                     "current_preset": "默认",
                     "editor_snap_enabled": False,
                     "editor_center_scale_enabled": False,
+                    "editor_long_strip_mode": False,
                     "editor_rich_text_popup_enabled": True,
                     "editor_rich_text_popup_pinned": False,
                     "editor_auto_save_on_switch": True,

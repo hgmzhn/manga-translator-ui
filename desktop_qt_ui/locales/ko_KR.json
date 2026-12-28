@@ -644,6 +644,8 @@
   "Zoom Out (-)": "축소 (-)",
   "Zoom In (+)": "확대 (+)",
   "Fit to Window": "창에 맞추기",
+  "Fit Width (Long-Strip Mode)": "너비에 맞추기 (웹툰 모드)",
+  "Long-Strip Mode": "웹툰 모드 (휠 스크롤 / Alt+휠 확대·축소)",
   "Display Mode:": "표시 모드:",
   "Menu": "메뉴",
   "Display Mode": "표시 모드",

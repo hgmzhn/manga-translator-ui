@@ -71,6 +71,7 @@ class GraphicsView(
         self._font_preview_overrides: dict[int, dict] = {}
         self._snap_enabled = False
         self._center_scale_enabled = False
+        self._long_strip_mode = False
         self._pending_geometry_edit_kinds: dict[int, str] = {}
         self._immediate_render_update_pending = False
 
@@ -101,6 +102,8 @@ class GraphicsView(
         self._region_drag_candidate = False
         self._region_drag_active = False
         self._hand_scroll_active = False
+        self._hand_scroll_button = None
+        self._space_pan_key_down = False
 
         self._is_drawing_textbox = False
         self._textbox_start_pos = None
@@ -129,6 +132,14 @@ class GraphicsView(
     def set_center_scale_enabled(self, enabled: bool) -> None:
         """设置文本框边/角拖拽是否围绕中心对称缩放。"""
         self._center_scale_enabled = bool(enabled)
+
+    def set_long_strip_mode(self, enabled: bool, *, apply_fit: bool = False) -> None:
+        """设置长条漫模式：切图适宽置顶，裸滚轮垂直滚动、Alt+滚轮缩放。"""
+        enabled = bool(enabled)
+        changed = enabled != self._long_strip_mode
+        self._long_strip_mode = enabled
+        if apply_fit and enabled and changed and self._image_item is not None:
+            self.fit_to_window()
 
     def convert_selected_to_perspective(self) -> bool:
         """把选中的文本框转换为透视四边形（角点可自由拖动）。"""
