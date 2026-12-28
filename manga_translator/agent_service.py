@@ -35,6 +35,7 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
 import weakref
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
@@ -2422,6 +2423,286 @@ def _capture_missing_font_fallbacks():
             fonts_logger.propagate = prev_propagate
 
 
+def _rendered_block_world_polygon(block: TextBlock) -> Optional[np.ndarray]:
+    """Return a finite ``(N, 2)`` float32 world polygon for a rendered ``TextBlock``."""
+    for attr in ("dst_points", "min_rect"):
+        raw = getattr(block, attr, None)
+        if raw is None:
+            continue
+        try:
+            pts = np.asarray(raw, dtype=np.float32).reshape(-1, 2)
+        except (TypeError, ValueError):
+            continue
+        if len(pts) >= 3 and np.all(np.isfinite(pts)):
+            return pts
+    raw_lines = getattr(block, "lines", None)
+    if raw_lines is not None:
+        try:
+            pts = np.asarray(raw_lines, dtype=np.float32).reshape(-1, 2)
+        except (TypeError, ValueError):
+            return None
+        if len(pts) >= 3 and np.all(np.isfinite(pts)):
+            return pts
+    return None
+
+
+def _iter_block_text_font_spans(
+    block: TextBlock,
+    default_font_family: str,
+) -> List[Tuple[str, bool, str]]:
+    """Return ``(font_family, bold, text)`` spans for a rendered ``TextBlock``."""
+    block_font = str(getattr(block, "font_family", "") or "").strip() or str(
+        default_font_family or ""
+    ).strip()
+    rich = getattr(block, "translation_rich", None)
+    if isinstance(rich, dict) and isinstance(rich.get("paragraphs"), list):
+        spans: list[Tuple[str, bool, str]] = []
+        for para in rich["paragraphs"]:
+            if not isinstance(para, dict):
+                continue
+            for run in para.get("runs") or []:
+                if not isinstance(run, dict):
+                    continue
+                run_text = str(run.get("text") or "")
+                run_style = run.get("style") if isinstance(run.get("style"), dict) else {}
+                run_font = str(run_style.get("font_family") or "").strip() or block_font
+                run_bold = bool(run_style.get("bold", False))
+                if run_text:
+                    spans.append((run_font, run_bold, run_text))
+                ruby = str(run.get("ruby") or "")
+                if ruby:
+                    spans.append((run_font, run_bold, ruby))
+        if spans:
+            return spans
+    raw_text = str(getattr(block, "translation", "") or "")
+    cleaned = re.sub(r"\[BR\]|【BR】|<br\s*/?>", "", raw_text, flags=re.IGNORECASE)
+    return [(block_font, False, cleaned)] if cleaned else []
+
+
+def _is_checkable_glyph_char(ch: str) -> bool:
+    if not ch or ch.isspace():
+        return False
+    cp = ord(ch)
+    if 0xFE00 <= cp <= 0xFE0F or 0xE0100 <= cp <= 0xE01EF:
+        return False
+    cat = unicodedata.category(ch)
+    if cat.startswith("C") or cat in ("Mn", "Me"):
+        return False
+    return True
+
+
+def _check_rendered_missing_glyphs(
+    text_blocks: Sequence[TextBlock],
+    default_font_family: str,
+) -> List[Dict[str, Any]]:
+    """Detect characters that have no renderable Qt glyph (would render as '?' / tofu)."""
+    if not text_blocks:
+        return []
+    try:
+        from manga_translator.rendering.text_render._fonts import (
+            DEFAULT_FONT_FAMILY,
+            _set_family,
+            _state,
+            set_font,
+        )
+        from manga_translator.rendering.text_render._glyphs import _glyph_spec_via_layout
+    except Exception:
+        return []
+
+    state = _state()
+    prev_family = state.font_family
+    prev_style = state.font_style
+    prev_bold = bool(state.bold)
+
+    glyph_ok_cache: Dict[Tuple[str, bool, str], bool] = {}
+    findings: list[Dict[str, Any]] = []
+    fonts_logger = logging.getLogger("manga_translator.rendering.text_render._fonts")
+    prev_log_disabled = fonts_logger.disabled
+    fonts_logger.disabled = True
+    try:
+        active_key: Optional[Tuple[str, bool]] = None
+        probe_size = 24
+        for block in text_blocks:
+            reg_idx = getattr(block, "_agent_region_idx", None)
+            if reg_idx is None:
+                continue
+            region_missing: Dict[str, list[str]] = {}
+            for font_name, is_bold, text in _iter_block_text_font_spans(block, default_font_family):
+                effective_font = font_name or DEFAULT_FONT_FAMILY
+                seen_chars: set[str] = set()
+                for ch in text:
+                    if ch in seen_chars or not _is_checkable_glyph_char(ch):
+                        continue
+                    seen_chars.add(ch)
+                    cache_key = (effective_font, is_bold, ch)
+                    ok = glyph_ok_cache.get(cache_key)
+                    if ok is None:
+                        if active_key != (effective_font, is_bold):
+                            set_font(effective_font)
+                            state.bold = is_bold
+                            active_key = (effective_font, is_bold)
+                        ok = _glyph_spec_via_layout(ch, probe_size) is not None
+                        glyph_ok_cache[cache_key] = ok
+                    if not ok:
+                        bucket = region_missing.setdefault(effective_font, [])
+                        if ch not in bucket:
+                            bucket.append(ch)
+            for font_label, chars in region_missing.items():
+                findings.append(
+                    {
+                        "region_id": int(reg_idx),
+                        "font": font_label,
+                        "chars": chars,
+                    }
+                )
+    except Exception as exc:
+        logger.debug("Skipping missing_glyphs diagnostic: %s", exc)
+        return []
+    finally:
+        fonts_logger.disabled = prev_log_disabled
+        try:
+            _set_family(state, prev_family or DEFAULT_FONT_FAMILY, prev_style)
+            state.bold = prev_bold
+        except Exception:
+            pass
+    return findings
+
+
+def _check_rendered_region_overlaps(
+    text_blocks: Sequence[TextBlock],
+    *,
+    min_overlap_ratio: float = 0.15,
+    min_inter_area: float = 64.0,
+) -> List[Dict[str, Any]]:
+    """Detect pairs of rendered text regions whose world polygons significantly overlap."""
+    entries: list[Tuple[int, np.ndarray, Tuple[float, float, float, float], float]] = []
+    for block in text_blocks:
+        reg_idx = getattr(block, "_agent_region_idx", None)
+        if reg_idx is None:
+            continue
+        pts = _rendered_block_world_polygon(block)
+        if pts is None:
+            continue
+        hull = cv2.convexHull(pts.reshape(-1, 1, 2))
+        if hull is None or len(hull) < 3:
+            continue
+        area = float(cv2.contourArea(hull))
+        if area < 16.0:
+            continue
+        xs = hull[:, 0, 0]
+        ys = hull[:, 0, 1]
+        aabb = (float(xs.min()), float(ys.min()), float(xs.max()), float(ys.max()))
+        entries.append((int(reg_idx), hull.astype(np.float32), aabb, area))
+
+    overlaps: list[Dict[str, Any]] = []
+    for i in range(len(entries)):
+        idx_a, hull_a, (ax1, ay1, ax2, ay2), area_a = entries[i]
+        for j in range(i + 1, len(entries)):
+            idx_b, hull_b, (bx1, by1, bx2, by2), area_b = entries[j]
+            if ax2 <= bx1 or bx2 <= ax1 or ay2 <= by1 or by2 <= ay1:
+                continue
+            try:
+                inter_area, _ = cv2.intersectConvexConvex(hull_a, hull_b)
+            except cv2.error:
+                continue
+            inter_f = float(inter_area)
+            if inter_f < min_inter_area:
+                continue
+            ratio = inter_f / min(area_a, area_b)
+            if ratio >= min_overlap_ratio:
+                overlaps.append(
+                    {
+                        "region_ids": [idx_a, idx_b],
+                        "overlap_ratio": round(min(1.0, ratio), 2),
+                    }
+                )
+    overlaps.sort(key=lambda item: (-float(item["overlap_ratio"]), item["region_ids"]))
+    return overlaps
+
+
+def _rgb_luminance(rgb: Sequence[float]) -> float:
+    return 0.299 * float(rgb[0]) + 0.587 * float(rgb[1]) + 0.114 * float(rgb[2])
+
+
+def _check_rendered_low_contrast(
+    text_blocks: Sequence[TextBlock],
+    render_base_rgb: np.ndarray,
+) -> List[Dict[str, Any]]:
+    """Detect probable color inversions (e.g. white fill on white bubble or invisible text)."""
+    if render_base_rgb is None or render_base_rgb.ndim < 3 or render_base_rgb.size == 0:
+        return []
+    img_h, img_w = render_base_rgb.shape[:2]
+    findings: list[Dict[str, Any]] = []
+
+    for block in text_blocks:
+        reg_idx = getattr(block, "_agent_region_idx", None)
+        if reg_idx is None:
+            continue
+        pts = _rendered_block_world_polygon(block)
+        if pts is None:
+            continue
+        x1 = max(0, int(math.floor(float(pts[:, 0].min()))))
+        y1 = max(0, int(math.floor(float(pts[:, 1].min()))))
+        x2 = min(img_w, int(math.ceil(float(pts[:, 0].max()))))
+        y2 = min(img_h, int(math.ceil(float(pts[:, 1].max()))))
+        bw = x2 - x1
+        bh = y2 - y1
+        if bw < 4 or bh < 4:
+            continue
+
+        poly_local = np.round(pts - np.array([x1, y1], dtype=np.float32)).astype(np.int32)
+        mask = np.zeros((bh, bw), dtype=np.uint8)
+        cv2.fillPoly(mask, [poly_local], 255)
+        erode_px = min(6, int(min(bw, bh) * 0.12))
+        if erode_px >= 1:
+            ksize = erode_px * 2 + 1
+            eroded = cv2.erode(mask, np.ones((ksize, ksize), dtype=np.uint8))
+            if int(np.count_nonzero(eroded)) >= 16:
+                mask = eroded
+
+        patch = render_base_rgb[y1:y2, x1:x2]
+        pixels = patch[mask > 0]
+        if len(pixels) < 16:
+            continue
+        lums = (
+            0.299 * pixels[:, 0].astype(np.float32)
+            + 0.587 * pixels[:, 1].astype(np.float32)
+            + 0.114 * pixels[:, 2].astype(np.float32)
+        )
+        bg_med = float(np.median(lums))
+        bg_std = float(np.std(lums))
+
+        try:
+            fg_rgb, stroke_rgb = block.get_font_colors()
+        except Exception:
+            continue
+        if len(fg_rgb) < 3 or len(stroke_rgb) < 3:
+            continue
+        fg_lum = _rgb_luminance(fg_rgb)
+        stroke_lum = _rgb_luminance(stroke_rgb)
+        stroke_width = float(getattr(block, "default_stroke_width", 0.0) or 0.0)
+        fg_bg_diff = abs(fg_lum - bg_med)
+
+        reason: Optional[str] = None
+        if bg_std <= 25.0 and (bg_med >= 210.0 or bg_med <= 45.0) and fg_bg_diff < 45.0:
+            reason = "fg_matches_solid_bubble_bg"
+        elif fg_bg_diff < 35.0 and (stroke_width <= 0.01 or abs(stroke_lum - bg_med) < 40.0):
+            reason = "low_fg_and_stroke_contrast"
+
+        if reason is not None:
+            fg_int = [int(max(0, min(255, round(float(c))))) for c in fg_rgb[:3]]
+            findings.append(
+                {
+                    "region_id": int(reg_idx),
+                    "fg_color": _rgb_to_hex(fg_int),
+                    "fg_luminance": round(fg_lum, 1),
+                    "bg_luminance": round(bg_med, 1),
+                    "reason": reason,
+                }
+            )
+    return findings
+
+
 def _predict_batch_output_path(source_path: str, save_info: Dict[str, Any]) -> str:
     """Predict ``MangaTranslator._calculate_output_path`` without creating directories."""
     parent_dir = os.path.normpath(os.path.dirname(os.path.abspath(source_path)))
@@ -2938,8 +3219,9 @@ AGENT_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             "_translations.json so desktop editor and follow-up partial re-renders stay in sync. Returns "
             "'rewrapped_regions' if auto_scale_font=true inserted/changed line breaks (preserving original "
             "translation_raw; pass unwrapped 'translation' alongside 'font_size' if forcing single-line later), "
-            "and returns 'missing_fonts' and 'warnings' if any configured/region font family was not found "
-            "and fell back to the default font. Never overwrites the raw source image."
+            "plus zero-VRAM quality alerts ('missing_fonts', 'missing_glyphs', 'overlapping_regions', "
+            "'low_contrast_regions', and 'warnings') when fonts/glyphs are missing, rendered boxes collide, "
+            "or text color blends into a solid bubble background. Never overwrites the raw source image."
         ),
         "annotations": {
             "title": "Re-render Page Offscreen",
@@ -5316,6 +5598,9 @@ class AgentPageService:
                     )
 
             missing_fonts: list[Tuple[str, str]] = []
+            missing_glyphs: list[Dict[str, Any]] = []
+            overlapping_regions: list[Dict[str, Any]] = []
+            low_contrast_regions: list[Dict[str, Any]] = []
             rewrapped_regions: list[int] = []
             if text_blocks and cfg.render.renderer != Renderer.none:
                 from manga_translator.rendering import dispatch as dispatch_rendering
@@ -5333,6 +5618,13 @@ class AgentPageService:
                         bubble_mask=bubble_mask_arr,
                     )
                 missing_fonts = list(captured_missing_fonts)
+                missing_glyphs = _check_rendered_missing_glyphs(
+                    text_blocks, cfg.render.font_family or ""
+                )
+                overlapping_regions = _check_rendered_region_overlaps(text_blocks)
+                low_contrast_regions = _check_rendered_low_contrast(
+                    text_blocks, render_base_rgb
+                )
                 if not skip_font_scaling:
                     for block in text_blocks:
                         reg_idx = getattr(block, "_agent_region_idx", None)
@@ -5472,6 +5764,29 @@ class AgentPageService:
                 for req, fb in missing_fonts:
                     warnings_list.append(
                         f"Font '{req}' was not found in {fonts_dir} (or system fonts) and fell back to '{fb}'."
+                    )
+            if missing_glyphs:
+                result["missing_glyphs"] = missing_glyphs
+                for item in missing_glyphs:
+                    warnings_list.append(
+                        f"Region #{item['region_id']} has unrenderable glyph(s) {''.join(item['chars'])!r} "
+                        f"in font '{item['font']}' (may render as tofu/placeholder)."
+                    )
+            if overlapping_regions:
+                result["overlapping_regions"] = overlapping_regions
+                for item in overlapping_regions:
+                    r_a, r_b = item["region_ids"]
+                    warnings_list.append(
+                        f"Rendered regions #{r_a} and #{r_b} overlap "
+                        f"({int(round(item['overlap_ratio'] * 100))}% of smaller box)."
+                    )
+            if low_contrast_regions:
+                result["low_contrast_regions"] = low_contrast_regions
+                for item in low_contrast_regions:
+                    warnings_list.append(
+                        f"Region #{item['region_id']} has low text-to-background contrast "
+                        f"(fg {item['fg_color']} lum={item['fg_luminance']} on bg lum={item['bg_luminance']}; "
+                        f"possible color inversion)."
                     )
             if warnings_list:
                 result["warnings"] = warnings_list

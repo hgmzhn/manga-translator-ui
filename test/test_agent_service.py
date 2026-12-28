@@ -3660,3 +3660,127 @@ def test_manage_glossary_yaml_literal_block_and_server_instructions_updates(tmp_
     assert "manual desktop editing" in SERVER_INSTRUCTIONS
     assert "colophon/copyright/afterword/TOC/character profiles" in SERVER_INSTRUCTIONS
     assert "auto_scale_font=false" in SERVER_INSTRUCTIONS
+    assert "missing_glyphs" in SERVER_INSTRUCTIONS
+    assert "overlapping_regions" in SERVER_INSTRUCTIONS
+    assert "low_contrast_regions" in SERVER_INSTRUCTIONS
+
+
+def test_rerender_page_quality_diagnostics_glyphs_overlap_and_contrast(tmp_path: Path, monkeypatch):
+    import manga_translator.rendering as rendering_mod
+    import manga_translator.rendering.text_render._glyphs as glyphs_mod
+
+    book_dir = tmp_path / "manga"
+    out_dir = tmp_path / "out"
+    cfg_path = tmp_path / "cfg.json"
+    cfg_path.write_text(
+        json.dumps({"render": {"renderer": "default", "font_family": "Source Han Sans K"}, "cli": {"format": "png"}}),
+        encoding="utf-8",
+    )
+
+    # Composite inpainted base with distinct regions:
+    # - top half (y 0..250): solid white bubble (252,252,252)
+    # - bottom-left (y 260..460, x 0..250): solid black diamond (10,10,10)
+    # - bottom-right (y 260..460, x 260..500): textured medium-gray art (should NOT false-positive on white+black stroke)
+    p1 = _make_png(book_dir / "diag.png", size=(500, 500), color=(252, 252, 252))
+    inp_path = Path(get_inpainted_path(str(p1), create_dir=True))
+    base_arr = np.full((500, 500, 3), 252, dtype=np.uint8)
+    base_arr[260:480, 10:240] = (10, 10, 10)
+    for y in range(260, 480, 4):
+        base_arr[y : y + 2, 260:490] = (90, 90, 90)
+        base_arr[y + 2 : y + 4, 260:490] = (180, 180, 180)
+    Image.fromarray(base_arr, mode="RGB").save(inp_path, format="PNG")
+
+    # Region #0: white text on solid white bubble + unrenderable glyph ('♥' simulated missing in font) -> low_contrast + missing_glyphs
+    r0 = _make_region(x1=30, y1=30, x2=180, y2=150, text="テスト", translation="白字测试♥")
+    r0["fg_colors"] = [254, 254, 254]
+    r0["font_color"] = "#fefefe"
+    r0["bg_colors"] = [0, 0, 0]
+
+    # Region #1: normal black text on white bubble, placed to overlap #0 after render -> overlapping_regions only
+    r1 = _make_region(x1=120, y1=60, x2=280, y2=180, text="重なり", translation="正常黑字")
+    r1["fg_colors"] = [0, 0, 0]
+    r1["font_color"] = "#000000"
+    r1["bg_colors"] = [255, 255, 255]
+
+    # Region #2: black text on solid black diamond -> low_contrast (color inversion)
+    r2 = _make_region(x1=30, y1=290, x2=200, y2=430, text="昏睡", translation="昏睡")
+    r2["fg_colors"] = [5, 5, 5]
+    r2["font_color"] = "#050505"
+    r2["bg_colors"] = [255, 255, 255]
+
+    # Region #3: white text with black stroke on textured gray art -> MUST NOT trigger any false positive
+    r3 = _make_region(x1=280, y1=290, x2=470, y2=430, text="背景字", translation="正常白字描边")
+    r3["fg_colors"] = [255, 255, 255]
+    r3["font_color"] = "#ffffff"
+    r3["bg_colors"] = [0, 0, 0]
+    r3["stroke_width"] = 0.08
+
+    # Region #4: gray text with zero stroke on uniform mid-gray patch -> low_fg_and_stroke_contrast
+    base_arr[20:140, 320:480] = (132, 132, 132)
+    Image.fromarray(base_arr, mode="RGB").save(inp_path, format="PNG")
+    r4 = _make_region(x1=330, y1=30, x2=470, y2=130, text="灰字", translation="灰字无描边")
+    r4["fg_colors"] = [128, 128, 128]
+    r4["font_color"] = "#808080"
+    r4["bg_colors"] = [0, 0, 0]
+    r4["stroke_width"] = 0.0
+
+    _write_page_json(p1, [r0, r1, r2, r3, r4])
+
+    orig_glyph_probe = glyphs_mod._glyph_spec_via_layout
+
+    def fake_glyph_probe(cdpt: str, font_size: int):
+        if cdpt == "♥":
+            return None
+        return orig_glyph_probe(cdpt, font_size)
+
+    monkeypatch.setattr(glyphs_mod, "_glyph_spec_via_layout", fake_glyph_probe)
+
+    async def fake_dispatch(img, text_regions, config=None, **kwargs):
+        # Assign realistic world dst_points matching each box
+        for b in text_regions:
+            b.dst_points = b.min_rect
+        return img.copy()
+
+    monkeypatch.setattr(rendering_mod, "dispatch", fake_dispatch)
+    service = AgentPageService(allowed_roots=[str(tmp_path)], default_config_path=str(cfg_path))
+    res = service.rerender_page(str(p1), output_dir=str(out_dir), auto_scale_font=False)
+
+    # 1. missing_glyphs catches missing '♥' on region #0 only (while real Qt probe passes all normal chars)
+    assert "missing_glyphs" in res
+    assert len(res["missing_glyphs"]) == 1
+    assert res["missing_glyphs"][0]["region_id"] == 0
+    assert res["missing_glyphs"][0]["chars"] == ["♥"]
+
+    # 2. overlapping_regions catches #0 <-> #1 overlap only
+    assert "overlapping_regions" in res
+    assert len(res["overlapping_regions"]) == 1
+    assert res["overlapping_regions"][0]["region_ids"] == [0, 1]
+    assert res["overlapping_regions"][0]["overlap_ratio"] >= 0.2
+
+    # 3. low_contrast_regions catches #0 (white on white), #2 (black on black), and #4 (no-stroke gray), NOT #1 or #3
+    assert "low_contrast_regions" in res
+    lc_ids = {item["region_id"]: item["reason"] for item in res["low_contrast_regions"]}
+    assert lc_ids == {
+        0: "fg_matches_solid_bubble_bg",
+        2: "fg_matches_solid_bubble_bg",
+        4: "low_fg_and_stroke_contrast",
+    }
+    assert any("unrenderable glyph" in w for w in res["warnings"])
+    assert any("overlap" in w for w in res["warnings"])
+    assert any("low text-to-background contrast" in w for w in res["warnings"])
+
+    # Clean page with normal black-on-white non-overlapping text emits zero quality alerts
+    p_clean = _make_png(book_dir / "clean.png", size=(400, 400), color=(255, 255, 255))
+    _make_png(Path(get_inpainted_path(str(p_clean), create_dir=True)), size=(400, 400), color=(255, 255, 255))
+    _write_page_json(
+        p_clean,
+        [
+            _make_region(x1=20, y1=20, x2=160, y2=120, text="一", translation="正常对白一"),
+            _make_region(x1=220, y1=200, x2=380, y2=320, text="二", translation="正常对白二♡"),
+        ],
+    )
+    res_clean = service.rerender_page(str(p_clean), output_dir=str(out_dir), auto_scale_font=False)
+    assert "missing_glyphs" not in res_clean
+    assert "overlapping_regions" not in res_clean
+    assert "low_contrast_regions" not in res_clean
+    assert "warnings" not in res_clean
