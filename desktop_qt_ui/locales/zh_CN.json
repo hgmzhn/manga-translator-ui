@@ -651,6 +651,7 @@
   "Fit to Window": "适应窗口",
   "Fit Width (Long-Strip Mode)": "适应宽度（长条模式）",
   "Long-Strip Mode": "长条模式（滚轮滚动 / Alt+滚轮缩放）",
+  "Long-strip image detected. Click the Long-Strip Mode button on the toolbar for fit-width scrolling.": "检测到长条图，点击顶栏「长条模式」按钮可适宽置顶并直接滚轮浏览",
   "Display Mode:": "显示模式:",
   "Menu": "菜单",
   "Display Mode": "显示模式",

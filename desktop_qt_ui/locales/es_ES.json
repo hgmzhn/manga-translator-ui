@@ -646,6 +646,7 @@
   "Fit to Window": "Ajustar a ventana",
   "Fit Width (Long-Strip Mode)": "Ajustar al ancho (modo tira larga)",
   "Long-Strip Mode": "Modo tira larga (rueda desplazar / Alt+rueda zoom)",
+  "Long-strip image detected. Click the Long-Strip Mode button on the toolbar for fit-width scrolling.": "Imagen de tira larga detectada. Haz clic en «Modo tira larga» en la barra de herramientas para ajustar al ancho y desplazar.",
   "Display Mode:": "Modo de visualización:",
   "Menu": "Menú",
   "Display Mode": "Modo de visualización",

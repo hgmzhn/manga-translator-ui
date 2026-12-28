@@ -651,6 +651,7 @@
   "Fit to Window": "Ajuster à la fenêtre",
   "Fit Width (Long-Strip Mode)": "Ajuster à la largeur (mode bande verticale)",
   "Long-Strip Mode": "Mode bande verticale (molette défiler / Alt+molette zoom)",
+  "Long-strip image detected. Click the Long-Strip Mode button on the toolbar for fit-width scrolling.": "Image longue détectée. Cliquez sur « Mode bande verticale » dans la barre d'outils pour ajuster à la largeur et faire défiler.",
   "Display Mode:": "Mode d'affichage :",
   "Menu": "Menu",
   "Display Mode": "Mode d'affichage",

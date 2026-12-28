@@ -647,6 +647,7 @@
   "Fit to Window": "适应視窗",
   "Fit Width (Long-Strip Mode)": "適應寬度（長條模式）",
   "Long-Strip Mode": "長條模式（滾輪捲動 / Alt+滾輪縮放）",
+  "Long-strip image detected. Click the Long-Strip Mode button on the toolbar for fit-width scrolling.": "偵測到長條圖，點擊頂欄「長條模式」按鈕可適寬置頂並直接滾輪瀏覽",
   "Display Mode:": "顯示模式:",
   "Menu": "選單",
   "Display Mode": "顯示模式",

@@ -127,6 +127,8 @@ class EditorView(QWidget):
         "editor_auto_rich_text_rules": True,
         "editor_delete_and_recover": False,
     }
+    LONG_STRIP_HINT_MIN_HEIGHT = 1800
+    LONG_STRIP_HINT_MIN_ASPECT_RATIO = 2.8
 
     def __init__(
         self,
@@ -149,6 +151,7 @@ class EditorView(QWidget):
         self._snap_enabled = editor_settings["editor_snap_enabled"]
         self._center_scale_enabled = editor_settings["editor_center_scale_enabled"]
         self._long_strip_mode = editor_settings["editor_long_strip_mode"]
+        self._long_strip_hint_shown = False
         self._rich_text_popup_enabled = editor_settings[
             "editor_rich_text_popup_enabled"
         ]
@@ -340,6 +343,8 @@ class EditorView(QWidget):
     def _persist_editor_setting(self, key: str, enabled: bool) -> None:
         """Apply and persist a toolbar editor flag through one path."""
         enabled = bool(enabled)
+        if key == "editor_long_strip_mode":
+            self._long_strip_hint_shown = True
         self._apply_editor_setting(key, enabled)
         if self.config_service is None:
             return
@@ -717,6 +722,60 @@ class EditorView(QWidget):
         """处理分布按钮点击。"""
         self.controller.distribute_regions(mode)
 
+    @staticmethod
+    def _extract_image_dimensions(image) -> tuple[int, int]:
+        """从 PIL Image / NumPy ndarray / QImage / QPixmap 读取 (width, height)。"""
+        if image is None:
+            return 0, 0
+        width_fn = getattr(image, "width", None)
+        height_fn = getattr(image, "height", None)
+        if callable(width_fn) and callable(height_fn):
+            try:
+                return int(width_fn()), int(height_fn())
+            except Exception:
+                pass
+        size = getattr(image, "size", None)
+        if isinstance(size, tuple) and len(size) == 2:
+            try:
+                return int(size[0]), int(size[1])
+            except Exception:
+                pass
+        shape = getattr(image, "shape", None)
+        if shape is not None and len(shape) >= 2:
+            try:
+                return int(shape[1]), int(shape[0])
+            except Exception:
+                pass
+        return 0, 0
+
+    @classmethod
+    def _is_long_strip_image(cls, image) -> bool:
+        """高宽比 >= 2.8 且高度 >= 1800 px 视为条漫/竖拼长图。"""
+        width, height = cls._extract_image_dimensions(image)
+        if width <= 0 or height < cls.LONG_STRIP_HINT_MIN_HEIGHT:
+            return False
+        return (float(height) / float(width)) >= cls.LONG_STRIP_HINT_MIN_ASPECT_RATIO
+
+    def _maybe_show_long_strip_hint(self, layers=None) -> bool:
+        """首次打开条漫且未开启长条模式时，每会话最多弹一次轻提示，不自动改开关。"""
+        if self._long_strip_hint_shown or self._long_strip_mode or layers is None:
+            return False
+        source_image = getattr(layers, "source_image", None)
+        if not self._is_long_strip_image(source_image):
+            return False
+        get_toast = getattr(self.controller, "get_toast_manager", None)
+        toast_manager = get_toast() if callable(get_toast) else None
+        if toast_manager is None:
+            return False
+        self._long_strip_hint_shown = True
+        toast_manager.show_info(
+            self._t(
+                "Long-strip image detected. Click the Long-Strip Mode button on the toolbar for fit-width scrolling."
+            ),
+            4000,
+        )
+        return True
+
     def _on_selection_changed_for_toolbar(self, selected_indices: list):
         """根据选区数量更新对齐/分布按钮的启用状态。"""
         count = len(selected_indices) if selected_indices else 0
@@ -1015,6 +1074,7 @@ class EditorView(QWidget):
             (self.model.regions_changed, self._on_regions_changed_for_rich_editor),
             (self.model.regions_changed, self._sync_resume_translate_toolbar_state),
             (self.model.display_layers_changed, self._sync_resume_translate_toolbar_state),
+            (self.model.display_layers_changed, self._maybe_show_long_strip_hint),
             (
                 self.model.brush_size_changed,
                 self.property_panel.on_model_brush_size_changed,
