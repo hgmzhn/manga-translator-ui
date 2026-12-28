@@ -450,8 +450,21 @@ def _atomic_write_glossary_file(
         yaml_mod = _get_yaml()
         if yaml_mod is None:
             raise RuntimeError("PyYAML is required to write .yaml/.yml glossary files")
+        class _LiteralStrDumper(yaml_mod.SafeDumper):
+            pass
+
+        def _represent_str(dumper: Any, value: str) -> Any:
+            if "\n" in value and "\r" not in value:
+                return dumper.represent_scalar("tag:yaml.org,2002:str", value, style="|")
+            return dumper.represent_scalar("tag:yaml.org,2002:str", value)
+
+        _LiteralStrDumper.add_representer(str, _represent_str)
         serialized = yaml_mod.dump(
-            data, allow_unicode=True, default_flow_style=False, sort_keys=False
+            data,
+            Dumper=_LiteralStrDumper,
+            allow_unicode=True,
+            default_flow_style=False,
+            sort_keys=False,
         )
     else:
         serialized = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
@@ -1394,6 +1407,16 @@ def _is_detect_only_page(page_data: Dict[str, Any]) -> bool:
     return True
 
 
+def _resolve_page_status(page_data: Optional[Dict[str, Any]]) -> str:
+    if page_data is None:
+        return "unprocessed"
+    if _is_detect_only_page(page_data):
+        return "detected"
+    if bool(page_data.get("skip_translation_pending", False)):
+        return "inpainted"
+    return "translated"
+
+
 def _resolve_valid_work_image_path(
     source_path: str,
     page_data: Optional[Dict[str, Any]],
@@ -1686,11 +1709,20 @@ def _draw_numbered_overlay(
 
         placed_badges.append(chosen_rect)
         rx1, ry1, rx2, ry2 = chosen_rect
-        cv2.rectangle(canvas_bgr, (rx1 - 1, ry1 - 1), (rx2 + 1, ry2 + 1), (255, 255, 255), -1)
-        cv2.rectangle(canvas_bgr, (rx1, ry1), (rx2, ry2), color_bgr, -1)
+        # Semi-transparent badge fill keeps any tight/missed text behind the badge readable
+        # while high-contrast white-on-dark-outline text keeps the #N label crisp.
+        badge_roi = canvas_bgr[ry1:ry2, rx1:rx2]
+        if badge_roi.size > 0:
+            fill_alpha = 0.65
+            overlay_color = np.full_like(badge_roi, color_bgr, dtype=np.uint8)
+            canvas_bgr[ry1:ry2, rx1:rx2] = cv2.addWeighted(
+                overlay_color, fill_alpha, badge_roi, 1.0 - fill_alpha, 0.0
+            )
+        cv2.rectangle(canvas_bgr, (rx1 - 1, ry1 - 1), (rx2 + 1, ry2 + 1), (255, 255, 255), 1, lineType=cv2.LINE_AA)
         cv2.rectangle(canvas_bgr, (rx1, ry1), (rx2, ry2), (20, 20, 20), 1, lineType=cv2.LINE_AA)
         text_org = (rx1 + pad_x, ry1 + pad_y + th)
-        cv2.putText(canvas_bgr, label, (text_org[0] + 1, text_org[1] + 1), font_face, font_scale, (0, 0, 0), text_thick + 1, cv2.LINE_AA)
+        cv2.putText(canvas_bgr, label, (text_org[0] + 1, text_org[1] + 1), font_face, font_scale, (0, 0, 0), text_thick + 2, cv2.LINE_AA)
+        cv2.putText(canvas_bgr, label, text_org, font_face, font_scale, (0, 0, 0), text_thick + 2, cv2.LINE_AA)
         cv2.putText(canvas_bgr, label, text_org, font_face, font_scale, (255, 255, 255), text_thick, cv2.LINE_AA)
         drawn_count += 1
 
@@ -2904,8 +2936,10 @@ AGENT_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             "desktop editor's output pixel-for-pixel. When auto_scale_font=true or apply_text_replacements=true, "
             "persists the finalized font_size, render_box, text replacements, and rich-text styling back to "
             "_translations.json so desktop editor and follow-up partial re-renders stay in sync. Returns "
-            "'missing_fonts' and 'warnings' if any configured/region font family was not found and fell back to "
-            "the default font. Never overwrites the raw source image."
+            "'rewrapped_regions' if auto_scale_font=true inserted/changed line breaks (preserving original "
+            "translation_raw; pass unwrapped 'translation' alongside 'font_size' if forcing single-line later), "
+            "and returns 'missing_fonts' and 'warnings' if any configured/region font family was not found "
+            "and fell back to the default font. Never overwrites the raw source image."
         ),
         "annotations": {
             "title": "Re-render Page Offscreen",
@@ -3023,7 +3057,10 @@ AGENT_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             "from existing text boxes saved in _translations.json (translate_from_boxes mode, skipping detection). "
             "Use after run_detect + edit_regions box review. "
             "Set skip_translation=true to run local OCR + text color + mask refinement + inpainting only "
-            "(zero external translation API calls; writes no blank output image; preserves detect_bubble_mask and returns render_hints). "
+            "(zero external translation API calls; writes no blank output image; marks non-empty pages as "
+            "status='inpainted' until translated; preserves detect_bubble_mask and returns render_hints). "
+            "Note: run_translate_from_boxes re-sorts region_id indices into reading order, so always read "
+            "fresh region_ids via get_book_texts or inspect_page before calling edit_regions. "
             "Follow render_hints: write only 'translation' via edit_regions (respecting disable_auto_wrap and each region's "
             "estimated_line_count; do not overwrite native alignment/font_size), then call "
             "rerender_page(auto_scale_font=true, apply_text_replacements=true)."
@@ -3608,13 +3645,21 @@ class AgentPageService:
         self,
         json_path: Optional[str],
         source_path: str,
-        out_dir: str,
+        out_dir: Optional[str],
+        *,
+        clear_skip_translation_pending: bool = False,
     ) -> None:
-        """Update only ``last_export_dir`` in ``_translations.json`` without touching regions."""
+        """Update ``last_export_dir`` (and optionally clear ``skip_translation_pending``) without touching regions."""
         if not json_path or not self._is_path_allowed(json_path) or not os.path.isfile(json_path):
             return
-        norm_out_dir = os.path.normpath(os.path.abspath(out_dir))
-        if _real_path_key(norm_out_dir) == _real_path_key(os.path.dirname(os.path.abspath(source_path))):
+        norm_out_dir: Optional[str] = None
+        if out_dir:
+            candidate_out = os.path.normpath(os.path.abspath(out_dir))
+            if _real_path_key(candidate_out) != _real_path_key(
+                os.path.dirname(os.path.abspath(source_path))
+            ):
+                norm_out_dir = candidate_out
+        if norm_out_dir is None and not clear_skip_translation_pending:
             return
         helpers = _get_desktop_helpers()
         with self._json_io_lock:
@@ -3623,9 +3668,15 @@ class AgentPageService:
                 image_key, page_data = _select_page_entry(full_doc, source_path)
                 if image_key is None or not isinstance(full_doc.get(image_key), dict) or page_data is None:
                     return
-                if page_data.get("last_export_dir") == norm_out_dir:
+                changed = False
+                if norm_out_dir is not None and page_data.get("last_export_dir") != norm_out_dir:
+                    full_doc[image_key]["last_export_dir"] = norm_out_dir
+                    changed = True
+                if clear_skip_translation_pending and "skip_translation_pending" in full_doc[image_key]:
+                    full_doc[image_key].pop("skip_translation_pending", None)
+                    changed = True
+                if not changed:
                     return
-                full_doc[image_key]["last_export_dir"] = norm_out_dir
                 _atomic_write_json(json_path, full_doc, indent=indent, backup=False)
             except (OSError, ValueError) as exc:
                 logger.warning("Failed to update last_export_dir in %s: %s", json_path, exc)
@@ -4001,7 +4052,7 @@ class AgentPageService:
         folder_tmaps: Dict[str, Dict[str, str]] = {}
 
         pages: list[Dict[str, Any]] = []
-        counts = {"translated": 0, "detected": 0, "unprocessed": 0}
+        counts = {"translated": 0, "inpainted": 0, "detected": 0, "unprocessed": 0}
 
         for page_index, img_path in enumerate(images):
             parent = os.path.dirname(img_path)
@@ -4049,13 +4100,16 @@ class AgentPageService:
             if page_data is not None:
                 regions = page_data.get("regions") or []
                 region_count = len(regions)
-                translated_region_count = sum(
-                    1
-                    for r in regions
-                    if isinstance(r, dict) and helpers.batch_edit_engine.region_visible_text(r).strip()
-                )
+                status = _resolve_page_status(page_data)
+                if status == "inpainted":
+                    translated_region_count = 0
+                else:
+                    translated_region_count = sum(
+                        1
+                        for r in regions
+                        if isinstance(r, dict) and helpers.batch_edit_engine.region_visible_text(r).strip()
+                    )
                 has_mask = bool(page_data.get("mask_raw"))
-                status = "detected" if _is_detect_only_page(page_data) else "translated"
 
             rendered_path = self._find_existing_rendered_path(
                 source_path,
@@ -4250,7 +4304,7 @@ class AgentPageService:
             for idx, item in enumerate(page_data.get("regions") or []):
                 if isinstance(item, dict):
                     indexed_regions.append((idx, item))
-            status = "detected" if _is_detect_only_page(page_data) else "translated"
+            status = _resolve_page_status(page_data)
             has_mask = bool(page_data.get("mask_raw"))
             has_overlays = bool(
                 page_data.get("paint_overlay")
@@ -4267,7 +4321,7 @@ class AgentPageService:
         # Select clean view base shared by numbered overlay and optional crop zoom.
         note: Optional[str] = None
         if overlay_mode == "auto":
-            if rendered_path and status != "detected":
+            if rendered_path and status not in ("detected", "inpainted"):
                 view_base_path = rendered_path
                 view_base_used = "rendered"
             else:
@@ -4341,7 +4395,8 @@ class AgentPageService:
             else:
                 assert parsed_crop_bbox is not None
                 crop_coord = parsed_crop_bbox
-                crop_filename = f"{stem}_{view_base_used}_crop.jpg"
+                bx1, by1, bx2, by2 = (int(round(v)) for v in parsed_crop_bbox)
+                crop_filename = f"{stem}_{view_base_used}_crop_{bx1}_{by1}_{bx2}_{by2}.jpg"
 
             target_crop_path = os.path.join(preview_dir, crop_filename)
             self._assert_path_allowed(target_crop_path, label="crop_path")
@@ -4589,6 +4644,7 @@ class AgentPageService:
                 is_caller_config=bool(self._allowed_roots),
                 strict_name_only=True,
             ),
+            "is_block_box": True,
             "prob": 1.0,
         }
         if include_white_frame:
@@ -4793,6 +4849,23 @@ class AgentPageService:
                 region["render_box_rect_local"] = [-hw, -hh, hw, hh]
                 region["has_custom_white_frame"] = True
             changed_fields.append("bbox")
+        elif (
+            any(
+                f in {
+                    "alignment",
+                    "font_family",
+                    "font_size",
+                    "direction",
+                    "line_spacing",
+                    "letter_spacing",
+                }
+                for f in changed_fields
+            )
+            and not region.get("has_custom_white_frame")
+            and region.get("perspective_quad") is None
+        ):
+            region.pop("render_box_rect_local", None)
+            region.pop("render_box_quad_local", None)
 
         return changed_fields
 
@@ -5013,7 +5086,32 @@ class AgentPageService:
             if has_any_translation:
                 working_page.pop("detect_only", None)
 
-        changed = bool(updated_summary or delete_ids or added_summary or creating_new_json)
+        # Clear skip_translation_pending once the agent writes any translation (or removes all regions).
+        cleared_skip_pending = False
+        if working_page.get("skip_translation_pending"):
+            explicit_translation_edit = any(
+                (
+                    act == "update"
+                    and (op.get("translation") is not None or op.get("replace_text") is not None)
+                )
+                or (
+                    act == "add"
+                    and bool(
+                        str(
+                            (op["add"] if isinstance(op.get("add"), dict) else op).get("translation")
+                            or ""
+                        ).strip()
+                    )
+                )
+                for act, op in normalized_ops
+            )
+            if explicit_translation_edit or not regions:
+                working_page.pop("skip_translation_pending", None)
+                cleared_skip_pending = True
+
+        changed = bool(
+            updated_summary or delete_ids or added_summary or creating_new_json or cleared_skip_pending
+        )
         backup_path = None
         if changed:
             assert json_path is not None
@@ -5164,9 +5262,6 @@ class AgentPageService:
                 used_inpainted_base = True
             else:
                 render_base_rgb = np.array(source_rgb, dtype=np.uint8, copy=True)
-                warning_msg = (
-                    "No inpainted base image found; rendered directly on the source image."
-                )
 
             # Composite paint/stamp/paste overlays onto render base (never modifies saved inpainted file)
             render_base_rgb, overlay_alpha = _compose_overlays_onto_base(
@@ -5209,7 +5304,19 @@ class AgentPageService:
 
             os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+            helpers = _get_desktop_helpers()
+            pre_render_storage_trans: Dict[int, str] = {}
+            for block in text_blocks:
+                reg_idx = getattr(block, "_agent_region_idx", None)
+                if reg_idx is not None and 0 <= reg_idx < len(raw_regions):
+                    pre_render_storage_trans[reg_idx] = helpers.plain_text_to_storage_text(
+                        helpers.storage_text_to_editor_text(
+                            str(getattr(block, "translation", "") or "")
+                        )
+                    )
+
             missing_fonts: list[Tuple[str, str]] = []
+            rewrapped_regions: list[int] = []
             if text_blocks and cfg.render.renderer != Renderer.none:
                 from manga_translator.rendering import dispatch as dispatch_rendering
 
@@ -5226,8 +5333,32 @@ class AgentPageService:
                         bubble_mask=bubble_mask_arr,
                     )
                 missing_fonts = list(captured_missing_fonts)
+                if not skip_font_scaling:
+                    for block in text_blocks:
+                        reg_idx = getattr(block, "_agent_region_idx", None)
+                        if reg_idx is None or reg_idx not in pre_render_storage_trans:
+                            continue
+                        block_trans = getattr(block, "translation", None)
+                        if not isinstance(block_trans, str):
+                            continue
+                        pre_t = pre_render_storage_trans[reg_idx]
+                        post_t = helpers.plain_text_to_storage_text(
+                            helpers.storage_text_to_editor_text(block_trans)
+                        )
+                        if post_t != pre_t and (
+                            post_t.count("[BR]") != pre_t.count("[BR]")
+                            or (
+                                "[BR]" in post_t
+                                and post_t.replace("[BR]", "") == pre_t.replace("[BR]", "")
+                            )
+                        ):
+                            rewrapped_regions.append(reg_idx)
             else:
                 rendered_rgb = render_base_rgb
+            if not used_inpainted_base and text_blocks:
+                warning_msg = (
+                    "No inpainted base image found; rendered directly on the source image."
+                )
 
             effective_render_alpha = (
                 render_alpha
@@ -5291,8 +5422,13 @@ class AgentPageService:
                         _, _, _, refreshed_page, _ = self._read_page_json_safe(source_path)
                     if isinstance(refreshed_page, dict) and isinstance(refreshed_page.get("regions"), list):
                         raw_regions = refreshed_page["regions"]
-            elif out_dir:
-                self._update_last_export_dir_metadata(json_path, source_path, out_dir)
+            elif out_dir or page_data.get("skip_translation_pending"):
+                self._update_last_export_dir_metadata(
+                    json_path,
+                    source_path,
+                    out_dir or None,
+                    clear_skip_translation_pending=True,
+                )
 
             overlay_path: Optional[str] = None
             if draw_overlay_flag:
@@ -5340,6 +5476,8 @@ class AgentPageService:
             if warnings_list:
                 result["warnings"] = warnings_list
                 result["warning"] = "; ".join(warnings_list)
+            if rewrapped_regions:
+                result["rewrapped_regions"] = rewrapped_regions
             if overlay_path:
                 result["overlay_path"] = overlay_path
             if include_img_flag:
@@ -5434,7 +5572,22 @@ class AgentPageService:
                             storage_raw = helpers.plain_text_to_storage_text(
                                 helpers.storage_text_to_editor_text(block_raw)
                             )
-                            if region.get("translation_raw") != storage_raw:
+                            existing_raw = region.get("translation_raw")
+                            existing_raw_str = (
+                                helpers.plain_text_to_storage_text(
+                                    helpers.storage_text_to_editor_text(existing_raw)
+                                )
+                                if isinstance(existing_raw, str) and existing_raw
+                                else ""
+                            )
+                            is_layout_only_br_mutation = bool(
+                                existing_raw_str
+                                and sync_layout
+                                and storage_raw != existing_raw_str
+                                and storage_raw.replace("[BR]", "")
+                                == existing_raw_str.replace("[BR]", "")
+                            )
+                            if not is_layout_only_br_mutation and region.get("translation_raw") != storage_raw:
                                 region["translation_raw"] = storage_raw
                                 changed = True
 
@@ -5462,6 +5615,8 @@ class AgentPageService:
                     for r in regions
                 ):
                     working_page.pop("detect_only", None)
+                    changed = True
+                if working_page.pop("skip_translation_pending", None) is not None:
                     changed = True
                 if out_dir:
                     norm_out_dir = os.path.normpath(os.path.abspath(out_dir))
@@ -5771,11 +5926,7 @@ class AgentPageService:
 
                     json_path, _, _, page_data, _ = self._read_page_json_safe(src)
                     region_count = len(page_data.get("regions") or []) if page_data else 0
-                    status = (
-                        "unprocessed"
-                        if page_data is None
-                        else ("detected" if _is_detect_only_page(page_data) else "translated")
-                    )
+                    status = _resolve_page_status(page_data)
 
                     if ctx_skipped:
                         skipped += 1
@@ -6028,7 +6179,12 @@ class AgentPageService:
                                 page_data.get("skip_text_replacements") is not False
                                 or page_data.get("skip_font_scaling") is not False
                             )
-                            if needs_bubble_write or needs_flag_fix:
+                            desired_pending = bool(page_data.get("regions"))
+                            needs_pending_fix = (
+                                bool(page_data.get("skip_translation_pending", False))
+                                != desired_pending
+                            )
+                            if needs_bubble_write or needs_flag_fix or needs_pending_fix:
                                 with self._json_io_lock:
                                     working_doc = copy.deepcopy(full_doc)
                                     if isinstance(working_doc.get(image_key), dict):
@@ -6036,6 +6192,10 @@ class AgentPageService:
                                             working_doc[image_key]["detect_bubble_mask"] = bubble_b64
                                         working_doc[image_key]["skip_text_replacements"] = False
                                         working_doc[image_key]["skip_font_scaling"] = False
+                                        if desired_pending:
+                                            working_doc[image_key]["skip_translation_pending"] = True
+                                        else:
+                                            working_doc[image_key].pop("skip_translation_pending", None)
                                         _atomic_write_json(
                                             json_path, working_doc, indent=indent, backup=False
                                         )
@@ -6056,11 +6216,7 @@ class AgentPageService:
                                 )
 
                         region_count = len(page_data.get("regions") or []) if page_data else 0
-                        status = (
-                            "unprocessed"
-                            if page_data is None
-                            else ("detected" if _is_detect_only_page(page_data) else "translated")
-                        )
+                        status = _resolve_page_status(page_data)
 
                         if ctx_skipped:
                             skipped += 1

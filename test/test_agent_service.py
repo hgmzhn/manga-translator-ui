@@ -173,7 +173,7 @@ def test_list_pages_natural_sort_status_and_translation_map(tmp_path: Path):
 
     assert res["page_count"] == 3
     assert [p["name"] for p in res["pages"]] == ["page_1.png", "page_2.png", "page_10.png"]
-    assert res["summary"] == {"translated": 1, "detected": 1, "unprocessed": 1}
+    assert res["summary"] == {"translated": 1, "inpainted": 0, "detected": 1, "unprocessed": 1}
     assert res["pages"][0]["status"] == "translated"
     assert res["pages"][0]["has_inpainted"] is True
     assert res["pages"][0]["has_mask"] is True
@@ -2633,7 +2633,12 @@ def test_run_translate_from_boxes_skip_translation(tmp_path: Path, monkeypatch):
     assert book_texts["pages"][0]["regions"][0]["estimated_line_count"] == 3
     assert res["succeeded"] == 2
     assert res["failed"] == 0
-    assert res["pages"][0]["status"] == "translated"
+    # skip_translation=True marks non-empty pages as "inpainted" until agent writes translations
+    assert res["pages"][0]["status"] == "inpainted"
+    listed_pending = service.list_pages(str(book_dir), output_dir=str(out_dir))
+    assert listed_pending["summary"] == {"translated": 0, "inpainted": 2, "detected": 0, "unprocessed": 0}
+    assert listed_pending["pages"][0]["status"] == "inpainted"
+    assert listed_pending["pages"][0]["translated_region_count"] == 0
     # P1-2: skip_translation passes save_info=None, never writes blank images into out_dir, and reports output_path=None
     assert res["pages"][0]["output_path"] is None
     assert not out_dir.exists()
@@ -2663,16 +2668,24 @@ def test_run_translate_from_boxes_skip_translation(tmp_path: Path, monkeypatch):
         assert saved_page.get("detect_bubble_mask") == bubble_mask_b64
         assert saved_page.get("skip_text_replacements") is False
         assert saved_page.get("skip_font_scaling") is False
+        assert saved_page.get("skip_translation_pending") is True
 
-    # Agent writes its own translation via edit_regions and re-renders cleanly onto the inpainted base
+    # Agent writes its own translation via edit_regions and clears skip_translation_pending for p1 only
     edit_res = service.edit_regions(
         str(p1),
         operations=[{"region_id": 0, "translation": "早上好"}],
     )
     assert len(edit_res["updated"]) == 1
     insp = service.inspect_page(str(p1), draw_overlay=False)
+    assert insp["status"] == "translated"
     assert insp["regions"][0]["translation"] == "早上好"
     assert insp["regions"][0]["estimated_line_count"] == 3
+    listed_after_edit = service.list_pages(str(book_dir), output_dir=str(out_dir))
+    assert listed_after_edit["summary"] == {"translated": 1, "inpainted": 1, "detected": 0, "unprocessed": 0}
+    assert listed_after_edit["pages"][0]["status"] == "translated"
+    assert listed_after_edit["pages"][0]["translated_region_count"] == 1
+    assert listed_after_edit["pages"][1]["status"] == "inpainted"
+    assert listed_after_edit["pages"][1]["translated_region_count"] == 0
     rerender_res = service.rerender_page(
         str(p1), output_dir=str(out_dir), auto_scale_font=True, apply_text_replacements=True
     )
@@ -3443,3 +3456,201 @@ def test_mcp_instructions_confirmation_two_way_review_and_ai_setup_prompt_locale
         assert required_keys.issubset(data.keys()), f"Missing keys in {path.name}"
         rendered = data["MCP AI Install Prompt Template"].format(config_json='{"ok": true}')
         assert '{"ok": true}' in rendered, f"Placeholder missing in {path.name}"
+
+
+def test_edit_regions_add_is_block_box_and_style_edits_invalidate_stale_render_box(tmp_path: Path):
+    book_dir = tmp_path / "manga"
+    p_det = _make_png(book_dir / "det.png", size=(400, 600))
+    json_det = _write_page_json(
+        p_det,
+        [_make_region(x1=20, y1=20, x2=100, y2=100, text="", translation="")],
+        extra_page_fields={"detect_only": True, "mask_raw": None, "mask_is_refined": False},
+    )
+
+    p_tr = _make_png(book_dir / "tr.png", size=(400, 600))
+    reg_auto = _make_region(x1=40, y1=40, x2=240, y2=120, text="後記", translation="后记正文")
+    reg_auto["render_box_rect_local"] = [-60.0, -25.0, 60.0, 25.0]
+    reg_custom = _make_region(x1=40, y1=200, x2=240, y2=300, text="注", translation="自定义框")
+    reg_custom["render_box_rect_local"] = [-90.0, -40.0, 90.0, 40.0]
+    reg_custom["white_frame_rect_local"] = [-90.0, -40.0, 90.0, 40.0]
+    reg_custom["has_custom_white_frame"] = True
+    json_tr = _write_page_json(p_tr, [reg_auto, reg_custom])
+
+    service = AgentPageService(allowed_roots=[str(tmp_path)])
+
+    # 1. Manually added detect_only box gets is_block_box=True so run_translate_from_boxes estimates line counts
+    service.edit_regions(
+        str(p_det),
+        operations=[{"action": "add", "bbox": [150, 150, 230, 320]}],
+    )
+    det_page = next(iter(json.loads(json_det.read_text(encoding="utf-8")).values()))
+    assert det_page["regions"][1]["is_block_box"] is True
+    assert "has_custom_white_frame" not in det_page["regions"][1]
+
+    # 2. Updating alignment/font_family clears stale auto render_box_rect_local, while preserving custom white frames
+    service.edit_regions(
+        str(p_tr),
+        operations=[
+            {"region_id": 0, "alignment": "left", "font_family": "Source Han Sans K"},
+            {"region_id": 1, "alignment": "left", "font_family": "Source Han Sans K"},
+        ],
+    )
+    tr_page = next(iter(json.loads(json_tr.read_text(encoding="utf-8")).values()))
+    assert "render_box_rect_local" not in tr_page["regions"][0]
+    assert tr_page["regions"][1]["render_box_rect_local"] == [-90.0, -40.0, 90.0, 40.0]
+
+
+def test_inspect_page_crop_bbox_distinct_filenames_and_semitransparent_overlay_badge(tmp_path: Path):
+    book_dir = tmp_path / "manga"
+    p1 = book_dir / "page_010.png"
+    p1.parent.mkdir(parents=True, exist_ok=True)
+    # Draw high-contrast vertical stripes right above region #0 where its badge sits
+    img_arr = np.full((500, 500, 3), 245, dtype=np.uint8)
+    for x in range(60, 220, 4):
+        img_arr[40:100, x : x + 2] = (10, 10, 10)
+    Image.fromarray(img_arr, mode="RGB").save(p1, format="PNG")
+    _write_page_json(
+        p1,
+        [_make_region(x1=80, y1=100, x2=240, y2=220, text="台詞", translation="台词")],
+    )
+
+    service = AgentPageService(allowed_roots=[str(tmp_path)])
+
+    # 1. Two crop_bbox calls on the same page write distinct coordinate-tagged files without clobbering
+    c1 = service.inspect_page(str(p1), draw_overlay=False, overlay_on="source", crop_bbox=[10, 20, 180, 200])
+    c2 = service.inspect_page(str(p1), draw_overlay=False, overlay_on="source", crop_bbox=[200, 220, 450, 460])
+    assert c1["crop_path"] != c2["crop_path"]
+    assert c1["crop_path"].endswith("_source_crop_10_20_180_200.jpg")
+    assert c2["crop_path"].endswith("_source_crop_200_220_450_460.jpg")
+    assert Path(c1["crop_path"]).is_file()
+    assert Path(c2["crop_path"]).is_file()
+
+    # 2. Semi-transparent badge allows underlying dark/light stripes to remain distinguishable
+    ov = service.inspect_page(str(p1), draw_overlay=True, overlay_on="source")
+    ov_arr = np.asarray(Image.open(ov["overlay_path"]).convert("RGB"))
+    # Badge sits just above y=100 starting at x=80; inspect top strip of badge interior (above '#0' glyph)
+    badge_strip = ov_arr[74:78, 84:112]
+    # Because underlying stripes alternate 10 vs 245, alpha=0.65 yields ~82px luminance contrast
+    # (strictly between opaque 0 and unblended 235)
+    lum = badge_strip.mean(axis=2)
+    contrast = float(lum.max() - lum.min())
+    assert 30.0 < contrast < 160.0
+
+
+def test_rerender_blank_page_no_warning_and_rewrap_preserves_clean_translation_raw(
+    tmp_path: Path, monkeypatch
+):
+    import manga_translator.rendering as rendering_mod
+
+    book_dir = tmp_path / "manga"
+    out_dir = tmp_path / "out"
+    cfg_path = tmp_path / "cfg.json"
+    cfg_path.write_text(
+        json.dumps({"render": {"renderer": "default"}, "cli": {"format": "png"}}),
+        encoding="utf-8",
+    )
+
+    # 1. Blank page (0 regions) with no inpainted base must NOT emit a spurious inpainted-base warning
+    p_blank = _make_png(book_dir / "page_002.png", size=(300, 400), color=(255, 255, 255))
+    _write_page_json(p_blank, [], extra_page_fields={"original_width": 300, "original_height": 400})
+
+    service = AgentPageService(allowed_roots=[str(tmp_path)], default_config_path=str(cfg_path))
+    res_blank = service.rerender_page(str(p_blank), output_dir=str(out_dir))
+    assert res_blank["rendered_regions"] == 0
+    assert "warning" not in res_blank
+    assert "warnings" not in res_blank
+
+    # 2. Auto-scale rewrap reports rewrapped_regions and keeps translation_raw free of layout-inserted [BR]
+    p_cover = _make_png(book_dir / "page_001.png", size=(400, 500))
+    _make_png(Path(get_inpainted_path(str(p_cover), create_dir=True)), size=(400, 500))
+    json_cover = _write_page_json(
+        p_cover,
+        [
+            _make_region(
+                x1=20,
+                y1=40,
+                x2=380,
+                y2=110,
+                text="表紙タイトル",
+                translation="萝洁大人的丸吞多贝克斯眷属化计划",
+            )
+        ],
+        extra_page_fields={"skip_translation_pending": True},
+    )
+
+    async def fake_rewrap_dispatch(
+        img,
+        text_regions,
+        config=None,
+        original_img=None,
+        return_debug_img=False,
+        skip_font_scaling=False,
+        skip_text_replacements=False,
+        render_alpha=None,
+        bubble_mask=None,
+        bubble_seams=None,
+    ):
+        for r in text_regions:
+            if not skip_font_scaling:
+                r.font_size = 96
+                r.translation = "萝洁大人的丸吞多[BR]贝克斯眷属化计划"
+                r.translation_raw = "萝洁大人的丸吞多[BR]贝克斯眷属化计划"
+                r.dst_points = np.array([[[20.0, 40.0], [380.0, 40.0], [380.0, 140.0], [20.0, 140.0]]])
+        return img.copy()
+
+    monkeypatch.setattr(rendering_mod, "dispatch", fake_rewrap_dispatch)
+    res_cover = service.rerender_page(
+        str(p_cover),
+        output_dir=str(out_dir),
+        auto_scale_font=True,
+        apply_text_replacements=True,
+    )
+    assert res_cover["rewrapped_regions"] == [0]
+    saved_cover = next(iter(json.loads(json_cover.read_text(encoding="utf-8")).values()))
+    assert saved_cover.get("skip_translation_pending") is None
+    assert saved_cover["regions"][0]["translation"] == "萝洁大人的丸吞多[BR]贝克斯眷属化计划"
+    assert saved_cover["regions"][0]["translation_raw"] == "萝洁大人的丸吞多贝克斯眷属化计划"
+
+    # 3. Default rerender (auto_scale_font=False) also clears skip_translation_pending when rendering as-is
+    p_asis = _make_png(book_dir / "page_003.png", size=(300, 400))
+    _make_png(Path(get_inpainted_path(str(p_asis), create_dir=True)), size=(300, 400))
+    json_asis = _write_page_json(
+        p_asis,
+        [_make_region(x1=20, y1=20, x2=180, y2=80, text="OK", translation="OK")],
+        extra_page_fields={"skip_translation_pending": True},
+    )
+    res_asis = service.rerender_page(str(p_asis), output_dir=str(out_dir), auto_scale_font=False)
+    assert res_asis["rendered_regions"] == 1
+    assert "rewrapped_regions" not in res_asis
+    saved_asis = next(iter(json.loads(json_asis.read_text(encoding="utf-8")).values()))
+    assert "skip_translation_pending" not in saved_asis
+    assert service.inspect_page(str(p_asis), draw_overlay=False)["status"] == "translated"
+
+
+def test_manage_glossary_yaml_literal_block_and_server_instructions_updates(tmp_path: Path, monkeypatch):
+    import manga_translator.agent_service as ag_mod
+    from manga_translator.mcp_server import SERVER_INSTRUCTIONS
+
+    dict_dir = tmp_path / "dict"
+    dict_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(ag_mod, "_get_glossary_dict_dir", lambda: str(dict_dir))
+
+    cfg_path = tmp_path / "cfg.json"
+    cfg_path.write_text(json.dumps({"translator": {}}), encoding="utf-8")
+
+    service = AgentPageService(allowed_roots=[str(tmp_path)], default_config_path=str(cfg_path))
+    multiline_prompt = "翻译规则：\n1. 省略号统一使用单字符 …\n2. 波浪号统一使用 ~\n"
+    res = service.manage_glossary(
+        action="create",
+        name="book_rules.yaml",
+        system_prompt=multiline_prompt,
+    )
+    yaml_text = Path(res["path"]).read_text(encoding="utf-8")
+    assert "system_prompt: |" in yaml_text
+    reloaded = service.manage_glossary(action="read", name="book_rules.yaml")
+    assert reloaded["system_prompt"] == multiline_prompt
+
+    # SERVER_INSTRUCTIONS includes reading-order region_id note, dense-page source check, and rewrapped_regions
+    assert "re-sorts region_id" in SERVER_INSTRUCTIONS
+    assert "rewrapped_regions" in SERVER_INSTRUCTIONS
+    assert "copyright/credits/TOC" in SERVER_INSTRUCTIONS
