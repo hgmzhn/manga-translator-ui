@@ -1,9 +1,13 @@
 import _bootstrap  # noqa: F401, I001
 import builtins
 import importlib.util
+from types import SimpleNamespace
+
 from desktop_qt_ui.core import git_update_helpers
 from services import update_service
 from services.update_service import UpdateInfo, compare_versions
+from ui.main_page import view as main_view_module
+from ui.main_page.pages import about_page
 
 ROOT = _bootstrap.ROOT
 
@@ -181,3 +185,141 @@ def test_automatic_maintenance_restarts_after_update(monkeypatch):
     maintenance_launch.maintenance_menu(automatic=True)
 
     assert events == [("update", True), ("restart", True)]
+
+
+def test_git_update_branch_detects_beta_and_falls_back_to_main(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        git_update_helpers, "current_branch", lambda _root, **_kwargs: ("beta", False)
+    )
+    assert git_update_helpers.update_branch(tmp_path, executable="git") == "beta"
+
+    monkeypatch.setattr(
+        git_update_helpers, "current_branch", lambda _root, **_kwargs: ("main", False)
+    )
+    assert git_update_helpers.update_branch(tmp_path, executable="git") == "main"
+
+    monkeypatch.setattr(
+        git_update_helpers, "current_branch", lambda _root, **_kwargs: ("v3.0.5", True)
+    )
+    assert git_update_helpers.update_branch(tmp_path, executable="git") == "main"
+
+    monkeypatch.setattr(
+        git_update_helpers,
+        "current_branch",
+        lambda _root, **_kwargs: ("feat/custom", False),
+    )
+    assert git_update_helpers.update_branch(tmp_path, executable="git") == "main"
+
+
+def test_detect_initial_update_branch_uses_git_helper_and_validates(monkeypatch, tmp_path):
+    monkeypatch.setattr(about_page, "git_executable", lambda _root: "git")
+    monkeypatch.setattr(about_page, "update_branch", lambda _root, **_kwargs: "beta")
+    assert about_page.detect_initial_update_branch(tmp_path) == "beta"
+
+    monkeypatch.setattr(
+        about_page, "update_branch", lambda _root, **_kwargs: "feat/other"
+    )
+    assert about_page.detect_initial_update_branch(tmp_path) == "main"
+
+
+def test_about_branch_combo_defaults_to_detected_branch_and_keeps_manual_choice(
+    monkeypatch,
+):
+    class _FakeCombo:
+        def __init__(self):
+            self.items = []
+            self.current_index = -1
+            self.blocked = False
+
+        def blockSignals(self, flag):
+            self.blocked = bool(flag)
+
+        def clear(self):
+            self.items.clear()
+
+        def addItem(self, text, userData=None):
+            self.items.append((text, userData))
+
+        def setCurrentIndex(self, index):
+            self.current_index = index
+
+        def currentText(self):
+            return self.items[self.current_index][0]
+
+    monkeypatch.setattr(about_page, "detect_initial_update_branch", lambda: "beta")
+    status_updates = []
+    fake_view = SimpleNamespace(
+        _t=lambda key: key,
+        about_update_branch_combo=_FakeCombo(),
+        _set_about_update_status=lambda key, **kwargs: status_updates.append(
+            (key, kwargs)
+        ),
+    )
+
+    about_page._populate_about_branch_combo(fake_view)
+    assert fake_view._update_branch == "beta"
+    assert fake_view.about_update_branch_combo.current_index == 1
+    assert fake_view.about_update_branch_combo.blocked is False
+
+    # User switches to Main manually; subsequent repopulation (e.g. language refresh)
+    # must preserve that choice instead of overwriting it back to beta.
+    fake_view.about_update_branch_combo.current_index = 0
+    about_page._on_about_branch_changed(fake_view, 0)
+    assert fake_view._update_branch == "main"
+    assert status_updates[-1] == ("Update Branch Changed", {"name": "Main Branch"})
+
+    about_page._populate_about_branch_combo(fake_view)
+    assert fake_view._update_branch == "main"
+    assert fake_view.about_update_branch_combo.current_index == 0
+
+
+def test_main_view_initializes_update_branch_from_detected_branch(monkeypatch):
+    class _FakeSignal:
+        def connect(self, *_args, **_kwargs):
+            pass
+
+    class _FakeChecker:
+        def __init__(self, _parent=None):
+            self.check_finished = _FakeSignal()
+            self.check_failed = _FakeSignal()
+            self.checking_changed = _FakeSignal()
+            self.checked_branches = []
+
+        def check(self, _version, branch=None):
+            self.checked_branches.append(branch)
+            return True
+
+    monkeypatch.setattr(main_view_module, "detect_initial_update_branch", lambda: "beta")
+    monkeypatch.setattr(main_view_module, "get_config_service", lambda: object())
+    monkeypatch.setattr(main_view_module, "get_i18n_manager", lambda: None)
+    monkeypatch.setattr(main_view_module, "get_app_version", lambda: "3.0.5")
+    monkeypatch.setattr(main_view_module, "UpdateChecker", _FakeChecker)
+    monkeypatch.setattr(main_view_module.QTimer, "singleShot", lambda *_args: None)
+
+    for method_name in (
+        "_create_translation_page",
+        "_create_translation_interface",
+        "_create_settings_page",
+        "_create_about_page",
+        "_create_env_page",
+        "_create_prompt_page",
+        "_create_replacements_page",
+        "_create_rich_text_rules_page",
+        "_create_batch_edit_page",
+        "_set_about_update_status",
+        "_refresh_about_page_texts",
+    ):
+        monkeypatch.setattr(main_view_module.MainView, method_name, lambda self, *_a: None)
+
+    controller = SimpleNamespace(
+        state_manager=SimpleNamespace(
+            is_translating_changed=_FakeSignal(),
+            current_config_changed=_FakeSignal(),
+        )
+    )
+
+    view = main_view_module.MainView(controller)
+    assert view._update_branch == "beta"
+
+    view.check_for_updates(auto=True)
+    assert view.update_checker.checked_branches == ["beta"]

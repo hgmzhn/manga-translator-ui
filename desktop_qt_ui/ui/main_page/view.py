@@ -25,6 +25,7 @@ from ui.main_page.pages.about_page import (
     _open_about_directory,
     _open_about_url,
     create_about_page,
+    detect_initial_update_branch,
     refresh_about_page_texts,
     set_about_update_status,
     show_update_dialog,
@@ -148,7 +149,7 @@ class MainView(QObject):
         self._active_api_tasks = {}
         self._update_check_in_progress = False
         self._latest_update_info: UpdateInfo | None = None
-        self._update_branch = "main"
+        self._update_branch = detect_initial_update_branch()
         self.update_checker = UpdateChecker(self)
         self.update_checker.check_finished.connect(self._on_update_check_finished)
         self.update_checker.check_failed.connect(self._on_update_check_failed)
