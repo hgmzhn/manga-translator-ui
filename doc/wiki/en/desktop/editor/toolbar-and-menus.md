@@ -27,7 +27,7 @@ The complete options and canvas effects of “Display Mode” and “Arrange” 
 
 ### Three dropdown menus
 
-1. Open “Menu”: it shows undo/redo, zoom in/out, and ten checkable editor toggles. “Save” and “Export Image” are separate top-level buttons.
+1. Open “Menu”: it shows undo/redo, zoom in/out, and ten checkable editor toggles. “Save”, “Export Image”, and “Resume Translation” are separate top-level buttons; per-box perspective warping lives in the text-box right-click context menu (see [Canvas Tools and Selection](./canvas-tools-and-selection.md)).
 
 #### The ten edit toggles
 
