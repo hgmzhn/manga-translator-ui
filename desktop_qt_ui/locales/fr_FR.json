@@ -649,6 +649,8 @@
   "Zoom Out (-)": "Zoom arrière (-)",
   "Zoom In (+)": "Zoom avant (+)",
   "Fit to Window": "Ajuster à la fenêtre",
+  "Fit Width (Long-Strip Mode)": "Ajuster à la largeur (mode bande verticale)",
+  "Long-Strip Mode": "Mode bande verticale (molette défiler / Alt+molette zoom)",
   "Display Mode:": "Mode d'affichage :",
   "Menu": "Menu",
   "Display Mode": "Mode d'affichage",

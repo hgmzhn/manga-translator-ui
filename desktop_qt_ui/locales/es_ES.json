@@ -644,6 +644,8 @@
   "Zoom Out (-)": "Alejar (-)",
   "Zoom In (+)": "Acercar (+)",
   "Fit to Window": "Ajustar a ventana",
+  "Fit Width (Long-Strip Mode)": "Ajustar al ancho (modo tira larga)",
+  "Long-Strip Mode": "Modo tira larga (rueda desplazar / Alt+rueda zoom)",
   "Display Mode:": "Modo de visualización:",
   "Menu": "Menú",
   "Display Mode": "Modo de visualización",

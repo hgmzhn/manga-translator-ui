@@ -645,6 +645,8 @@
   "Zoom Out (-)": "縮小 (-)",
   "Zoom In (+)": "放大 (+)",
   "Fit to Window": "适应視窗",
+  "Fit Width (Long-Strip Mode)": "適應寬度（長條模式）",
+  "Long-Strip Mode": "長條模式（滾輪捲動 / Alt+滾輪縮放）",
   "Display Mode:": "顯示模式:",
   "Menu": "選單",
   "Display Mode": "顯示模式",
