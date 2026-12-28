@@ -11,6 +11,7 @@ from desktop_qt_ui.core.git_update_helpers import (
     mirror_index,
     remote_url,
     set_origin_url,
+    update_branch,
 )
 from manga_translator.utils.system_proxy import set_system_proxy_enabled
 from PyQt6.QtCore import Qt, QUrl
@@ -98,13 +99,26 @@ BRANCH_LABEL_KEYS = ("Main Branch", "Beta Branch")
 BRANCH_VALUES = ("main", "beta")
 
 
+def detect_initial_update_branch(root: Path | None = None) -> str:
+    target_root = PROJECT_ROOT if root is None else root
+    detected = update_branch(
+        target_root,
+        executable=git_executable(target_root),
+        supported_branches=BRANCH_VALUES,
+    )
+    return detected if detected in BRANCH_VALUES else "main"
+
+
 def _populate_about_branch_combo(self):
     self.about_update_branch_combo.blockSignals(True)
     try:
         self.about_update_branch_combo.clear()
         for label_key, branch in zip(BRANCH_LABEL_KEYS, BRANCH_VALUES):
             self.about_update_branch_combo.addItem(self._t(label_key), userData=branch)
-        selected = getattr(self, "_update_branch", "main")
+        selected = getattr(self, "_update_branch", None)
+        if selected not in BRANCH_VALUES:
+            selected = detect_initial_update_branch()
+            self._update_branch = selected
         index = BRANCH_VALUES.index(selected) if selected in BRANCH_VALUES else 0
         self.about_update_branch_combo.setCurrentIndex(index)
     finally:
