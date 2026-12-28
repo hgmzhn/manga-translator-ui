@@ -991,6 +991,177 @@ def _prefer_text_stroke_cc_fg(
     return _dominant_rgb(chosen_pts), chosen_pts
 
 
+def _recover_ink_after_peeling_escaped_bg(
+    crop: np.ndarray,
+    gray: np.ndarray,
+    block_u8: np.ndarray,
+    poly_u8: np.ndarray,
+    around_mask: np.ndarray,
+    escaped_mask: np.ndarray,
+    n_ink: int,
+    n_int: int,
+    light_ink: bool,
+    char_size: float,
+    local_bubble_u8: Optional[np.ndarray],
+    achromatic: bool,
+    scale: float,
+) -> Optional[
+    Tuple[
+        Optional[TextColorEstimate],
+        Optional[Tuple[np.ndarray, int, np.ndarray, np.ndarray, RGB, RGB, float]],
+    ]
+]:
+    """Recover mid-tone/colored text hidden by a tri-modal border-escaping background slab.
+
+    When >88% of Stage-2 candidate ink escapes the padded crop border (e.g. a pure
+    black panel gutter invading a corner next to coral-red text on white outline),
+    2-class grayscale Otsu splits the gutter from everything else and merges the
+    actual text into the opposite class. Peeling the verified exterior slab and
+    re-running Otsu on the remaining interior recovers the true lettering while
+    strictly rejecting cropped-at-edge glyphs and random background textures.
+    """
+    ch, cw = gray.shape[:2]
+    cb = np.zeros((ch, cw), dtype=bool)
+    cb[0, :] = cb[-1, :] = cb[:, 0] = cb[:, -1] = True
+
+    # Guard 1: confirm `escaped_mask` genuinely extends into the exterior crop margin
+    # (an invading gutter/art slab), not a glyph merely flush with the page edge.
+    n_esc_outside = int(np.count_nonzero(escaped_mask & (block_u8 == 0)))
+    n_esc_cb = int(np.count_nonzero(escaped_mask & cb))
+    if n_esc_outside < max(64, int(0.20 * n_ink)):
+        return None
+    if n_esc_cb < max(8, int(0.05 * (2 * cw + 2 * ch))):
+        return None
+
+    # Guard 2: substantial block area must remain after peeling the exterior slab.
+    n_blk = int(np.count_nonzero(block_u8))
+    rem_block = np.where((block_u8 > 0) & (~escaped_mask), np.uint8(255), np.uint8(0))
+    n_rem = int(np.count_nonzero(rem_block))
+    if n_rem < max(64, int(0.35 * n_blk)):
+        return None
+
+    # Guard 3: require strong bimodal luminance separation on the remaining pixels.
+    thr2, gap2 = _otsu_threshold_masked(gray, rem_block)
+    if gap2 < 30.0:
+        return None
+
+    # Path A: retry enclosed-outline detection on the peeled block.
+    outlined = _detect_enclosed_outlined(
+        crop, gray, rem_block, thr2, char_size, local_bubble_u8
+    )
+    if outlined is not None:
+        _glyphs, fg_rgb, out_rgb, ow, dbg = outlined
+        fg_rgb = _neutralize_if_achromatic(fg_rgb, achromatic)
+        out_rgb = _neutralize_if_achromatic(out_rgb, achromatic)
+        return (
+            TextColorEstimate(
+                fg=fg_rgb,
+                bg=out_rgb,
+                has_outline=True,
+                confidence="high",
+                method="outlined_enclosed",
+                outline_width=ow / max(scale, 1e-6),
+                debug=f"peeled_bg {dbg}",
+            ),
+            None,
+        )
+
+    # Path B: inspect border-stripped interior strokes on both polarities of `thr2`.
+    around_rem = around_mask & (~escaped_mask)
+    if int(np.count_nonzero(around_rem)) >= 16:
+        pref_light = float(np.mean(gray[around_rem] < thr2)) > 0.5
+        around_paper2 = _dominant_rgb(crop[around_rem])
+    else:
+        around_rem = around_mask
+        pref_light = light_ink
+        around_paper2 = _dominant_rgb(crop[rem_block > 0])
+
+    poly_eroded = cv2.erode(poly_u8, np.ones((5, 5), dtype=np.uint8))
+    poly_rim = (poly_u8 > 0) & (poly_eroded == 0)
+    has_poly_rim = int(np.count_nonzero(poly_rim)) >= 16
+
+    candidates: dict[bool, Tuple[np.ndarray, int, RGB, float]] = {}
+    for cand_light in (False, True):
+        full2 = ((gray >= thr2) if cand_light else (gray < thr2)).astype(np.uint8) * 255
+        n2, lbl2, _, _ = cv2.connectedComponentsWithStats(full2, connectivity=8)
+        if n2 <= 1:
+            continue
+        lv2 = set(np.unique(lbl2[cb]).tolist())
+        lv2.discard(0)
+        keep2 = np.ones(n2, dtype=bool)
+        keep2[0] = False
+        for lv in lv2:
+            keep2[lv] = False
+        int2_bool = keep2[lbl2] & (rem_block > 0)
+        n_int2 = int(np.count_nonzero(int2_bool))
+        if n_int2 < max(48, int(0.03 * n_rem)):
+            continue
+        if n_int2 < 3 * max(1, n_int):
+            continue
+        ratio2 = float(n_int2) / float(n_rem)
+        if ratio2 < 0.02 or ratio2 > 0.65:
+            continue
+        in_poly2 = float(np.count_nonzero(int2_bool & (poly_u8 > 0))) / float(n_int2)
+        if in_poly2 < 0.60:
+            continue
+        if (
+            has_poly_rim
+            and float(np.mean(int2_bool[poly_rim])) >= 0.70
+            and int(np.count_nonzero((~int2_bool) & (poly_eroded > 0))) >= 24
+        ):
+            continue
+
+        # Guard 4: candidate strokes must have uniform color & strong contrast vs local paper.
+        cand_ink_u8 = int2_bool.astype(np.uint8) * 255
+        cand_dil = cv2.dilate(cand_ink_u8, np.ones((5, 5), dtype=np.uint8))
+        clean_paper2 = (rem_block > 0) & (cand_dil == 0)
+        if int(np.count_nonzero(clean_paper2)) >= 16:
+            paper2_pts = crop[clean_paper2]
+            paper2_rgb = _dominant_rgb(paper2_pts)
+            p2_ref = np.asarray(paper2_rgb, dtype=np.int16)[None, :]
+            paper2_uniform = float(
+                np.mean(np.abs(paper2_pts.astype(np.int16) - p2_ref).max(axis=1) <= 32)
+            )
+        else:
+            paper2_rgb = around_paper2
+            paper2_uniform = 0.0
+
+        dt2 = cv2.distanceTransform(cand_ink_u8, cv2.DIST_L2, 3)
+        thick2 = dt2 >= 1.8
+        if int(np.count_nonzero(thick2)) >= max(16, n_int2 // 6):
+            core2_pts = crop[thick2]
+        else:
+            core2_pts = _unlike_subset(crop[cand_ink_u8 > 0], paper2_rgb, frac=0.38)
+        fg2_rgb = _dominant_rgb(core2_pts)
+        fg2_ref = np.asarray(fg2_rgb, dtype=np.int16)[None, :]
+        fg2_uniform = float(
+            np.mean(np.abs(core2_pts.reshape(-1, 3).astype(np.int16) - fg2_ref).max(axis=1) <= 34)
+        )
+        if fg2_uniform < 0.60 or _max_channel_diff(fg2_rgb, paper2_rgb) < 45:
+            continue
+
+        candidates[cand_light] = (cand_ink_u8, n_int2, paper2_rgb, paper2_uniform)
+
+    if not candidates:
+        return None
+
+    if pref_light in candidates and (not pref_light) in candidates:
+        n_pref = candidates[pref_light][1]
+        n_opp = candidates[not pref_light][1]
+        chosen_light = (not pref_light) if n_opp >= 2.5 * max(1, n_pref) else pref_light
+    elif pref_light in candidates:
+        chosen_light = pref_light
+    else:
+        chosen_light = not pref_light
+
+    ink2_u8, n_int2, paper2_rgb, paper2_uniform = candidates[chosen_light]
+
+    return (
+        None,
+        (ink2_u8, n_int2, rem_block, around_rem, paper2_rgb, around_paper2, paper2_uniform),
+    )
+
+
 def estimate_text_color(
     image_rgb: np.ndarray,
     pts: Union[np.ndarray, Sequence[np.ndarray]],
@@ -1300,6 +1471,37 @@ def estimate_text_color(
                 if n_int >= max(24, int(0.12 * n_ink)):
                     ink_u8 = interior_ink
                     n_ink = n_int
+                else:
+                    escaped_mask = (~keep_int[in_lbl]) & (full_ink_u8 > 0)
+                    recovered = _recover_ink_after_peeling_escaped_bg(
+                        crop=crop,
+                        gray=gray,
+                        block_u8=block_u8,
+                        poly_u8=poly_u8,
+                        around_mask=around_mask,
+                        escaped_mask=escaped_mask,
+                        n_ink=n_ink,
+                        n_int=n_int,
+                        light_ink=light_ink,
+                        char_size=char_size,
+                        local_bubble_u8=local_bubble_u8,
+                        achromatic=achromatic,
+                        scale=scale,
+                    )
+                    if recovered is not None:
+                        early_est, stage2_patch = recovered
+                        if early_est is not None:
+                            return early_est
+                        if stage2_patch is not None:
+                            (
+                                ink_u8,
+                                n_ink,
+                                block_u8,
+                                around_mask,
+                                paper_rgb,
+                                around_paper_rgb,
+                                paper_uniform,
+                            ) = stage2_patch
 
     # --- Stage 2a: Core-vs-shell reversal check ---
     core_rev = _detect_core_outline_reversal(crop, ink_u8, paper_rgb, achromatic)
