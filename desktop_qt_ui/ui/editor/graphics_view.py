@@ -141,39 +141,57 @@ class GraphicsView(
         if apply_fit and enabled and changed and self._image_item is not None:
             self.fit_to_window()
 
+    def get_selected_perspective_state(self) -> tuple[bool, bool]:
+        """返回当前选中文本框的透视状态：(包含普通矩形框, 包含透视框)。"""
+        has_rect = False
+        has_perspective = False
+        for item in self._region_items:
+            if item is None:
+                continue
+            try:
+                if item.scene() is None or not item.isSelected():
+                    continue
+                if item.is_perspective():
+                    has_perspective = True
+                elif getattr(getattr(item, "geo", None), "white_frame_local", None) is not None:
+                    has_rect = True
+            except RuntimeError:
+                continue
+        return has_rect, has_perspective
+
     def convert_selected_to_perspective(self) -> bool:
         """把选中的文本框转换为透视四边形（角点可自由拖动）。"""
-        items = [
-            item
-            for item in self._region_items
-            if item is not None and item.isSelected()
-        ]
-        if not items:
-            return False
-        for item in items:
+        changed = False
+        for item in self._region_items:
+            if item is None:
+                continue
             try:
-                if item.scene() is not None:
+                if (
+                    item.scene() is not None
+                    and item.isSelected()
+                    and not item.is_perspective()
+                    and getattr(getattr(item, "geo", None), "white_frame_local", None) is not None
+                ):
                     item.enable_perspective()
+                    if item.is_perspective():
+                        changed = True
             except RuntimeError:
                 pass
-        return True
+        return changed
 
     def reset_selected_to_rect(self) -> bool:
         """把选中的透视文本框恢复为矩形（取四边形包围盒）。"""
-        items = [
-            item
-            for item in self._region_items
-            if item is not None and item.isSelected()
-        ]
-        if not items:
-            return False
-        for item in items:
+        changed = False
+        for item in self._region_items:
+            if item is None:
+                continue
             try:
-                if item.scene() is not None:
+                if item.scene() is not None and item.isSelected() and item.is_perspective():
                     item.disable_perspective()
+                    changed = True
             except RuntimeError:
                 pass
-        return True
+        return changed
 
     def clear_pending_geometry_edits(self) -> None:
         self._clear_pending_geometry_edits()
