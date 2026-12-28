@@ -3147,6 +3147,11 @@ def check_all_updates():
     """检查所有更新（代码+依赖）并返回检查结果"""
     ensure_git_safe_directory()
     update_branch = get_update_branch()
+    local_branch, detached = (
+        get_current_branch()
+        if UPDATE_BRANCH_OVERRIDE in SUPPORTED_BRANCHES
+        else (update_branch, False)
+    )
     print()
     print("=" * 40)
     print("正在检查所有更新...")
@@ -3212,10 +3217,16 @@ def check_all_updates():
         except Exception:
             remote_commit = "unknown"
     
-    # 判断是否需要更新：版本号不同 或 提交不同
+    # 判断是否需要更新：跨分支切换、版本号不同 或 提交不同
+    branch_differs = (
+        not detached
+        and local_branch in SUPPORTED_BRANCHES
+        and update_branch in SUPPORTED_BRANCHES
+        and local_branch != update_branch
+    )
     version_differs = (current_version != remote_version and remote_version != "unknown")
     commit_differs = (local_commit != remote_commit and remote_commit != "unknown" and local_commit != "unknown")
-    code_needs_update = (not fetch_ok) or version_differs or commit_differs
+    code_needs_update = (not fetch_ok) or branch_differs or version_differs or commit_differs
     
     print(f"  当前版本: {current_version}")
     print(f"  远程版本: {remote_version}")
@@ -3225,7 +3236,9 @@ def check_all_updates():
     if not fetch_ok:
         print("  状态: [无法获取远程更新，请切换镜像源或检查网络后重试]")
     elif code_needs_update:
-        if version_differs:
+        if branch_differs:
+            print(f"  状态: [需要更新 - 切换分支 ({local_branch} -> {update_branch})]")
+        elif version_differs:
             print("  状态: [需要更新 - 版本不同]")
         else:
             print("  状态: [需要更新 - 有新提交]")
