@@ -17,10 +17,15 @@ from desktop_qt_ui.ui.editor.graphics_view import GraphicsView
 from desktop_qt_ui.ui.widgets.editor_toolbar import EditorToolbar
 
 
+_QT_APP: QApplication | None = None
+
+
 def _ensure_qapp() -> QApplication:
+    global _QT_APP
     app = QApplication.instance()
     if app is None:
         app = QApplication([])
+    _QT_APP = app
     return app
 
 
