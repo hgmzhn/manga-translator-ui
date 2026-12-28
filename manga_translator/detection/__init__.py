@@ -5,10 +5,13 @@ import numpy as np
 
 from ..config import Detector
 from ..utils import (
+    TEXTLINE_ASPECT,
     Quadrilateral,
     build_bubble_mask_from_mangalens_result,
     calc_bbox_mask_overlap_ratio,
     detect_bubbles_with_mangalens,
+    horizontal_row_distance,
+    is_compact_textline,
 )
 from ..utils.log import get_logger
 from .common import CommonDetector, OfflineDetector
@@ -208,21 +211,48 @@ def _get_box_label(box: Quadrilateral) -> Optional[str]:
             return label
     return None
 
-def _apply_yolo_label_infection(main_boxes: List[Quadrilateral], yolo_boxes: List[Quadrilateral], min_overlap_ratio: float = 0.05) -> None:
+
+def _is_horizontal_row(box: Quadrilateral, boxes: List[Quadrilateral]) -> bool:
+    """A compact crop needs a neighboring row before it can veto a vertical strip."""
+    if box.direction != 'h' or box.assigned_direction == 'v':
+        return False
+    if not is_compact_textline(box):
+        return box.aspect_ratio >= TEXTLINE_ASPECT
+    for neighbor in boxes:
+        if (neighbor is box or neighbor.direction != 'h' or neighbor.assigned_direction == 'v'
+                or neighbor.aspect_ratio < TEXTLINE_ASPECT or neighbor.font_size <= 0):
+            continue
+        distance = horizontal_row_distance(box, neighbor)
+        # Before OCR, allow up to one line height of whitespace between rows.
+        if distance is not None and distance <= 2 * max(box.font_size, neighbor.font_size):
+            return True
+    return False
+
+
+def _apply_yolo_label_infection(
+    main_boxes: List[Quadrilateral], yolo_boxes: List[Quadrilateral], min_overlap_ratio: float = 0.05,
+) -> set[int]:
     """
     让每个 YOLO 框按照重叠率“感染”一个主检测器框标签（最多感染一个）。
-    只写入标签，不改动框几何。
+    只写入标签，不改动框几何。返回不能作为整框加入 OCR 的 YOLO 索引。
     """
+    vetoed = set()
+    horizontal_rows = {}
     if not main_boxes or not yolo_boxes:
-        return
+        return vetoed
 
-    for yolo_box in yolo_boxes:
+    for yolo_idx, yolo_box in enumerate(yolo_boxes):
+        if yolo_box.font_size <= 0 or yolo_box.area <= 0:
+            vetoed.add(yolo_idx)
+            continue
         yolo_label = _get_box_label(yolo_box)
         if not yolo_label:
             continue
         # other 仅用于包裹辅助，不参与标签感染
         if yolo_label == 'other':
             continue
+        is_strip = (yolo_label == 'qipao' and yolo_box.direction == 'v'
+                    and yolo_box.aspect_ratio <= 1 / TEXTLINE_ASPECT)
 
         yolo_min_x = np.min(yolo_box.pts[:, 0])
         yolo_max_x = np.max(yolo_box.pts[:, 0])
@@ -249,8 +279,17 @@ def _apply_yolo_label_infection(main_boxes: List[Quadrilateral], yolo_boxes: Lis
             inter_max_y = min(yolo_max_y, main_max_y)
             inter_w = inter_max_x - inter_min_x
             inter_h = inter_max_y - inter_min_y
-            if inter_w <= 0 or inter_h <= 0:
+            if inter_w <= 0 or inter_h <= 0 or main_box.font_size <= 0 or main_box.area <= 0:
                 continue
+            if is_strip:
+                if idx not in horizontal_rows:
+                    horizontal_rows[idx] = _is_horizontal_row(main_box, main_boxes)
+                if horizontal_rows[idx]:
+                    # Keep looking for a compatible label recipient, but neither
+                    # replacement rule may promote the strip over a retained row.
+                    if yolo_box.polygon.intersection(main_box.polygon).area > 0:
+                        vetoed.add(yolo_idx)
+                    continue
 
             inter_area = inter_w * inter_h
             overlap_ratio = inter_area / min(yolo_area, main_area)
@@ -263,6 +302,7 @@ def _apply_yolo_label_infection(main_boxes: List[Quadrilateral], yolo_boxes: Lis
             infected_box.det_label = yolo_label
             infected_box.yolo_label = yolo_label
             infected_box.yolo_infected = True
+    return vetoed
 
 
 def _box_aabb(box: Quadrilateral):
@@ -443,7 +483,9 @@ def merge_detection_boxes(
         return yolo_boxes
     
     # 先进行标签感染：每个 YOLO 框最多感染一个主框
-    _apply_yolo_label_infection(main_boxes, yolo_boxes, min_overlap_ratio=max(0.01, overlap_threshold * 0.5))
+    yolo_boxes_to_remove = _apply_yolo_label_infection(
+        main_boxes, yolo_boxes, min_overlap_ratio=max(0.01, overlap_threshold * 0.5),
+    )
     
     # 标记要移除的主检测器框索引。拟声词过滤只作用于主检测器框，
     # YOLO 自身框仍按下方原有的替换/去重规则处理。
@@ -459,8 +501,6 @@ def merge_detection_boxes(
         if use_sfx_filter
         else set()
     )
-    # 标记要移除的YOLO框索引
-    yolo_boxes_to_remove = set()
     # 要添加的YOLO框（用于替换）
     yolo_boxes_to_add_set = set()  # 使用set避免重复
     # 坐标判定容差（像素）
@@ -469,6 +509,8 @@ def merge_detection_boxes(
     # 规则0：高优先级结构替换（先于既有面积倍率规则）
     # 仅当 YOLO 框完整覆盖主框对，且主框对满足“主轴包裹”时触发。
     for yolo_idx, yolo_box in enumerate(yolo_boxes):
+        if yolo_idx in yolo_boxes_to_remove:
+            continue
         yolo_label = _get_box_label(yolo_box)
         # 与既有逻辑一致：other 不参与几何替换
         if yolo_label == 'other':
@@ -498,7 +540,7 @@ def merge_detection_boxes(
     
     for yolo_idx, yolo_box in enumerate(yolo_boxes):
         # 规则0已判定为强替换的 YOLO 框，跳过后续面积/重叠判定
-        if yolo_idx in yolo_boxes_to_add_set:
+        if yolo_idx in yolo_boxes_to_remove or yolo_idx in yolo_boxes_to_add_set:
             continue
 
         yolo_label = _get_box_label(yolo_box)

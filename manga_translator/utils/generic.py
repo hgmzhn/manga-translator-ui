@@ -811,6 +811,8 @@ class Quadrilateral(object):
 
     @functools.cached_property
     def valid(self) -> bool:
+        if min(self.oriented_size) <= 0:
+            return False
         [l1a, l1b, l2a, l2b] = [a.astype(np.float32) for a in self.structure]
         v1 = l1b - l1a
         v2 = l2b - l2a
@@ -829,19 +831,19 @@ class Quadrilateral(object):
         return np.array([self.bg_r, self.bg_g, self.bg_b])
 
     @functools.cached_property
+    def oriented_size(self) -> Tuple[float, float]:
+        """Width and height between opposite edge midpoints, before AABB inflation."""
+        top, bottom, right, left = self.structure
+        return float(np.linalg.norm(right - left)), float(np.linalg.norm(bottom - top))
+
+    @functools.cached_property
     def aspect_ratio(self) -> float:
-        """hor/ver"""
-        [l1a, l1b, l2a, l2b] = [a.astype(np.float32) for a in self.structure]
-        v1 = l1b - l1a
-        v2 = l2b - l2a
-        return np.linalg.norm(v2) / np.linalg.norm(v1)
+        width, height = self.oriented_size
+        return width / height if width > 0 and height > 0 else 0.0
 
     @functools.cached_property
     def font_size(self) -> float:
-        [l1a, l1b, l2a, l2b] = [a.astype(np.float32) for a in self.structure]
-        v1 = l1b - l1a
-        v2 = l2b - l2a
-        return min(np.linalg.norm(v2), np.linalg.norm(v1))
+        return min(self.oriented_size)
 
     def width(self) -> int:
         return self.aabb.w
@@ -870,10 +872,7 @@ class Quadrilateral(object):
         return BBox(min_coord[0], min_coord[1], max_coord[0] - min_coord[0], max_coord[1] - min_coord[1], self.text, self.prob, self.fg_r, self.fg_g, self.fg_b, self.bg_r, self.bg_g, self.bg_b)
 
     def get_transformed_region(self, img, direction, textheight) -> np.ndarray:
-        [l1a, l1b, l2a, l2b] = [a.astype(np.float32) for a in self.structure]
-        v_vec = l1b - l1a
-        h_vec = l2b - l2a
-        ratio = np.linalg.norm(v_vec) / np.linalg.norm(h_vec)
+        width, height = self.oriented_size
 
         src_pts = self.pts.astype(np.int64).copy()
         im_h, im_w = img.shape[:2]
@@ -885,7 +884,7 @@ class Quadrilateral(object):
         y2 = np.clip(y2, 0, im_h)
         
         # 检查裁剪区域是否有效，避免超出边界导致空图像
-        if x1 >= x2 or y1 >= y2:
+        if x1 >= x2 or y1 >= y2 or width <= 0 or height <= 0:
             # 返回一个小的空白图像以避免错误
             if direction == 'h':
                 h = max(int(textheight), 2)
@@ -904,6 +903,7 @@ class Quadrilateral(object):
         src_pts[:, 0] -= x1
         src_pts[:, 1] -= y1
 
+        ratio = height / width
         self.assigned_direction = direction
         if direction == 'h':
             h = max(int(textheight), 2)
@@ -923,6 +923,8 @@ class Quadrilateral(object):
 
     @functools.cached_property
     def is_axis_aligned(self) -> bool:
+        if min(self.oriented_size) <= 0:
+            return False
         [l1a, l1b, l2a, l2b] = [a.astype(np.float32) for a in self.structure]
         v1 = l1b - l1a
         e1 = np.array([0, 1])
@@ -934,6 +936,8 @@ class Quadrilateral(object):
 
     @functools.cached_property
     def is_approximate_axis_aligned(self) -> bool:
+        if min(self.oriented_size) <= 0:
+            return False
         [l1a, l1b, l2a, l2b] = [a.astype(np.float32) for a in self.structure]
         v1 = l1b - l1a
         v2 = l2b - l2a
@@ -947,6 +951,8 @@ class Quadrilateral(object):
 
     @functools.cached_property
     def cosangle(self) -> float:
+        if min(self.oriented_size) <= 0:
+            return 0.0
         [l1a, l1b, l2a, l2b] = [a.astype(np.float32) for a in self.structure]
         v1 = l1b - l1a
         e2 = np.array([1, 0])
@@ -1041,6 +1047,8 @@ class Quadrilateral(object):
         else:
             pattern = 'v_top'
         fs = max(self.font_size, other.font_size)
+        if fs <= 0:
+            return float(np.linalg.norm(self.centroid - other.centroid))
         if dir_a == 'h' and dir_b == 'h':
             poly1 = MultiPoint([tuple(self.pts[0]), tuple(self.pts[3]), tuple(other.pts[0]), tuple(other.pts[3])]).convex_hull
             poly2 = MultiPoint([tuple(self.pts[2]), tuple(self.pts[1]), tuple(other.pts[2]), tuple(other.pts[1])]).convex_hull
@@ -1158,10 +1166,54 @@ def distance_point_lineseg(p: np.ndarray, p1: np.ndarray, p2: np.ndarray):
     dy = y - yy
     return np.sqrt(dx * dx + dy * dy)
 
+# A two-glyph crop can be horizontal type embedded in a vertical column.
+# Use surrounding rows to disambiguate it, including before OCR supplies text.
+TEXTLINE_ASPECT = 2.0
+MAX_COMPACT_ASPECT = 2.5   # two full-width glyphs plus half a glyph of crop margins
+ROW_ANGLE_TOLERANCE = 0.2 * np.pi
+ROW_HEIGHT_RATIO = 1.5
+ROW_MIN_OVERLAP = 0.6       # allow indented lines
+GLYPH_MIN_OVERLAP = 0.9     # require near-containment for a single letter
+ROW_MAX_INTRUSION = 0.25    # tolerate overlapping detector margins
+
+
+def is_compact_textline(line: Quadrilateral) -> bool:
+    """Short CJK, punctuation and digits can occupy one vertical reading slot."""
+    text = (line.text or '').strip()
+    if len(text) > 2 or (len(text) == 2 and text.isascii() and text.isalpha()):
+        return False
+    return line.aspect_ratio <= MAX_COMPACT_ASPECT or not text.isascii()
+
+
+def horizontal_row_distance(a: Quadrilateral, b: Quadrilateral) -> Optional[float]:
+    """Return perpendicular center spacing for aligned rows in their shared OBB frame."""
+    if min(a.font_size, b.font_size) <= 0 or abs(a.angle - b.angle) >= ROW_ANGLE_TOLERANCE:
+        return None
+    # The box angle points down the row normal. Both projections use the same axes.
+    angle = (a.angle + b.angle) / 2
+    c, s = np.cos(angle), np.sin(angle)
+    axes = np.array([[s, c], [-c, s]])
+    first, second = a.pts @ axes, b.pts @ axes
+    lo1, hi1 = first.min(axis=0), first.max(axis=0)
+    lo2, hi2 = second.min(axis=0), second.max(axis=0)
+    w1, h1 = hi1 - lo1
+    w2, h2 = hi2 - lo2
+    width, height = min(w1, w2), min(h1, h2)
+    if width <= 0 or height <= 0 or max(h1, h2) > ROW_HEIGHT_RATIO * height:
+        return None
+    overlap, intrusion = np.minimum(hi1, hi2) - np.maximum(lo1, lo2)
+    required = GLYPH_MIN_OVERLAP if min(a.aspect_ratio, b.aspect_ratio) <= 1 else ROW_MIN_OVERLAP
+    if overlap < required * width or intrusion > ROW_MAX_INTRUSION * height:
+        return None
+    return abs(float((a.centroid - b.centroid) @ axes[:, 1]))
+
+
 def quadrilateral_can_merge_region(a: Quadrilateral, b: Quadrilateral, ratio = 1.9, discard_connection_gap = 2, char_gap_tolerance = 0.6, char_gap_tolerance2 = 1.5, font_size_ratio_tol = 2.0, aspect_ratio_tol = 3.0, debug = False) -> bool:
     b1 = a.aabb
     b2 = b.aabb
     char_size = min(a.font_size, b.font_size)
+    if char_size <= 0:
+        return False
     x1, y1, w1, h1 = b1.x, b1.y, b1.w, b1.h
     x2, y2, w2, h2 = b2.x, b2.y, b2.w, b2.h
     # dist = rect_distance(x1, y1, x1 + w1, y1 + h1, x2, y2, x2 + w2, y2 + h2)

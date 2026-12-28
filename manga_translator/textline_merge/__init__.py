@@ -2,13 +2,23 @@ import itertools
 import math
 import unicodedata
 from collections import Counter
-from typing import Dict, List, Optional, Set, Tuple
+from copy import copy
+from typing import Dict, Iterator, List, Optional, Set, Tuple
 
 import networkx as nx
 import numpy as np
 from shapely.geometry import Polygon
 
-from ..utils import Quadrilateral, TextBlock, quadrilateral_can_merge_region
+from ..utils import (
+    ROW_ANGLE_TOLERANCE,
+    ROW_MIN_OVERLAP,
+    TEXTLINE_ASPECT,
+    Quadrilateral,
+    TextBlock,
+    horizontal_row_distance,
+    is_compact_textline,
+    quadrilateral_can_merge_region,
+)
 from ..utils.log import get_logger
 
 logger = get_logger('textline_merge')
@@ -16,7 +26,11 @@ logger = get_logger('textline_merge')
 GROUP_BUBBLE_LABELS = {'balloon', 'qipao', 'other'}
 GROUP_STRIP_LABELS = {'changfangtiao'}
 WRAP_ONLY_LABELS = {'other'}
+WRAPPED_TEXT_LABELS = (GROUP_STRIP_LABELS | GROUP_BUBBLE_LABELS | {None}) - WRAP_ONLY_LABELS
 MODEL_ASSISTED_MIN_FONT_SIZE_RATIO = 0.5
+DEFAULT_MERGE_GAMMA = 0.8
+CLIPPED_ROW_MIN_COVER = 0.5  # at least half the edge row must share its neighbor's wrapper
+SINGLE_LETTER_WORDS = frozenset(('I', 'A', 'a'))
 
 _SMALL_KANA_CHARS = frozenset('ぁぃぅぇぉっゃゅょゎァィゥェォッャュョヮヵヶ')
 _CJK_PUNCT_EXTRA = frozenset('…―—～〜・ー')
@@ -225,6 +239,8 @@ def _build_text_block_from_txtlns(txtlns: List[Quadrilateral], fg_color: Tuple[i
             letter_spacing = float(letter_spacing_val)
 
     det_label = _resolve_block_det_label(unique_txtlns)
+    detected_direction = (_group_direction(unique_txtlns) if len(unique_txtlns) > 1
+                          else getattr(unique_txtlns[0], 'detected_direction', None))
     return TextBlock(
         lines,
         texts,
@@ -237,6 +253,7 @@ def _build_text_block_from_txtlns(txtlns: List[Quadrilateral], fg_color: Tuple[i
         letter_spacing=letter_spacing,
         default_stroke_width=stroke_width,
         det_label=det_label,
+        detected_direction=detected_direction,
     )
 
 def _filter_model_assisted_small_font_payload(txtlns: List[Quadrilateral]) -> List[Quadrilateral]:
@@ -332,6 +349,142 @@ def _required_uniform_shrink_scale(inner: Quadrilateral, outer: Quadrilateral, e
 
     return max(0.0, need_left, need_right, need_top, need_bottom)
 
+
+def _stacked_rows(first: Quadrilateral, second: Quadrilateral, gamma: float) -> bool:
+    """Use the same center spacing limit as the two-line geometric split."""
+    distance = horizontal_row_distance(first, second)
+    return distance is not None and distance < (1 + gamma) * max(first.oriented_size[1], second.oriented_size[1])
+
+
+def _column_gap(token: Quadrilateral, column: Quadrilateral) -> Optional[float]:
+    """A neighboring column must overlap the glyph and be within one character width."""
+    x1, y1, x2, y2 = token.xyxy
+    left, top, right, bottom = column.xyxy
+    overlap = min(bottom, y2) - max(top, y1)
+    gap = max(left - x2, x1 - right)
+    if (overlap >= ROW_MIN_OVERLAP * (y2 - y1) and 0 <= gap <= column.font_size
+            and token.font_size >= MODEL_ASSISTED_MIN_FONT_SIZE_RATIO * column.font_size):
+        return float(gap)
+    return None
+
+
+def _explicit_vertical(line: Quadrilateral) -> bool:
+    return line.assigned_direction == 'v' or getattr(line, 'detected_direction', None) == 'v'
+
+
+def _resolve_short_rows(lines: List[Quadrilateral], gamma: float) -> List[Quadrilateral]:
+    """Resolve ambiguous OCR crops locally, without changing the detector's boxes."""
+    payload = {i: line for i, line in enumerate(lines) if _get_det_label(line) not in ('other', 'onomatopoeia')
+               and not getattr(line, 'is_block_box', False)}
+    rows = [line for line in payload.values() if line.direction == 'h' and not _explicit_vertical(line)
+            and line.aspect_ratio >= TEXTLINE_ASPECT]
+    columns = [line for line in payload.values() if line.direction == 'v' and line.assigned_direction != 'h'
+               and line.aspect_ratio <= 1 / TEXTLINE_ASPECT]
+    resolved = list(lines)
+    for index, line in payload.items():
+        if line.direction == 'v':
+            if (_explicit_vertical(line)
+                    or (line.text or '').strip() not in SINGLE_LETTER_WORDS
+                    or any(_column_gap(line, column) is not None for column in columns)
+                    or not any(_stacked_rows(line, row, gamma) for row in rows)):
+                continue
+            direction = 'h'
+        else:
+            if not is_compact_textline(line):
+                continue
+            if not _explicit_vertical(line) and (
+                not any(_column_gap(line, column) is not None for column in columns)
+                or any(row is not line and _stacked_rows(line, row, gamma) for row in rows)
+            ):
+                continue
+            direction = 'v'
+        token = copy(line)
+        token.direction = token.assigned_direction = token.detected_direction = direction
+        if direction == 'h':
+            token.font_size = line.oriented_size[1]
+        resolved[index] = token
+    return resolved
+
+
+def _horizontal_wrap_groups(
+    lines: List[Quadrilateral], helpers: List[Quadrilateral], gamma: float,
+) -> Iterator[List[int]]:
+    """Keep one common wrapper per contiguous run, even when a nested box covers a subset.
+
+    A clipped edge can borrow a fully wrapped neighbor's owner, but cannot relay it
+    to more clipped rows. A wide horizontal anchor disambiguates short CJK columns.
+    """
+    owners = {}
+    for index, row in enumerate(lines):
+        if row.direction != 'h' or row.assigned_direction == 'v' or getattr(row, 'is_block_box', False):
+            continue
+        if _get_det_label(row) not in WRAPPED_TEXT_LABELS:
+            continue
+        owners[index] = {helper for helper in helpers if _is_special_wrap_related(row, helper, 'other')}
+
+    stacks = nx.Graph()
+    stacks.add_nodes_from(owners)
+    for first, second in itertools.combinations(owners, 2):
+        if _stacked_rows(lines[first], lines[second], gamma):
+            stacks.add_edge(first, second)
+
+    for indices in nx.connected_components(stacks):
+        if len(indices) == 1 and all(is_compact_textline(lines[i]) for i in indices):
+            continue
+        run = []
+        common = set()
+        normal = _row_normal([lines[index] for index in indices])
+        for index in sorted(indices, key=lambda idx: lines[idx].centroid @ normal):
+            eligible = owners[index] or {
+                helper for neighbor in stacks[index] for helper in owners[neighbor]
+                if _wrapped_cover_ratio(lines[index], helper) >= CLIPPED_ROW_MIN_COVER
+            }
+            shared = common & eligible
+            if run and not shared:
+                yield run
+                run = []
+            if eligible:
+                common = shared if run else eligible
+                run.append(index)
+        if run:
+            yield run
+
+
+def _interleaved_columns(
+    lines: List[Quadrilateral], helpers: List[Quadrilateral], consumed: Set[int],
+) -> Iterator[List[int]]:
+    """Only bypass caption priority when it would skip a column inside a vertical stack."""
+    columns = [
+        index for index, line in enumerate(lines)
+        if index not in consumed and line.direction == 'v' and not getattr(line, 'is_block_box', False)
+        and _get_det_label(line) in WRAPPED_TEXT_LABELS
+    ]
+    page_labels = {_get_det_label(lines[index]) for index in columns}
+    if not (page_labels & GROUP_STRIP_LABELS and page_labels & GROUP_BUBBLE_LABELS):
+        return
+    candidates = [lines[index] for index in columns] + helpers
+    for group in _group_by_full_wrap(candidates):
+        if not any(index >= len(columns) for index in group):
+            continue
+        indices = [columns[index] for index in group if index < len(columns)]
+        payload = set(_filter_model_assisted_small_font_payload([lines[index] for index in indices]))
+        indices = [index for index in indices if lines[index] in payload]
+        if len(indices) < 3 or not any(_get_det_label(lines[index]) in GROUP_STRIP_LABELS for index in indices):
+            continue
+        if max(lines[index].xyxy[1] for index in indices) >= min(lines[index].xyxy[3] for index in indices):
+            continue
+        indices.sort(key=lambda index: lines[index].centroid[0])
+        labels = [_get_det_label(lines[index]) for index in indices]
+        known = [label in GROUP_BUBBLE_LABELS for label in labels if label is not None]
+        if sum(left != right for left, right in itertools.pairwise(known)) > 1:
+            yield indices
+        else:
+            # Caption priority must not claim an unlabeled column flanked by dialogue.
+            dialogue = [i for i, label in enumerate(labels) if label in GROUP_BUBBLE_LABELS]
+            if dialogue and None in labels[dialogue[0]:dialogue[-1]]:
+                yield indices[dialogue[0]:dialogue[-1] + 1]
+
+
 def _group_by_full_wrap(candidates: List[Quadrilateral], wrap_eps: float = 1.0) -> List[Set[int]]:
     """
     使用“完全包裹”关系分组：只有存在 A 包裹 B 或 B 包裹 A 才连接。
@@ -384,43 +537,49 @@ def _group_by_full_wrap(candidates: List[Quadrilateral], wrap_eps: float = 1.0) 
     G.add_edges_from(edge_set)
     return list(nx.algorithms.components.connected_components(G))
 
+def _group_direction(lines: List[Quadrilateral]) -> str:
+    """Use the reading-order vote for rendering too. Break ties by elongation."""
+    votes = Counter(line.direction for line in lines).most_common(2)
+    if len(votes) == 1 or votes[0][1] > votes[1][1]:
+        return votes[0][0]
+    return max(lines, key=lambda line: max(line.oriented_size) / min(line.oriented_size)
+               if min(line.oriented_size) > 0 else 0).direction
+
+
+def _row_normal(lines: List[Quadrilateral]) -> np.ndarray:
+    angle = np.mean([line.angle for line in lines])
+    return np.array([np.cos(angle), np.sin(angle)])
+
+
 def _sort_group_textlines(txtlns: List[Quadrilateral]) -> List[Quadrilateral]:
-    """
-    对特殊预合并分组内文本线做稳定排序，避免 set 导致的随机顺序。
-    规则与原合并流程保持一致：横排按 y 从上到下，竖排按 x 从右到左。
-    """
     if len(txtlns) <= 1:
         return txtlns
+    if _group_direction(txtlns) == 'v':
+        return sorted(txtlns, key=lambda line: -line.centroid[0])
+    normal = _row_normal(txtlns)
+    return sorted(txtlns, key=lambda line: line.centroid @ normal)
 
-    dirs = [box.direction for box in txtlns]
-    majority_dir_top_2 = Counter(dirs).most_common(2)
-    if len(majority_dir_top_2) == 1:
-        majority_dir = majority_dir_top_2[0][0]
-    elif majority_dir_top_2[0][1] == majority_dir_top_2[1][1]:
-        max_aspect_ratio = -100
-        majority_dir = majority_dir_top_2[0][0]
-        for box in txtlns:
-            if box.aspect_ratio > max_aspect_ratio:
-                max_aspect_ratio = box.aspect_ratio
-                majority_dir = box.direction
-            inv = 1.0 / box.aspect_ratio if box.aspect_ratio != 0 else float('inf')
-            if inv > max_aspect_ratio:
-                max_aspect_ratio = inv
-                majority_dir = box.direction
-    else:
-        majority_dir = majority_dir_top_2[0][0]
-    if majority_dir == 'h':
-        return sorted(txtlns, key=lambda x: x.centroid[1])
-    if majority_dir == 'v':
-        return sorted(txtlns, key=lambda x: -x.centroid[0])
-    return sorted(txtlns, key=lambda x: (x.centroid[1], x.centroid[0]))
+
+def _line_distance(first: Quadrilateral, second: Quadrilateral) -> float:
+    if first.direction == second.direction == 'h':
+        distance = horizontal_row_distance(first, second)
+        if distance is not None:
+            return distance
+    elif first.direction == second.direction == 'v' and max(first.aspect_ratio, second.aspect_ratio) >= 1:
+        token, column = sorted((first, second), key=lambda line: -line.aspect_ratio)
+        gap = _column_gap(token, column)
+        if gap is not None:
+            # A two-digit inset occupies one slot in the column, not two font sizes.
+            return gap + max(token.font_size, column.font_size)
+    return first.distance(second)
+
 
 def split_text_region(
         bboxes: List[Quadrilateral],
         connected_region_indices: Set[int],
         width,
         height,
-        gamma = 0.8,
+        gamma = DEFAULT_MERGE_GAMMA,
         sigma = 2.5,
         debug = False
     ) -> List[Set[int]]:
@@ -437,10 +596,10 @@ def split_text_region(
         fs2 = bboxes[connected_region_indices[1]].font_size
         fs = max(fs1, fs2)
 
-        dist = bboxes[connected_region_indices[0]].distance(bboxes[connected_region_indices[1]])
+        dist = _line_distance(bboxes[connected_region_indices[0]], bboxes[connected_region_indices[1]])
         angle_diff = abs(bboxes[connected_region_indices[0]].angle - bboxes[connected_region_indices[1]].angle)
 
-        if dist < (1 + gamma) * fs and angle_diff < 0.2 * np.pi:
+        if dist < (1 + gamma) * fs and angle_diff < ROW_ANGLE_TOLERANCE:
             return [set(connected_region_indices)]
         else:
             return [set([connected_region_indices[0]]), set([connected_region_indices[1]])]
@@ -450,7 +609,7 @@ def split_text_region(
     for idx in connected_region_indices:
         G.add_node(idx)
     for (u, v) in itertools.combinations(connected_region_indices, 2):
-        dist = bboxes[u].distance(bboxes[v])
+        dist = _line_distance(bboxes[u], bboxes[v])
         G.add_edge(u, v, weight=dist)
 
     # Get distances from neighbouring bboxes
@@ -523,7 +682,7 @@ def merge_bboxes_text_region(
     ocr_cfg = getattr(config, 'ocr', None) if config is not None else None
     if gamma is None:
         cfg_gamma = getattr(ocr_cfg, 'merge_gamma', None) if ocr_cfg is not None else None
-        gamma = 0.8 if cfg_gamma is None else float(cfg_gamma)
+        gamma = DEFAULT_MERGE_GAMMA if cfg_gamma is None else float(cfg_gamma)
     else:
         gamma = float(gamma)
 
@@ -549,6 +708,7 @@ def merge_bboxes_text_region(
     #     u += 1
 
     # step 1: divide into multiple text region candidates
+    bboxes = _resolve_short_rows(bboxes, gamma)
     G = nx.Graph()
     for i, box in enumerate(bboxes):
         G.add_node(i, box=box)
@@ -557,9 +717,26 @@ def merge_bboxes_text_region(
     edge_distances = {}
     edge_count = 0
     for ((u, ubox), (v, vbox)) in itertools.combinations(enumerate(bboxes), 2):
-        # if quadrilateral_can_merge_region_coarse(ubox, vbox):
-        can_merge = quadrilateral_can_merge_region(ubox, vbox, aspect_ratio_tol=1.3, font_size_ratio_tol=2,
-                                          char_gap_tolerance=1, char_gap_tolerance2=3, debug=debug)
+        if ubox.direction != vbox.direction:
+            row = ubox if ubox.direction == 'h' else vbox
+            if not is_compact_textline(row) or row.aspect_ratio >= TEXTLINE_ASPECT:
+                continue
+        horizontal = ubox.direction == vbox.direction == 'h'
+        if horizontal and min(ubox.aspect_ratio, vbox.aspect_ratio) < 1:
+            can_merge = _stacked_rows(ubox, vbox, gamma)
+        elif ubox.direction == vbox.direction == 'v' and max(ubox.aspect_ratio, vbox.aspect_ratio) >= 1:
+            # Compare a locally resolved wide glyph with its column before the
+            # generic aspect-ratio veto can reject the original crop shape.
+            token, column = sorted((ubox, vbox), key=lambda line: -line.aspect_ratio)
+            can_merge = _column_gap(token, column) is not None
+        else:
+            can_merge = quadrilateral_can_merge_region(
+                ubox, vbox, aspect_ratio_tol=1.3, font_size_ratio_tol=2,
+                char_gap_tolerance=1, char_gap_tolerance2=3, debug=debug,
+            )
+            if (not can_merge and horizontal and min(ubox.aspect_ratio, vbox.aspect_ratio) >= TEXTLINE_ASPECT
+                    and _get_det_label(ubox) != 'onomatopoeia' and _get_det_label(vbox) != 'onomatopoeia'):
+                can_merge = _stacked_rows(ubox, vbox, gamma)
         if can_merge:
             # 计算边缘距离
             poly_dist = ubox.poly_distance(vbox)
@@ -628,29 +805,7 @@ def merge_bboxes_text_region(
         bg_g = round(np.mean([box.bg_g for box in txtlns]))
         bg_b = round(np.mean([box.bg_b for box in txtlns]))
 
-        # majority vote for direction
-        dirs = [box.direction for box in txtlns]
-        majority_dir_top_2 = Counter(dirs).most_common(2)
-        if len(majority_dir_top_2) == 1 :
-            majority_dir = majority_dir_top_2[0][0]
-        elif majority_dir_top_2[0][1] == majority_dir_top_2[1][1] : # if top 2 have the same counts
-            max_aspect_ratio = -100
-            for box in txtlns :
-                if box.aspect_ratio > max_aspect_ratio :
-                    max_aspect_ratio = box.aspect_ratio
-                    majority_dir = box.direction
-                if 1.0 / box.aspect_ratio > max_aspect_ratio :
-                    max_aspect_ratio = 1.0 / box.aspect_ratio
-                    majority_dir = box.direction
-        else :
-            majority_dir = majority_dir_top_2[0][0]
-
-        # sort textlines
-        if majority_dir == 'h':
-            nodes = sorted(nodes, key=lambda x: bboxes[x].centroid[1])
-        elif majority_dir == 'v':
-            nodes = sorted(nodes, key=lambda x: -bboxes[x].centroid[0])
-        txtlns = np.array(bboxes)[nodes]
+        txtlns = np.array(_sort_group_textlines(list(txtlns)))
 
         # yield overall bbox and sorted indices
         yield txtlns, (fg_r, fg_g, fg_b), (bg_r, bg_g, bg_b)
@@ -744,7 +899,11 @@ async def dispatch(
     edge_ratio_threshold = getattr(ocr_cfg, 'merge_edge_ratio_threshold', 0.0) if ocr_cfg is not None else 0.0
     enable_model_assisted_merge = bool(getattr(ocr_cfg, 'merge_special_require_full_wrap', True)) if ocr_cfg is not None else True
     text_regions: List[TextBlock] = []
-    main_textlines = list(textlines)
+    if merge_gamma is None:
+        merge_gamma = DEFAULT_MERGE_GAMMA
+    main_textlines = [line for line in textlines if line.font_size > 0 and line.area > 0]
+    if enable_model_assisted_merge:
+        main_textlines = _resolve_short_rows(main_textlines, merge_gamma)
     auxiliary_other_textlines = list(model_assisted_other_textlines or [])
 
     # 先做标签预合并（已合并的框不再参与后续原始合并）
@@ -756,7 +915,7 @@ async def dispatch(
         has_target_label = False
 
         for i, txtln in enumerate(main_textlines):
-            if i in consumed_indices:
+            if i in consumed_indices or getattr(txtln, 'is_block_box', False):
                 continue
             det_label = _get_det_label(txtln)
             if det_label in target_labels:
@@ -834,7 +993,24 @@ async def dispatch(
                     ):
                         consumed_indices.add(idx)
 
+    def _merge_geometric(rows: List[Quadrilateral]) -> None:
+        for txtlns, fg_color, bg_color in merge_bboxes_text_region(
+            rows, width, height, debug=debug, edge_ratio_threshold=edge_ratio_threshold,
+            config=config, gamma=merge_gamma, sigma=merge_sigma,
+        ):
+            region = _build_text_block_from_txtlns(list(txtlns), fg_color, bg_color, config)
+            if region is not None:
+                text_regions.append(region)
+
     if enable_model_assisted_merge:
+        helpers = auxiliary_other_textlines + [line for line in main_textlines if _get_det_label(line) == 'other']
+        if helpers:
+            for indices in _horizontal_wrap_groups(main_textlines, helpers, merge_gamma):
+                _merge_geometric([main_textlines[idx] for idx in indices])
+                consumed_indices.update(indices)
+            for indices in _interleaved_columns(main_textlines, helpers, consumed_indices):
+                _merge_geometric([main_textlines[idx] for idx in indices])
+                consumed_indices.update(indices)
         # changfangtiao 独立组优先
         _run_special_stage(GROUP_STRIP_LABELS)
         # balloon/qipao/other 组合并组
@@ -879,19 +1055,7 @@ async def dispatch(
             continue
         remaining_textlines.append(txtln)
     if remaining_textlines:
-        for txtlns, fg_color, bg_color in merge_bboxes_text_region(
-            remaining_textlines,
-            width,
-            height,
-            debug=debug,
-            edge_ratio_threshold=edge_ratio_threshold,
-            config=config,
-            gamma=merge_gamma,
-            sigma=merge_sigma,
-        ):
-            region = _build_text_block_from_txtlns(list(txtlns), fg_color, bg_color, config)
-            if region is not None:
-                text_regions.append(region)
+        _merge_geometric(remaining_textlines)
 
     _align_single_char_square_regions_with_page_direction(text_regions, config)
     return text_regions
