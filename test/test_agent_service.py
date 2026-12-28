@@ -3658,3 +3658,5 @@ def test_manage_glossary_yaml_literal_block_and_server_instructions_updates(tmp_
     assert "judge by MEANING rather than bubble borders" in SERVER_INSTRUCTIONS
     assert "NEVER back-fill filtered sibling SFX bubbles" in SERVER_INSTRUCTIONS
     assert "manual desktop editing" in SERVER_INSTRUCTIONS
+    assert "colophon/copyright/afterword/TOC/character profiles" in SERVER_INSTRUCTIONS
+    assert "auto_scale_font=false" in SERVER_INSTRUCTIONS
