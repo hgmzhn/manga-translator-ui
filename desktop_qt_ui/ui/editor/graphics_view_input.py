@@ -16,7 +16,7 @@ from PyQt6.QtWidgets import QGraphicsEllipseItem, QGraphicsView
 from qfluentwidgets import Action, RoundMenu
 
 from editor.image_utils import image_like_to_rgb_array
-from editor.mask_region import normalize_mask_for_shape
+from editor.mask_region import local_rect_from_quad, normalize_mask_for_shape
 from services import get_config_service
 
 from .graphics_items import RegionTextItem
@@ -1249,6 +1249,16 @@ class GraphicsViewInputMixin:
             )
             menu.addSeparator()
 
+            add_item(
+                f"🧽 {translate('Erase Text in Region')}",
+                self._erase_text_in_selected_regions,
+            )
+            add_item(
+                f"🖌️ {translate('Mask Whole Region Box')}",
+                self._mask_selected_region_boxes,
+            )
+            menu.addSeparator()
+
             add_item(f"📋 {translate('Copy Region')}", self._copy_selected_region)
             if selection_count == 1:
                 add_item(f"🎨 {translate('Paste Style')}", self._paste_region_style)
@@ -1322,6 +1332,16 @@ class GraphicsViewInputMixin:
         selected_regions = self.model.get_selection()
         if selected_regions and self.controller:
             self.controller.copy_regions(selected_regions)
+
+    def _erase_text_in_selected_regions(self):
+        selected_regions = self.model.get_selection()
+        if selected_regions and self.controller:
+            self.controller.erase_text_in_regions(selected_regions)
+
+    def _mask_selected_region_boxes(self):
+        selected_regions = self.model.get_selection()
+        if selected_regions and self.controller:
+            self.controller.mask_whole_regions(selected_regions)
 
     def _paste_region_style(self):
         selected_regions = self.model.get_selection()
@@ -1427,12 +1447,13 @@ class GraphicsViewInputMixin:
 
             half_width = rect_width / 2
             half_height = rect_height / 2
-            relative_points = [
+            unrotated_relative_points = [
                 (-half_width, -half_height),
                 (half_width, -half_height),
                 (half_width, half_height),
                 (-half_width, half_height),
             ]
+            relative_points = list(unrotated_relative_points)
 
             if template_angle != 0:
                 import math
@@ -1455,18 +1476,35 @@ class GraphicsViewInputMixin:
                 image_point = inverse_transform.map(point)
                 image_points.append([image_point.x(), image_point.y()])
 
+            if template_angle != 0:
+                unrotated_image_points = []
+                for x, y in unrotated_relative_points:
+                    img_pt = inverse_transform.map(
+                        QPointF(rect_center_x + x, rect_center_y + y)
+                    )
+                    unrotated_image_points.append([img_pt.x(), img_pt.y()])
+            else:
+                unrotated_image_points = image_points
+
             center_scene = QPointF(rect_center_x, rect_center_y)
             center_image = inverse_transform.map(center_scene)
             cx, cy = center_image.x(), center_image.y()
 
             xs = [p[0] for p in image_points]
             ys = [p[1] for p in image_points]
-            white_frame_rect_local = [
-                min(xs) - cx,
-                min(ys) - cy,
-                max(xs) - cx,
-                max(ys) - cy,
-            ]
+            # white_frame_rect_local 存的是「未旋转的局部矩形」：显示和整框涂抹
+            # 都会再按 angle 旋转一次。这里若写旋转后四角的外接框，90° 模板下
+            # 80×40 的框会被存成 40×80，再转一次变成 80×40，与用户刚画的框、
+            # 与下面写入 lines 的多边形都不一致。
+            local_rect = local_rect_from_quad(image_points)
+            if local_rect is None:
+                local_rect = [
+                    min(xs) - cx,
+                    min(ys) - cy,
+                    max(xs) - cx,
+                    max(ys) - cy,
+                ]
+            white_frame_rect_local = local_rect
             box_w = max(xs) - min(xs)
             box_h = max(ys) - min(ys)
             inferred_direction = "vertical" if box_h > box_w else "horizontal"
@@ -1527,8 +1565,8 @@ class GraphicsViewInputMixin:
                 "texts": [""],
                 "translation": "",
                 "translation_raw": "",
-                "polygons": [image_points],
-                "lines": [image_points],
+                "polygons": [unrotated_image_points],
+                "lines": [unrotated_image_points],
                 "white_frame_rect_local": white_frame_rect_local,
                 "has_custom_white_frame": True,
                 "center": [cx, cy],

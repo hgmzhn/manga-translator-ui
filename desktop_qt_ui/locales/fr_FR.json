@@ -643,6 +643,8 @@
   "Redo last undone operation": "Rétablir la dernière opération annulée",
   "OCR Selected Regions": "OCR sur les régions sélectionnées",
   "Translate Selected Regions": "Traduire les régions sélectionnées",
+  "Erase Text in Region": "Effacer le texte de la région",
+  "Mask Whole Region Box": "Masquer toute la boîte de la région",
   "Copy Region": "Copier la région",
   "Paste Style": "Coller le style",
   "Delete Selected Regions": "Supprimer les régions sélectionnées ({count})",
