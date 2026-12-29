@@ -5,6 +5,8 @@ from typing import TYPE_CHECKING, Any, Dict, Optional
 import numpy as np
 from PyQt6.QtGui import QUndoCommand
 
+from .document_state import nearest_source_indices, resize_mask_nearest
+
 if TYPE_CHECKING:
     from desktop_qt_ui.editor.editor_model import EditorModel
 
@@ -235,6 +237,17 @@ class MaskEditCommand(QUndoCommand):
             self._full_new_mask = new_mask_np.copy()
             return
 
+        # 传入的蒙版分辨率与模型现状不同，说明这次编辑顺带统一了蒙版尺寸
+        # （例如已有蒙版是半尺寸、按源图重建）。此时 patch 路径会在 redo 时
+        # 按旧分辨率重建而丢掉其余像素，必须整块替换。
+        model_mask = self._model.get_refined_mask()
+        if model_mask is not None:
+            model_shape = np.asarray(model_mask).shape[:2]
+            if model_shape != old_mask_np.shape:
+                self._full_old_mask = old_mask_np.copy()
+                self._full_new_mask = new_mask_np.copy()
+                return
+
         self._mask_shape = old_mask_np.shape
         diff = old_mask_np != new_mask_np
         if not np.any(diff):
@@ -262,6 +275,9 @@ class MaskEditCommand(QUndoCommand):
 
     def _apply_mask(self, full_mask: Optional[np.ndarray], patch: Optional[np.ndarray], repair: Optional[np.ndarray] = None) -> None:
         if full_mask is not None:
+            full_mask_np = self._normalize_mask(full_mask)
+            if full_mask_np is not None:
+                repair = self._adapt_repair_mask(repair, full_mask_np.shape)
             self._model.set_refined_mask(full_mask.copy(), repair=repair)
             return
 
@@ -270,16 +286,112 @@ class MaskEditCommand(QUndoCommand):
             return
 
         current_mask = self._normalize_mask(self._model.get_refined_mask())
-        if current_mask is None or current_mask.shape != self._mask_shape:
+        if current_mask is None:
             current_mask = np.zeros(self._mask_shape, dtype=np.uint8)
         else:
             current_mask = current_mask.copy()
 
         if self._bounds is not None and patch is not None:
-            y_min, y_max, x_min, x_max = self._bounds
-            current_mask[y_min:y_max, x_min:x_max] = patch
+            bounds = self._bounds
+            target_patch = patch
+            if current_mask.shape != self._mask_shape:
+                # 命令建好之后蒙版被统一过分辨率（例如区域操作把半尺寸蒙版放大到
+                # 源图尺寸）。按旧分辨率重建零图会让 patch 之外的笔画全部消失——
+                # 先撤销区域操作、再撤销画笔命令就会踩到。改为把 patch 按比例映射
+                # 到当前分辨率，其余像素原样保留。
+                bounds = self._scale_bounds(bounds, self._mask_shape, current_mask.shape)
+                target_patch = self._resize_patch(
+                    patch, self._bounds, bounds, self._mask_shape, current_mask.shape
+                )
+            y_min, y_max, x_min, x_max = bounds
+            # 空区间＝缩小比例下这段 patch 整个压在两个目标像素之间，没有目标
+            # 像素取样自它；写进去会改到取样自别处的邻居笔画，直接跳过。
+            if y_max > y_min and x_max > x_min:
+                current_mask[y_min:y_max, x_min:x_max] = target_patch
 
+        # repair_mask 是整张笔画蒙版，同样停留在旧分辨率。直接原样传下去会撞上
+        # replace_masks() 的尺寸检查（repair mask must match the effective mask），
+        # 让重做直接抛异常，所以一并映射到当前分辨率。
+        repair = self._adapt_repair_mask(repair, current_mask.shape)
         self._model.set_refined_mask(current_mask, repair=repair)
+
+    @staticmethod
+    def _scale_bounds(
+        bounds: tuple, src_shape: tuple, dst_shape: tuple
+    ) -> tuple:
+        """把 patch 边界从源分辨率映射到目标分辨率，并夹在画布内。
+
+        用 ``ceil`` 取两端：最近邻缩放时目标行 ``r`` 对应源行
+        ``r * src / dst``，向下取整后正好落进 ``[min, max)`` 的第一行就是
+        ``ceil(min * dst / src)``，用 ``round`` 会漏掉边界上的那一列/行。
+
+        除法走整数（``(a * dst + src - 1) // src``）。浮点会漂：100→110 时
+        ``50 * 1.1`` 是 ``55.00000000000001``，``ceil`` 得 56，补丁起点被推后
+        一列，那一列的笔画撤销时清不掉。
+
+        缩小比例（100→50）下一格宽的笔画可能整个落在两个目标像素之间，此时返回
+        空区间是正确结果：没有任何目标像素取样自这段源像素，强行撑成 1 像素会把
+        补丁写到取样的源像素之外，改到邻居的笔画。调用方遇到空区间应跳过写入。
+        """
+        y_min, y_max, x_min, x_max = bounds
+        src_h, src_w = max(1, int(src_shape[0])), max(1, int(src_shape[1]))
+        dst_h, dst_w = int(dst_shape[0]), int(dst_shape[1])
+
+        def _ceil_div(a: float, src: int, dst: int) -> int:
+            # ceil(a * dst / src)，a 可能为负（边界被外部夹过），统一用整数算
+            num = int(round(a)) * dst
+            return -((-num) // src)
+
+        new_y_min = min(dst_h, max(0, _ceil_div(y_min, src_h, dst_h)))
+        new_y_max = min(dst_h, max(new_y_min, _ceil_div(y_max, src_h, dst_h)))
+        new_x_min = min(dst_w, max(0, _ceil_div(x_min, src_w, dst_w)))
+        new_x_max = min(dst_w, max(new_x_min, _ceil_div(x_max, src_w, dst_w)))
+        return new_y_min, new_y_max, new_x_min, new_x_max
+
+    @staticmethod
+    def _resize_patch(
+        patch: np.ndarray,
+        src_bounds: tuple,
+        dst_bounds: tuple,
+        src_shape: tuple,
+        dst_shape: tuple,
+    ) -> np.ndarray:
+        """把 patch 从旧分辨率映射到当前分辨率（最近邻，二值蒙版避免插值）。
+
+        取样位置按目标像素在**整张旧蒙版**里的坐标算，不能按 patch 自身宽高
+        重算比例：非整数比例下两者会错开一格（例如宽 50→80、旧 patch 列
+        ``[11,14)`` 映射到 ``[18,23)``，目标列 21 应取旧列 13=13，而按 patch
+        局部比例算会取到旧列 12），撤销时就会漏掉或错放笔画。
+        """
+        src_h, src_w = src_shape
+        dst_h, dst_w = dst_shape
+        y_min, y_max, x_min, x_max = dst_bounds
+        src_y_min, _src_y_max, src_x_min, _src_x_max = src_bounds
+        if y_max <= y_min or x_max <= x_min:
+            return patch
+
+        rows = nearest_source_indices(src_h, dst_h)[y_min:y_max] - src_y_min
+        cols = nearest_source_indices(src_w, dst_w)[x_min:x_max] - src_x_min
+        rows = np.clip(rows, 0, max(0, patch.shape[0] - 1))
+        cols = np.clip(cols, 0, max(0, patch.shape[1] - 1))
+        return patch[rows][:, cols]
+
+    @classmethod
+    def _adapt_repair_mask(
+        cls, repair: Optional[np.ndarray], shape: tuple
+    ) -> Optional[np.ndarray]:
+        """把 repair_mask 缩放到当前蒙版尺寸；尺寸一致时原样返回。"""
+        if repair is None:
+            return None
+        repair_np = cls._normalize_mask(repair)
+        if repair_np is None or repair_np.shape == shape:
+            return repair
+        return cls._resize_mask(repair_np, repair_np.shape, shape)
+
+    @staticmethod
+    def _resize_mask(mask: np.ndarray, src_shape: tuple, dst_shape: tuple) -> np.ndarray:
+        """整张二值蒙版的最近邻缩放（采样规则与蒙版归一化一致）。"""
+        return resize_mask_nearest(mask, tuple(dst_shape))
 
     def redo(self):
         self._apply_mask(self._full_new_mask, self._new_patch, self._repair_mask)
