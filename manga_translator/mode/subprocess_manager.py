@@ -61,7 +61,9 @@ def worker_translate_batch(
     config_dict: dict,
     memory_limit_mb: int,
     memory_limit_percent: int,
-    result_queue: multiprocessing.Queue
+    result_queue: multiprocessing.Queue,
+    input_folders=None,
+    context_groups=None,
 ):
     """
     子进程工作函数：翻译一批图片
@@ -113,7 +115,8 @@ def worker_translate_batch(
             'output_folder': output_dir,
             'format': output_format,
             'overwrite': overwrite,
-            'input_folders': set()
+            'input_folders': set(input_folders or ()),
+            'context_groups': dict(context_groups or {}),
         }
         
         completed = []
@@ -171,7 +174,9 @@ async def translate_with_subprocess(
     memory_limit_mb: int = DEFAULT_MEMORY_THRESHOLD_MB,
     memory_limit_percent: int = DEFAULT_MEMORY_THRESHOLD_PERCENT,
     batch_per_restart: int = DEFAULT_BATCH_SIZE_PER_RESTART,
-    resume: bool = False
+    resume: bool = False,
+    input_folders=None,
+    context_groups=None,
 ) -> Tuple[int, int, int]:
     """
     使用子进程模式翻译，支持内存管理
@@ -184,6 +189,12 @@ async def translate_with_subprocess(
         (success_count, skipped_count, failed_count)
     """
     completed_files = set()
+    normalized_input_folders = set(input_folders or ())
+    context_groups_by_key = {
+        os.path.normcase(os.path.abspath(os.path.normpath(str(k)))): v
+        for k, v in (context_groups or {}).items()
+        if k
+    }
     total_files = len(all_files)
     success_count = 0
     failed_count = 0
@@ -226,7 +237,12 @@ async def translate_with_subprocess(
         print(f"{'='*40}")
         
         result_queue = multiprocessing.Queue()
-        
+        batch_context_groups = {}
+        for f in batch_files:
+            fk = os.path.normcase(os.path.abspath(os.path.normpath(str(f))))
+            if fk in context_groups_by_key:
+                batch_context_groups[f] = context_groups_by_key[fk]
+
         process = multiprocessing.Process(
             target=worker_translate_batch,
             args=(
@@ -237,7 +253,9 @@ async def translate_with_subprocess(
                 config_dict,
                 memory_limit_mb,
                 memory_limit_percent,
-                result_queue
+                result_queue,
+                normalized_input_folders,
+                batch_context_groups,
             )
         )
         

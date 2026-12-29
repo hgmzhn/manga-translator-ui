@@ -230,9 +230,13 @@ async def translate_files(input_paths, output_dir, config_service, verbose=False
     folders.sort(key=file_service._natural_sort_key)
     
     # 按文件夹分组处理
+    context_groups = {}
     for folder in folders:
         # 递归获取文件夹中的所有图片（已经使用自然排序）
         folder_files = file_service.get_image_files_from_folder(folder, recursive=True)
+        norm_folder = os.path.normpath(folder)
+        for file_path in folder_files:
+            context_groups.setdefault(file_path, norm_folder)
         all_files.extend(folder_files)
     
     # 处理单独添加的文件（使用自然排序）
@@ -324,7 +328,8 @@ async def translate_files(input_paths, output_dir, config_service, verbose=False
         'output_folder': final_output_dir,
         'format': output_format,
         'overwrite': overwrite,
-        'input_folders': input_folders  # 保持为 set，翻译器内部会处理
+        'input_folders': input_folders,  # 保持为 set，翻译器内部会处理
+        'context_groups': context_groups,
     }
     
     # 调试：检查输出目录是否存在
@@ -466,9 +471,15 @@ async def run_local_mode(args):
             elif os.path.isdir(input_path):
                 folders.append(input_path)
         
+        input_folders = set()
+        context_groups = {}
         folders.sort(key=file_service._natural_sort_key)
         for folder in folders:
+            norm_folder = os.path.normpath(folder)
+            input_folders.add(norm_folder)
             folder_files = file_service.get_image_files_from_folder(folder, recursive=True)
+            for file_path in folder_files:
+                context_groups.setdefault(file_path, norm_folder)
             all_files.extend(folder_files)
         
         individual_files.sort(key=file_service._natural_sort_key)
@@ -518,7 +529,9 @@ async def run_local_mode(args):
                 overwrite=overwrite,
                 memory_limit_mb=getattr(args, 'memory_limit', DEFAULT_MEMORY_THRESHOLD_MB),
                 memory_limit_percent=getattr(args, 'memory_percent', 80),
-                batch_per_restart=getattr(args, 'batch_per_restart', DEFAULT_BATCH_SIZE_PER_RESTART)
+                batch_per_restart=getattr(args, 'batch_per_restart', DEFAULT_BATCH_SIZE_PER_RESTART),
+                input_folders=input_folders,
+                context_groups=context_groups,
             )
             
             print(f"\n{'='*60}")

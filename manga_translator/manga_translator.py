@@ -46,7 +46,7 @@ from .utils import (
     sort_regions,
     visualize_textblocks,
 )
-from .utils.batch_skip import BatchInputPlan, input_path, plan_batch_inputs, slice_batch_indices
+from .utils.batch_skip import BatchInputPlan, input_path, plan_batch_inputs, slice_batch_indices, split_items_by_context_group
 from .utils.box_workflow import (
     encode_single_channel_mask_b64,
     ensure_mask_raw_covers_regions,
@@ -483,6 +483,7 @@ class MangaTranslator:
         self._resume_context_cursor = 0
         self._resume_context_order = {}
         self._colorizer_history_images = []  # 存储最近已上色页面，用于 AI 上色历史参考
+        self._batch_progress_offsets = (0, 0)
 
         # 调试图片管理相关属性
         self._current_image_context = None  # 存储当前处理图片的上下文信息
@@ -4963,6 +4964,24 @@ class MangaTranslator:
             raise asyncio.CancelledError("Task cancelled")
 
     async def _report_progress(self, state: str, finished: bool = False):
+        failed_offset, skipped_offset = getattr(self, '_batch_progress_offsets', (0, 0))
+        if (failed_offset or skipped_offset) and isinstance(state, str) and state.startswith('batch:'):
+            parts = state.split(':')
+            try:
+                if len(parts) >= 6:
+                    parts[4] = str(int(parts[4]) + failed_offset)
+                    parts[5] = str(int(parts[5]) + skipped_offset)
+                    state = ':'.join(parts)
+                elif len(parts) == 5:
+                    parts[4] = str(int(parts[4]) + failed_offset)
+                    if skipped_offset:
+                        parts.append(str(skipped_offset))
+                    state = ':'.join(parts)
+                elif len(parts) == 4:
+                    parts.extend([str(failed_offset), str(skipped_offset)])
+                    state = ':'.join(parts)
+            except ValueError:
+                pass
         for ph in self._progress_hooks:
             await ph(state, finished)
 
@@ -5001,6 +5020,41 @@ class MangaTranslator:
 
     async def translate_batch(self, images_with_configs: List[tuple], batch_size: int = None, image_names: List[str] = None, save_info: dict = None, global_offset: int = 0, global_total: int = None) -> List[Context]:
         """Translate a complete ordered input list and return processed and skipped results."""
+        if len(images_with_configs) > 1:
+            groups = split_items_by_context_group(images_with_configs, save_info)
+            if len(groups) > 1:
+                display_total = global_total if global_total is not None else global_offset + len(images_with_configs)
+                prev_offsets = getattr(self, '_batch_progress_offsets', (0, 0))
+                base_failed, base_skipped = prev_offsets
+                offset, prior_failed, prior_skipped = global_offset, 0, 0
+                all_results: List[Context] = []
+                logger.info(f"[Context Group] Splitting {len(images_with_configs)} images into {len(groups)} isolated context groups")
+                try:
+                    for group_idx, (group_key, start, end) in enumerate(groups, start=1):
+                        self._check_cancelled()
+                        label = group_key[6:] if group_key.startswith('group:') else (os.path.basename(group_key) if group_key != '__default__' else group_key)
+                        logger.info(f"[Context Group] Group {group_idx}/{len(groups)}: {label or group_key} ({end - start} images)")
+                        self._batch_progress_offsets = (base_failed + prior_failed, base_skipped + prior_skipped)
+                        group_results = await self.translate_batch(
+                            images_with_configs[start:end],
+                            batch_size=batch_size,
+                            image_names=image_names[start:end] if image_names else None,
+                            save_info=save_info,
+                            global_offset=offset,
+                            global_total=display_total,
+                        )
+                        all_results.extend(group_results)
+                        offset += end - start
+                        prior_failed += sum(
+                            1 for c in group_results
+                            if getattr(c, 'translation_error', None)
+                            or (not getattr(c, 'skipped', False) and getattr(c, 'success', None) is False)
+                        )
+                        prior_skipped += sum(1 for c in group_results if getattr(c, 'skipped', False))
+                finally:
+                    self._batch_progress_offsets = prev_offsets
+                return all_results
+
         if self.filter_text_enabled:
             from .utils.text_filter import load_filter_list
             load_filter_list(force_reload=True)
@@ -5014,6 +5068,7 @@ class MangaTranslator:
         skipped_count = plan.skipped_count
         self.all_page_translations.clear()
         self._original_page_texts.clear()
+        self._clear_colorizer_history()
         display_total = global_total if global_total is not None else global_offset + len(source_items)
         processing_offset = global_offset + skipped_count
         self._prepare_resume_context(plan)
