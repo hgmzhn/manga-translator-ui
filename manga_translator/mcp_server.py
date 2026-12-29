@@ -14,13 +14,15 @@ Usage::
 from __future__ import annotations
 
 import argparse
+import asyncio
 import errno
 import json
 import logging
 import os
+import queue
 import sys
 import threading
-from typing import Any, BinaryIO, Callable, Dict, List, Optional, Sequence, Set
+from typing import Any, BinaryIO, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 # Ordered newest-first for MCP initialize version negotiation.
 SUPPORTED_PROTOCOL_VERSIONS: tuple[str, ...] = (
@@ -68,7 +70,8 @@ SERVER_INSTRUCTIONS = (
     "(marking non-empty pages as status='inpainted' until translated) -> "
     "follow confirmed glossary/system_prompt rules via manage_glossary(action='read') -> write ONLY "
     "'translation' via edit_regions without overriding native alignment/font_size/font_family (inserting "
-    "'\\n' guided by estimated_line_count when render_hints.disable_auto_wrap=true) -> rerender_page with "
+    "'\\n' guided by estimated_line_count when render_hints.disable_auto_wrap=true) -> rerender_page "
+    "(prefer batch image_paths=[...] for multi-page books to return a compact 'issue_pages' summary) with "
     "auto_scale_font=true and apply_text_replacements=true (check 'rewrapped_regions', 'missing_glyphs', "
     "'overlapping_regions', and 'low_contrast_regions' in the response; when forcing single-line afterward, "
     "pass unwrapped 'translation' with 'font_size') -> "
@@ -130,6 +133,13 @@ def _is_valid_request_id(req_id: Any) -> bool:
     return isinstance(req_id, (str, int)) and not isinstance(req_id, bool)
 
 
+def _request_id_key(req_id: Any) -> Optional[Tuple[type, Any]]:
+    """Type-preserving lookup key so ``1`` and ``'1'`` never collide."""
+    if not _is_valid_request_id(req_id):
+        return None
+    return (type(req_id), req_id)
+
+
 def _jsonrpc_result(req_id: Any, result: Dict[str, Any]) -> Dict[str, Any]:
     return {"jsonrpc": "2.0", "id": req_id, "result": result}
 
@@ -188,17 +198,87 @@ class MangaTranslatorMcpServer:
         self.negotiated_protocol_version: Optional[str] = None
         self._known_tool_names: Optional[Set[str]] = None
         self._write_lock = threading.Lock()
+        self._cancel_lock = threading.Lock()
+        self._active_cancels: Dict[Tuple[type, Any], List[threading.Event]] = {}
+        self._busy_in_tool = threading.Event()
+
+    def _register_cancel_event(
+        self,
+        req_id: Any,
+        cancel_event: threading.Event,
+    ) -> Optional[Tuple[type, Any]]:
+        key = _request_id_key(req_id)
+        if key is None:
+            return None
+        with self._cancel_lock:
+            self._active_cancels.setdefault(key, []).append(cancel_event)
+        return key
+
+    def _unregister_cancel_event(
+        self,
+        key: Optional[Tuple[type, Any]],
+        cancel_event: threading.Event,
+    ) -> None:
+        if key is None:
+            return
+        with self._cancel_lock:
+            events = self._active_cancels.get(key)
+            if not events:
+                return
+            remaining = [ev for ev in events if ev is not cancel_event]
+            if remaining:
+                self._active_cancels[key] = remaining
+            else:
+                self._active_cancels.pop(key, None)
+
+    def cancel_request(self, req_id: Any, *, reason: Optional[str] = None) -> bool:
+        """Signal cooperative cancellation for an in-flight or queued request ID."""
+        key = _request_id_key(req_id)
+        if key is None:
+            return False
+        with self._cancel_lock:
+            events = list(self._active_cancels.get(key, ()))
+        for ev in events:
+            ev.set()
+        if events:
+            logger.info(
+                "Signalled cancellation for MCP request id=%r (reason=%r)",
+                req_id,
+                reason,
+            )
+            return True
+        logger.debug(
+            "Ignored cancellation for unknown or completed MCP request id=%r (reason=%r)",
+            req_id,
+            reason,
+        )
+        return False
+
+    def cancel_all_requests(self, *, reason: Optional[str] = None) -> int:
+        """Signal cancellation for every currently active or queued request."""
+        with self._cancel_lock:
+            all_events = [ev for bucket in self._active_cancels.values() for ev in bucket]
+        for ev in all_events:
+            ev.set()
+        if all_events:
+            logger.info(
+                "Signalled cancellation for %d active MCP request(s) (reason=%r)",
+                len(all_events),
+                reason,
+            )
+        return len(all_events)
 
     def handle_message(
         self,
         message: Any,
         *,
         emit_notification: Optional[Callable[[Dict[str, Any]], None]] = None,
+        cancel_event: Optional[threading.Event] = None,
     ) -> Optional[Dict[str, Any]]:
         """Process one decoded JSON-RPC message.
 
         Returns a JSON-RPC response dict for requests and malformed messages,
-        or ``None`` for valid notifications (valid JSON-RPC 2.0 with no ``id``).
+        or ``None`` for valid notifications and cancelled requests.
         """
         if not isinstance(message, dict):
             return _jsonrpc_error(None, ERR_INVALID_REQUEST, "JSON-RPC message must be an object")
@@ -236,9 +316,23 @@ class MangaTranslatorMcpServer:
             if method == "tools/list":
                 return _jsonrpc_result(req_id, {"tools": self.service.tool_definitions()})
             if method == "tools/call":
-                return self._handle_tools_call(
-                    req_id, params_dict, emit_notification=emit_notification
+                own_registration = cancel_event is None
+                effective_cancel = cancel_event if cancel_event is not None else threading.Event()
+                cancel_key = (
+                    self._register_cancel_event(req_id, effective_cancel)
+                    if own_registration
+                    else None
                 )
+                try:
+                    return self._handle_tools_call(
+                        req_id,
+                        params_dict,
+                        emit_notification=emit_notification,
+                        cancel_event=effective_cancel,
+                    )
+                finally:
+                    if own_registration:
+                        self._unregister_cancel_event(cancel_key, effective_cancel)
             if method == "resources/list":
                 return _jsonrpc_result(req_id, {"resources": []})
             if method == "resources/templates/list":
@@ -257,7 +351,15 @@ class MangaTranslatorMcpServer:
             self.initialized = True
             logger.info("MCP client initialized (protocol=%s)", self.negotiated_protocol_version)
         elif method == "notifications/cancelled":
-            logger.debug("MCP client sent cancellation notification: %s", params)
+            req_id = params.get("requestId") if isinstance(params, dict) else None
+            reason = params.get("reason") if isinstance(params, dict) else None
+            if req_id is not None:
+                self.cancel_request(
+                    req_id,
+                    reason=reason if isinstance(reason, str) else None,
+                )
+            else:
+                logger.debug("MCP client sent cancellation notification without requestId: %s", params)
 
     def _handle_initialize(self, params: Dict[str, Any]) -> Dict[str, Any]:
         requested = params.get("protocolVersion")
@@ -302,7 +404,12 @@ class MangaTranslatorMcpServer:
         params: Dict[str, Any],
         *,
         emit_notification: Optional[Callable[[Dict[str, Any]], None]] = None,
-    ) -> Dict[str, Any]:
+        cancel_event: Optional[threading.Event] = None,
+    ) -> Optional[Dict[str, Any]]:
+        if cancel_event is not None and cancel_event.is_set():
+            logger.info("Skipping MCP tools/call (id=%r): cancelled before start", req_id)
+            return None
+
         tool_name = params.get("name")
         if not isinstance(tool_name, str) or not tool_name.strip():
             return _jsonrpc_error(req_id, ERR_INVALID_PARAMS, "tools/call requires string 'name'")
@@ -326,6 +433,8 @@ class MangaTranslatorMcpServer:
                 total: Optional[float] = None,
                 message: Optional[str] = None,
             ) -> None:
+                if cancel_event is not None and cancel_event.is_set():
+                    return
                 notif_params: Dict[str, Any] = {
                     "progressToken": progress_token,
                     "progress": progress,
@@ -344,12 +453,32 @@ class MangaTranslatorMcpServer:
 
             progress_cb = _progress_cb
 
-        from manga_translator.agent_service import bind_progress_callback
+        from manga_translator.agent_service import bind_cancel_event, bind_progress_callback
 
+        self._busy_in_tool.set()
         try:
-            with bind_progress_callback(progress_cb):
+            with bind_progress_callback(progress_cb), bind_cancel_event(cancel_event):
                 raw_result = self.service.call_tool(tool_name, arguments)
+        except asyncio.CancelledError as exc:
+            if cancel_event is not None and cancel_event.is_set():
+                logger.info("MCP tool call %s (id=%r) stopped after cancellation", tool_name, req_id)
+                return None
+            return _jsonrpc_result(
+                req_id,
+                {
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": f"Error ({type(exc).__name__}): {exc or 'Operation cancelled'}",
+                        }
+                    ],
+                    "isError": True,
+                },
+            )
         except _tool_error_types() as exc:
+            if cancel_event is not None and cancel_event.is_set():
+                logger.info("Suppressing error response for cancelled MCP tool %s (id=%r)", tool_name, req_id)
+                return None
             return _jsonrpc_result(
                 req_id,
                 {
@@ -362,6 +491,22 @@ class MangaTranslatorMcpServer:
                     "isError": True,
                 },
             )
+        except Exception as exc:
+            if cancel_event is not None and cancel_event.is_set():
+                logger.info(
+                    "Suppressing unhandled error for cancelled MCP tool %s (id=%r): %s",
+                    tool_name,
+                    req_id,
+                    exc,
+                )
+                return None
+            raise
+        finally:
+            self._busy_in_tool.clear()
+
+        if cancel_event is not None and cancel_event.is_set():
+            logger.info("Suppressing completed response for cancelled MCP tool %s (id=%r)", tool_name, req_id)
+            return None
 
         payload = dict(raw_result) if isinstance(raw_result, dict) else {"result": raw_result}
         image_paths = payload.pop("_mcp_image_paths", None)
@@ -377,6 +522,8 @@ class MangaTranslatorMcpServer:
             from manga_translator.agent_service import encode_image_preview_base64
 
             for img_path in image_paths:
+                if cancel_event is not None and cancel_event.is_set():
+                    return None
                 if not isinstance(img_path, str) or not os.path.isfile(img_path):
                     continue
                 try:
@@ -393,6 +540,9 @@ class MangaTranslatorMcpServer:
                 except Exception as exc:
                     logger.warning("Failed to encode inline MCP image %s: %s", img_path, exc)
 
+        if cancel_event is not None and cancel_event.is_set():
+            return None
+
         return _jsonrpc_result(req_id, {"content": content, "isError": False})
 
     @staticmethod
@@ -407,53 +557,153 @@ class MangaTranslatorMcpServer:
         return False
 
     def serve_streams(self, in_stream: BinaryIO, out_stream: BinaryIO) -> int:
-        """Read newline-delimited UTF-8 JSON-RPC messages from ``in_stream`` and write responses to ``out_stream``."""
-        while True:
+        """Read newline-delimited UTF-8 JSON-RPC messages from ``in_stream`` and write responses to ``out_stream``.
+
+        A dedicated daemon reader thread parses incoming lines so ``notifications/cancelled``
+        (and ``ping`` probes while a long tool is running) take effect immediately without
+        moving Qt offscreen rendering off the main thread.
+        """
+        msg_queue: "queue.Queue[Tuple[str, Any, Optional[threading.Event], Optional[Tuple[type, Any]]]]" = (
+            queue.Queue()
+        )
+        write_broken = threading.Event()
+        stop_reader = threading.Event()
+        saw_eof = threading.Event()
+        queued_cancels: Dict[int, Tuple[Optional[Tuple[type, Any]], threading.Event]] = {}
+        queued_cancels_lock = threading.Lock()
+
+        def _write_frame_safe(payload: Dict[str, Any]) -> bool:
             try:
-                raw_line = in_stream.readline()
-            except OSError as exc:
-                if self._is_closed_pipe_error(exc):
-                    break
+                self._write_frame(out_stream, payload)
+                return True
+            except OSError as write_exc:
+                if self._is_closed_pipe_error(write_exc):
+                    write_broken.set()
+                    self.cancel_all_requests(reason="stdout pipe closed")
+                    return False
                 raise
-            if not raw_line:
-                break
-            line_bytes = raw_line.strip()
-            if not line_bytes:
-                continue
 
+        def _reader_loop() -> None:
             try:
-                text = line_bytes.decode("utf-8-sig")
-                message = json.loads(text)
-            except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+                while not write_broken.is_set() and not stop_reader.is_set():
+                    try:
+                        raw_line = in_stream.readline()
+                    except OSError as exc:
+                        if self._is_closed_pipe_error(exc):
+                            break
+                        msg_queue.put(("error", exc, None, None))
+                        return
+                    if not raw_line or write_broken.is_set() or stop_reader.is_set():
+                        break
+                    line_bytes = raw_line.strip()
+                    if not line_bytes:
+                        continue
+                    try:
+                        text = line_bytes.decode("utf-8-sig")
+                        message = json.loads(text)
+                    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+                        msg_queue.put(("parse_error", exc, None, None))
+                        continue
+
+                    if isinstance(message, dict) and message.get("jsonrpc") == "2.0":
+                        method = message.get("method")
+                        has_id = "id" in message
+                        if not has_id and method == "notifications/cancelled":
+                            self._handle_notification(method, message.get("params"))
+                            continue
+                        if (
+                            has_id
+                            and method == "ping"
+                            and self._busy_in_tool.is_set()
+                            and _is_valid_request_id(message.get("id"))
+                            and (
+                                message.get("params") is None
+                                or isinstance(message.get("params"), dict)
+                            )
+                        ):
+                            try:
+                                if not _write_frame_safe(_jsonrpc_result(message["id"], {})):
+                                    break
+                            except BaseException as exc:
+                                msg_queue.put(("error", exc, None, None))
+                                return
+                            continue
+                        if (
+                            has_id
+                            and method == "tools/call"
+                            and _is_valid_request_id(message.get("id"))
+                        ):
+                            cancel_ev = threading.Event()
+                            cancel_key = self._register_cancel_event(message["id"], cancel_ev)
+                            with queued_cancels_lock:
+                                queued_cancels[id(cancel_ev)] = (cancel_key, cancel_ev)
+                            msg_queue.put(("message", message, cancel_ev, cancel_key))
+                            continue
+
+                    msg_queue.put(("message", message, None, None))
+            except BaseException as exc:
+                msg_queue.put(("error", exc, None, None))
+                return
+            finally:
+                saw_eof.set()
+                msg_queue.put(("eof", None, None, None))
+
+        reader = threading.Thread(target=_reader_loop, name="mcp-stdin-reader", daemon=True)
+        reader.start()
+
+        try:
+            while not write_broken.is_set():
+                kind, payload, cancel_ev, cancel_key = msg_queue.get()
+                if kind == "eof":
+                    break
+                if kind == "error":
+                    raise payload
+                if kind == "parse_error":
+                    if not _write_frame_safe(
+                        _jsonrpc_error(None, ERR_PARSE_ERROR, f"Parse error: {payload}")
+                    ):
+                        break
+                    continue
+
+                def _emit_stream_notification(notif: Dict[str, Any]) -> None:
+                    try:
+                        self._write_frame(out_stream, notif)
+                    except OSError as notify_exc:
+                        if self._is_closed_pipe_error(notify_exc):
+                            write_broken.set()
+                            if cancel_ev is not None:
+                                cancel_ev.set()
+                            self.cancel_all_requests(reason="stdout pipe closed during notification")
+                        else:
+                            logger.debug("Failed writing MCP notification frame: %s", notify_exc)
+
                 try:
-                    self._write_frame(
-                        out_stream,
-                        _jsonrpc_error(None, ERR_PARSE_ERROR, f"Parse error: {exc}"),
+                    response = self.handle_message(
+                        payload,
+                        emit_notification=_emit_stream_notification,
+                        cancel_event=cancel_ev,
                     )
-                except OSError as write_exc:
-                    if self._is_closed_pipe_error(write_exc):
-                        break
-                    raise
-                continue
+                finally:
+                    if cancel_ev is not None:
+                        self._unregister_cancel_event(cancel_key, cancel_ev)
+                        with queued_cancels_lock:
+                            queued_cancels.pop(id(cancel_ev), None)
 
-            def _emit_stream_notification(notif: Dict[str, Any]) -> None:
-                try:
-                    self._write_frame(out_stream, notif)
-                except OSError as notify_exc:
-                    if not self._is_closed_pipe_error(notify_exc):
-                        logger.debug("Failed writing MCP notification frame: %s", notify_exc)
-
-            response = self.handle_message(
-                message, emit_notification=_emit_stream_notification
-            )
-            if response is not None:
-                try:
-                    self._write_frame(out_stream, response)
-                except OSError as write_exc:
-                    if self._is_closed_pipe_error(write_exc):
+                if response is not None:
+                    if not _write_frame_safe(response):
                         break
-                    raise
-        return 0
+            return 0
+        finally:
+            stop_reader.set()
+            if write_broken.is_set() or not saw_eof.is_set():
+                self.cancel_all_requests(reason="stream loop exiting")
+            with queued_cancels_lock:
+                remaining = list(queued_cancels.values())
+                queued_cancels.clear()
+            for q_key, q_ev in remaining:
+                self._unregister_cancel_event(q_key, q_ev)
+            if saw_eof.is_set():
+                reader.join(timeout=2.0)
 
     def _write_frame(self, out_stream: BinaryIO, payload: Dict[str, Any]) -> None:
         encoded = (

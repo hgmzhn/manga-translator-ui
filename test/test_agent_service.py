@@ -3784,3 +3784,587 @@ def test_rerender_page_quality_diagnostics_glyphs_overlap_and_contrast(tmp_path:
     assert "overlapping_regions" not in res_clean
     assert "low_contrast_regions" not in res_clean
     assert "warnings" not in res_clean
+
+
+def test_rerender_page_batch_mode_issue_summary_and_validation(tmp_path: Path, monkeypatch):
+    import manga_translator.rendering as rendering_mod
+    import manga_translator.rendering.text_render._glyphs as glyphs_mod
+
+    book_dir = tmp_path / "manga"
+    out_dir = tmp_path / "out"
+    cfg_path = tmp_path / "cfg.json"
+    cfg_path.write_text(
+        json.dumps({"render": {"renderer": "default", "font_family": "Source Han Sans SC"}}),
+        encoding="utf-8",
+    )
+
+    p_clean = _make_png(book_dir / "01_clean.png", size=(400, 400), color=(255, 255, 255))
+    _make_png(Path(get_inpainted_path(str(p_clean), create_dir=True)), size=(400, 400), color=(255, 255, 255))
+    _write_page_json(
+        p_clean,
+        [_make_region(x1=30, y1=30, x2=180, y2=140, text="一", translation="正常对白")],
+    )
+
+    p_issue = _make_png(book_dir / "02_issue.png", size=(400, 400), color=(255, 255, 255))
+    _make_png(Path(get_inpainted_path(str(p_issue), create_dir=True)), size=(400, 400), color=(255, 255, 255))
+    r_bad = _make_region(x1=40, y1=40, x2=200, y2=160, text="二", translation="白字♥")
+    r_bad["fg_colors"] = [255, 255, 255]
+    r_bad["font_color"] = "#ffffff"
+    r_bad["bg_colors"] = [255, 255, 255]
+    r_ov = _make_region(x1=100, y1=60, x2=260, y2=180, text="三", translation="重叠")
+    _write_page_json(p_issue, [r_bad, r_ov])
+
+    # Page missing _translations.json triggers per-page error isolation without aborting the batch
+    p_missing_json = _make_png(book_dir / "03_no_json.png", size=(400, 400), color=(255, 255, 255))
+
+    orig_glyph_probe = glyphs_mod._glyph_spec_via_layout
+
+    def fake_glyph_probe(cdpt: str, font_size: int):
+        if cdpt == "♥":
+            return None
+        return orig_glyph_probe(cdpt, font_size)
+
+    monkeypatch.setattr(glyphs_mod, "_glyph_spec_via_layout", fake_glyph_probe)
+
+    async def fake_dispatch(img, text_regions, config=None, **kwargs):
+        for b in text_regions:
+            b.dst_points = b.min_rect
+        return img.copy()
+
+    monkeypatch.setattr(rendering_mod, "dispatch", fake_dispatch)
+
+    service = AgentPageService(allowed_roots=[str(tmp_path)], default_config_path=str(cfg_path))
+    server = MangaTranslatorMcpServer(service)
+
+    # 1. Batch call via MCP serve_streams emits progress 0..3/3 and compact issue_pages summary
+    req = {
+        "jsonrpc": "2.0",
+        "id": 90,
+        "method": "tools/call",
+        "params": {
+            "name": "rerender_page",
+            "arguments": {
+                "image_paths": [str(p_clean), str(p_issue), str(p_missing_json)],
+                "output_dir": str(out_dir),
+                "draw_overlay": True,
+            },
+            "_meta": {"progressToken": "tok-rerender-batch"},
+        },
+    }
+    out_buf = io.BytesIO()
+    assert server.serve_streams(io.BytesIO((json.dumps(req) + "\n").encode("utf-8")), out_buf) == 0
+    frames = [json.loads(line) for line in out_buf.getvalue().decode("utf-8").splitlines() if line.strip()]
+    notifs = [f for f in frames if f.get("method") == "notifications/progress"]
+    assert [n["params"]["progress"] for n in notifs] == [0, 1, 2, 3]
+    assert all(n["params"]["total"] == 3 for n in notifs)
+
+    resp = next(f for f in frames if f.get("id") == 90)
+    assert resp["result"]["isError"] is False
+    payload = json.loads(resp["result"]["content"][0]["text"])
+    assert payload["batch"] is True
+    assert payload["total"] == 3
+    assert payload["succeeded"] == 2
+    assert payload["failed"] == 1
+    assert payload["clean_count"] == 1
+    assert payload["issue_count"] == 2
+    assert payload["clean_pages"] == ["01_clean.png"]
+    assert Path(payload["output_dir"]).resolve() == out_dir.resolve()
+    assert (out_dir / "01_clean.png").is_file()
+    assert (out_dir / "02_issue.png").is_file()
+    assert "01_clean.png" in payload["overlays"] and Path(payload["overlays"]["01_clean.png"]).is_file()
+
+    issues_by_name = {item["name"]: item for item in payload["issue_pages"]}
+    assert set(issues_by_name.keys()) == {"02_issue.png", "03_no_json.png"}
+    assert "missing_glyphs" in issues_by_name["02_issue.png"]
+    assert "overlapping_regions" in issues_by_name["02_issue.png"]
+    assert "low_contrast_regions" in issues_by_name["02_issue.png"]
+    assert "FileNotFoundError" in issues_by_name["03_no_json.png"]["error"]
+
+    # 2. Duplicate basenames across subdirectories fall back to full paths in clean_pages
+    ch1_p = _make_png(tmp_path / "ch1" / "01.png", size=(300, 300), color=(255, 255, 255))
+    ch2_p = _make_png(tmp_path / "ch2" / "01.png", size=(300, 300), color=(255, 255, 255))
+    for p in (ch1_p, ch2_p):
+        _make_png(Path(get_inpainted_path(str(p), create_dir=True)), size=(300, 300), color=(255, 255, 255))
+        _write_page_json(p, [_make_region(x1=20, y1=20, x2=140, y2=100, text="a", translation="好")])
+    dup_res = service.rerender_page(image_paths=[str(ch1_p), str(ch2_p)])
+    assert dup_res["succeeded"] == 2 and dup_res["issue_count"] == 0
+    assert dup_res["clean_pages"] == [str(ch1_p.resolve()), str(ch2_p.resolve())]
+
+    # 2b. Multi-directory duplicate basenames with shared explicit output_dir preserve subdirs (no overwrite)
+    shared_out = tmp_path / "shared_multi_out"
+    multi_res = service.rerender_page(image_paths=[str(ch1_p), str(ch2_p)], output_dir=str(shared_out))
+    assert multi_res["succeeded"] == 2 and multi_res["failed"] == 0 and multi_res["issue_count"] == 0
+    assert (shared_out / "ch1" / "01.png").is_file()
+    assert (shared_out / "ch2" / "01.png").is_file()
+    ch1_map = json.loads((shared_out / "ch1" / "translation_map.json").read_text(encoding="utf-8"))
+    ch2_map = json.loads((shared_out / "ch2" / "translation_map.json").read_text(encoding="utf-8"))
+    assert Path(ch1_map[str((shared_out / "ch1" / "01.png").resolve())]).resolve() == ch1_p.resolve()
+    assert Path(ch2_map[str((shared_out / "ch2" / "01.png").resolve())]).resolve() == ch2_p.resolve()
+
+    # 2c. Same-directory format collision (01.png + 01.jpg forced to png) fails fast instead of overwriting
+    fmt_cfg = tmp_path / "fmt_png_cfg.json"
+    fmt_cfg.write_text(
+        json.dumps({"cli": {"format": "png"}, "render": {"renderer": "default", "font_family": "Source Han Sans SC"}}),
+        encoding="utf-8",
+    )
+    same_dir = tmp_path / "same_dir_collision"
+    p_png = _make_png(same_dir / "01.png", size=(300, 300), color=(255, 255, 255))
+    p_jpg = same_dir / "01.jpg"
+    Image.new("RGB", (300, 300), (255, 255, 255)).save(p_jpg, format="JPEG")
+    for p in (p_png, p_jpg):
+        _make_png(Path(get_inpainted_path(str(p), create_dir=True)), size=(300, 300), color=(255, 255, 255))
+        _write_page_json(p, [_make_region(x1=20, y1=20, x2=140, y2=100, text="a", translation="好")])
+    with pytest.raises(ValueError, match="Output path collision"):
+        service.rerender_page(
+            image_paths=[str(p_png), str(p_jpg)],
+            output_dir=str(tmp_path / "collision_out"),
+            config_path=str(fmt_cfg),
+        )
+
+    # 2d. PermissionError during batch rerender propagates (never swallowed into issue_pages)
+    outside_dir = tmp_path / "outside_secret"
+    outside_p = _make_png(outside_dir / "99.png", size=(200, 200), color=(255, 255, 255))
+    restricted_service = AgentPageService(allowed_roots=[str(book_dir), str(out_dir)], default_config_path=str(cfg_path))
+    with pytest.raises(PermissionError):
+        restricted_service.rerender_page(image_paths=[str(p_clean), str(outside_p)], output_dir=str(out_dir))
+
+    # 3. Strict validation guardrails
+    with pytest.raises(ValueError, match="not both"):
+        service.rerender_page(image_path=str(p_clean), image_paths=[str(p_clean)])
+    with pytest.raises(ValueError, match="Provide either"):
+        service.rerender_page()
+    with pytest.raises(ValueError, match="output_path"):
+        service.rerender_page(image_paths=[str(p_clean)], output_path=str(out_dir / "single.png"))
+    with pytest.raises(ValueError, match="include_image_data"):
+        service.rerender_page(image_paths=[str(p_clean)], include_image_data=True)
+
+
+def test_mcp_notifications_cancelled_mid_flight_queued_and_busy_ping(tmp_path: Path, monkeypatch):
+    import asyncio
+    import queue
+    import threading
+    import time
+    from types import SimpleNamespace
+    import manga_translator.manga_translator as mt_mod
+    import manga_translator.rendering as rendering_mod
+
+    class _QueuedBinaryStream:
+        def __init__(self):
+            self._q: "queue.Queue[bytes]" = queue.Queue()
+
+        def push_json(self, obj: dict) -> None:
+            self._q.put((json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8"))
+
+        def close_eof(self) -> None:
+            self._q.put(b"")
+
+        def readline(self) -> bytes:
+            return self._q.get()
+
+    class _NotifyingOutputStream:
+        def __init__(self):
+            self._lock = threading.Lock()
+            self.frames: list[dict] = []
+            self.frame_event = threading.Event()
+
+        def write(self, data: bytes) -> int:
+            with self._lock:
+                for line in data.decode("utf-8").splitlines():
+                    if line.strip():
+                        self.frames.append(json.loads(line))
+                self.frame_event.set()
+            return len(data)
+
+        def flush(self) -> None:
+            pass
+
+        def wait_for(self, predicate, timeout: float = 5.0) -> dict:
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                with self._lock:
+                    for frame in self.frames:
+                        if predicate(frame):
+                            return frame
+                    self.frame_event.clear()
+                self.frame_event.wait(timeout=0.05)
+            raise AssertionError("Timed out waiting for expected MCP output frame")
+
+    book_dir = tmp_path / "manga"
+    p1 = _make_png(book_dir / "01.png", size=(240, 320), color=(255, 255, 255))
+    p2 = _make_png(book_dir / "02.png", size=(240, 320), color=(255, 255, 255))
+    p3 = _make_png(book_dir / "03.png", size=(240, 320), color=(255, 255, 255))
+
+    # --- Case A: Mid-flight run_detect cancellation + busy ping liveness + queued cancel ---
+    entered_page2 = threading.Event()
+    detect_visited: list[str] = []
+
+    class FakeCancellableDetectTranslator:
+        def __init__(self, params=None):
+            self.params = params or {}
+            self._cancel_cb = None
+            self._progress_hooks = []
+
+        def set_cancel_check_callback(self, cb):
+            self._cancel_cb = cb
+
+        def add_progress_hook(self, hook):
+            self._progress_hooks.append(hook)
+
+        async def translate_batch(self, items, save_info=None):
+            out = []
+            for idx, (img_path, _cfg) in enumerate(items, start=1):
+                if idx == 2:
+                    entered_page2.set()
+                    deadline = time.monotonic() + 5.0
+                    while time.monotonic() < deadline:
+                        if self._cancel_cb and self._cancel_cb():
+                            raise asyncio.CancelledError("Task cancelled")
+                        await asyncio.sleep(0.01)
+                    raise AssertionError("Expected cancellation signal before timeout")
+                detect_visited.append(Path(img_path).name)
+                _write_page_json(
+                    Path(img_path),
+                    [_make_region(text="", translation="")],
+                    extra_page_fields={"detect_only": True, "mask_raw": None, "mask_is_refined": False},
+                )
+                for ph in self._progress_hooks:
+                    await ph(f"batch:{idx}:{idx}:{len(items)}:0:0", False)
+                out.append(SimpleNamespace(image_name=img_path, success=True, skipped=False))
+            return out
+
+    monkeypatch.setattr(mt_mod, "MangaTranslator", FakeCancellableDetectTranslator)
+
+    service = AgentPageService(allowed_roots=[str(tmp_path)])
+    server = MangaTranslatorMcpServer(service)
+    in_stream = _QueuedBinaryStream()
+    out_stream = _NotifyingOutputStream()
+
+    ctrl_errors: list[BaseException] = []
+
+    def _controller_a():
+        try:
+            in_stream.push_json(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 101,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "run_detect",
+                        "arguments": {
+                            "image_paths": [str(p1), str(p2), str(p3)],
+                            "draw_overlay": False,
+                            "use_gpu": False,
+                        },
+                        "_meta": {"progressToken": "tok-c1"},
+                    },
+                }
+            )
+            assert entered_page2.wait(timeout=5.0)
+            # While id=101 is blocked on page 2:
+            # 1) ping must be answered immediately on the reader thread
+            in_stream.push_json({"jsonrpc": "2.0", "id": 200, "method": "ping"})
+            pong = out_stream.wait_for(lambda f: f.get("id") == 200)
+            assert pong["result"] == {}
+            # 2) Queue another tools/call (id=103) and cancel it BEFORE it starts
+            in_stream.push_json(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 103,
+                    "method": "tools/call",
+                    "params": {"name": "list_pages", "arguments": {"folder": str(book_dir)}},
+                }
+            )
+            in_stream.push_json(
+                {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 103}}
+            )
+            # 3) Cancel the in-flight id=101 and immediately queue a healthy follow-up id=102
+            in_stream.push_json(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "notifications/cancelled",
+                    "params": {"requestId": 101, "reason": "user stopped"},
+                }
+            )
+            in_stream.push_json(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 102,
+                    "method": "tools/call",
+                    "params": {"name": "list_pages", "arguments": {"folder": str(book_dir)}},
+                }
+            )
+        except BaseException as exc:
+            ctrl_errors.append(exc)
+        finally:
+            in_stream.close_eof()
+
+    ctrl_thread = threading.Thread(target=_controller_a, daemon=True)
+    ctrl_thread.start()
+    assert server.serve_streams(in_stream, out_stream) == 0
+    ctrl_thread.join(timeout=5.0)
+    assert not ctrl_errors, f"Controller thread failed: {ctrl_errors!r}"
+
+    assert detect_visited == ["01.png"]
+    ids_emitted = [f.get("id") for f in out_stream.frames if "id" in f]
+    # Cancelled requests 101 & 103 MUST NOT receive responses per MCP spec; ping 200 & follow-up 102 DO.
+    assert 101 not in ids_emitted
+    assert 103 not in ids_emitted
+    assert ids_emitted == [200, 102]
+    follow_up = next(f for f in out_stream.frames if f.get("id") == 102)
+    assert follow_up["result"]["isError"] is False
+
+    # --- Case B: Mid-flight skip_translation cancellation keeps completed page 1 cleanly 'inpainted' ---
+    # Seed page 2 as detect_only as well
+    _write_page_json(
+        p2,
+        [_make_region(text="", translation="")],
+        extra_page_fields={"detect_only": True, "mask_raw": None, "mask_is_refined": False},
+    )
+    skip_cancel_ev = threading.Event()
+    bubble_b64_sample = "eJwDAAAAAAE="
+
+    class FakeSkipTransCancelTranslator:
+        def __init__(self, params=None):
+            self.params = params or {}
+            self._cancel_cb = None
+            self._file_hooks = []
+
+        def set_cancel_check_callback(self, cb):
+            self._cancel_cb = cb
+
+        def add_file_completed_hook(self, hook):
+            self._file_hooks.append(hook)
+
+        async def translate_batch(self, items, save_info=None):
+            # Page 1 completes: simulates _save_text_to_file stamping skip_text_replacements=True on Renderer.none
+            first_path = items[0][0]
+            _write_page_json(
+                Path(first_path),
+                [_make_region(text="原文1", translation="原文1")],
+                extra_page_fields={
+                    "detect_only": False,
+                    "skip_text_replacements": True,
+                    "skip_font_scaling": True,
+                    "detect_bubble_mask": bubble_b64_sample,
+                },
+            )
+            ctx1 = SimpleNamespace(image_name=first_path, success=True, skipped=False)
+            for fh in self._file_hooks:
+                fh(ctx1)
+            # Cancel triggers before page 2 runs
+            skip_cancel_ev.set()
+            if self._cancel_cb and self._cancel_cb():
+                raise asyncio.CancelledError("Task cancelled")
+            return [ctx1]
+
+    monkeypatch.setattr(mt_mod, "MangaTranslator", FakeSkipTransCancelTranslator)
+    resp_skip = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 104,
+            "method": "tools/call",
+            "params": {
+                "name": "run_translate_from_boxes",
+                "arguments": {
+                    "image_paths": [str(p1), str(p2)],
+                    "skip_translation": True,
+                    "use_gpu": False,
+                },
+            },
+        },
+        cancel_event=skip_cancel_ev,
+    )
+    assert resp_skip is None
+    pages_after_cancel = {p["name"]: p for p in service.list_pages(str(book_dir))["pages"]}
+    assert pages_after_cancel["01.png"]["status"] == "inpainted"
+    assert pages_after_cancel["02.png"]["status"] == "detected"
+
+    # --- Case C: Mid-flight batch rerender_page cancellation preserves rendered page 1 and skips page 2+ ---
+    rerender_out = tmp_path / "rerender_cancel_out"
+    for p in (p1, p2, p3):
+        _make_png(Path(get_inpainted_path(str(p), create_dir=True)), size=(240, 320), color=(255, 255, 255))
+        _write_page_json(p, [_make_region(text="a", translation="已译")])
+
+    batch_cancel_ev = threading.Event()
+    rendered_order: list[str] = []
+
+    async def fake_cancel_dispatch(img, text_regions, config=None, **kwargs):
+        rendered_order.append("page")
+        # Cancel after page 1 renders so page 2 & 3 never execute
+        batch_cancel_ev.set()
+        for b in text_regions:
+            b.dst_points = b.min_rect
+        return img.copy()
+
+    monkeypatch.setattr(rendering_mod, "dispatch", fake_cancel_dispatch)
+    resp_rerender_cancel = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 105,
+            "method": "tools/call",
+            "params": {
+                "name": "rerender_page",
+                "arguments": {
+                    "image_paths": [str(p1), str(p2), str(p3)],
+                    "output_dir": str(rerender_out),
+                },
+            },
+        },
+        cancel_event=batch_cancel_ev,
+    )
+    assert resp_rerender_cancel is None
+    assert len(rendered_order) == 1
+    assert (rerender_out / "01.png").is_file()
+    assert not (rerender_out / "02.png").exists()
+    assert not (rerender_out / "03.png").exists()
+
+    # --- Case D: skip_translation cancellation during post-loop still finalizes remaining completed pages ---
+    post_p1 = _make_png(tmp_path / "post_cancel" / "01.png", size=(240, 320), color=(255, 255, 255))
+    post_p2 = _make_png(tmp_path / "post_cancel" / "02.png", size=(240, 320), color=(255, 255, 255))
+    for p in (post_p1, post_p2):
+        _write_page_json(
+            p,
+            [_make_region(text="", translation="")],
+            extra_page_fields={"detect_only": True, "mask_raw": None, "mask_is_refined": False},
+        )
+    post_cancel_ev = threading.Event()
+
+    class FakeSkipTransPostLoopTranslator:
+        def __init__(self, params=None):
+            self.params = params or {}
+
+        async def translate_batch(self, items, save_info=None):
+            out = []
+            for img_path, _cfg in items:
+                _write_page_json(
+                    Path(img_path),
+                    [_make_region(text="原文", translation="原文")],
+                    extra_page_fields={
+                        "detect_only": False,
+                        "skip_text_replacements": True,
+                        "skip_font_scaling": True,
+                    },
+                )
+                out.append(SimpleNamespace(image_name=img_path, success=True, skipped=False))
+            return out
+
+    monkeypatch.setattr(mt_mod, "MangaTranslator", FakeSkipTransPostLoopTranslator)
+    orig_draw_overlay = service._draw_page_overlay_safe
+
+    def _cancel_on_first_overlay(*args, **kwargs):
+        post_cancel_ev.set()
+        return orig_draw_overlay(*args, **kwargs)
+
+    monkeypatch.setattr(service, "_draw_page_overlay_safe", _cancel_on_first_overlay)
+    resp_post = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 106,
+            "method": "tools/call",
+            "params": {
+                "name": "run_translate_from_boxes",
+                "arguments": {
+                    "image_paths": [str(post_p1), str(post_p2)],
+                    "skip_translation": True,
+                    "draw_overlay": True,
+                    "use_gpu": False,
+                },
+            },
+        },
+        cancel_event=post_cancel_ev,
+    )
+    monkeypatch.setattr(service, "_draw_page_overlay_safe", orig_draw_overlay)
+    assert resp_post is None
+    post_pages = {p["name"]: p for p in service.list_pages(str(tmp_path / "post_cancel"))["pages"]}
+    assert post_pages["01.png"]["status"] == "inpainted"
+    assert post_pages["02.png"]["status"] == "inpainted"
+
+    # --- Case E: re_inpaint_page cancelled during _run_inpainting preserves disk base & JSON + unloads ---
+    inp_dir = tmp_path / "inp_cancel"
+    p_inp = _make_png(inp_dir / "01.png", size=(240, 320), color=(240, 240, 240))
+    old_inp_path = Path(get_inpainted_path(str(p_inp), create_dir=True))
+    _make_png(old_inp_path, size=(240, 320), color=(11, 22, 33))
+    old_inp_bytes = old_inp_path.read_bytes()
+    json_inp_path = _write_page_json(p_inp, [_make_region(text="a", translation="旧译")])
+    old_json_text = json_inp_path.read_text(encoding="utf-8")
+
+    inp_cancel_ev = threading.Event()
+    unloaded_called = []
+
+    class FakeInpaintCancelTranslator:
+        def __init__(self, params=None):
+            self.params = params or {}
+
+        async def _run_mask_refinement(self, cfg, ctx):
+            return ctx.mask_raw
+
+        async def _run_inpainting(self, cfg, ctx):
+            inp_cancel_ev.set()
+            return np.full_like(ctx.img_rgb, 200)
+
+    monkeypatch.setattr(mt_mod, "MangaTranslator", FakeInpaintCancelTranslator)
+    orig_unload = service._unload_models_unlocked
+
+    async def _track_unload(categories):
+        unloaded_called.append(categories)
+        return {"unloaded": []}
+
+    monkeypatch.setattr(service, "_unload_models_unlocked", _track_unload)
+    resp_inp_cancel = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 107,
+            "method": "tools/call",
+            "params": {
+                "name": "re_inpaint_page",
+                "arguments": {
+                    "image_path": str(p_inp),
+                    "output_dir": str(tmp_path / "inp_out"),
+                    "use_gpu": False,
+                    "unload_after": True,
+                },
+            },
+        },
+        cancel_event=inp_cancel_ev,
+    )
+    monkeypatch.setattr(service, "_unload_models_unlocked", orig_unload)
+    assert resp_inp_cancel is None
+    assert old_inp_path.read_bytes() == old_inp_bytes
+    assert json_inp_path.read_text(encoding="utf-8") == old_json_text
+    assert len(unloaded_called) == 1
+
+    # --- Case F: requestId type isolation (1 vs "1" vs True) & unhandled Exception suppressed when cancelled ---
+    ev_int = threading.Event()
+    ev_str = threading.Event()
+    k_int = server._register_cancel_event(1, ev_int)
+    k_str = server._register_cancel_event("1", ev_str)
+    try:
+        assert server.cancel_request(True) is False
+        assert not ev_int.is_set() and not ev_str.is_set()
+        assert server.cancel_request("1") is True
+        assert ev_str.is_set() and not ev_int.is_set()
+        assert server.cancel_request(1) is True
+        assert ev_int.is_set()
+    finally:
+        server._unregister_cancel_event(k_int, ev_int)
+        server._unregister_cancel_event(k_str, ev_str)
+
+    unhandled_cancel_ev = threading.Event()
+
+    def _raise_key_error_after_cancel(*args, **kwargs):
+        unhandled_cancel_ev.set()
+        raise KeyError("simulated non-whitelisted error")
+
+    orig_call_tool = service.call_tool
+    monkeypatch.setattr(service, "call_tool", _raise_key_error_after_cancel)
+    resp_unhandled = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 108,
+            "method": "tools/call",
+            "params": {"name": "list_pages", "arguments": {"folder": str(book_dir)}},
+        },
+        cancel_event=unhandled_cancel_ev,
+    )
+    monkeypatch.setattr(service, "call_tool", orig_call_tool)
+    assert resp_unhandled is None

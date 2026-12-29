@@ -611,6 +611,9 @@ _IN_RENDER_LOCK: contextvars.ContextVar[bool] = contextvars.ContextVar(
 _PROGRESS_CALLBACK: contextvars.ContextVar[
     Optional[Callable[[float, Optional[float], Optional[str]], None]]
 ] = contextvars.ContextVar("_mtu_agent_progress_callback", default=None)
+_CANCEL_EVENT: contextvars.ContextVar[Optional[threading.Event]] = contextvars.ContextVar(
+    "_mtu_agent_cancel_event", default=None
+)
 
 
 @contextmanager
@@ -625,11 +628,44 @@ def bind_progress_callback(
         _PROGRESS_CALLBACK.reset(token)
 
 
+@contextmanager
+def bind_cancel_event(cancel_event: Optional[threading.Event]):
+    """Bind a per-call cooperative cancellation flag (e.g. MCP notifications/cancelled)."""
+    token = _CANCEL_EVENT.set(cancel_event)
+    try:
+        yield
+    finally:
+        _CANCEL_EVENT.reset(token)
+
+
+def is_cancelled() -> bool:
+    """Return True when the current MCP/Agent tool call has been cancelled."""
+    ev = _CANCEL_EVENT.get()
+    return bool(ev is not None and ev.is_set())
+
+
+def _raise_if_cancelled(message: str = "Operation cancelled") -> None:
+    if is_cancelled():
+        raise asyncio.CancelledError(message)
+
+
+def _attach_translator_cancel_hook(translator: Any) -> None:
+    """Forward the active cooperative cancellation flag to ``MangaTranslator``."""
+    cancel_event = _CANCEL_EVENT.get()
+    if cancel_event is None:
+        return
+    setter = getattr(translator, "set_cancel_check_callback", None)
+    if callable(setter):
+        setter(cancel_event.is_set)
+
+
 def _emit_progress(
     progress: float,
     total: Optional[float] = None,
     message: Optional[str] = None,
 ) -> None:
+    if is_cancelled():
+        return
     cb = _PROGRESS_CALLBACK.get()
     if cb is None:
         return
@@ -3212,19 +3248,19 @@ AGENT_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     {
         "name": "rerender_page",
         "description": (
-            "Fast local CPU/Qt-offscreen re-render of a single manga page from its existing inpainted base image "
-            "(plus paint/stamp/paste overlays) and current _translations.json. Uses 0 GPU VRAM and matches the "
-            "desktop editor's output pixel-for-pixel. When auto_scale_font=true or apply_text_replacements=true, "
-            "persists the finalized font_size, render_box, text replacements, and rich-text styling back to "
-            "_translations.json so desktop editor and follow-up partial re-renders stay in sync. Returns "
-            "'rewrapped_regions' if auto_scale_font=true inserted/changed line breaks (preserving original "
-            "translation_raw; pass unwrapped 'translation' alongside 'font_size' if forcing single-line later), "
-            "plus zero-VRAM quality alerts ('missing_fonts', 'missing_glyphs', 'overlapping_regions', "
-            "'low_contrast_regions', and 'warnings') when fonts/glyphs are missing, rendered boxes collide, "
-            "or text color blends into a solid bubble background. Never overwrites the raw source image."
+            "Fast local CPU/Qt-offscreen re-render of one manga page ('image_path') or a batch of pages "
+            "('image_paths') from existing inpainted base images (plus paint/stamp/paste overlays) and current "
+            "_translations.json. Uses 0 GPU VRAM and matches the desktop editor's output pixel-for-pixel. When "
+            "auto_scale_font=true or apply_text_replacements=true, persists the finalized font_size, render_box, "
+            "text replacements, and rich-text styling back to _translations.json so desktop editor and follow-up "
+            "partial re-renders stay in sync. Single-page mode returns full per-page diagnostics "
+            "('rewrapped_regions', 'missing_fonts', 'missing_glyphs', 'overlapping_regions', "
+            "'low_contrast_regions', 'warnings'). Batch mode ('image_paths') renders sequentially in one call "
+            "and returns a compact summary plus only pages with quality alerts or errors ('issue_pages'). "
+            "Never overwrites the raw source image."
         ),
         "annotations": {
-            "title": "Re-render Page Offscreen",
+            "title": "Re-render Page(s) Offscreen",
             "readOnlyHint": False,
             "destructiveHint": False,
             "idempotentHint": True,
@@ -3235,15 +3271,25 @@ AGENT_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             "properties": {
                 "image_path": {
                     "type": "string",
-                    "description": "Absolute path to the page image.",
+                    "description": "Absolute path to a single page image (mutually exclusive with 'image_paths').",
+                },
+                "image_paths": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "minItems": 1,
+                    "description": (
+                        "Batch mode: list of absolute paths to manga page images to re-render sequentially in "
+                        "one call (mutually exclusive with 'image_path'; cannot be combined with 'output_path' "
+                        "or 'include_image_data=true')."
+                    ),
                 },
                 "output_dir": {
                     "type": "string",
-                    "description": "Optional output directory for the rendered image.",
+                    "description": "Optional output directory for the rendered image(s).",
                 },
                 "output_path": {
                     "type": "string",
-                    "description": "Optional explicit output file path (overrides output_dir; must differ from source image).",
+                    "description": "Optional explicit output file path for single-page mode only (overrides output_dir; must differ from source image).",
                 },
                 "config_path": {
                     "type": "string",
@@ -3265,16 +3311,15 @@ AGENT_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 },
                 "draw_overlay": {
                     "type": "boolean",
-                    "description": "Also regenerate a numbered overlay preview on the newly rendered image (default false).",
+                    "description": "Also regenerate a numbered overlay preview on the newly rendered image(s) (default false).",
                     "default": False,
                 },
                 "include_image_data": {
                     "type": "boolean",
-                    "description": "For MCP clients without local file reading tools, attach the newly rendered image inline as a compact base64 JPEG ImageContent (default false).",
+                    "description": "Single-page mode only: attach the newly rendered image inline as a compact base64 JPEG ImageContent (default false).",
                     "default": False,
                 },
             },
-            "required": ["image_path"],
         },
     },
     {
@@ -3728,11 +3773,13 @@ class AgentPageService:
             yield
             return
         async with async_lock:
+            _raise_if_cancelled()
             acquired = thread_lock.acquire(blocking=False)
             if not acquired:
                 state_lock = threading.Lock()
                 cancelled = False
                 handed_off = False
+                cancel_ev = _CANCEL_EVENT.get()
 
                 def _acquire_cancellable() -> bool:
                     nonlocal handed_off
@@ -3740,9 +3787,11 @@ class AgentPageService:
                         with state_lock:
                             if cancelled:
                                 return False
+                        if cancel_ev is not None and cancel_ev.is_set():
+                            return False
                         if thread_lock.acquire(timeout=0.05):
                             with state_lock:
-                                if cancelled:
+                                if cancelled or (cancel_ev is not None and cancel_ev.is_set()):
                                     thread_lock.release()
                                     return False
                                 handed_off = True
@@ -5420,7 +5469,7 @@ class AgentPageService:
 
     async def rerender_page_async(
         self,
-        image_path: str,
+        image_path: Optional[str] = None,
         output_dir: Optional[str] = None,
         output_path: Optional[str] = None,
         config_path: Optional[str] = None,
@@ -5428,8 +5477,37 @@ class AgentPageService:
         apply_text_replacements: bool = False,
         draw_overlay: bool = False,
         include_image_data: bool = False,
+        image_paths: Optional[Sequence[str]] = None,
     ) -> Dict[str, Any]:
+        has_single = isinstance(image_path, str) and bool(image_path.strip())
+        if image_path is not None and not isinstance(image_path, str):
+            raise ValueError("image_path must be a non-empty path string")
+        has_batch = image_paths is not None
+        if has_single and has_batch:
+            raise ValueError(
+                "Provide either 'image_path' (single page) or 'image_paths' (batch), not both."
+            )
+        if not has_single and not has_batch:
+            raise ValueError(
+                "Provide either 'image_path' (single page) or 'image_paths' (batch)."
+            )
+
+        if has_batch:
+            return await self._rerender_pages_batch_async(
+                image_paths=image_paths,
+                output_dir=output_dir,
+                output_path=output_path,
+                config_path=config_path,
+                auto_scale_font=auto_scale_font,
+                apply_text_replacements=apply_text_replacements,
+                draw_overlay=draw_overlay,
+                include_image_data=include_image_data,
+            )
+
+        assert image_path is not None
+        _raise_if_cancelled("rerender_page cancelled")
         async with self._acquire_render_lock():
+            _raise_if_cancelled("rerender_page cancelled")
             return await self._rerender_page_locked(
                 image_path=image_path,
                 output_dir=output_dir,
@@ -5440,6 +5518,209 @@ class AgentPageService:
                 draw_overlay=draw_overlay,
                 include_image_data=include_image_data,
             )
+
+    async def _rerender_pages_batch_async(
+        self,
+        image_paths: Sequence[str],
+        output_dir: Optional[str] = None,
+        output_path: Optional[str] = None,
+        config_path: Optional[str] = None,
+        auto_scale_font: bool = False,
+        apply_text_replacements: bool = False,
+        draw_overlay: bool = False,
+        include_image_data: bool = False,
+    ) -> Dict[str, Any]:
+        started = time.perf_counter()
+        auto_scale_flag = _parse_bool_arg(auto_scale_font, field_name="auto_scale_font", default=False)
+        apply_repl_flag = _parse_bool_arg(
+            apply_text_replacements, field_name="apply_text_replacements", default=False
+        )
+        draw_overlay_flag = _parse_bool_arg(draw_overlay, field_name="draw_overlay", default=False)
+        include_img_flag = _parse_bool_arg(
+            include_image_data, field_name="include_image_data", default=False
+        )
+
+        if output_path is not None and str(output_path).strip():
+            raise ValueError(
+                "Cannot combine 'output_path' with batch 'image_paths'; use 'output_dir' instead."
+            )
+        if include_img_flag:
+            raise ValueError(
+                "Cannot combine 'include_image_data=true' with batch 'image_paths'; "
+                "inspect individual issue pages with inspect_page instead."
+            )
+        if output_dir:
+            self._assert_path_allowed(output_dir, label="output_dir")
+        raw_config = self._load_raw_config_dict(config_path)
+
+        source_paths = self._resolve_batch_image_paths(image_paths, output_dir=output_dir)
+        basenames = [os.path.basename(p) for p in source_paths]
+        use_basename_labels = len(set(basenames)) == len(basenames)
+
+        source_dir_keys = {_real_path_key(os.path.dirname(p)) for p in source_paths}
+        per_page_output_dirs: Dict[str, Optional[str]] = {src: output_dir for src in source_paths}
+        if len(source_dir_keys) > 1:
+            if output_dir:
+                batch_save_info = self._build_batch_save_info(
+                    source_paths, raw_config, output_dir=output_dir, overwrite=True
+                )
+                for src in source_paths:
+                    pred_out = _predict_batch_output_path(src, batch_save_info)
+                    per_page_output_dirs[src] = os.path.dirname(pred_out)
+            else:
+                batch_save_info = self._build_batch_save_info(
+                    source_paths, raw_config, output_dir=None, overwrite=True
+                )
+                if not batch_save_info.get("save_to_source_dir", False):
+                    for src in source_paths:
+                        _, _, _, pre_page_data, _ = self._read_page_json_safe(src)
+                        has_last_dir = bool(
+                            isinstance(pre_page_data, dict)
+                            and isinstance(pre_page_data.get("last_export_dir"), str)
+                            and pre_page_data["last_export_dir"].strip()
+                        )
+                        if not has_last_dir:
+                            pred_out = _predict_batch_output_path(src, batch_save_info)
+                            per_page_output_dirs[src] = os.path.dirname(pred_out)
+
+        # Fail fast if two distinct source images would overwrite the exact same output file
+        # (e.g. 01.png and 01.jpg with forced cli.format="png").
+        seen_output_sources: Dict[str, str] = {}
+        for src in source_paths:
+            _, _, _, pre_page_data, _ = self._read_page_json_safe(src)
+            pred_out = self._resolve_rerender_output_path(
+                src,
+                page_data=pre_page_data,
+                raw_config=raw_config,
+                output_dir=per_page_output_dirs[src],
+                output_path=None,
+                rendered_hint=None,
+            )
+            out_key = _real_path_key(pred_out)
+            if out_key in seen_output_sources:
+                raise ValueError(
+                    f"Output path collision in batch rerender_page: {seen_output_sources[out_key]!r} "
+                    f"and {src!r} both map to {pred_out!r}; separate inputs or adjust output format/dir."
+                )
+            seen_output_sources[out_key] = src
+
+        total = len(source_paths)
+        succeeded = 0
+        failed = 0
+        clean_pages: list[str] = []
+        issue_pages: list[Dict[str, Any]] = []
+        output_dirs: list[str] = []
+        seen_out_dir_keys: set[str] = set()
+        seen_missing_fonts: set[Tuple[str, str]] = set()
+        aggregated_missing_fonts: list[Dict[str, str]] = []
+        overlays_map: Dict[str, str] = {}
+
+        _raise_if_cancelled("rerender_page cancelled")
+        async with self._acquire_render_lock():
+            _raise_if_cancelled("rerender_page cancelled")
+            _emit_progress(0, total, f"rerender_page: starting {total} page(s)")
+            for idx, src in enumerate(source_paths, start=1):
+                _raise_if_cancelled(f"rerender_page cancelled before page {idx}/{total}")
+                page_label = os.path.basename(src) if use_basename_labels else src
+                try:
+                    page_res = await self._rerender_page_locked(
+                        image_path=src,
+                        output_dir=per_page_output_dirs[src],
+                        output_path=None,
+                        config_path=config_path,
+                        auto_scale_font=auto_scale_flag,
+                        apply_text_replacements=apply_repl_flag,
+                        draw_overlay=draw_overlay_flag,
+                        include_image_data=False,
+                    )
+                except (asyncio.CancelledError, PermissionError):
+                    raise
+                except Exception as exc:
+                    failed += 1
+                    issue_pages.append(
+                        {
+                            "name": os.path.basename(src),
+                            "source_path": src,
+                            "error": f"{type(exc).__name__}: {exc}",
+                        }
+                    )
+                    _emit_progress(
+                        idx,
+                        total,
+                        f"rerender_page: {idx}/{total} ({os.path.basename(src)}: failed)",
+                    )
+                    continue
+
+                succeeded += 1
+                out_p = page_res.get("output_path")
+                if isinstance(out_p, str) and out_p:
+                    out_d = os.path.dirname(os.path.abspath(out_p))
+                    out_d_key = _real_path_key(out_d)
+                    if out_d_key not in seen_out_dir_keys:
+                        seen_out_dir_keys.add(out_d_key)
+                        output_dirs.append(out_d)
+                if draw_overlay_flag and isinstance(page_res.get("overlay_path"), str):
+                    overlays_map[page_label] = page_res["overlay_path"]
+
+                for mf in page_res.get("missing_fonts") or []:
+                    if isinstance(mf, dict):
+                        pair = (str(mf.get("requested") or ""), str(mf.get("fallback") or ""))
+                        if pair not in seen_missing_fonts:
+                            seen_missing_fonts.add(pair)
+                            aggregated_missing_fonts.append(
+                                {"requested": pair[0], "fallback": pair[1]}
+                            )
+
+                issue_entry: Dict[str, Any] = {}
+                for diag_key in (
+                    "missing_fonts",
+                    "missing_glyphs",
+                    "overlapping_regions",
+                    "low_contrast_regions",
+                    "rewrapped_regions",
+                    "warnings",
+                ):
+                    val = page_res.get(diag_key)
+                    if val:
+                        issue_entry[diag_key] = val
+
+                if issue_entry:
+                    entry: Dict[str, Any] = {
+                        "name": os.path.basename(src),
+                        "source_path": src,
+                        "output_path": out_p,
+                    }
+                    if draw_overlay_flag and isinstance(page_res.get("overlay_path"), str):
+                        entry["overlay_path"] = page_res["overlay_path"]
+                    entry.update(issue_entry)
+                    issue_pages.append(entry)
+                else:
+                    clean_pages.append(page_label)
+
+                _emit_progress(
+                    idx,
+                    total,
+                    f"rerender_page: {idx}/{total} ({os.path.basename(src)})",
+                )
+
+        result: Dict[str, Any] = {
+            "batch": True,
+            "total": total,
+            "succeeded": succeeded,
+            "failed": failed,
+            "clean_count": len(clean_pages),
+            "issue_count": len(issue_pages),
+            "output_dir": output_dirs[0] if len(output_dirs) == 1 else None,
+            "output_dirs": output_dirs,
+            "clean_pages": clean_pages,
+            "issue_pages": issue_pages,
+            "elapsed_ms": int(round((time.perf_counter() - started) * 1000)),
+        }
+        if aggregated_missing_fonts:
+            result["missing_fonts"] = aggregated_missing_fonts
+        if draw_overlay_flag and overlays_map:
+            result["overlays"] = overlays_map
+        return result
 
     async def _rerender_page_locked(
         self,
@@ -5950,7 +6231,7 @@ class AgentPageService:
 
     def rerender_page(
         self,
-        image_path: str,
+        image_path: Optional[str] = None,
         output_dir: Optional[str] = None,
         output_path: Optional[str] = None,
         config_path: Optional[str] = None,
@@ -5958,6 +6239,7 @@ class AgentPageService:
         apply_text_replacements: bool = False,
         draw_overlay: bool = False,
         include_image_data: bool = False,
+        image_paths: Optional[Sequence[str]] = None,
     ) -> Dict[str, Any]:
         return self._run_async_coro(
             lambda: self.rerender_page_async(
@@ -5969,6 +6251,7 @@ class AgentPageService:
                 apply_text_replacements=apply_text_replacements,
                 draw_overlay=draw_overlay,
                 include_image_data=include_image_data,
+                image_paths=image_paths,
             )
         )
 
@@ -6205,12 +6488,14 @@ class AgentPageService:
         from manga_translator.manga_translator import MangaTranslator
 
         async with self._acquire_pipeline_lock():
+            _raise_if_cancelled("run_detect cancelled")
             translator = None
             unloaded = None
             total_pages = len(source_paths)
             _emit_progress(0, total_pages, f"run_detect: starting {total_pages} page(s)")
             try:
                 translator = MangaTranslator(params=translator_params)
+                _attach_translator_cancel_hook(translator)
                 prog_state = _attach_translator_progress_hooks(
                     translator, tool_name="run_detect", total_pages=total_pages
                 )
@@ -6231,6 +6516,7 @@ class AgentPageService:
                 failed = 0
 
                 for src in source_paths:
+                    _raise_if_cancelled("run_detect cancelled")
                     ctx = ctx_by_key.get(_real_path_key(src))
                     ctx_skipped = bool(getattr(ctx, "skipped", False)) if ctx is not None else False
                     ctx_error = (
@@ -6398,6 +6684,7 @@ class AgentPageService:
 
         async with self._acquire_pipeline_lock():
             async with self._acquire_render_lock():
+                _raise_if_cancelled("run_translate_from_boxes cancelled")
                 translator = None
                 unloaded = None
                 total_pages = len(source_paths)
@@ -6409,6 +6696,89 @@ class AgentPageService:
                 _emit_progress(0, total_pages, f"{tool_label}: starting {total_pages} page(s)")
                 preserved_bubble_masks: Dict[str, Any] = {}
                 captured_bubble_masks: Dict[str, str] = {}
+                completed_skip_contexts: Dict[str, Any] = {}
+                finalized_skip_keys: set[str] = set()
+
+                def _finalize_skip_translation_page_json(
+                    src_path: str,
+                    ctx_obj: Any,
+                    json_p: Optional[str],
+                    doc: Optional[Dict[str, Any]],
+                    img_key: Optional[str],
+                    p_data: Optional[Dict[str, Any]],
+                    json_indent: int,
+                ) -> Optional[Dict[str, Any]]:
+                    if (
+                        not json_p
+                        or doc is None
+                        or img_key is None
+                        or not isinstance(p_data, dict)
+                    ):
+                        return p_data
+                    s_key = _real_path_key(src_path)
+                    ctx_bubble = getattr(ctx_obj, "bubble_mask", None) if ctx_obj is not None else None
+                    bubble_b64 = (
+                        captured_bubble_masks.get(s_key)
+                        or (
+                            encode_single_channel_mask_b64(ctx_bubble)
+                            if ctx_bubble is not None
+                            else None
+                        )
+                        or preserved_bubble_masks.get(s_key)
+                    )
+                    needs_bubble_write = bool(bubble_b64 and not p_data.get("detect_bubble_mask"))
+                    needs_flag_fix = (
+                        p_data.get("skip_text_replacements") is not False
+                        or p_data.get("skip_font_scaling") is not False
+                    )
+                    desired_pending = bool(p_data.get("regions"))
+                    needs_pending_fix = (
+                        bool(p_data.get("skip_translation_pending", False)) != desired_pending
+                    )
+                    if not (needs_bubble_write or needs_flag_fix or needs_pending_fix):
+                        return p_data
+                    with self._json_io_lock:
+                        working_doc = copy.deepcopy(doc)
+                        if isinstance(working_doc.get(img_key), dict):
+                            if needs_bubble_write:
+                                working_doc[img_key]["detect_bubble_mask"] = bubble_b64
+                            working_doc[img_key]["skip_text_replacements"] = False
+                            working_doc[img_key]["skip_font_scaling"] = False
+                            if desired_pending:
+                                working_doc[img_key]["skip_translation_pending"] = True
+                            else:
+                                working_doc[img_key].pop("skip_translation_pending", None)
+                            _atomic_write_json(
+                                json_p, working_doc, indent=json_indent, backup=False
+                            )
+                            return working_doc[img_key]
+                    return p_data
+
+                def _flush_unfinalized_skip_pages() -> None:
+                    if not (skip_translation_flag and completed_skip_contexts):
+                        return
+                    for done_src in source_paths:
+                        done_key = _real_path_key(done_src)
+                        if done_key in completed_skip_contexts and done_key not in finalized_skip_keys:
+                            try:
+                                j_p, f_doc, i_key, p_dat, j_ind = self._read_page_json_safe(done_src)
+                                _finalize_skip_translation_page_json(
+                                    done_src,
+                                    completed_skip_contexts[done_key],
+                                    j_p,
+                                    f_doc,
+                                    i_key,
+                                    p_dat,
+                                    j_ind,
+                                )
+                                finalized_skip_keys.add(done_key)
+                            except Exception as fin_exc:
+                                logger.debug(
+                                    "Ignoring post-cancel skip_translation JSON cleanup error for %s: %s",
+                                    done_src,
+                                    fin_exc,
+                                )
+
                 if skip_translation_flag:
                     for src in source_paths:
                         _, _, _, pre_page_data, _ = self._read_page_json_safe(src)
@@ -6416,9 +6786,22 @@ class AgentPageService:
                             preserved_bubble_masks[_real_path_key(src)] = pre_page_data["detect_bubble_mask"]
                 try:
                     translator = MangaTranslator(params=translator_params)
+                    _attach_translator_cancel_hook(translator)
                     prog_state = _attach_translator_progress_hooks(
                         translator, tool_name=tool_label, total_pages=total_pages
                     )
+                    if skip_translation_flag:
+                        add_file_hook = getattr(translator, "add_file_completed_hook", None)
+                        if callable(add_file_hook):
+                            def _track_completed_skip_page(done_ctx: Any) -> None:
+                                img_name = getattr(done_ctx, "image_name", None)
+                                if img_name and not (
+                                    getattr(done_ctx, "translation_error", None)
+                                    or getattr(done_ctx, "error", None)
+                                ):
+                                    completed_skip_contexts[_real_path_key(str(img_name))] = done_ctx
+
+                            add_file_hook(_track_completed_skip_page)
                     # Snapshot ctx.bubble_mask before _run_text_rendering clears it to None, so even
                     # pages created without run_detect (e.g. edit_regions(add) / YOLO) retain bubble geometry.
                     if skip_translation_flag and callable(getattr(translator, "_run_text_rendering", None)):
@@ -6445,6 +6828,13 @@ class AgentPageService:
                         for c in (contexts or [])
                         if c is not None and getattr(c, "image_name", None)
                     }
+                    if skip_translation_flag:
+                        for c_key, c_obj in ctx_by_key.items():
+                            if not (
+                                getattr(c_obj, "translation_error", None)
+                                or getattr(c_obj, "error", None)
+                            ):
+                                completed_skip_contexts.setdefault(c_key, c_obj)
 
                     pages_out: list[Dict[str, Any]] = []
                     succeeded = 0
@@ -6452,6 +6842,7 @@ class AgentPageService:
                     failed = 0
 
                     for src in source_paths:
+                        _raise_if_cancelled("run_translate_from_boxes cancelled")
                         src_key = _real_path_key(src)
                         ctx = ctx_by_key.get(src_key)
                         ctx_skipped = bool(getattr(ctx, "skipped", False)) if ctx is not None else False
@@ -6471,50 +6862,11 @@ class AgentPageService:
                         # 1) Restore/persist detect_bubble_mask for deferred balloon_fill rerender.
                         # 2) Clear false skip_text_replacements=True stamped by _save_text_to_file on Renderer.none
                         #    and keep skip_font_scaling=False until the final translated render runs.
-                        if (
-                            skip_translation_flag
-                            and not ctx_error
-                            and json_path
-                            and full_doc is not None
-                            and image_key is not None
-                            and isinstance(page_data, dict)
-                        ):
-                            ctx_bubble = getattr(ctx, "bubble_mask", None) if ctx is not None else None
-                            bubble_b64 = (
-                                captured_bubble_masks.get(src_key)
-                                or (
-                                    encode_single_channel_mask_b64(ctx_bubble)
-                                    if ctx_bubble is not None
-                                    else None
-                                )
-                                or preserved_bubble_masks.get(src_key)
+                        if skip_translation_flag and not ctx_error:
+                            page_data = _finalize_skip_translation_page_json(
+                                src, ctx, json_path, full_doc, image_key, page_data, indent
                             )
-                            needs_bubble_write = bool(bubble_b64 and not page_data.get("detect_bubble_mask"))
-                            needs_flag_fix = (
-                                page_data.get("skip_text_replacements") is not False
-                                or page_data.get("skip_font_scaling") is not False
-                            )
-                            desired_pending = bool(page_data.get("regions"))
-                            needs_pending_fix = (
-                                bool(page_data.get("skip_translation_pending", False))
-                                != desired_pending
-                            )
-                            if needs_bubble_write or needs_flag_fix or needs_pending_fix:
-                                with self._json_io_lock:
-                                    working_doc = copy.deepcopy(full_doc)
-                                    if isinstance(working_doc.get(image_key), dict):
-                                        if needs_bubble_write:
-                                            working_doc[image_key]["detect_bubble_mask"] = bubble_b64
-                                        working_doc[image_key]["skip_text_replacements"] = False
-                                        working_doc[image_key]["skip_font_scaling"] = False
-                                        if desired_pending:
-                                            working_doc[image_key]["skip_translation_pending"] = True
-                                        else:
-                                            working_doc[image_key].pop("skip_translation_pending", None)
-                                        _atomic_write_json(
-                                            json_path, working_doc, indent=indent, backup=False
-                                        )
-                                        page_data = working_doc[image_key]
+                            finalized_skip_keys.add(src_key)
 
                         out_path = None
                         if not skip_translation_flag and not ctx_error and ctx is not None:
@@ -6580,6 +6932,7 @@ class AgentPageService:
                             f"{tool_label}: completed ({succeeded} ok, {skipped} skipped, {failed} failed)",
                         )
                 finally:
+                    _flush_unfinalized_skip_pages()
                     if translator is not None:
                         await _cleanup_translator_tasks(translator)
                     if unload_flag:
@@ -6710,6 +7063,7 @@ class AgentPageService:
                     mask_pixels = 0
                     backup_path: Optional[str] = None
 
+                    _raise_if_cancelled("re_inpaint_page cancelled")
                     _emit_progress(0, 3, f"re_inpaint_page: refining mask ({os.path.basename(source_path)})")
                     if not inpaint_blocks:
                         # All boxes removed: delete stale inpainted base & clear mask so clean artwork is restored.
@@ -6807,6 +7161,7 @@ class AgentPageService:
                                 is_caller_config=bool(config_path),
                             )
                             translator = MangaTranslator(params=translator_params)
+                            _attach_translator_cancel_hook(translator)
 
                             ctx = Context()
                             ctx.input = source_pil
@@ -6898,6 +7253,7 @@ class AgentPageService:
                             ctx.mask = refined_mask
                             mask_pixels = int(np.count_nonzero(refined_mask))
 
+                            _raise_if_cancelled("re_inpaint_page cancelled before inpainting")
                             _emit_progress(1, 3, f"re_inpaint_page: inpainting ({os.path.basename(source_path)})")
                             if mask_pixels > 0:
                                 inpainted_rgb = await translator._run_inpainting(cfg, ctx)
@@ -6906,6 +7262,8 @@ class AgentPageService:
                                 inpainted_rgb = np.asarray(inpainted_rgb, dtype=np.uint8)
                             else:
                                 inpainted_rgb = source_rgb
+
+                            _raise_if_cancelled("re_inpaint_page cancelled after inpainting")
 
                             inpainted_path = target_inpainted_path
                             os.makedirs(os.path.dirname(os.path.abspath(inpainted_path)), exist_ok=True)
@@ -6957,6 +7315,7 @@ class AgentPageService:
                                 pass
 
                     # Immediately re-render using the fresh inpainted base & current regions/overlays
+                    _raise_if_cancelled("re_inpaint_page cancelled before rerender")
                     _emit_progress(2, 3, f"re_inpaint_page: re-rendering ({os.path.basename(source_path)})")
                     rerender_res = await self.rerender_page_async(
                         image_path=source_path,

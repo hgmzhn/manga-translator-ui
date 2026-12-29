@@ -5,7 +5,7 @@
 ## 特性概览
 
 - **零额外依赖**：标准库实现 UTF-8 JSON-RPC 2.0 over stdio（OS fd 级隔离 `stdout`，不受 `colorama` / `tqdm` / Qt / Windows 代码页干扰），现有虚拟环境开箱即用。
-- **按需显存、进度心跳与配置热重载**：Phase 1（6 个工具）0 GPU 显存占用；Phase 2（4 个 AI 管线工具）强制串行执行，支持 MCP 标准 `notifications/progress` 逐页/分阶段进度心跳（客户端传 `_meta.progressToken` 时防大批量超时）、`.env` 按文件 `mtime` 自动热重载（桌面端改完 API Key 无需重启 MCP，且不覆盖外部显式注入的环境变量），以及 `unload_after=true` / `unload_models` 显式释放 GPU 显存（适配 780M 共享显存 / 8GB 显卡）。
+- **按需显存、进度心跳、协作式取消与配置热重载**：Phase 1（6 个工具）0 GPU 显存占用；Phase 2（4 个 AI 管线工具）强制串行执行，支持 MCP 标准 `notifications/progress` 逐页/分阶段进度心跳（客户端传 `_meta.progressToken` 时防大批量超时）、标准 `notifications/cancelled` 协作式取消（后台读线程实时接收取消信号与 `ping` 心跳，在当前步骤/页间隙安全中止并保留已完成页成果）、`.env` 按文件 `mtime` 自动热重载（桌面端改完 API Key 无需重启 MCP，且不覆盖外部显式注入的环境变量），以及 `unload_after=true` / `unload_models` 显式释放 GPU 显存（适配 780M 共享显存 / 8GB 显卡）。
 - **无损工程兼容**：完整保留 `mask_raw`、`mask_is_refined`、`detect_only`、`detect_*` 缓存、`paint_overlay`、`stamp_overlay`、`paste_overlays`、局部富文本样式（`translation_rich`）与原文件缩进，改完自动维护 `translation_map.json` 和 `last_export_dir`，永不覆写原图 / `inpainted` / `editor_base`。
 - **路径沙箱**：支持通过 `--allowed-roots` 或环境变量 `MTU_MCP_ALLOWED_ROOTS` 将漫画与配置读写严格限制在指定目录内（防 `..` 越界与符号链接逃逸）；其中 `manage_glossary` 按设计限定在软件自身 `<app_dir>/dict/` 目录下管理用户术语表（自动排除 7 个系统内部模板且禁止符号链接），方便用户在开启 `--allowed-roots` 后仍能正常维护术语表。
 - **标准工具注解与轻量视觉**：所有工具均带 MCP `ToolAnnotations`（只读工具标 `readOnlyHint=true`，便于客户端自动放行）；`inspect_page` 支持 `crop_region_id` / `crop_bbox` 局部放大看清小字或核对溢字，内联预览默认使用白底 1280px JPEG（体积比 PNG 缩小 5~8 倍）。
@@ -47,7 +47,7 @@ python -m manga_translator.mcp_server --print-config --allowed-roots "D:/manga"
 | `get_book_texts` | 一次性导出整本精简文本视图（页码 + `#id` + 原文 + `\n` 译文 + `estimated_line_count`），极省 Token，适合整本称呼/术语/语气校对。 |
 | `inspect_page` | 读取单页结构化区域详情，并在 `manga_translator_work/mcp_previews/` 自动生成高对比度 `#0, #1, ...` 编号叠加预览图；支持 `crop_region_id` / `crop_bbox` 局部裁剪放大（长边 1280px，看清极小字/注音/气泡溢字）以及 `include_image_data=true` 内联返回轻量 JPEG。 |
 | `edit_regions` | 原子批量增、删、改区域（`region_id` 统一按批前索引计算）；改译文时对富文本做最小 diff 同步以保留未改动字的样式/Ruby/纵中横；支持简化 `bbox`、`#RRGGBB` / `[r,g,b]` 颜色、`replace_text` 及自动 `.bak` 备份。 |
-| `rerender_page` | 复用已有 `inpainted` 底图及画笔/印章/贴片层执行 Qt 离屏秒级重渲，像素与桌面编辑器一致；当 `auto_scale_font=true` 或 `apply_text_replacements=true` 时自动把算出的字号、气泡渲染框、替换文本与富文本样式无损回写 `_translations.json`（与桌面编辑器和后续局部重渲完全同步），并同步更新 `translation_map.json` 与 `last_export_dir`；若配置的主字体/框外字体或区域字体缺失并回退到默认字体，会在返回结果中通过 `missing_fonts` 与 `warnings` 明确告警。 |
+| `rerender_page` | 复用已有 `inpainted` 底图及画笔/印章/贴片层执行 Qt 离屏秒级重渲，像素与桌面编辑器一致；支持单页（`image_path`）或批量多页（`image_paths`，一次出完多页并返回精简汇总及仅包含告警/报错页的 `issue_pages` 清单）。当 `auto_scale_font=true` 或 `apply_text_replacements=true` 时自动把算出的字号、气泡渲染框、替换文本与富文本样式无损回写 `_translations.json`（与桌面编辑器和后续局部重渲完全同步），并同步更新 `translation_map.json` 与 `last_export_dir`；若配置的主字体/框外字体或区域字体缺失、缺字、重框或对比度过低，会在返回结果中通过 `missing_fonts`、`missing_glyphs`、`overlapping_regions`、`low_contrast_regions` 与 `warnings` 明确告警。 |
 | `manage_glossary` | 列出（`list`）、读取（`read`）、新建（`create`）或原子合并（`merge`）`<app_dir>/dict/` 目录下的用户提示词与术语表（`.yaml` / `.yml` / `.json`，自动排除系统内部模板并防路径逃逸/符号链接），让外部 Agent 直接复用 `system_prompt` 翻译规范与术语表并在翻译后自动沉淀新词。 |
 
 ### Phase 2：分阶段 AI 管线与显存管理
