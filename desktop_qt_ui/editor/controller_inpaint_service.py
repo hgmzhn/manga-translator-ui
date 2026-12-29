@@ -439,6 +439,8 @@ class EditorControllerInpaintService:
         if source_shape is not None:
             return source_shape
         mask = self.model.get_refined_mask()
+        if mask is None and hasattr(self.model, "get_raw_mask"):
+            mask = self.model.get_raw_mask()
         if mask is not None:
             array = np.asarray(mask)
             if array.ndim == 3:
@@ -457,7 +459,7 @@ class EditorControllerInpaintService:
             {
                 int(index)
                 for index in region_indices or []
-                if isinstance(index, int) and 0 <= index < len(regions)
+                if isinstance(index, int) and not isinstance(index, bool) and 0 <= index < len(regions)
             }
         )
         if not indexes:
@@ -469,20 +471,12 @@ class EditorControllerInpaintService:
             return False
 
         selected = [regions[index] for index in indexes]
-        current_mask = normalize_mask_for_shape(self.model.get_refined_mask(), shape)
-        region_mask = build_regions_mask(
-            selected,
-            shape,
-            whole_box=whole_box,
-            source_shape=self._source_image_shape(),
-        )
-        if not np.any(region_mask):
-            return False
-
         # 只增不减：抹字与整框涂抹都不会擦掉用户已有的蒙版笔画。
         # 已有蒙版可能是别的分辨率（导入的旧蒙版），这里统一到源图尺寸，
         # 保证后续修复请求里图片和蒙版同一坐标空间。
         existing_mask = self.model.get_refined_mask()
+        if existing_mask is None and hasattr(self.model, "get_raw_mask"):
+            existing_mask = self.model.get_raw_mask()
         current_mask = normalize_mask_for_shape(existing_mask, shape)
         region_mask = build_regions_mask(
             selected,
@@ -499,8 +493,6 @@ class EditorControllerInpaintService:
 
         # 不传 repair_mask：replace_masks 会把它扩展到整个相连蒙版块，
         # 一次小改动就会连带重修大片旧区域。普通 delta 已经覆盖新增像素。
-        from editor.commands import MaskEditCommand
-
         command = MaskEditCommand(self.model, current_mask, new_mask)
         self.controller.execute_command(command)
         return True

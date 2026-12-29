@@ -1447,12 +1447,13 @@ class GraphicsViewInputMixin:
 
             half_width = rect_width / 2
             half_height = rect_height / 2
-            relative_points = [
+            unrotated_relative_points = [
                 (-half_width, -half_height),
                 (half_width, -half_height),
                 (half_width, half_height),
                 (-half_width, half_height),
             ]
+            relative_points = list(unrotated_relative_points)
 
             if template_angle != 0:
                 import math
@@ -1474,6 +1475,16 @@ class GraphicsViewInputMixin:
             for point in scene_points:
                 image_point = inverse_transform.map(point)
                 image_points.append([image_point.x(), image_point.y()])
+
+            if template_angle != 0:
+                unrotated_image_points = []
+                for x, y in unrotated_relative_points:
+                    img_pt = inverse_transform.map(
+                        QPointF(rect_center_x + x, rect_center_y + y)
+                    )
+                    unrotated_image_points.append([img_pt.x(), img_pt.y()])
+            else:
+                unrotated_image_points = image_points
 
             center_scene = QPointF(rect_center_x, rect_center_y)
             center_image = inverse_transform.map(center_scene)
@@ -1554,8 +1565,8 @@ class GraphicsViewInputMixin:
                 "texts": [""],
                 "translation": "",
                 "translation_raw": "",
-                "polygons": [image_points],
-                "lines": [image_points],
+                "polygons": [unrotated_image_points],
+                "lines": [unrotated_image_points],
                 "white_frame_rect_local": white_frame_rect_local,
                 "has_custom_white_frame": True,
                 "center": [cx, cy],

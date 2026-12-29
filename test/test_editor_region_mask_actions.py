@@ -1,16 +1,12 @@
 """右键“抹字 / 整框涂抹蒙版”两个动作的测试。"""
 
+import _bootstrap  # noqa: F401, I001
+
 import logging
-import sys
-from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
-
-ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT))
-sys.path.insert(0, str(ROOT / "desktop_qt_ui"))
 
 from editor.commands import MaskEditCommand  # noqa: E402
 from editor.controller_inpaint_service import (  # noqa: E402
@@ -22,6 +18,7 @@ from editor.mask_region import (  # noqa: E402
     normalize_mask_for_shape,
     region_bounds,
     region_frame_bounds,
+    region_frame_polygon_world,
 )
 
 SHAPE = (100, 120)
@@ -484,3 +481,103 @@ def test_local_rect_from_quad_keeps_unrotated_size():
     assert frame == pytest.approx(text)
     assert round(frame[2] - frame[0]) == 40
     assert round(frame[3] - frame[1]) == 80
+
+
+def test_whole_box_fills_exact_45deg_rotated_rect_without_aabb_bloat():
+    """45° 细长旋转框整框涂抹必须只填倾斜矩形本身，不能误抹 AABB 角落的正常画面。"""
+    region = {
+        "center": [100.0, 100.0],
+        "angle": 45.0,
+        "white_frame_rect_local": [-50.0, -8.0, 50.0, 8.0],
+        "has_custom_white_frame": True,
+    }
+    mask = build_regions_mask([region], (200, 200), whole_box=True)
+
+    # 旋转后框沿主对角线 (y = x) 延伸：对角线上在框内，副对角线（AABB 角落）必须在框外
+    assert mask[100, 100] == 255
+    assert mask[128, 128] == 255
+    assert mask[72, 72] == 255
+    assert mask[72, 128] == 0
+    assert mask[128, 72] == 0
+
+
+def test_whole_box_fills_exact_perspective_trapezoid_quad():
+    """透视梯形白框（自定义与自动渲染透视框）整框涂抹必须严格贴合梯形，不能涂坏斜边外画面。"""
+    # 局部坐标上窄下宽的梯形：上边 x in [-10, 10], y=-40；下边 x in [-50, 50], y=40
+    trapezoid = [[-10.0, -40.0], [10.0, -40.0], [50.0, 40.0], [-50.0, 40.0]]
+    for field, has_custom in (
+        ("white_frame_quad_local", True),
+        ("render_box_quad_local", False),
+    ):
+        region = {
+            "center": [100.0, 100.0],
+            "angle": 0.0,
+            field: trapezoid,
+            "has_custom_white_frame": has_custom,
+        }
+        poly = region_frame_polygon_world(region)
+        assert poly is not None and len(poly) == 4
+        mask = build_regions_mask([region], (200, 200), whole_box=True)
+        # 梯形内部被涂满
+        assert mask[100, 100] == 255
+        assert mask[130, 65] == 255
+        assert mask[130, 135] == 255
+        # 上部两侧位于外接矩形内但在梯形斜边外，必须保持 0
+        assert mask[65, 65] == 0
+        assert mask[65, 135] == 0
+
+
+def test_whole_box_respects_render_box_priority_and_missing_center():
+    """普通未拖框区域优先跟随 render_box_rect_local（忽略残留自定义框），并兼容无 center 旧工程。"""
+    region = {
+        "lines": [[[80.0, 80.0], [120.0, 80.0], [120.0, 120.0], [80.0, 120.0]]],
+        # 故意不写 center（旧工程），且写一个不应生效的残留 white_frame_rect_local
+        "has_custom_white_frame": False,
+        "white_frame_rect_local": [-90.0, -90.0, -70.0, -70.0],
+        "render_box_rect_local": [30.0, -20.0, 70.0, 20.0],
+    }
+    mask = build_regions_mask([region], (200, 200), whole_box=True)
+
+    # lines 中心为 (100, 100)，render_box 落在 x=[130, 170], y=[80, 120]
+    assert mask[100, 150] == 255
+    assert mask[20, 20] == 0   # 残留 white_frame 不应生效
+    assert mask[100, 100] == 0  # 未退回到旧 lines
+
+
+def test_erase_text_rotates_stored_unrotated_lines_by_region_angle():
+    """按全库契约 lines 存未旋转坐标，带 angle 时抹字必须旋回世界坐标而非涂在未旋转位置。"""
+    # 未旋转时是居中于 (100, 100) 的 80×16 横条；angle=90° 后真实文字在图上是 16×80 竖条
+    region = {
+        "lines": [[[60.0, 92.0], [140.0, 92.0], [140.0, 108.0], [60.0, 108.0]]],
+        "center": [100.0, 100.0],
+        "angle": 90.0,
+    }
+    mask = build_regions_mask([region], (200, 200), whole_box=False)
+
+    # 旋转 90° 后的竖条区域 (x=100, y=65..135) 必须被抹掉
+    assert mask[70, 100] == 255
+    assert mask[130, 100] == 255
+    # 未旋转前的横条两端 (x=70/130, y=100) 不能被误抹
+    assert mask[100, 70] == 0
+    assert mask[100, 130] == 0
+
+
+def test_whole_box_scales_rotated_quad_accurately_across_resolutions():
+    """非等比跨分辨率缩放时，旋转/透视框应在世界坐标缩放而不是先缩局部再旋转。"""
+    region = {
+        "center": [100.0, 100.0],
+        "angle": 90.0,
+        "white_frame_rect_local": [-40.0, -10.0, 40.0, 10.0],
+        "has_custom_white_frame": True,
+    }
+    # 源图 (200, 200) -> 蒙版 (100, 400): scale_y=0.5, scale_x=2.0
+    # 源世界框为 x=[90, 110], y=[60, 140] -> 缩放后应落在 x=[180, 220], y=[30, 70]
+    mask = build_regions_mask(
+        [region], (100, 400), whole_box=True, source_shape=(200, 200)
+    )
+    assert mask[50, 200] == 255
+    assert mask[35, 200] == 255
+    assert mask[65, 200] == 255
+    # 若错在局部坐标先乘 (scale_x, scale_y) 再转 90°，宽/高会互换导致 y=[10, 90] 误涂
+    assert mask[15, 200] == 0
+    assert mask[85, 200] == 0

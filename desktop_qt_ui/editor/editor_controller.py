@@ -1811,7 +1811,7 @@ class EditorController(QObject):
         return self.inpaint_service.mask_regions(region_indices, whole_box=False)
 
     def mask_whole_regions(self, region_indices: list) -> bool:
-        """整框涂抹：把选中区域的外接矩形整块并入蒙版。"""
+        """整框涂抹：把选中区域的当前白框区域（含旋转框与透视框）整块并入蒙版。"""
         return self.inpaint_service.mask_regions(region_indices, whole_box=True)
 
     @staticmethod

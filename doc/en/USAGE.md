@@ -417,7 +417,7 @@ If you want to adjust the result after translation:
 - Right-click blank canvas space and choose `Add Text Box`, then drag with the left mouse button to draw the new text box.
 - With the selection tool active, drag from blank canvas space with the left mouse button to box-select multiple text boxes.
 - Right-click a text box and choose `Erase Text in Region` to add the original text area to the mask so the inpainter removes it; the translation is kept.
-- Right-click a text box and choose `Mask Whole Region Box` to add the bounding rectangle of the box's **current white frame** to the mask, bubble outlines inside it included. The rectangle follows the frame after you drag or resize it, which suits repainting the whole block.
+- Right-click a text box and choose `Mask Whole Region Box` to add the box's **current white frame** area (including rotated and perspective boxes) to the mask, bubble outlines inside it included. The mask follows the frame after you drag, resize, rotate, or perspective-warp it, which suits repainting the whole block.
 
 Shortcuts:
 

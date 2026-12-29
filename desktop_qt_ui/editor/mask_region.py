@@ -9,6 +9,118 @@ import cv2
 import numpy as np
 
 from .document_state import normalize_binary_mask, resize_mask_nearest
+from .region_geometry_state import RegionGeometryState, is_quad_like
+
+
+def _finite_angle(region_data: dict[str, Any]) -> float:
+    try:
+        angle = float(region_data.get("angle") or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+    return angle if math.isfinite(angle) else 0.0
+
+
+def _lines_world_polygons(region_data: dict[str, Any]) -> list[np.ndarray]:
+    """Return finite line polygons in world/image coordinates.
+
+    Matches ``TextBlock.to_dict()`` / ``RegionGeometryState`` convention:
+    ``region_data["lines"]`` stores unrotated polygons and must be rotated by
+    ``+angle`` around the lines' bounding-rect center to recover image pixels.
+    """
+    if not isinstance(region_data, dict):
+        return []
+    raw_lines = region_data.get("lines")
+    if not raw_lines:
+        return []
+
+    parsed: list[np.ndarray] = []
+    try:
+        arr = np.asarray(raw_lines, dtype=np.float64)
+    except (TypeError, ValueError):
+        # Support ragged per-line polygon vertex counts cleanly
+        arr = None
+
+    if arr is not None and arr.ndim == 2 and arr.shape[1] == 2:
+        if arr.shape[0] >= 3 and np.all(np.isfinite(arr)):
+            parsed.append(arr)
+    elif arr is not None and arr.ndim == 3 and arr.shape[2] == 2:
+        for poly in arr:
+            if poly.shape[0] >= 3 and np.all(np.isfinite(poly)):
+                parsed.append(poly)
+    else:
+        for poly in raw_lines:
+            try:
+                poly_arr = np.asarray(poly, dtype=np.float64)
+            except (TypeError, ValueError):
+                continue
+            if poly_arr.ndim == 2 and poly_arr.shape[1] == 2 and poly_arr.shape[0] >= 3 and np.all(np.isfinite(poly_arr)):
+                parsed.append(poly_arr)
+
+    if not parsed:
+        return []
+
+    angle = _finite_angle(region_data)
+    if abs(angle) <= 1e-6:
+        return parsed
+
+    all_vertices = np.vstack(parsed).astype(np.float32)
+    if len(all_vertices) >= 3:
+        (cx, cy), _, _ = cv2.minAreaRect(all_vertices)
+    else:
+        cx = float(np.mean(all_vertices[:, 0]))
+        cy = float(np.mean(all_vertices[:, 1]))
+
+    rad = math.radians(angle)
+    cos_a, sin_a = math.cos(rad), math.sin(rad)
+    rotated: list[np.ndarray] = []
+    for poly in parsed:
+        dx = poly[:, 0] - cx
+        dy = poly[:, 1] - cy
+        wx = cx + dx * cos_a - dy * sin_a
+        wy = cy + dx * sin_a + dy * cos_a
+        rotated.append(np.column_stack((wx, wy)))
+    return rotated
+
+
+def _rasterize_world_polygons(
+    polygons: list[np.ndarray],
+    shape: tuple[int, int],
+    *,
+    expand_px: int = 0,
+    scale_x: float = 1.0,
+    scale_y: float = 1.0,
+) -> np.ndarray:
+    height, width = (int(shape[0]), int(shape[1]))
+    result = np.zeros((max(0, height), max(0, width)), dtype=np.uint8)
+    if result.size == 0 or not polygons:
+        return result
+
+    scaled_polys: list[np.ndarray] = []
+    for poly in polygons:
+        pts = np.asarray(poly, dtype=np.float64)
+        if pts.ndim != 2 or pts.shape[1] != 2 or pts.shape[0] < 3 or not np.all(np.isfinite(pts)):
+            continue
+        if scale_x != 1.0 or scale_y != 1.0:
+            pts = pts.copy()
+            pts[:, 0] *= scale_x
+            pts[:, 1] *= scale_y
+        int_pts = np.rint(pts).astype(np.int32)
+        if len(np.unique(int_pts, axis=0)) >= 3:
+            scaled_polys.append(int_pts)
+
+    if not scaled_polys:
+        return result
+    cv2.fillPoly(result, scaled_polys, 255)
+
+    expand_px = max(0, int(expand_px))
+    if expand_px:
+        kernel_size = expand_px * 2 + 1
+        kernel = cv2.getStructuringElement(
+            cv2.MORPH_ELLIPSE,
+            (kernel_size, kernel_size),
+        )
+        result = cv2.dilate(result, kernel)
+    return result
 
 
 def normalize_mask_for_shape(mask: Any, shape: tuple[int, int]) -> np.ndarray:
@@ -25,48 +137,22 @@ def normalize_mask_for_shape(mask: Any, shape: tuple[int, int]) -> np.ndarray:
 
 
 def build_region_mask(
-    region_data: dict[str, Any], shape: tuple[int, int], expand_px: int = 0
+    region_data: dict[str, Any],
+    shape: tuple[int, int],
+    expand_px: int = 0,
+    *,
+    scale_x: float = 1.0,
+    scale_y: float = 1.0,
 ) -> np.ndarray:
     """Build a binary image mask for the source polygons in one text region."""
-    height, width = (int(shape[0]), int(shape[1]))
-    result = np.zeros((max(0, height), max(0, width)), dtype=np.uint8)
-    if result.size == 0 or not isinstance(region_data, dict):
-        return result
-
-    lines = region_data.get("lines", [])
-    try:
-        lines_array = np.asarray(lines, dtype=np.float32)
-    except (TypeError, ValueError):
-        return result
-
-    if lines_array.ndim == 2:
-        lines_array = lines_array[None, ...]
-    if lines_array.ndim != 3 or lines_array.shape[2] != 2:
-        return result
-
-    polygons = []
-    for line in lines_array:
-        if line.shape[0] < 3 or not np.all(np.isfinite(line)):
-            continue
-        points = np.rint(line).astype(np.int32)
-        points[:, 0] = np.clip(points[:, 0], 0, max(width - 1, 0))
-        points[:, 1] = np.clip(points[:, 1], 0, max(height - 1, 0))
-        if len(np.unique(points, axis=0)) >= 3:
-            polygons.append(points)
-
-    if not polygons:
-        return result
-    cv2.fillPoly(result, polygons, 255)
-
-    expand_px = max(0, int(expand_px))
-    if expand_px:
-        kernel_size = expand_px * 2 + 1
-        kernel = cv2.getStructuringElement(
-            cv2.MORPH_ELLIPSE,
-            (kernel_size, kernel_size),
-        )
-        result = cv2.dilate(result, kernel)
-    return result
+    polygons = _lines_world_polygons(region_data)
+    return _rasterize_world_polygons(
+        polygons,
+        shape,
+        expand_px=expand_px,
+        scale_x=scale_x,
+        scale_y=scale_y,
+    )
 
 
 def collect_region_points(region_data: dict[str, Any]) -> list[tuple[float, float]]:
@@ -147,140 +233,89 @@ def local_rect_from_quad(
     return [-half_w, -half_h, half_w, half_h]
 
 
-def region_frame_bounds(
+def region_frame_polygon_world(
     region_data: dict[str, Any],
-) -> tuple[float, float, float, float] | None:
-    """Bounding box of the *visible* white frame in image coordinates.
+) -> list[tuple[float, float]] | None:
+    """Return the *visible* white frame polygon (rect, rotated rect, or perspective quad) in image coordinates.
 
-    白框被拖动/缩放后只会改写 ``white_frame_rect_local`` / ``white_frame_quad_local``，
-    ``lines`` 仍是 OCR 时的文字顶点。整框涂抹要跟随用户看到的框，所以这里单独解析
-    白框并把本地坐标按 ``center`` 与 ``angle`` 换算回图像坐标。
+    Delegates to ``RegionGeometryState.from_region_data`` so ``has_custom_white_frame``,
+    ``white_frame_quad_local``, ``white_frame_rect_local``, ``render_box_quad_local``,
+    ``render_box_rect_local``, and missing-``center`` legacy fallback stay 1-for-1 with the editor.
     """
     if not isinstance(region_data, dict):
         return None
 
-    local_points: list[tuple[float, float]] | None = None
-    quad = region_data.get("white_frame_quad_local")
-    if isinstance(quad, (list, tuple)) and len(quad) >= 4:
-        try:
-            local_points = [(float(point[0]), float(point[1])) for point in quad[:4]]
-        except (TypeError, ValueError, IndexError):
-            local_points = None
-
-    if local_points is None:
-        frame = region_data.get("white_frame_rect_local")
-        if isinstance(frame, (list, tuple)) and len(frame) == 4:
-            try:
-                left, top, right, bottom = (float(value) for value in frame)
-            except (TypeError, ValueError):
-                return None
-            local_points = [
-                (left, top),
-                (right, top),
-                (right, bottom),
-                (left, bottom),
-            ]
-
-    if local_points is None:
+    geo = RegionGeometryState.from_region_data(region_data)
+    local_poly = geo.white_frame_polygon_local()
+    if local_poly is None:
+        persp = region_data.get("perspective_quad")
+        if is_quad_like(persp):
+            pts = [(float(p[0]), float(p[1])) for p in persp[:4]]
+            if all(math.isfinite(x) and math.isfinite(y) for x, y in pts):
+                return pts
         return None
 
-    center = region_data.get("center")
-    try:
-        center_x, center_y = float(center[0]), float(center[1])
-    except (TypeError, ValueError, IndexError):
-        return None
+    world_pts: list[tuple[float, float]] = []
+    for lx, ly in local_poly:
+        wx, wy = geo.local_to_world(float(lx), float(ly))
+        if not (math.isfinite(wx) and math.isfinite(wy)):
+            return None
+        world_pts.append((float(wx), float(wy)))
+    return world_pts if len(world_pts) >= 3 else None
 
-    try:
-        angle = float(region_data.get("angle") or 0.0)
-    except (TypeError, ValueError):
-        angle = 0.0
-    if angle:
-        radians = math.radians(angle)
-        cos_a, sin_a = math.cos(radians), math.sin(radians)
-    else:
-        cos_a, sin_a = 1.0, 0.0
 
-    xs = []
-    ys = []
-    for local_x, local_y in local_points:
-        xs.append(center_x + local_x * cos_a - local_y * sin_a)
-        ys.append(center_y + local_x * sin_a + local_y * cos_a)
-    if not xs:
+def region_frame_bounds(
+    region_data: dict[str, Any],
+) -> tuple[float, float, float, float] | None:
+    """Axis-aligned bounding box of the *visible* white frame in image coordinates."""
+    world_pts = region_frame_polygon_world(region_data)
+    if not world_pts:
         return None
+    xs = [pt[0] for pt in world_pts]
+    ys = [pt[1] for pt in world_pts]
     return min(xs), min(ys), max(xs), max(ys)
 
 
 def build_region_rect_mask(
-    region_data: dict[str, Any], shape: tuple[int, int], expand_px: int = 0
+    region_data: dict[str, Any],
+    shape: tuple[int, int],
+    expand_px: int = 0,
+    *,
+    scale_x: float = 1.0,
+    scale_y: float = 1.0,
 ) -> np.ndarray:
-    """Fill the whole visible box of one region (box mode).
+    """Fill the exact visible white frame of one region (rect, rotated rect, or perspective quad).
 
-    Prefers the current white frame so dragging or resizing the box is honoured;
-    falls back to the text-line bounding box for regions without a frame.
+    Prefers ``RegionGeometryState``'s visible white frame so dragging, resizing, rotating,
+    or perspective-warping the box is honoured; falls back to the region bounding box
+    only when no frame polygon exists.
     """
-    height, width = (int(shape[0]), int(shape[1]))
-    result = np.zeros((max(0, height), max(0, width)), dtype=np.uint8)
-    bounds = region_frame_bounds(region_data) or region_bounds(region_data)
-    if result.size == 0 or bounds is None:
-        return result
+    world_poly = region_frame_polygon_world(region_data)
+    if world_poly is not None:
+        return _rasterize_world_polygons(
+            [np.asarray(world_poly, dtype=np.float64)],
+            shape,
+            expand_px=expand_px,
+            scale_x=scale_x,
+            scale_y=scale_y,
+        )
+
+    bounds = region_bounds(region_data)
+    if bounds is None:
+        height, width = (int(shape[0]), int(shape[1]))
+        return np.zeros((max(0, height), max(0, width)), dtype=np.uint8)
 
     x1, y1, x2, y2 = bounds
-    expand_px = max(0, int(expand_px))
-    left = int(np.floor(x1)) - expand_px
-    top = int(np.floor(y1)) - expand_px
-    right = int(np.ceil(x2)) + expand_px
-    bottom = int(np.ceil(y2)) + expand_px
-    left = max(0, left)
-    top = max(0, top)
-    right = min(width - 1, right)
-    bottom = min(height - 1, bottom)
-    if right <= left or bottom <= top:
-        return result
-    cv2.rectangle(result, (left, top), (right, bottom), 255, thickness=-1)
-    return result
-
-
-def scale_region_geometry(
-    region_data: dict[str, Any], scale_x: float, scale_y: float
-) -> dict[str, Any]:
-    """Return a copy of ``region_data`` with raster coordinates scaled."""
-    if not isinstance(region_data, dict):
-        return region_data
-    scaled = dict(region_data)
-    frame = region_data.get("white_frame_rect_local")
-    if frame is not None:
-        try:
-            left, top, right, bottom = (float(value) for value in frame)
-            scaled["white_frame_rect_local"] = [
-                left * scale_x,
-                top * scale_y,
-                right * scale_x,
-                bottom * scale_y,
-            ]
-        except (TypeError, ValueError):
-            scaled.pop("white_frame_rect_local", None)
-    for key in ("lines", "polygons"):
-        polygons = region_data.get(key)
-        if not polygons:
-            continue
-        copied = []
-        for polygon in polygons:
-            points = []
-            for point in polygon:
-                try:
-                    points.append([float(point[0]) * scale_x, float(point[1]) * scale_y])
-                except (TypeError, ValueError, IndexError):
-                    continue
-            if points:
-                copied.append(points)
-        if copied:
-            scaled[key] = copied
-    center = region_data.get("center")
-    try:
-        scaled["center"] = [float(center[0]) * scale_x, float(center[1]) * scale_y]
-    except (TypeError, ValueError, IndexError):
-        pass
-    return scaled
+    fallback_poly = np.array(
+        [[x1, y1], [x2, y1], [x2, y2], [x1, y2]], dtype=np.float64
+    )
+    return _rasterize_world_polygons(
+        [fallback_poly],
+        shape,
+        expand_px=expand_px,
+        scale_x=scale_x,
+        scale_y=scale_y,
+    )
 
 
 def build_regions_mask(
@@ -293,17 +328,18 @@ def build_regions_mask(
 ) -> np.ndarray:
     """Union mask for several regions.
 
-    ``whole_box`` fills each region's bounding rectangle, otherwise only the
-    text-line polygons are used (the "erase text" behaviour).  ``source_shape``
-    is the coordinate space of the regions; pass it when the mask resolution
-    differs from the image so points are scaled before rasterising.
+    ``whole_box`` fills each region's exact visible white frame (including rotated
+    and perspective quads); otherwise only the text-line polygons are used (the
+    "erase text" behaviour). ``source_shape`` is the coordinate space of the regions;
+    pass it when the mask resolution differs from the image so world vertices are
+    scaled before rasterising.
     """
     height, width = (int(shape[0]), int(shape[1]))
     result = np.zeros((max(0, height), max(0, width)), dtype=np.uint8)
     if result.size == 0:
         return result
 
-    region_list = list(regions or [])
+    scale_x, scale_y = 1.0, 1.0
     if source_shape is not None:
         source_h, source_w = int(source_shape[0]), int(source_shape[1])
         if (
@@ -313,19 +349,33 @@ def build_regions_mask(
         ):
             scale_x = width / float(source_w)
             scale_y = height / float(source_h)
-            region_list = [
-                scale_region_geometry(region, scale_x, scale_y)
-                for region in region_list
-            ]
 
-    for region_data in region_list:
+    for region_data in list(regions or []):
         if whole_box:
-            part = build_region_rect_mask(region_data, (height, width), expand_px)
+            part = build_region_rect_mask(
+                region_data,
+                (height, width),
+                expand_px,
+                scale_x=scale_x,
+                scale_y=scale_y,
+            )
         else:
-            part = build_region_mask(region_data, (height, width), expand_px)
+            part = build_region_mask(
+                region_data,
+                (height, width),
+                expand_px,
+                scale_x=scale_x,
+                scale_y=scale_y,
+            )
             if not np.any(part):
                 # 没有行多边形时退化成整框，避免"抹字"点不动
-                part = build_region_rect_mask(region_data, (height, width), expand_px)
+                part = build_region_rect_mask(
+                    region_data,
+                    (height, width),
+                    expand_px,
+                    scale_x=scale_x,
+                    scale_y=scale_y,
+                )
         if np.any(part):
             result = cv2.bitwise_or(result, part)
     return result
