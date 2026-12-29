@@ -784,6 +784,8 @@ class Quadrilateral(object):
     """
     Helper for storing textlines that contains various helper functions.
     """
+    ocr_direction: Optional[str] = None
+
     def __init__(self, pts: np.ndarray, text: str, prob: float, fg_r: int = 0, fg_g: int = 0, fg_b: int = 0, bg_r: int = 0, bg_g: int = 0, bg_b: int = 0):
         self.pts, is_vertical = sort_pnts(pts)
         if is_vertical:
@@ -798,8 +800,21 @@ class Quadrilateral(object):
         self.bg_r = bg_r
         self.bg_g = bg_g
         self.bg_b = bg_b
-        self.assigned_direction: str = None
         self.textlines: List[Quadrilateral] = []
+
+    @property
+    def explicit_direction(self) -> Optional[str]:
+        # Keep the original storage key so old pickles retain their constraints.
+        return self.__dict__.get('assigned_direction')
+
+    @property
+    def assigned_direction(self) -> Optional[str]:
+        return self.explicit_direction or self.ocr_direction
+
+    @assigned_direction.setter
+    def assigned_direction(self, direction: Optional[str]) -> None:
+        self.__dict__['assigned_direction'] = direction
+        self.ocr_direction = None
 
     @functools.cached_property
     def structure(self) -> List[np.ndarray]:
@@ -904,7 +919,7 @@ class Quadrilateral(object):
         src_pts[:, 1] -= y1
 
         ratio = height / width
-        self.assigned_direction = direction
+        self.ocr_direction = direction
         if direction == 'h':
             h = max(int(textheight), 2)
             w = max(int(round(textheight / ratio)), 2)
@@ -1185,7 +1200,9 @@ def is_compact_textline(line: Quadrilateral) -> bool:
     return line.aspect_ratio <= MAX_COMPACT_ASPECT or not text.isascii()
 
 
-def horizontal_row_distance(a: Quadrilateral, b: Quadrilateral) -> Optional[float]:
+def horizontal_row_distance(
+    a: Quadrilateral, b: Quadrilateral, *, max_height_ratio: float = ROW_HEIGHT_RATIO,
+) -> Optional[float]:
     """Return perpendicular center spacing for aligned rows in their shared OBB frame."""
     if min(a.font_size, b.font_size) <= 0 or abs(a.angle - b.angle) >= ROW_ANGLE_TOLERANCE:
         return None
@@ -1199,7 +1216,7 @@ def horizontal_row_distance(a: Quadrilateral, b: Quadrilateral) -> Optional[floa
     w1, h1 = hi1 - lo1
     w2, h2 = hi2 - lo2
     width, height = min(w1, w2), min(h1, h2)
-    if width <= 0 or height <= 0 or max(h1, h2) > ROW_HEIGHT_RATIO * height:
+    if width <= 0 or height <= 0 or max(h1, h2) > max_height_ratio * height:
         return None
     overlap, intrusion = np.minimum(hi1, hi2) - np.maximum(lo1, lo2)
     required = GLYPH_MIN_OVERLAP if min(a.aspect_ratio, b.aspect_ratio) <= 1 else ROW_MIN_OVERLAP

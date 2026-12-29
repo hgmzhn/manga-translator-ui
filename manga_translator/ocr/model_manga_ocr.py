@@ -314,10 +314,10 @@ class ModelMangaOCR(OfflineOCR):
                     continue
 
             if isinstance(cur_region, Quadrilateral):
-                cur_region.assigned_direction = d
                 crop_height = cur_region.aabb.w if d == 'h' else cur_region.aabb.h
                 crop_height = max(1, int(crop_height))
                 region_img = cur_region.get_transformed_region(image, 'h', crop_height)
+                cur_region.ocr_direction = d
             else:
                 region_img = cur_region.get_transformed_region(image, d, text_height)
 

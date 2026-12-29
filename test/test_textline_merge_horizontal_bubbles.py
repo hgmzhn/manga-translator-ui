@@ -15,6 +15,7 @@ import pytest
 
 from manga_translator.config import Config, OcrConfig
 from manga_translator.detection import _apply_yolo_label_infection, merge_detection_boxes
+from manga_translator.ocr.model_48px import Model48pxOCR
 from manga_translator.textline_merge import dispatch, merge_bboxes_text_region
 from manga_translator.utils import Quadrilateral
 
@@ -30,6 +31,16 @@ def _box(bounds, text="", label=None, prob=0.95):
 def _merge(lines, helpers, assisted, **ocr_options):
     config = Config(ocr=OcrConfig(merge_special_require_full_wrap=assisted, **ocr_options))
     return asyncio.run(dispatch(lines, 3000, 5000, config, model_assisted_other_textlines=helpers))
+
+
+def _crop_for_ocr(lines):
+    # Exercise CommonOCR's vote and the 48px crop without loading model weights.
+    ocr = Model48pxOCR.__new__(Model48pxOCR)
+    image = np.zeros((1800, 1050, 3), dtype=np.uint8)
+    quadrilaterals = list(ocr._generate_text_direction(lines))
+    for line, direction in quadrilaterals:
+        crop = line.get_transformed_region(image, direction, 48)
+        assert crop.shape[0] == 48
 
 
 def _assert_layout(regions, expected):
@@ -116,6 +127,21 @@ def test_area_replacement_also_respects_one_pixel_of_row_overlap():
     assert column.det_label == "qipao" and row.det_label is None
 
 
+@pytest.mark.parametrize("left", [79, 70, 61])
+def test_grazing_strip_with_no_other_coverage_survives_without_infecting_row(left):
+    strip = _box((0, 0, 80, 320), label="qipao")
+    row = _box((left, 10, left + 200, 42), "THOUGHT")
+    assert merge_detection_boxes([strip], [row]) == [row, strip]
+    assert row.det_label is None and not getattr(row, "yolo_infected", False)
+
+
+def test_strip_at_overlap_threshold_is_removed_without_infecting_row():
+    strip = _box((0, 0, 80, 320), label="qipao")
+    row = _box((60, 10, 260, 42), "THOUGHT")
+    assert merge_detection_boxes([strip], [row]) == [row]
+    assert row.det_label is None
+
+
 @pytest.mark.parametrize("text", ["12", "一", "——", "！？", ""])
 @pytest.mark.parametrize("width", [20, 29, 30, 40, 45])
 def test_vertical_strip_can_label_isolated_compact_token(text, width):
@@ -197,18 +223,53 @@ def test_c_clipped_first_row_and_two_bubbles(assisted):
     _assert_layout(_merge(lines, [wrapper], assisted), [("h", lines[:5]), ("h", lines[5:])])
 
 
-@pytest.mark.parametrize("assisted", [True, False])
-def test_d_narrow_first_letter(assisted):
-    lines = [
-        _box((828, 1366, 859, 1414), "I"),
+def _sample_d(letter="I"):
+    return [
+        _box((828, 1366, 859, 1414), letter),
         _box((704, 1424, 990, 1480), "THOUGHT"),
         _box((760, 1484, 937, 1555), "THEY"),
         _box((741, 1552, 976, 1615), "WOULD"),
         _box((741, 1610, 966, 1685), "NEVER"),
         _box((753, 1683, 976, 1746), "LEAVE."),
     ]
+
+
+@pytest.mark.parametrize("assisted", [True, False])
+def test_d_narrow_first_letter(assisted):
+    lines = _sample_d()
     assert lines[0].direction == "v"
     _assert_layout(_merge(lines, [], assisted), [("h", lines)])
+
+
+@pytest.mark.parametrize("assisted", [True, False])
+@pytest.mark.parametrize("letter", ["I", "A", "a"])
+def test_d_after_ocr_direction_and_crop(assisted, letter):
+    lines = _sample_d(letter)
+    _crop_for_ocr(lines)
+    assert [line.assigned_direction for line in lines] == ["v"] + ["h"] * 5
+    helper = _box((690, 1350, 1000, 1760), label="other")
+    for helpers in ([], [helper]):
+        _assert_layout(_merge(lines, helpers, assisted), [("h", lines)])
+        assert lines[0].assigned_direction == lines[0].direction == "v"
+
+
+@pytest.mark.parametrize("assisted", [True, False])
+@pytest.mark.parametrize("when", ["before", "after", "detected"])
+@pytest.mark.parametrize("wide", [True, False])
+def test_explicit_vertical_survives_ocr_crop(assisted, when, wide):
+    token, row = _sample_d()[:2]
+    if wide:
+        token = _box((704, 1366, 990, 1414), "VERTICAL")
+    if when == "before":
+        token.assigned_direction = "v"
+    elif when == "detected":
+        token.detected_direction = "v"
+    _crop_for_ocr([token, row])
+    if when == "after":
+        token.assigned_direction = "v"
+    helper = _box((690, 1350, 1000, 1500), label="other")
+    for helpers in ([], [helper]):
+        _assert_layout(_merge([token, row], helpers, assisted), [("v", [token]), ("h", [row])])
 
 
 @pytest.mark.parametrize("assisted", [True, False])
@@ -260,12 +321,19 @@ def test_explicit_vertical_digit_cannot_join_short_word(assisted, width):
 
 
 @pytest.mark.parametrize("assisted", [True, False])
-def test_vertical_neighbor_competes_with_horizontal_word(assisted):
+@pytest.mark.parametrize("count", [1, 3])
+def test_vertical_neighbor_competes_with_horizontal_word(assisted, count):
     letter = _box((185, 104, 205, 136), "I")
     column = _box((209, 16, 229, 136), "台詞", "qipao")
-    row = _box((100, 140, 300, 172), "THOUGHT", "qipao")
-    helper = _box((90, 10, 310, 180), label="other")
-    _assert_layout(_merge([row, letter, column], [helper], assisted), [("v", [column, letter]), ("h", [row])])
+    rows = [_box((100, 140 + 36 * i, 300, 172 + 36 * i), "THOUGHT", "qipao") for i in range(count)]
+    helper = _box((90, 10, 310, 180 + 36 * (count - 1)), label="other")
+    lines = rows + [letter, column]
+    expected = [("v", [column, letter]), ("h", rows)]
+    _assert_layout(_merge(lines, [helper], assisted), expected)
+    _crop_for_ocr(lines)
+    # The OCR majority flips as horizontal rows are added to this mixed group.
+    assert column.assigned_direction == ("v" if count == 1 else "h")
+    _assert_layout(_merge(lines, [helper], assisted), expected)
 
 
 @pytest.mark.parametrize("assisted", [True, False])
@@ -304,6 +372,26 @@ def test_wrapped_row_gap_respects_configured_gamma(gap, gamma, merged):
     helper = _box((90, 90, 310, 210), label="other")
     expected = [("h", rows)] if merged else [("h", [row]) for row in rows]
     _assert_layout(_merge(rows, [helper], True, merge_gamma=gamma), expected)
+
+
+@pytest.mark.parametrize("assisted", [True, False])
+@pytest.mark.parametrize("labels", [("qipao", "qipao"), ("changfangtiao", None)])
+def test_mixed_height_rows_in_one_wrapper(assisted, labels):
+    rows = [_box((100, 100, 300, 132), "BODY", labels[0]), _box((100, 136, 300, 188), "TITLE", labels[1])]
+    helper = _box((90, 90, 310, 198), label="other")
+    _assert_layout(_merge(rows[::-1], [helper], assisted), [("h", rows)])
+
+
+def test_mixed_height_rows_with_distinct_wrappers_stay_separate():
+    rows = [_box((100, 100, 300, 132), "BODY", "qipao"), _box((100, 136, 300, 188), "TITLE", "qipao")]
+    helpers = [_box((90, 95, 310, 133), label="other"), _box((90, 135, 310, 195), label="other")]
+    _assert_layout(_merge(rows, helpers, True), [("h", [row]) for row in rows])
+
+
+def test_wrapper_does_not_join_rows_beyond_font_size_tolerance():
+    rows = [_box((100, 100, 300, 132), "NOTE", "qipao"), _box((100, 136, 300, 204), "TITLE", "qipao")]
+    helper = _box((90, 90, 310, 214), label="other")
+    _assert_layout(_merge(rows, [helper], True), [("h", [row]) for row in rows])
 
 
 @pytest.mark.parametrize("inline", [True, False])

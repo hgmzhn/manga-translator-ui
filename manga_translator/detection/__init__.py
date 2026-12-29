@@ -264,6 +264,8 @@ def _apply_yolo_label_infection(
 
         best_idx = -1
         best_overlap = 0.0
+        touches_row = False
+        covers_main = False
         for idx, main_box in enumerate(main_boxes):
             main_min_x = np.min(main_box.pts[:, 0])
             main_max_x = np.max(main_box.pts[:, 0])
@@ -282,13 +284,17 @@ def _apply_yolo_label_infection(
             if inter_w <= 0 or inter_h <= 0 or main_box.font_size <= 0 or main_box.area <= 0:
                 continue
             if is_strip:
+                # Use the same containment tolerance as structural replacement.
+                if not covers_main:
+                    covers_main = _aabb_contains(
+                        (yolo_min_x, yolo_max_x, yolo_min_y, yolo_max_y),
+                        (main_min_x, main_max_x, main_min_y, main_max_y),
+                    )
                 if idx not in horizontal_rows:
                     horizontal_rows[idx] = _is_horizontal_row(main_box, main_boxes)
                 if horizontal_rows[idx]:
-                    # Keep looking for a compatible label recipient, but neither
-                    # replacement rule may promote the strip over a retained row.
-                    if yolo_box.polygon.intersection(main_box.polygon).area > 0:
-                        vetoed.add(yolo_idx)
+                    if not touches_row:
+                        touches_row = yolo_box.polygon.intersection(main_box.polygon).area > 0
                     continue
 
             inter_area = inter_w * inter_h
@@ -297,6 +303,10 @@ def _apply_yolo_label_infection(
                 best_overlap = overlap_ratio
                 best_idx = idx
 
+        # Never promote a strip over a retained row. Without a replacement
+        # candidate, let normal overlap_threshold deduplication handle grazes.
+        if touches_row and covers_main:
+            vetoed.add(yolo_idx)
         if best_idx >= 0 and best_overlap >= min_overlap_ratio:
             infected_box = main_boxes[best_idx]
             infected_box.det_label = yolo_label

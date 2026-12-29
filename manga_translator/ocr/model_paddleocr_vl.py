@@ -369,7 +369,7 @@ class ModelPaddleOCRVL(OfflineOCR):
         output_regions = []
 
         for idx, (q, direction) in enumerate(quadrilaterals):
-            q.assigned_direction = direction
+            q.ocr_direction = direction
             # VLM 直接识别原尺寸文本框；48px 变换只留给传统过滤和颜色模型。
             x1 = max(int(np.floor(q.pts[:, 0].min())), 0)
             y1 = max(int(np.floor(q.pts[:, 1].min())), 0)

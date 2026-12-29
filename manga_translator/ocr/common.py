@@ -45,7 +45,8 @@ class CommonOCR(InfererModule):
                         nodes = sorted(nodes, key = lambda x: -(bboxes[x].aabb.x + bboxes[x].aabb.w))
                     # yield overall bbox and sorted indices
                     for node in nodes:
-                        yield bboxes[node], majority_dir
+                        box = bboxes[node]
+                        yield box, box.explicit_direction or majority_dir
 
     def _should_ignore_region(self, region_img: np.ndarray, ignore_bubble: float, 
                               full_image: np.ndarray = None, textline: Quadrilateral = None,

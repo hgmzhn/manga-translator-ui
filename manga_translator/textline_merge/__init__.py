@@ -11,6 +11,7 @@ from shapely.geometry import Polygon
 
 from ..utils import (
     ROW_ANGLE_TOLERANCE,
+    ROW_HEIGHT_RATIO,
     ROW_MIN_OVERLAP,
     TEXTLINE_ASPECT,
     Quadrilateral,
@@ -350,9 +351,14 @@ def _required_uniform_shrink_scale(inner: Quadrilateral, outer: Quadrilateral, e
     return max(0.0, need_left, need_right, need_top, need_bottom)
 
 
-def _stacked_rows(first: Quadrilateral, second: Quadrilateral, gamma: float) -> bool:
+def _stacked_rows(first: Quadrilateral, second: Quadrilateral, gamma: float, *, shared_wrapper: bool = False) -> bool:
     """Use the same center spacing limit as the two-line geometric split."""
-    distance = horizontal_row_distance(first, second)
+    # Let ordinary rows in the same bubble reach the geometric merge's 2x
+    # font-size check. Keep the tighter limit for ambiguous glyphs and loose rows.
+    height_ratio = ROW_HEIGHT_RATIO
+    if shared_wrapper and not is_compact_textline(first) and not is_compact_textline(second):
+        height_ratio = 1 / MODEL_ASSISTED_MIN_FONT_SIZE_RATIO
+    distance = horizontal_row_distance(first, second, max_height_ratio=height_ratio)
     return distance is not None and distance < (1 + gamma) * max(first.oriented_size[1], second.oriented_size[1])
 
 
@@ -369,7 +375,7 @@ def _column_gap(token: Quadrilateral, column: Quadrilateral) -> Optional[float]:
 
 
 def _explicit_vertical(line: Quadrilateral) -> bool:
-    return line.assigned_direction == 'v' or getattr(line, 'detected_direction', None) == 'v'
+    return line.explicit_direction == 'v' or getattr(line, 'detected_direction', None) == 'v'
 
 
 def _resolve_short_rows(lines: List[Quadrilateral], gamma: float) -> List[Quadrilateral]:
@@ -378,21 +384,31 @@ def _resolve_short_rows(lines: List[Quadrilateral], gamma: float) -> List[Quadri
                and not getattr(line, 'is_block_box', False)}
     rows = [line for line in payload.values() if line.direction == 'h' and not _explicit_vertical(line)
             and line.aspect_ratio >= TEXTLINE_ASPECT]
-    columns = [line for line in payload.values() if line.direction == 'v' and line.assigned_direction != 'h'
+    columns = [line for line in payload.values() if line.direction == 'v' and line.explicit_direction != 'h'
                and line.aspect_ratio <= 1 / TEXTLINE_ASPECT]
     resolved = list(lines)
     for index, line in payload.items():
-        if line.direction == 'v':
-            if (_explicit_vertical(line)
-                    or (line.text or '').strip() not in SINGLE_LETTER_WORDS
-                    or any(_column_gap(line, column) is not None for column in columns)
-                    or not any(_stacked_rows(line, row, gamma) for row in rows)):
+        if _explicit_vertical(line):
+            if line.direction == 'v':
                 continue
-            direction = 'h'
+            direction = 'v'
+        elif line.direction == 'v':
+            if (line.text or '').strip() not in SINGLE_LETTER_WORDS:
+                continue
+            if any(_column_gap(line, column) is not None for column in columns):
+                # A horizontal OCR majority must not change the distance axis
+                # for a glyph that belongs to the neighboring vertical column.
+                if line.explicit_direction or line.ocr_direction != 'h':
+                    continue
+                direction = 'v'
+            elif any(_stacked_rows(line, row, gamma) for row in rows):
+                direction = 'h'
+            else:
+                continue
         else:
             if not is_compact_textline(line):
                 continue
-            if not _explicit_vertical(line) and (
+            if line.assigned_direction != 'v' and (
                 not any(_column_gap(line, column) is not None for column in columns)
                 or any(row is not line and _stacked_rows(line, row, gamma) for row in rows)
             ):
@@ -416,7 +432,7 @@ def _horizontal_wrap_groups(
     """
     owners = {}
     for index, row in enumerate(lines):
-        if row.direction != 'h' or row.assigned_direction == 'v' or getattr(row, 'is_block_box', False):
+        if row.direction != 'h' or _explicit_vertical(row) or getattr(row, 'is_block_box', False):
             continue
         if _get_det_label(row) not in WRAPPED_TEXT_LABELS:
             continue
@@ -425,7 +441,8 @@ def _horizontal_wrap_groups(
     stacks = nx.Graph()
     stacks.add_nodes_from(owners)
     for first, second in itertools.combinations(owners, 2):
-        if _stacked_rows(lines[first], lines[second], gamma):
+        shared_wrapper = not owners[first].isdisjoint(owners[second])
+        if _stacked_rows(lines[first], lines[second], gamma, shared_wrapper=shared_wrapper):
             stacks.add_edge(first, second)
 
     for indices in nx.connected_components(stacks):

@@ -504,7 +504,7 @@ class ModelHayaiOCR(ModelPaddleOCRVL):
         pil_crops: list[Image.Image] = []
 
         for idx, (q, direction) in enumerate(quadrilaterals):
-            q.assigned_direction = direction
+            q.ocr_direction = direction
             x1 = max(int(np.floor(q.pts[:, 0].min())), 0)
             y1 = max(int(np.floor(q.pts[:, 1].min())), 0)
             x2 = min(int(np.ceil(q.pts[:, 0].max())) + 1, image_width)
