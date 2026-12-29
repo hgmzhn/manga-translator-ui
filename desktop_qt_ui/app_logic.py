@@ -3164,6 +3164,7 @@ class TranslationWorker(QObject):
                 'format': output_format,
                 'overwrite': self.config_dict.get('cli', {}).get('overwrite', True),
                 'input_folders': input_folders,
+                'context_groups': dict(self.file_to_folder_map),
                 'save_to_source_dir': self.config_dict.get('cli', {}).get('save_to_source_dir', False)
             }
 

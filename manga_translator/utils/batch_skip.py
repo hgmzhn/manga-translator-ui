@@ -66,6 +66,88 @@ def normalize_path(path: str) -> str:
     return os.path.abspath(os.path.normpath(str(path)))
 
 
+def _normalize_group_key(value: Any) -> str:
+    is_pathlike = isinstance(value, os.PathLike)
+    text = (os.fspath(value) if is_pathlike else str(value)).strip()
+    if not text or text == "__default__":
+        return "__default__"
+    if text.startswith("group:") and not is_pathlike:
+        return text
+    if is_pathlike or "/" in text or "\\" in text or os.path.splitdrive(text)[0] or text.startswith((".", "~")):
+        return os.path.normcase(normalize_path(os.path.expanduser(text)))
+    return f"group:{text}"
+
+
+def resolve_context_group(
+    item: Any,
+    context_groups: dict[str, str] | None = None,
+    *,
+    _normalized: bool = False,
+) -> str:
+    """Resolve the context-isolation group key for one input item."""
+    target = item[0] if isinstance(item, tuple) else item
+    raw_path = (
+        os.fspath(target)
+        if isinstance(target, (str, os.PathLike))
+        else (getattr(target, "name", None) or getattr(target, "image_name", None) or "")
+    )
+    if isinstance(raw_path, os.PathLike):
+        raw_path = os.fspath(raw_path)
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return "__default__"
+
+    if context_groups:
+        path_key = os.path.normcase(normalize_path(raw_path))
+        mapped = context_groups.get(path_key)
+        if mapped is None:
+            mapped = context_groups.get(raw_path)
+        if mapped is None and not _normalized:
+            for candidate, value in context_groups.items():
+                if candidate and os.path.normcase(normalize_path(candidate)) == path_key:
+                    mapped = value
+                    break
+        if mapped is not None and str(mapped).strip():
+            return _normalize_group_key(mapped)
+
+    if os.path.dirname(raw_path):
+        return os.path.normcase(os.path.dirname(normalize_path(raw_path)))
+    return "__default__"
+
+
+def split_items_by_context_group(
+    items: list[tuple], save_info: dict | None = None
+) -> list[tuple[str, int, int]]:
+    """Split an ordered item list into contiguous (group_key, start, end) runs."""
+    if not items:
+        return []
+
+    raw_groups = None
+    if isinstance(save_info, dict):
+        raw_groups = save_info.get("context_groups")
+        if raw_groups is None:
+            raw_groups = save_info.get("file_to_folder_map")
+    normalized_groups = (
+        {
+            os.path.normcase(normalize_path(k)): _normalize_group_key(v)
+            for k, v in raw_groups.items()
+            if k and v is not None and str(v).strip()
+        }
+        if isinstance(raw_groups, dict)
+        else None
+    )
+
+    groups: list[tuple[str, int, int]] = []
+    start = 0
+    current = resolve_context_group(items[0], normalized_groups, _normalized=True)
+    for idx in range(1, len(items)):
+        group_key = resolve_context_group(items[idx], normalized_groups, _normalized=True)
+        if group_key != current:
+            groups.append((current, start, idx))
+            start, current = idx, group_key
+    groups.append((current, start, len(items)))
+    return groups
+
+
 def _skip_decision(
     translator, image_path: str, config, save_info: dict | None
 ) -> SkipDecision | None:
