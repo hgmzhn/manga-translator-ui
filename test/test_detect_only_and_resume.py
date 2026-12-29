@@ -1136,3 +1136,410 @@ def test_translate_from_boxes_writes_back_detect_only_json_when_save_text_disabl
     updated = next(iter(json.loads(json_path.read_text(encoding="utf-8")).values()))
     assert "detect_only" not in updated
     assert updated["regions"][0]["translation"] == "你好"
+
+
+def test_detect_only_applies_model_bubble_filter_and_empty_bubble_guard(tmp_path):
+    from manga_translator.config import Detector
+
+    img_path = tmp_path / "bubble_filter_page.png"
+    img_arr = np.full((320, 320, 3), 255, dtype=np.uint8)
+    Image.fromarray(img_arr).save(img_path)
+
+    detect_mask = np.zeros((320, 320), dtype=np.uint8)
+    cv2.rectangle(detect_mask, (35, 35), (105, 105), 255, -1)
+    cv2.rectangle(detect_mask, (205, 35), (275, 105), 255, -1)
+
+    bubble_mask = np.zeros((320, 320), dtype=np.uint8)
+    cv2.rectangle(bubble_mask, (15, 15), (135, 135), 255, -1)  # Only box A is inside a bubble.
+
+    async def fake_dispatch_detection(*args, **kwargs):
+        tl_a = Quadrilateral(_make_rect_pts(30, 30, 110, 110).astype(np.int64), "", 0.95)
+        tl_b = Quadrilateral(_make_rect_pts(200, 30, 280, 110).astype(np.int64), "", 0.92)
+        return [tl_a, tl_b], detect_mask.copy(), None
+
+    async def fake_merge(textlines, width, height, config, **kwargs):
+        return [
+            TextBlock(lines=[tl.pts], texts=[tl.text], font_size=24, angle=0.0, prob=tl.prob)
+            for tl in textlines
+        ]
+
+    # Case 1: Non-native bubble detector + use_model_bubble_filter=True ->
+    # MangaLens primes ctx.bubble_mask during detect_only, caches it, and filters outside-bubble box B.
+    cfg = Config()
+    cfg.detector.detector = Detector.default
+    cfg.ocr.use_model_bubble_filter = True
+    cfg.ocr.model_bubble_overlap_threshold = 0.2
+
+    detect_translator = MangaTranslator(
+        params={"detect_only": True, "save_text": True, "use_gpu": False}
+    )
+
+    mangalens_calls = 0
+
+    def fake_detect_bubbles(image, return_annotated=False, verbose=False):
+        nonlocal mangalens_calls
+        mangalens_calls += 1
+        return SimpleNamespace(detections=[object()])
+
+    with patch(
+        "manga_translator.manga_translator.dispatch_detection", fake_dispatch_detection
+    ), patch(
+        "manga_translator.manga_translator.dispatch_textline_merge", fake_merge
+    ), patch(
+        "manga_translator.manga_translator.detect_bubbles_with_mangalens",
+        side_effect=fake_detect_bubbles,
+    ), patch(
+        "manga_translator.manga_translator.build_bubble_mask_from_mangalens_result",
+        return_value=bubble_mask.copy(),
+    ):
+        results = asyncio.run(
+            detect_translator.translate_batch(
+                [(str(img_path), cfg)],
+                save_info={"output_folder": str(tmp_path / "out"), "overwrite": True},
+            )
+        )
+
+    assert len(results) == 1
+    assert results[0].success is True
+    assert mangalens_calls == 1
+    json_path = Path(get_json_path(str(img_path), create_dir=False))
+    entry = next(iter(json.loads(json_path.read_text(encoding="utf-8")).values()))
+    assert entry["detect_only"] is True
+    assert entry.get("detect_bubble_mask")
+    assert len(entry["regions"]) == 1
+    assert entry["regions"][0]["center"][0] < 150.0
+
+    # Case 2: Render-only bubble features (balloon_fill / solid_fill_pure_bubbles) WITHOUT
+    # use_model_bubble_filter or SFX bubble exemption must NOT trigger MangaLens during detect_only.
+    cfg_no_filter = Config()
+    cfg_no_filter.detector.detector = Detector.default
+    cfg_no_filter.ocr.use_model_bubble_filter = False
+    cfg_no_filter.render.layout_mode = "balloon_fill"
+    cfg_no_filter.inpainter.solid_fill_pure_bubbles = True
+    mangalens_calls = 0
+
+    with patch(
+        "manga_translator.manga_translator.dispatch_detection", fake_dispatch_detection
+    ), patch(
+        "manga_translator.manga_translator.dispatch_textline_merge", fake_merge
+    ), patch(
+        "manga_translator.manga_translator.detect_bubbles_with_mangalens",
+        side_effect=fake_detect_bubbles,
+    ):
+        results2 = asyncio.run(
+            detect_translator.translate_batch(
+                [(str(img_path), cfg_no_filter)],
+                save_info={"output_folder": str(tmp_path / "out"), "overwrite": True},
+            )
+        )
+
+    assert len(results2) == 1
+    assert mangalens_calls == 0
+    entry2 = next(iter(json.loads(json_path.read_text(encoding="utf-8")).values()))
+    assert len(entry2["regions"]) == 2
+
+    # Case 3: Empty (all-zero) bubble_mask (e.g. bubbleless cover page) keeps all regions,
+    # matching CommonOCR._should_ignore_region safety guard.
+    with patch(
+        "manga_translator.manga_translator.dispatch_detection", fake_dispatch_detection
+    ), patch(
+        "manga_translator.manga_translator.dispatch_textline_merge", fake_merge
+    ), patch(
+        "manga_translator.manga_translator.detect_bubbles_with_mangalens",
+        side_effect=fake_detect_bubbles,
+    ), patch(
+        "manga_translator.manga_translator.build_bubble_mask_from_mangalens_result",
+        return_value=np.zeros((320, 320), dtype=np.uint8),
+    ):
+        results3 = asyncio.run(
+            detect_translator.translate_batch(
+                [(str(img_path), cfg)],
+                save_info={"output_folder": str(tmp_path / "out"), "overwrite": True},
+            )
+        )
+
+    assert len(results3) == 1
+    entry3 = next(iter(json.loads(json_path.read_text(encoding="utf-8")).values()))
+    assert len(entry3["regions"]) == 2
+
+
+def test_detect_only_applies_ignore_bubble_filter(tmp_path):
+    img_path = tmp_path / "ignore_bubble_page.png"
+    # Checkerboard halftone background (~50% light / 50% dark -> non-bubble screentone);
+    # left region is a clean white speech bubble interior with dark text strokes inside.
+    yy, xx = np.indices((320, 320))
+    tone = np.where(((xx // 4) + (yy // 4)) % 2 == 0, 235, 40).astype(np.uint8)
+    img_arr = np.stack([tone, tone, tone], axis=-1)
+    img_arr[10:150, 10:150] = 255
+    cv2.rectangle(img_arr, (55, 55), (95, 95), (20, 20, 20), -1)
+    Image.fromarray(img_arr).save(img_path)
+
+    detect_mask = np.zeros((320, 320), dtype=np.uint8)
+    cv2.rectangle(detect_mask, (40, 40), (110, 110), 255, -1)
+    cv2.rectangle(detect_mask, (200, 40), (270, 110), 255, -1)
+
+    async def fake_run_detection(self, config, ctx):
+        tl_bubble = Quadrilateral(_make_rect_pts(40, 40, 110, 110).astype(np.int64), "", 0.95)
+        tl_outside = Quadrilateral(_make_rect_pts(200, 40, 270, 110).astype(np.int64), "", 0.92)
+        return [tl_bubble, tl_outside], detect_mask.copy(), None
+
+    async def fake_merge(textlines, width, height, config, **kwargs):
+        return [
+            TextBlock(lines=[tl.pts], texts=[tl.text], font_size=24, angle=0.0, prob=tl.prob)
+            for tl in textlines
+        ]
+
+    cfg = Config()
+    cfg.ocr.ignore_bubble = 0.5
+
+    detect_translator = MangaTranslator(
+        params={"detect_only": True, "save_text": True, "use_gpu": False}
+    )
+
+    with patch.object(MangaTranslator, "_run_detection", fake_run_detection), patch(
+        "manga_translator.manga_translator.dispatch_textline_merge", fake_merge
+    ):
+        results = asyncio.run(
+            detect_translator.translate_batch(
+                [(str(img_path), cfg)],
+                save_info={"output_folder": str(tmp_path / "out"), "overwrite": True},
+            )
+        )
+
+    assert len(results) == 1
+    assert results[0].success is True
+    json_path = Path(get_json_path(str(img_path), create_dir=False))
+    entry = next(iter(json.loads(json_path.read_text(encoding="utf-8")).values()))
+    assert len(entry["regions"]) == 1
+    assert entry["regions"][0]["center"][0] < 150.0
+
+
+def test_translate_from_boxes_skips_ocr_bubble_filters_to_preserve_reviewed_boxes(tmp_path):
+    from manga_translator.ocr.common import should_ignore_bubble_region
+    from manga_translator.utils.box_workflow import encode_single_channel_mask_b64
+
+    img_path = tmp_path / "resume_reviewed_outside_box.png"
+    yy, xx = np.indices((320, 320))
+    tone = np.where(((xx // 4) + (yy // 4)) % 2 == 0, 235, 40).astype(np.uint8)
+    img_arr = np.stack([tone, tone, tone], axis=-1)
+    img_arr[10:150, 10:150] = 255
+    cv2.rectangle(img_arr, (55, 55), (95, 95), (20, 20, 20), -1)
+    Image.fromarray(img_arr).save(img_path)
+
+    bubble_mask = np.zeros((320, 320), dtype=np.uint8)
+    cv2.rectangle(bubble_mask, (10, 10), (150, 150), 255, -1)
+
+    json_path = Path(get_json_path(str(img_path), create_dir=True))
+    json_path.write_text(
+        json.dumps(
+            {
+                str(img_path): {
+                    "detect_only": True,
+                    "original_width": 320,
+                    "original_height": 320,
+                    "detect_bubble_mask": encode_single_channel_mask_b64(bubble_mask),
+                    "regions": [
+                        {
+                            "lines": [_make_rect_pts(40, 40, 110, 110).tolist()],
+                            "center": [75.0, 75.0],
+                            "angle": 0.0,
+                            "font_size": 24,
+                            "text": "",
+                            "translation": "",
+                        },
+                        {
+                            "lines": [_make_rect_pts(200, 40, 270, 110).tolist()],
+                            "center": [235.0, 75.0],
+                            "angle": 0.0,
+                            "font_size": 24,
+                            "has_custom_white_frame": True,
+                            "white_frame_rect_local": [-35.0, -35.0, 35.0, 35.0],
+                            "text": "",
+                            "translation": "",
+                        },
+                    ],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    observed_ocr_configs = []
+
+    async def fake_dispatch_ocr(
+        ocr_key, image, textlines, ocr_cfg, *args, bubble_mask=None, **kwargs
+    ):
+        observed_ocr_configs.append(
+            (bool(ocr_cfg.use_model_bubble_filter), float(ocr_cfg.ignore_bubble))
+        )
+        out = []
+        for idx, tl in enumerate(textlines):
+            if should_ignore_bubble_region(
+                image,
+                tl,
+                ocr_config=ocr_cfg,
+                bubble_mask=bubble_mask,
+                ignore_bubble=ocr_cfg.ignore_bubble,
+            ):
+                continue
+            # Fail the second box on primary OCR to also exercise hybrid secondary OCR config.
+            if len(observed_ocr_configs) == 1 and idx == 1:
+                tl.text = ""
+                tl.prob = 0.0
+            else:
+                tl.text = f"台詞{idx}" if tl.aabb.x < 150 else "枠外テキスト"
+                tl.prob = 0.99
+            out.append(tl)
+        return out
+
+    async def fake_color(self, config, ctx):
+        for tl in ctx.textlines:
+            tl.fg_r, tl.fg_g, tl.fg_b = 0, 0, 0
+            tl.bg_r, tl.bg_g, tl.bg_b = 255, 255, 255
+        return ctx.textlines
+
+    cfg = Config()
+    cfg.ocr.ocr = Ocr.mocr
+    cfg.ocr.use_hybrid_ocr = True
+    cfg.ocr.secondary_ocr = Ocr.ocr48px
+    cfg.ocr.use_model_bubble_filter = True
+    cfg.ocr.ignore_bubble = 0.5
+
+    resume_translator = MangaTranslator(
+        params={"translate_from_boxes": True, "use_gpu": False}
+    )
+
+    img = Image.open(img_path)
+    img.name = str(img_path)
+    try:
+        with patch(
+            "manga_translator.manga_translator.dispatch_ocr", fake_dispatch_ocr
+        ), patch.object(MangaTranslator, "_run_text_color", fake_color):
+            ctx = asyncio.run(resume_translator._translate_until_translation(img, cfg))
+    finally:
+        img.close()
+
+    # Both primary and hybrid secondary OCR runs received bubble filters disabled.
+    assert observed_ocr_configs == [(False, 0.0), (False, 0.0)]
+    # Caller's Config object was NOT mutated.
+    assert cfg.ocr.use_model_bubble_filter is True
+    assert cfg.ocr.ignore_bubble == 0.5
+    # Both inside-bubble and manually kept/added outside-bubble boxes survived!
+    texts = {r.text for r in ctx.text_regions}
+    assert texts == {"台詞0", "枠外テキスト"}
+
+
+def test_bubble_filter_failure_guard_resume_skip_priming_and_border_clamp(tmp_path):
+    from manga_translator.config import Detector
+    from manga_translator.ocr.common import should_ignore_bubble_region
+
+    # 1. MangaLens error during detect_only sets bubble_mask_failed=True and must NOT
+    # persist an all-zero detect_bubble_mask into JSON.
+    img_path = tmp_path / "mangalens_fail_page.png"
+    img_arr = np.full((320, 320, 3), 255, dtype=np.uint8)
+    Image.fromarray(img_arr).save(img_path)
+
+    detect_mask = np.zeros((320, 320), dtype=np.uint8)
+    cv2.rectangle(detect_mask, (40, 40), (110, 110), 255, -1)
+
+    async def fake_dispatch_detection(*args, **kwargs):
+        tl = Quadrilateral(_make_rect_pts(40, 40, 110, 110).astype(np.int64), "", 0.95)
+        return [tl], detect_mask.copy(), None
+
+    async def fake_merge(textlines, width, height, config, **kwargs):
+        return [
+            TextBlock(lines=[tl.pts], texts=[tl.text], font_size=24, angle=0.0, prob=tl.prob)
+            for tl in textlines
+        ]
+
+    cfg = Config()
+    cfg.detector.detector = Detector.default
+    cfg.ocr.use_model_bubble_filter = True
+
+    detect_translator = MangaTranslator(
+        params={"detect_only": True, "save_text": True, "use_gpu": False}
+    )
+
+    with patch(
+        "manga_translator.manga_translator.dispatch_detection", fake_dispatch_detection
+    ), patch(
+        "manga_translator.manga_translator.dispatch_textline_merge", fake_merge
+    ), patch(
+        "manga_translator.manga_translator.detect_bubbles_with_mangalens",
+        side_effect=RuntimeError("simulated mangalens OOM"),
+    ):
+        results = asyncio.run(
+            detect_translator.translate_batch(
+                [(str(img_path), cfg)],
+                save_info={"output_folder": str(tmp_path / "out"), "overwrite": True},
+            )
+        )
+
+    assert len(results) == 1
+    assert results[0].success is True
+    json_path = Path(get_json_path(str(img_path), create_dir=False))
+    entry = next(iter(json.loads(json_path.read_text(encoding="utf-8")).values()))
+    assert "detect_bubble_mask" not in entry
+    assert len(entry["regions"]) == 1
+
+    # 2. translate_from_boxes without detect_bubble_mask must NOT call MangaLens when
+    # only use_model_bubble_filter / use_sfx_filter are enabled (no render/inpaint/mask consumer),
+    # nor on 0-box pages even when balloon_fill is enabled.
+    resume_translator = MangaTranslator(
+        params={"translate_from_boxes": True, "use_gpu": False}
+    )
+    cfg_resume = Config()
+    cfg_resume.ocr.use_model_bubble_filter = True
+    cfg_resume.detector.use_yolo_obb = True
+    cfg_resume.detector.use_sfx_filter = True
+    assert resume_translator._should_prime_bubble_cache(cfg_resume) is False
+
+    # Downstream bubble consumer still primes when boxes exist, but 0-box page returns early first.
+    cfg_balloon = Config()
+    cfg_balloon.render.layout_mode = "balloon_fill"
+    assert resume_translator._should_prime_bubble_cache(cfg_balloon) is True
+
+    empty_img_path = tmp_path / "empty_boxes_page.png"
+    Image.fromarray(img_arr).save(empty_img_path)
+    empty_json_path = Path(get_json_path(str(empty_img_path), create_dir=True))
+    empty_json_path.write_text(
+        json.dumps(
+            {
+                str(empty_img_path): {
+                    "detect_only": True,
+                    "original_width": 320,
+                    "original_height": 320,
+                    "regions": [],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    empty_img = Image.open(empty_img_path)
+    empty_img.name = str(empty_img_path)
+    try:
+        with patch(
+            "manga_translator.manga_translator.detect_bubbles_with_mangalens",
+            side_effect=AssertionError("MangaLens must not run on 0-box resume pages"),
+        ):
+            empty_ctx = asyncio.run(
+                resume_translator._translate_until_translation(empty_img, cfg_balloon)
+            )
+    finally:
+        empty_img.close()
+    assert empty_ctx.text_regions == []
+    assert empty_ctx._from_detect_only_json is True
+
+    # 3. Border-adjacent box with negative x/y is clamped safely before is_bubble_advanced
+    # (no NumPy negative-slice wraparound falsely discarding a white bubble).
+    white_page = np.full((320, 320, 3), 255, dtype=np.uint8)
+    cv2.rectangle(white_page, (18, 45), (58, 95), (20, 20, 20), 4)
+    border_tl = Quadrilateral(_make_rect_pts(-4, 30, 70, 110).astype(np.int64), "", 0.95)
+    assert (
+        should_ignore_bubble_region(
+            white_page,
+            border_tl,
+            ignore_bubble=0.5,
+        )
+        is False
+    )

@@ -1,5 +1,6 @@
 
 import asyncio
+import copy
 import json
 import logging
 import os
@@ -93,6 +94,7 @@ from .mask_refinement import dilate_mask_simple, dispatch as dispatch_mask_refin
 from .ocr import dispatch as dispatch_ocr
 from .ocr import prepare as prepare_ocr
 from .ocr import unload as unload_ocr
+from .ocr.common import should_ignore_bubble_region
 from .rendering import dispatch as dispatch_rendering
 from .rendering.rich_text import has_content, plain_text_of
 from .text_color import NATIVE_COLOR_OCR_ENGINES, normalize_text_color_mode
@@ -976,9 +978,10 @@ class MangaTranslator:
             detect_mask_b64 = encode_single_channel_mask_b64(getattr(ctx, 'mask_raw', None))
             if detect_mask_b64:
                 data_to_save['detect_mask_raw'] = detect_mask_b64
-            detect_bubble_b64 = encode_single_channel_mask_b64(getattr(ctx, 'bubble_mask', None))
-            if detect_bubble_b64:
-                data_to_save['detect_bubble_mask'] = detect_bubble_b64
+            if not getattr(ctx, 'bubble_mask_failed', False):
+                detect_bubble_b64 = encode_single_channel_mask_b64(getattr(ctx, 'bubble_mask', None))
+                if detect_bubble_b64:
+                    data_to_save['detect_bubble_mask'] = detect_bubble_b64
             detect_panels = serialize_detected_panels(getattr(ctx, 'detected_panels', None))
             if detect_panels:
                 data_to_save['detect_panels'] = detect_panels
@@ -2143,7 +2146,9 @@ class MangaTranslator:
                 )
             )
         )
-        if not detector_provides_bubble_mask and not self.detect_only:
+        if not detector_provides_bubble_mask and (
+            not self.detect_only or self._should_prime_bubble_cache_for_detect_only(config)
+        ):
             self._prime_bubble_detection_cache(config, ctx)
 
         if should_use_imported_labels_only:
@@ -2342,6 +2347,22 @@ class MangaTranslator:
 
     _OUTSIDE_BUBBLE_FONT_OVERLAP_THRESHOLD = 0.30
 
+    def _should_prime_bubble_cache_for_detect_only(self, config: Config) -> bool:
+        ocr_cfg = getattr(config, 'ocr', None)
+        detector_cfg = getattr(config, 'detector', None)
+        return any(
+            (
+                bool(getattr(ocr_cfg, 'use_model_bubble_filter', False)),
+                (
+                    bool(getattr(detector_cfg, 'use_yolo_obb', False))
+                    and not detector_skips_yolo_obb(getattr(detector_cfg, 'detector', None))
+                    and bool(getattr(detector_cfg, 'use_sfx_filter', False))
+                    and not bool(getattr(detector_cfg, 'sfx_filter_include_bubble_text', False))
+                    and not self.load_text
+                ),
+            )
+        )
+
     def _should_prime_bubble_cache(self, config: Config) -> bool:
         render_cfg = getattr(config, 'render', None)
         ocr_cfg = getattr(config, 'ocr', None)
@@ -2356,12 +2377,13 @@ class MangaTranslator:
                 bool(getattr(render_cfg, 'page_font_consistency', False)),
                 bool(getattr(render_cfg, 'center_text_in_bubble', False)),
                 bool(outside_bubble_font),
-                bool(getattr(ocr_cfg, 'use_model_bubble_filter', False)),
+                bool(getattr(ocr_cfg, 'use_model_bubble_filter', False)) and not self.translate_from_boxes,
                 bool(getattr(ocr_cfg, 'use_model_bubble_repair_intersection', False)),
                 bool(getattr(ocr_cfg, 'limit_mask_dilation_to_bubble_mask', False)),
                 bool(getattr(inpainter_cfg, 'solid_fill_pure_bubbles', False)),
                 (
-                    bool(getattr(detector_cfg, 'use_yolo_obb', False))
+                    not self.translate_from_boxes
+                    and bool(getattr(detector_cfg, 'use_yolo_obb', False))
                     and not detector_skips_yolo_obb(getattr(detector_cfg, 'detector', None))
                     and bool(getattr(detector_cfg, 'use_sfx_filter', False))
                     and not bool(getattr(detector_cfg, 'sfx_filter_include_bubble_text', False))
@@ -3086,23 +3108,40 @@ class MangaTranslator:
             os.environ['MANGA_OCR_RESULT_DIR'] = ocr_result_dir
         
         ocr_prob_threshold = self._resolve_ocr_prob_threshold(config)
+        effective_ocr_config = config.ocr
+        if getattr(ctx, '_skip_ocr_bubble_filter', False) and (
+            bool(getattr(effective_ocr_config, 'use_model_bubble_filter', False))
+            or float(getattr(effective_ocr_config, 'ignore_bubble', 0.0) or 0.0) > 0
+        ):
+            if hasattr(effective_ocr_config, 'model_copy'):
+                effective_ocr_config = effective_ocr_config.model_copy(
+                    update={'use_model_bubble_filter': False, 'ignore_bubble': 0.0}
+                )
+            else:
+                effective_ocr_config = copy.copy(effective_ocr_config)
+                effective_ocr_config.use_model_bubble_filter = False
+                effective_ocr_config.ignore_bubble = 0.0
+            logger.info(
+                "[Translate from Boxes] Skipping OCR bubble filters "
+                "(use_model_bubble_filter / ignore_bubble) to preserve reviewed boxes."
+            )
 
         try:
             # --- Primary OCR run ---
-            primary_ocr_engine = config.ocr.ocr
+            primary_ocr_engine = effective_ocr_config.ocr
             ocr_name = primary_ocr_engine.value if hasattr(primary_ocr_engine, 'value') else primary_ocr_engine
             logger.info(f"Running primary OCR with: {ocr_name}")
             textlines = await self._dispatch_ocr_with_block_split(
                 primary_ocr_engine,
                 ctx.img_rgb,
                 ctx.textlines,
-                config.ocr,
+                effective_ocr_config,
                 config,
                 ctx.bubble_mask,
             )
 
             # --- BEGIN: HYBRID OCR LOGIC ---
-            if config.ocr.use_hybrid_ocr:
+            if effective_ocr_config.use_hybrid_ocr:
                 self._check_cancelled()
                 # Identify textlines that failed recognition or have low confidence
                 # 判断失败条件：文本为空 或 置信度低于阈值
@@ -3116,9 +3155,9 @@ class MangaTranslator:
                     failed_textlines = [textlines[i] for i in failed_indices]
                     logger.info(f"{len(failed_textlines)} textlines failed or have low confidence (< {ocr_prob_threshold}) with primary OCR. Trying secondary OCR...")
                     
-                    secondary_ocr_engine = config.ocr.secondary_ocr
+                    secondary_ocr_engine = effective_ocr_config.secondary_ocr
                     # We can reuse the same config object, just switching the engine
-                    secondary_config = config.ocr
+                    secondary_config = effective_ocr_config
                     
                     secondary_ocr_name = secondary_ocr_engine.value if hasattr(secondary_ocr_engine, 'value') else secondary_ocr_engine
                     logger.info(f"Running secondary OCR with: {secondary_ocr_name}")
@@ -3517,6 +3556,48 @@ class MangaTranslator:
             )
         return filtered
 
+    def _filter_textlines_by_bubble(
+        self,
+        config: Config,
+        ctx: Context,
+        textlines: List[Quadrilateral],
+    ) -> List[Quadrilateral]:
+        """Apply geometry/image-based bubble filters (use_model_bubble_filter / ignore_bubble) during detect_only."""
+        if not textlines:
+            return textlines
+        ocr_cfg = getattr(config, 'ocr', None)
+        if ocr_cfg is None:
+            return textlines
+        use_model_filter = bool(getattr(ocr_cfg, 'use_model_bubble_filter', False))
+        ignore_bubble = float(getattr(ocr_cfg, 'ignore_bubble', 0.0) or 0.0)
+        if not use_model_filter and not (0.0 < ignore_bubble <= 1.0):
+            return textlines
+
+        if use_model_filter and ctx.bubble_mask is None:
+            self._prime_bubble_detection_cache(config, ctx)
+
+        kept: List[Quadrilateral] = []
+        removed = 0
+        for textline in textlines:
+            if should_ignore_bubble_region(
+                ctx.img_rgb,
+                textline,
+                ocr_cfg,
+                bubble_mask=ctx.bubble_mask,
+                ignore_bubble=ignore_bubble,
+                logger=logger,
+            ):
+                removed += 1
+                continue
+            kept.append(textline)
+
+        if removed > 0:
+            logger.info(
+                f"[Detect Only] Bubble filter removed {removed}/{len(textlines)} non-bubble textline(s) "
+                f"(ignore_bubble={ignore_bubble}, model_filter={use_model_filter})"
+            )
+        return kept
+
     async def _run_detect_only_preprocess(self, config: Config, ctx: Context) -> Context:
         """Run detection + textline merge only, clearing placeholder texts for manual box review."""
         logger.info("=== Detect Only Mode ===")
@@ -3542,8 +3623,11 @@ class MangaTranslator:
                 raise
             raise FileTranslationFailure("detection", e) from e
 
+        if ctx.textlines:
+            ctx.textlines = self._filter_textlines_by_bubble(config, ctx, ctx.textlines)
+
         if not ctx.textlines:
-            logger.info("[Detect Only] No textlines detected; saving empty region list.")
+            logger.info("[Detect Only] No textlines remaining after detection/bubble filter; saving empty region list.")
             ctx.text_regions = []
             ctx.mask = None
             ctx.detect_only_complete = True
@@ -3752,6 +3836,19 @@ class MangaTranslator:
             raise FileTranslationFailure("preprocessing", err) from err
 
         img_h, img_w = ctx.img_rgb.shape[:2]
+        raw_regions = payload.get("regions") or []
+        base_mask_raw = payload.get("detect_mask_raw")
+        from_detect_only = bool(payload.get("detect_only", False))
+        ctx._from_detect_only_json = from_detect_only
+
+        if not raw_regions:
+            logger.info("[Translate from Boxes] Saved JSON has 0 boxes; skipping OCR/translation/rendering.")
+            ctx.text_regions = []
+            ctx.mask_raw = np.zeros((img_h, img_w), dtype=np.uint8)
+            ctx.result = ctx.upscaled
+            await self._report_progress('skip-no-regions', True)
+            return await self._revert_upscale(config, ctx)
+
         cached_bubble = payload.get("detect_bubble_mask")
         if cached_bubble is not None and cached_bubble.size > 0:
             if cached_bubble.shape[:2] != (img_h, img_w):
@@ -3764,11 +3861,6 @@ class MangaTranslator:
             )
         else:
             self._prime_bubble_detection_cache(config, ctx)
-
-        raw_regions = payload.get("regions") or []
-        base_mask_raw = payload.get("detect_mask_raw")
-        from_detect_only = bool(payload.get("detect_only", False))
-        ctx._from_detect_only_json = from_detect_only
 
         # Align saved box coordinates if upscale settings changed between detect_only and resume.
         scale_x, scale_y = 1.0, 1.0
@@ -3799,14 +3891,6 @@ class MangaTranslator:
                     )
                     for x1, y1, x2, y2 in ctx.detected_panels
                 ]
-
-        if not raw_regions:
-            logger.info("[Translate from Boxes] Saved JSON has 0 boxes; skipping OCR/translation/rendering.")
-            ctx.text_regions = []
-            ctx.mask_raw = np.zeros((img_h, img_w), dtype=np.uint8)
-            ctx.result = ctx.upscaled
-            await self._report_progress('skip-no-regions', True)
-            return await self._revert_upscale(config, ctx)
 
         box_specs: List[dict] = []
         ocr_textlines: List[Quadrilateral] = []
@@ -3908,6 +3992,7 @@ class MangaTranslator:
         if ocr_textlines:
             ctx.textlines = ocr_textlines
             await self._report_progress('ocr')
+            ctx._skip_ocr_bubble_filter = True
             try:
                 ocr_results = await self._run_ocr(config, ctx)
             except Exception as e:
@@ -3915,6 +4000,8 @@ class MangaTranslator:
                 if not self.ignore_errors:
                     raise
                 raise FileTranslationFailure("ocr", e) from e
+            finally:
+                ctx._skip_ocr_bubble_filter = False
 
             ctx.textlines = ocr_results
             try:

@@ -2,7 +2,7 @@ import itertools
 import os
 from abc import abstractmethod
 from collections import Counter
-from typing import List, Optional, Tuple, Union
+from typing import Any, List, Optional, Tuple, Union
 
 import networkx as nx
 import numpy as np
@@ -15,6 +15,79 @@ from ..utils import (
     TextBlock,
     calc_bbox_mask_overlap_ratio,
 )
+
+
+def should_ignore_bubble_region(
+    full_image: Optional[np.ndarray],
+    textline: Optional[Quadrilateral],
+    ocr_config: Optional[OcrConfig] = None,
+    bubble_mask: Optional[np.ndarray] = None,
+    *,
+    region_img: Optional[np.ndarray] = None,
+    ignore_bubble: Optional[float] = None,
+    logger: Any = None,
+) -> bool:
+    """
+    通用的气泡过滤方法，判断文本区域是否应该被忽略（供 OCR 与 detect_only 共用）。
+
+    Args:
+        full_image: 完整 RGB 图像（用于模型气泡过滤与高级边界检测）
+        textline: 文本行对象（用于获取坐标）
+        ocr_config: OCR 配置（提供 use_model_bubble_filter / model_bubble_overlap_threshold / ignore_bubble）
+        bubble_mask: 当前原图上下文中的气泡蒙版
+        region_img: 裁剪后的文本区域图像（仅在未提供 full_image/textline 时回退使用）
+        ignore_bubble: 显式覆盖的忽略气泡阈值 (0-1)；为 None 时从 ocr_config 读取
+        logger: 可选日志记录器
+
+    Returns:
+        True: 应该忽略（非气泡区域）
+        False: 应该保留（气泡区域或未启用过滤）
+    """
+    from ..utils.bubble import is_ignore
+
+    use_model_filter = (
+        bool(getattr(ocr_config, 'use_model_bubble_filter', False))
+        if ocr_config is not None
+        else False
+    )
+    if use_model_filter and full_image is not None and textline is not None:
+        bbox = textline.aabb
+        text_bbox = (int(bbox.x), int(bbox.y), int(bbox.w), int(bbox.h))
+
+        if bubble_mask is not None and np.count_nonzero(bubble_mask) > 0:
+            overlap_threshold = float(getattr(ocr_config, 'model_bubble_overlap_threshold', 0.1))
+            overlap_threshold = max(0.0, min(1.0, overlap_threshold))
+            overlap_ratio = calc_bbox_mask_overlap_ratio(text_bbox, bubble_mask)
+            if overlap_ratio < overlap_threshold:
+                if logger is not None:
+                    logger.info(
+                        f"Model bubble filter: overlap={overlap_ratio:.3f} < threshold={overlap_threshold:.3f}, filtering region"
+                    )
+                return True
+
+    effective_ignore = (
+        float(ignore_bubble)
+        if ignore_bubble is not None
+        else float(getattr(ocr_config, 'ignore_bubble', 0.0) or 0.0)
+    )
+    if effective_ignore <= 0 or effective_ignore > 1:
+        return False
+
+    if full_image is not None and textline is not None:
+        bbox = textline.aabb
+        img_h, img_w = full_image.shape[:2]
+        x1 = max(0, min(img_w, int(bbox.x)))
+        y1 = max(0, min(img_h, int(bbox.y)))
+        x2 = max(0, min(img_w, int(bbox.x) + int(bbox.w)))
+        y2 = max(0, min(img_h, int(bbox.y) + int(bbox.h)))
+        cw, ch = x2 - x1, y2 - y1
+        if cw <= 0 or ch <= 0:
+            return False
+        return is_ignore(region_img, effective_ignore, full_image, [x1, y1, cw, ch])
+
+    if region_img is not None:
+        return is_ignore(region_img, effective_ignore)
+    return False
 
 
 class CommonOCR(InfererModule):
@@ -65,33 +138,15 @@ class CommonOCR(InfererModule):
             True: 应该忽略（非气泡区域）
             False: 应该保留（气泡区域）
         """
-        from ..utils.bubble import is_ignore
-
-        # 模型气泡过滤（与 ignore_bubble 同阶段，但基于检测模型）
-        use_model_filter = bool(getattr(ocr_config, 'use_model_bubble_filter', False)) if ocr_config is not None else False
-        if use_model_filter and full_image is not None and textline is not None:
-            bbox = textline.aabb
-            text_bbox = (int(bbox.x), int(bbox.y), int(bbox.w), int(bbox.h))
-
-            if bubble_mask is not None and np.count_nonzero(bubble_mask) > 0:
-                overlap_threshold = float(getattr(ocr_config, 'model_bubble_overlap_threshold', 0.1))
-                overlap_threshold = max(0.0, min(1.0, overlap_threshold))
-                overlap_ratio = calc_bbox_mask_overlap_ratio(text_bbox, bubble_mask)
-                if overlap_ratio < overlap_threshold:
-                    self.logger.info(
-                        f"Model bubble filter: overlap={overlap_ratio:.3f} < threshold={overlap_threshold:.3f}, filtering region"
-                    )
-                    return True
-        
-        # 如果提供了完整图像和文本行，使用高级方法
-        if full_image is not None and textline is not None:
-            # 获取文本行的边界框
-            bbox = textline.aabb
-            x, y, w, h = int(bbox.x), int(bbox.y), int(bbox.w), int(bbox.h)
-            return is_ignore(region_img, ignore_bubble, full_image, [x, y, w, h])
-        
-        # 否则使用简单方法
-        return is_ignore(region_img, ignore_bubble)
+        return should_ignore_bubble_region(
+            full_image,
+            textline,
+            ocr_config=ocr_config,
+            bubble_mask=bubble_mask,
+            region_img=region_img,
+            ignore_bubble=ignore_bubble,
+            logger=self.logger,
+        )
 
     @staticmethod
     def _select_48px_color_quad(textline: Quadrilateral, direction: str) -> Quadrilateral:
