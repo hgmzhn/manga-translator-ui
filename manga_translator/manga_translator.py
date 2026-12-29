@@ -2350,6 +2350,7 @@ class MangaTranslator:
     def _should_prime_bubble_cache_for_detect_only(self, config: Config) -> bool:
         ocr_cfg = getattr(config, 'ocr', None)
         detector_cfg = getattr(config, 'detector', None)
+        load_text = bool(getattr(self, 'load_text', False))
         return any(
             (
                 bool(getattr(ocr_cfg, 'use_model_bubble_filter', False)),
@@ -2358,7 +2359,7 @@ class MangaTranslator:
                     and not detector_skips_yolo_obb(getattr(detector_cfg, 'detector', None))
                     and bool(getattr(detector_cfg, 'use_sfx_filter', False))
                     and not bool(getattr(detector_cfg, 'sfx_filter_include_bubble_text', False))
-                    and not self.load_text
+                    and not load_text
                 ),
             )
         )
@@ -2368,6 +2369,8 @@ class MangaTranslator:
         ocr_cfg = getattr(config, 'ocr', None)
         detector_cfg = getattr(config, 'detector', None)
         inpainter_cfg = getattr(config, 'inpainter', None)
+        translate_from_boxes = bool(getattr(self, 'translate_from_boxes', False))
+        load_text = bool(getattr(self, 'load_text', False))
         outside_bubble_font = (
             getattr(render_cfg, 'outside_bubble_font_family', None) or ''
         ).strip()
@@ -2377,17 +2380,17 @@ class MangaTranslator:
                 bool(getattr(render_cfg, 'page_font_consistency', False)),
                 bool(getattr(render_cfg, 'center_text_in_bubble', False)),
                 bool(outside_bubble_font),
-                bool(getattr(ocr_cfg, 'use_model_bubble_filter', False)) and not self.translate_from_boxes,
+                bool(getattr(ocr_cfg, 'use_model_bubble_filter', False)) and not translate_from_boxes,
                 bool(getattr(ocr_cfg, 'use_model_bubble_repair_intersection', False)),
                 bool(getattr(ocr_cfg, 'limit_mask_dilation_to_bubble_mask', False)),
                 bool(getattr(inpainter_cfg, 'solid_fill_pure_bubbles', False)),
                 (
-                    not self.translate_from_boxes
+                    not translate_from_boxes
                     and bool(getattr(detector_cfg, 'use_yolo_obb', False))
                     and not detector_skips_yolo_obb(getattr(detector_cfg, 'detector', None))
                     and bool(getattr(detector_cfg, 'use_sfx_filter', False))
                     and not bool(getattr(detector_cfg, 'sfx_filter_include_bubble_text', False))
-                    and not self.load_text
+                    and not load_text
                 ),
             )
         )
