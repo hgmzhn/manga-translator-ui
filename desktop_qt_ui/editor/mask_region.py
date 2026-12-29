@@ -110,7 +110,9 @@ def _rasterize_world_polygons(
 
     if not scaled_polys:
         return result
-    cv2.fillPoly(result, scaled_polys, 255)
+    # 逐个填充取并集；一次传入多个多边形时 OpenCV 按奇偶规则会在重叠处留空洞
+    for polygon in scaled_polys:
+        cv2.fillPoly(result, [polygon], 255)
 
     expand_px = max(0, int(expand_px))
     if expand_px:

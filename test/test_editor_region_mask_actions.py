@@ -581,3 +581,20 @@ def test_whole_box_scales_rotated_quad_accurately_across_resolutions():
     # 若错在局部坐标先乘 (scale_x, scale_y) 再转 90°，宽/高会互换导致 y=[10, 90] 误涂
     assert mask[15, 200] == 0
     assert mask[85, 200] == 0
+
+
+def test_erase_text_unions_overlapping_line_polygons():
+    """同一区域内多行文字多边形重叠时必须取并集，不能因 cv2.fillPoly 奇偶规则留下空洞。"""
+    region = {
+        "lines": [
+            [[10.0, 10.0], [40.0, 10.0], [40.0, 40.0], [10.0, 40.0]],
+            [[20.0, 20.0], [50.0, 20.0], [50.0, 50.0], [20.0, 50.0]],
+        ],
+    }
+    mask = build_regions_mask([region], (60, 60), whole_box=False)
+
+    # 各自独有区域与中间重叠区域 (20..40, 20..40) 均须涂满 255
+    assert mask[15, 15] == 255
+    assert mask[45, 45] == 255
+    assert mask[30, 30] == 255
+    assert mask[5, 5] == 0
