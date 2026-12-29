@@ -49,6 +49,7 @@
           "kind": "divider",
           "title": "Advanced"
         },
+        "ocr.text_color_mode",
         "ocr.prob",
         "ocr.merge_gamma",
         "ocr.merge_sigma",
@@ -126,7 +127,9 @@
       "items": [
         "render.renderer",
         "render.font_family",
+        "render.outside_bubble_font_family",
         "render.disable_system_fonts",
+        "render.display_font_filename",
         "render.ai_renderer_prompt_path",
         "render.ai_renderer_concurrency",
         "render.alignment",
@@ -136,6 +139,7 @@
         "render.optimize_line_breaks",
         "render.strict_smart_scaling",
         "render.balloon_fill_mask_layout",
+        "render.page_font_consistency",
         "render.check_br_and_retry",
         "render.stroke_width",
         "render.disable_font_border",

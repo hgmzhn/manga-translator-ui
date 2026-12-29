@@ -55,6 +55,7 @@ class EditorControllerDocumentService:
         self._is_shutdown = False
         self._pending_prefetch_paths: list[str] = []
         self._pending_auto_export = False
+        self._pending_reload_keys: set[str] = set()
 
     @property
     def model(self):
@@ -311,8 +312,17 @@ class EditorControllerDocumentService:
         has_unsaved = self.controller.export_service.has_unsaved_changes()
         pending_auto_export = bool(getattr(self, "_pending_auto_export", False))
         if has_unsaved or pending_auto_export:
-            auto_export = self._auto_export_on_switch_enabled()
-            auto_save = self._auto_save_on_switch_enabled()
+            is_detect_draft = self._is_untranslated_detection_draft()
+            auto_export = (
+                False
+                if is_detect_draft
+                else self._auto_export_on_switch_enabled()
+            )
+            auto_save = (
+                True
+                if (is_detect_draft and self._auto_export_on_switch_enabled())
+                else self._auto_save_on_switch_enabled()
+            )
             if has_unsaved and auto_save and not self.controller.save_editor_state():
                 self.logger.warning("Auto-save rejected; image switch aborted")
                 return
@@ -337,6 +347,30 @@ class EditorControllerDocumentService:
                     self.logger.warning("Save request failed; image switch aborted")
                     return
         self.do_load_image(image_path)
+
+    def _is_untranslated_detection_draft(self) -> bool:
+        """判断当前文档是否处于“仅检测修框草稿”状态（无蒙版、无译文）。
+
+        该状态下切图只保存工程 JSON，不自动导出未翻译生肉图片。
+        使用加载快照缓存的 detect_only 标记，避免切图主线程读磁盘 JSON。
+        """
+        try:
+            if not getattr(self.model, "is_detect_only", lambda: False)():
+                return False
+            mask = self.model.get_refined_mask()
+            if mask is None:
+                mask = self.model.get_raw_mask()
+            if mask is not None and bool(mask.any()):
+                return False
+            regions = self.model.get_regions() or []
+            if any(
+                isinstance(r, dict) and str(r.get("translation") or "").strip()
+                for r in regions
+            ):
+                return False
+            return True
+        except Exception:
+            return False
 
     def _auto_export_on_switch_enabled(self) -> bool:
         try:
@@ -585,11 +619,30 @@ class EditorControllerDocumentService:
                     self._prefetched_documents[key] = result
                     doc_versions[key] = key_version
 
+    def mark_pending_reload(self, source_paths) -> None:
+        """标记由编辑器续翻触发的目标页，在后台落盘且当前无未保存改动时允许强制热重载。"""
+        pending = getattr(self, "_pending_reload_keys", None)
+        if pending is None:
+            pending = set()
+            self._pending_reload_keys = pending
+        for path in source_paths or ():
+            if path:
+                pending.add(self._prefetch_key(path))
+
+    def clear_pending_reload(self) -> None:
+        pending = getattr(self, "_pending_reload_keys", None)
+        if pending is not None:
+            pending.clear()
+
     def on_file_translated(self, source_path: str) -> None:
         """当后台某张原图翻译完成并落盘时，驱逐邻页预取缓存中的旧未翻译快照，并在安全条件下自动重载当前页。"""
         if self._is_shutdown or not source_path:
             return
         key = self._prefetch_key(source_path)
+        pending_reload_keys = getattr(self, "_pending_reload_keys", None)
+        pending_reload = bool(pending_reload_keys and key in pending_reload_keys)
+        if pending_reload:
+            pending_reload_keys.discard(key)
         with self._prefetch_lock:
             key_versions, doc_versions = self._ensure_prefetch_version_maps()
             key_versions[key] = key_versions.get(key, 0) + 1
@@ -608,10 +661,15 @@ class EditorControllerDocumentService:
 
         current_source = self.model.get_source_image_path()
         loading_source = getattr(self, "_loading_source_path", None)
+        can_auto_reload_current = (
+            pending_reload
+            or not self.model.get_regions()
+            or self._is_untranslated_detection_draft()
+        )
         if (
             current_source
             and self._prefetch_key(current_source) == key
-            and not self.model.get_regions()
+            and can_auto_reload_current
             and not self.controller.export_service.has_unsaved_changes()
         ):
             self.do_load_image(current_source)

@@ -87,7 +87,7 @@
 
 ### 添加图片
 
-支持三种方式：
+支持四种方式：
 
 1. **点击添加文件**：
    - 点击"添加文件"按钮
@@ -101,6 +101,12 @@
 3. **拖拽添加**（最方便）：
    - 直接拖拽图片或文件夹到窗口
    - 支持同时拖拽多个文件/文件夹
+
+4. **复制粘贴添加**：
+   - 在资源管理器选中图片或文件夹，按 `Ctrl+C`（macOS 为 `Command+C`）
+   - 回到软件的翻译页，先在文件列表空白处点一下，再按 `Ctrl+V`（macOS 为 `Command+V`）；在编辑器里则先点一下**右侧文件目录**
+   - 如果光标还停在输入框里（翻译指令、搜索框等），`Ctrl+V` 只会粘贴文字，不会添加文件
+   - 与拖拽等价，支持一次粘贴多个文件/文件夹
 
 **支持的图片格式**：`.png`、`.jpg`、`.jpeg`、`.jfif`、`.webp`、`.avif`、`.bmp`、`.tiff`、`.tif`、`.heic`、`.heif`
 
@@ -252,7 +258,7 @@
 - **paddleocr_latin**：拉丁字母文本推荐，英文建议优先使用
 - **paddleocr_thai**：泰文推荐
 - **`paddleocr_vl`**：PaddleOCR-VL-1.5 通用模型，效果最好但最吃配置，建议配合 VLM OCR 语言提示或自定义提示词
-- **`hayai_ocr_v2`**：Hayai OCR v2 crop-level 视觉语言 OCR，适合文本框识别
+- **`hayai_ocr`**：Hayai OCR v2.7 Supernova crop-level 视觉语言 OCR，适合文本框整框识别
 - **openai_ocr**：调用 OpenAI 兼容多模态接口做 OCR
 - **gemini_ocr**：调用 Gemini 多模态接口做 OCR
 - **日漫混合 OCR 推荐**：`48px + mocr`

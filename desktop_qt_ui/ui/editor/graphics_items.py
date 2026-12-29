@@ -83,12 +83,6 @@ def _fluent_surface(alpha: int = 242) -> QColor:
     return color
 
 
-def _fluent_neutral(alpha: int = 190) -> QColor:
-    color = QColor(255, 255, 255) if isDarkTheme() else QColor(31, 31, 31)
-    color.setAlpha(_clamp_alpha(alpha))
-    return color
-
-
 def _shadow_color(alpha: int = 130) -> QColor:
     return QColor(0, 0, 0, _clamp_alpha(alpha))
 
@@ -213,6 +207,9 @@ class TransparentPixmapItem(QGraphicsPixmapItem):
 
 
 class RegionTextItem(QGraphicsItemGroup):
+    # 高显勘误模式下，屏幕尺寸小于该阈值（px）的小框会叠加外扩定位框，防止肉眼漏看
+    TINY_BOX_MIN_SCREEN_PX = 28.0
+
     # ------------------------------------------------------------------
     # 初始化
     # ------------------------------------------------------------------
@@ -274,6 +271,7 @@ class RegionTextItem(QGraphicsItemGroup):
         # 显示
         self._polygons_visible = True
         self._show_white_box = True
+        self._high_visibility_override: bool | None = None
         self._shape_path = None
 
         # 旋转角度标签（场景级别，懒加载）
@@ -506,6 +504,65 @@ class RegionTextItem(QGraphicsItemGroup):
         self._show_white_box = visible
         self.update()
 
+    def set_high_visibility_override(self, enabled: bool | None):
+        """测试或显式覆盖高显勘误框样式（None 时自动跟随模型 detect_only / box_only）。"""
+        if self._high_visibility_override != enabled:
+            self.prepareGeometryChange()
+            self._high_visibility_override = enabled
+            self.update()
+
+    def _is_high_visibility_box_mode(self) -> bool:
+        if self._high_visibility_override is not None:
+            return bool(self._high_visibility_override)
+        view = self._primary_view()
+        model = getattr(view, "model", None) if view is not None else None
+        if model is None:
+            return False
+        is_detect_only = getattr(model, "is_detect_only", None)
+        if callable(is_detect_only) and bool(is_detect_only()):
+            return True
+        get_mode = getattr(model, "get_region_display_mode", None)
+        if callable(get_mode) and get_mode() == "box_only":
+            return True
+        return False
+
+    def _white_box_polygon(self) -> QPolygonF | None:
+        quad = self.geo.white_frame_quad_local
+        if quad is not None:
+            return QPolygonF([QPointF(float(x), float(y)) for x, y in quad])
+        wf = self.geo.white_frame_local
+        if wf is None:
+            return None
+        left, top, right, bottom = wf
+        return QPolygonF(
+            [
+                QPointF(left, top),
+                QPointF(right, top),
+                QPointF(right, bottom),
+                QPointF(left, bottom),
+            ]
+        )
+
+    def _tiny_box_locator_rect(self, poly: QPolygonF, lod: float) -> QRectF | None:
+        """高显勘误模式下，当框在屏幕上的宽或高过小时返回外扩定位框（局部坐标）。"""
+        bbox = poly.boundingRect()
+        if not bbox.isValid():
+            return None
+        min_px = float(self.TINY_BOX_MIN_SCREEN_PX)
+        if (bbox.width() * lod) >= min_px and (bbox.height() * lod) >= min_px:
+            return None
+        min_scene = min_px / lod
+        pad_scene = 4.0 / lod
+        target_w = max(bbox.width() + pad_scene * 2.0, min_scene)
+        target_h = max(bbox.height() + pad_scene * 2.0, min_scene)
+        center = bbox.center()
+        return QRectF(
+            center.x() - target_w / 2.0,
+            center.y() - target_h / 2.0,
+            target_w,
+            target_h,
+        )
+
     # ------------------------------------------------------------------
     # Qt 必需重写: shape / boundingRect / paint
     # ------------------------------------------------------------------
@@ -549,12 +606,22 @@ class RegionTextItem(QGraphicsItemGroup):
 
     def boundingRect(self) -> QRectF:
         try:
+            lod = self._lod()
             # 余量随 1/lod 增长：选中态描边/手柄阴影的笔宽按 1/lod 缩放，
             # 极小缩放下固定余量会小于笔宽外扩，拖动时留下残影
-            margin = 10.0 + 6.0 / self._lod()
-            return (
-                self.shape().boundingRect().adjusted(-margin, -margin, margin, margin)
-            )
+            margin = 10.0 + 6.0 / lod
+            rect = self.shape().boundingRect()
+            if (
+                self._show_white_box
+                and self._polygons_visible
+                and self._is_high_visibility_box_mode()
+            ):
+                poly = self._white_box_polygon()
+                if poly is not None:
+                    locator = self._tiny_box_locator_rect(poly, lod)
+                    if locator is not None:
+                        rect = rect.united(locator)
+            return rect.adjusted(-margin, -margin, margin, margin)
         except Exception:
             return QRectF(0, 0, 100, 100)
 
@@ -667,45 +734,73 @@ class RegionTextItem(QGraphicsItemGroup):
         ]
 
     def _draw_white_box(self, painter, is_selected: bool):
-        quad = self.geo.white_frame_quad_local
-        if quad is not None:
-            poly = QPolygonF(
-                [QPointF(float(x), float(y)) for x, y in quad]
-            )
-        else:
-            wf = self.geo.white_frame_local
-            if wf is None:
-                return
-            left, top, right, bottom = wf
-            poly = QPolygonF(
-                [
-                    QPointF(left, top),
-                    QPointF(right, top),
-                    QPointF(right, bottom),
-                    QPointF(left, bottom),
-                ]
-            )
+        poly = self._white_box_polygon()
+        if poly is None:
+            return
+        lod = self._lod()
+        high_vis = self._is_high_visibility_box_mode()
 
         if is_selected:
-            lod = self._lod()
-            painter.setBrush(QBrush(_fluent_accent(18)))
+            painter.setBrush(QBrush(_fluent_accent(52 if high_vis else 18)))
             painter.setPen(_editor_pen(_shadow_color(135), 5.0 / lod))
             painter.drawPolygon(poly)
             painter.setBrush(QBrush(Qt.BrushStyle.NoBrush))
             painter.setPen(_editor_pen(_fluent_accent(235), 2.35 / lod))
             painter.drawPolygon(poly)
-        else:
-            lod = self._lod()
+            return
+
+        if high_vis:
+            # 「已检测」勘误 / 仅框模式：半透明着色填充 + 高对比双层实线边框，
+            # 避免空框在白气泡、网点纸或暗部背景中隐身
+            painter.setBrush(QBrush(_fluent_accent(36)))
             painter.setPen(
-                _editor_pen(_shadow_color(105), 3.0 / lod, Qt.PenStyle.DashLine)
+                _editor_pen(
+                    QColor(255, 255, 255, 240), 4.6 / lod, Qt.PenStyle.SolidLine
+                )
             )
-            painter.setBrush(QBrush(Qt.BrushStyle.NoBrush))
             painter.drawPolygon(poly)
+            painter.setBrush(QBrush(Qt.BrushStyle.NoBrush))
             painter.setPen(
-                _editor_pen(_fluent_neutral(180), 1.25 / lod, Qt.PenStyle.DashLine)
+                _editor_pen(_fluent_accent(245), 2.2 / lod, Qt.PenStyle.SolidLine)
             )
-            painter.setBrush(QBrush(Qt.BrushStyle.NoBrush))
             painter.drawPolygon(poly)
+
+            locator = self._tiny_box_locator_rect(poly, lod)
+            if locator is not None:
+                # 极小框外扩暖橙色双层定位框，无需 Ctrl+A 即可快速扫出漏网小框
+                radius = 4.0 / lod
+                painter.setBrush(QBrush(QColor(255, 140, 0, 28)))
+                painter.setPen(
+                    _editor_pen(
+                        QColor(255, 255, 255, 235),
+                        3.6 / lod,
+                        Qt.PenStyle.SolidLine,
+                    )
+                )
+                painter.drawRoundedRect(locator, radius, radius)
+                painter.setBrush(QBrush(Qt.BrushStyle.NoBrush))
+                painter.setPen(
+                    _editor_pen(
+                        QColor(245, 130, 0, 245),
+                        1.8 / lod,
+                        Qt.PenStyle.DashLine,
+                    )
+                )
+                painter.drawRoundedRect(locator, radius, radius)
+            return
+
+        painter.setBrush(QBrush(Qt.BrushStyle.NoBrush))
+        # 白色底衬 + 主题色虚线：白底气泡看彩色虚线，黑底气泡与暗部看白色底衬，避免浅色主题下黑框叠黑底隐身
+        painter.setPen(
+            _editor_pen(
+                QColor(255, 255, 255, 225), 3.0 / lod, Qt.PenStyle.SolidLine
+            )
+        )
+        painter.drawPolygon(poly)
+        painter.setPen(
+            _editor_pen(_fluent_accent(225), 1.5 / lod, Qt.PenStyle.DashLine)
+        )
+        painter.drawPolygon(poly)
 
     def _draw_white_handles(self, painter):
         mtx = self._white_handle_metrics()
@@ -716,6 +811,26 @@ class RegionTextItem(QGraphicsItemGroup):
         accent = _fluent_accent(238)
         surface = _fluent_surface(246)
         handle_shadow = _shadow_color(120)
+
+        if self.is_perspective():
+            # 透视变形模式：用暖橙色菱形四角手柄与普通矩形缩放手柄明确区分，提示四角可自由拉伸
+            diamond_r = half * 1.18
+            persp_color = QColor(245, 130, 0, 245)
+            for p in self._white_corner_points():
+                diamond = QPolygonF(
+                    [
+                        QPointF(p.x(), p.y() - diamond_r),
+                        QPointF(p.x() + diamond_r, p.y()),
+                        QPointF(p.x(), p.y() + diamond_r),
+                        QPointF(p.x() - diamond_r, p.y()),
+                    ]
+                )
+                painter.setBrush(QBrush(surface))
+                painter.setPen(_editor_pen(handle_shadow, pw * 2.4))
+                painter.drawPolygon(diamond)
+                painter.setPen(_editor_pen(persp_color, pw * 1.45))
+                painter.drawPolygon(diamond)
+            return
 
         for p in self._white_corner_points():
             rect = QRectF(p.x() - half, p.y() - half, hs, hs)

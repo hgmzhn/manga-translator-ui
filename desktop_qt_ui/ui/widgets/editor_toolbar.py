@@ -22,6 +22,7 @@ from qfluentwidgets import (
     RoundMenu,
     SingleDirectionScrollArea,
     Slider,
+    ToggleToolButton,
     ToolButton,
     VerticalSeparator,
 )
@@ -138,6 +139,8 @@ class EditorToolbar(CardWidget):
 
     save_requested = pyqtSignal()
     export_requested = pyqtSignal()
+    resume_current_page_requested = pyqtSignal()
+    resume_all_detected_requested = pyqtSignal()
     undo_requested = pyqtSignal()
     redo_requested = pyqtSignal()
     zoom_in_requested = pyqtSignal()
@@ -149,8 +152,7 @@ class EditorToolbar(CardWidget):
     distribute_requested = pyqtSignal(str)
     snap_enabled_changed = pyqtSignal(bool)
     center_scale_enabled_changed = pyqtSignal(bool)
-    perspective_convert_requested = pyqtSignal()
-    perspective_reset_requested = pyqtSignal()
+    long_strip_mode_changed = pyqtSignal(bool)
     rich_text_popup_enabled_changed = pyqtSignal(bool)
     rich_text_popup_pinned_changed = pyqtSignal(bool)
     auto_save_on_switch_changed = pyqtSignal(bool)
@@ -169,6 +171,7 @@ class EditorToolbar(CardWidget):
         auto_export_on_switch: bool = True,
         suppress_unsaved_warning: bool = False,
         center_scale_enabled: bool = False,
+        long_strip_mode: bool = False,
         auto_rich_text_rules: bool = True,
         delete_and_recover: bool = False,
     ):
@@ -182,9 +185,13 @@ class EditorToolbar(CardWidget):
         self._can_undo = False
         self._can_redo = False
         self._export_enabled = True
+        self._has_current_image = False
+        self._detected_pages_count = 0
+        self._is_translating = False
         self._last_selection_count = 0
         self._snap_enabled = bool(snap_enabled)
         self._center_scale_enabled = bool(center_scale_enabled)
+        self._long_strip_mode = bool(long_strip_mode)
         self._rich_text_popup_enabled = bool(rich_text_popup_enabled)
         self._rich_text_popup_pinned = bool(rich_text_popup_pinned)
         self._auto_save_on_switch = bool(auto_save_on_switch)
@@ -195,6 +202,7 @@ class EditorToolbar(CardWidget):
         self.main_menu: RoundMenu | None = None
         self.display_menu: RoundMenu | None = None
         self.arrange_menu: RoundMenu | None = None
+        self.resume_menu: RoundMenu | None = None
         self._init_ui()
         self._connect_signals()
 
@@ -202,6 +210,11 @@ class EditorToolbar(CardWidget):
         """翻译辅助方法"""
         if self.i18n:
             return self.i18n.translate(key, **kwargs)
+        if kwargs:
+            try:
+                return key.format(**kwargs)
+            except (KeyError, ValueError, IndexError):
+                return key
         return key
 
     def _init_ui(self):
@@ -262,15 +275,26 @@ class EditorToolbar(CardWidget):
         self.export_button.clicked.connect(self.export_requested)
         layout.addWidget(self.export_button)
 
+        self.resume_translate_button = DropDownPushButton()
+        self.resume_translate_button.setIcon(FIF.PLAY)
+        self.resume_translate_button.setText(self._t("Resume Translation"))
+        layout.addWidget(self.resume_translate_button)
+
         self._build_menus()
 
         layout.addWidget(self._create_separator())
 
-        # --- 常驻: 适应窗口 ---
+        # --- 常驻: 适应窗口 / 适应宽度 + 长条模式一键切换 ---
         self.fit_window_button = ToolButton()
         self.fit_window_button.setIcon(FIF.FIT_PAGE)
-        set_hover_hint(self.fit_window_button, self._t("Fit to Window"))
+        self._update_fit_window_hint()
         layout.addWidget(self.fit_window_button)
+
+        self.long_strip_mode_button = ToggleToolButton()
+        self.long_strip_mode_button.setIcon(FIF.SCROLL)
+        self.long_strip_mode_button.setChecked(self._long_strip_mode)
+        set_hover_hint(self.long_strip_mode_button, self._t("Long-Strip Mode"))
+        layout.addWidget(self.long_strip_mode_button)
 
         layout.addWidget(self._create_separator())
 
@@ -298,8 +322,8 @@ class EditorToolbar(CardWidget):
     # ------------------------------------------------------------------
 
     def _build_menus(self):
-        """构建三个独立的单级下拉菜单。语言切换时整体重建，状态从字段恢复。"""
-        old_menus = [self.main_menu, self.display_menu, self.arrange_menu]
+        """构建独立的单级下拉菜单。语言切换时整体重建，状态从字段恢复。"""
+        old_menus = [self.main_menu, self.display_menu, self.arrange_menu, self.resume_menu]
         # Popup 菜单必须以真正的顶层窗口作为 QWidget 父级。若把工具栏
         # （位于 FluentWindow 的 QStackedWidget 内）作为父级，Windows Qt
         # 会尝试激活该堆叠容器的 QWidgetWindow，并记录“must be a top
@@ -337,6 +361,17 @@ class EditorToolbar(CardWidget):
         self.zoom_out_action.triggered.connect(self.zoom_out_requested)
         menu.addAction(self.zoom_out_action)
 
+        self.long_strip_mode_action = Action(
+            FIF.SCROLL,
+            self._t("Long-Strip Mode"),
+        )
+        self.long_strip_mode_action.setCheckable(True)
+        self.long_strip_mode_action.setChecked(self._long_strip_mode)
+        self.long_strip_mode_action.triggered.connect(
+            self._on_long_strip_mode_action_triggered
+        )
+        menu.addAction(self.long_strip_mode_action)
+
         menu.addSeparator()
         self.snap_action = Action(
             themed_fluent_svg_icon("ic_fluent_target_arrow_24_regular.svg"),
@@ -359,24 +394,6 @@ class EditorToolbar(CardWidget):
         menu.addAction(self.center_scale_action)
 
         menu.addSeparator()
-        self.perspective_convert_action = Action(
-            themed_fluent_svg_icon("ic_fluent_box_24_regular.svg"),
-            self._t("Convert Text Box to Perspective"),
-        )
-        self.perspective_convert_action.triggered.connect(
-            self.perspective_convert_requested
-        )
-        menu.addAction(self.perspective_convert_action)
-
-        self.perspective_reset_action = Action(
-            themed_fluent_svg_icon("ic_fluent_ruler_24_regular.svg"),
-            self._t("Reset Text Box to Rectangle"),
-        )
-        self.perspective_reset_action.triggered.connect(
-            self.perspective_reset_requested
-        )
-        menu.addAction(self.perspective_reset_action)
-
         self.rich_text_popup_action = Action(
             themed_fluent_svg_icon("ic_fluent_text_edit_style_24_regular.svg"),
             self._t("Show Rich Text Editor Popup") + " (Ctrl+Shift+R)",
@@ -547,6 +564,33 @@ class EditorToolbar(CardWidget):
         self.arrange_menu = arrange_menu
         self.arrange_button.setMenu(arrange_menu)
 
+        # --- 继续翻译菜单：基于已有框一键翻译当前页 / 全部已检测页 ---
+        resume_menu = RoundMenu(parent=menu_parent)
+        self.resume_current_action = Action(
+            FIF.PLAY,
+            self._t("Translate Current Page from Boxes"),
+        )
+        self.resume_current_action.triggered.connect(
+            self.resume_current_page_requested
+        )
+        resume_menu.addAction(self.resume_current_action)
+
+        self.resume_all_detected_action = Action(
+            FIF.SYNC,
+            self._t(
+                "Translate All Detected Pages ({count})",
+                count=self._detected_pages_count,
+            ),
+        )
+        self.resume_all_detected_action.triggered.connect(
+            self.resume_all_detected_requested
+        )
+        resume_menu.addAction(self.resume_all_detected_action)
+
+        self.resume_menu = resume_menu
+        self.resume_translate_button.setMenu(resume_menu)
+        self._apply_resume_translate_state()
+
         for old in old_menus:
             if old is not None:
                 old.deleteLater()
@@ -607,6 +651,41 @@ class EditorToolbar(CardWidget):
 
     def is_center_scale_enabled(self) -> bool:
         return self._center_scale_enabled
+
+    def _update_fit_window_hint(self):
+        if not hasattr(self, "fit_window_button"):
+            return
+        hint_key = "Fit Width (Long-Strip Mode)" if self._long_strip_mode else "Fit to Window"
+        set_hover_hint(self.fit_window_button, self._t(hint_key))
+
+    def _on_long_strip_mode_action_triggered(self, checked: bool = False):
+        self.set_long_strip_mode(checked, emit=True)
+
+    def set_long_strip_mode(self, enabled: bool, emit: bool = False):
+        """同步长条漫模式开关；外部配置同步时默认不回发信号。"""
+        enabled = bool(enabled)
+        changed = enabled != self._long_strip_mode
+        self._long_strip_mode = enabled
+
+        action = getattr(self, "long_strip_mode_action", None)
+        if action is not None and action.isChecked() != enabled:
+            action.blockSignals(True)
+            action.setChecked(enabled)
+            action.blockSignals(False)
+
+        button = getattr(self, "long_strip_mode_button", None)
+        if button is not None and button.isChecked() != enabled:
+            button.blockSignals(True)
+            button.setChecked(enabled)
+            button.blockSignals(False)
+
+        self._update_fit_window_hint()
+
+        if emit and changed:
+            self.long_strip_mode_changed.emit(enabled)
+
+    def is_long_strip_mode(self) -> bool:
+        return self._long_strip_mode
 
     def _on_rich_text_popup_action_triggered(self, checked: bool = False):
         if not checked:
@@ -827,6 +906,9 @@ class EditorToolbar(CardWidget):
 
     def _connect_signals(self):
         self.fit_window_button.clicked.connect(self.fit_window_requested)
+        self.long_strip_mode_button.toggled.connect(
+            self._on_long_strip_mode_action_triggered
+        )
         self.original_image_alpha_slider.valueChanged.connect(
             self.original_image_alpha_changed
         )
@@ -851,6 +933,46 @@ class EditorToolbar(CardWidget):
         self.save_button.setEnabled(self._export_enabled)
         self.export_button.setEnabled(self._export_enabled)
 
+    def update_resume_translate_state(
+        self,
+        *,
+        has_current_image: bool,
+        detected_count: int,
+        is_translating: bool,
+    ):
+        """同步工具栏「继续翻译」按钮和下拉项的可用状态与计数。"""
+        self._has_current_image = bool(has_current_image)
+        self._detected_pages_count = max(0, int(detected_count))
+        self._is_translating = bool(is_translating)
+        self._apply_resume_translate_state()
+        self._sync_content_width()
+
+    def _apply_resume_translate_state(self):
+        if not hasattr(self, "resume_translate_button"):
+            return
+        if hasattr(self, "resume_current_action"):
+            self.resume_current_action.setEnabled(
+                self._has_current_image and not self._is_translating
+            )
+        if hasattr(self, "resume_all_detected_action"):
+            self.resume_all_detected_action.setText(
+                self._t(
+                    "Translate All Detected Pages ({count})",
+                    count=self._detected_pages_count,
+                )
+            )
+            self.resume_all_detected_action.setEnabled(
+                self._detected_pages_count > 0 and not self._is_translating
+            )
+        if self._is_translating:
+            self.resume_translate_button.setText(self._t("Translating..."))
+            self.resume_translate_button.setEnabled(False)
+        else:
+            self.resume_translate_button.setText(self._t("Resume Translation"))
+            self.resume_translate_button.setEnabled(
+                self._has_current_image or self._detected_pages_count > 0
+            )
+
     def refresh_ui_texts(self):
         """刷新所有UI文本（用于语言切换）。菜单整体重建，状态从字段恢复。"""
         self.menu_button.setText(self._t("Menu"))
@@ -858,7 +980,8 @@ class EditorToolbar(CardWidget):
         self.arrange_button.setText(self._t("Arrange"))
         self.save_button.setText(self._t("Save"))
         self.export_button.setText(self._t("Export Image"))
-        set_hover_hint(self.fit_window_button, self._t("Fit to Window"))
+        self._update_fit_window_hint()
+        set_hover_hint(self.long_strip_mode_button, self._t("Long-Strip Mode"))
         self.opacity_label.setText(self._t("Original Image Opacity:"))
         self._build_menus()
         self._sync_content_width()

@@ -1,6 +1,6 @@
 ---
 title: Output Directory and Workflow
-description: Configure the translation output location and choose one of the nine desktop translation workspace workflows
+description: Configure the translation output location and choose one of the eleven desktop translation workspace workflows
 pageId: desktop.translation.output-directory-and-workflow
 lang: en-US
 outline: [2, 4]
@@ -9,14 +9,14 @@ lastUpdated: true
 
 # Output Directory and Workflow
 
-In the “Translation Task” card on the translation page, you can set the main output directory and choose the processing mode. This guide focuses on the output-path controls, the nine workflows, and their effect on outputs and processing stages. Adding inputs and list states are in [File List and Input](./file-list-and-input.md); start, progress, and stop states are in [Progress, Stop, and Task State](./progress-stop-and-task-state.md).
+In the “Translation Task” card on the translation page, you can set the main output directory and choose the processing mode. This guide focuses on the output-path controls, the eleven workflows, and their effect on outputs and processing stages. Adding inputs and list states are in [File List and Input](./file-list-and-input.md); start, progress, and stop states are in [Progress, Stop, and Task State](./progress-stop-and-task-state.md).
 
 ## What this part handles
 
 This guide covers:
 
 - Entering, browsing, and opening the output directory.
-- The nine options of the “Translation Workflow Mode:” combo box, and the button and hint text after switching.
+- The eleven options of the “Translation Workflow Mode:” combo box, and the button and hint text after switching.
 - Input discovery, output files, processing stages, skipped stages, and mutual-exclusion limits for each mode.
 
 It does not define the parameter algorithms of detectors, OCR, translators, inpainting, or renderers, nor does it treat workflow selection as translator or API candidate-slot switching. Setting multiple workflow fields manually is not a GUI-supported combination.
@@ -34,7 +34,7 @@ In the source, the output input and the Browse/Open buttons connect to the contr
 
 ### Choosing a workflow
 
-When the combo box changes, the GUI first clears the eight mutually exclusive CLI workflow fields, then sets only the field for the selected mode and saves the configuration. Switching also updates the title, description text, and start button; it never starts a task automatically.
+When the combo box changes, the GUI first clears the ten mutually exclusive CLI workflow fields, then sets only the field for the selected mode and saves the configuration. Switching also updates the title, description text, and start button; it never starts a task automatically.
 
 After a selection, the title shows the current mode and the subtitle shows the matching hint. For example, Export Translation hints to check `manga_translator_work/translations/`, and Import Translation and Render hints to read TXT from `manga_translator_work/originals/` or `translations/`, preferring `_original.txt`. These paths are program-displayed hints and work-directory names, not private user paths.
 
@@ -52,7 +52,7 @@ flowchart LR
     Translate --> Json["save_text=true: project JSON"]
 ```
 
-### Stages and outputs of the nine modes
+### Stages and outputs of the eleven modes
 
 | Workflow | Input/discovery | Output | Running stages | Skipped or special boundary |
 | --- | --- | --- | --- | --- |
@@ -65,14 +65,16 @@ flowchart LR
 | Upscale Only | Main input image; ratio from `upscale.upscale_ratio` | Main output image; editor base when colorization or a ratio is enabled | Conditional colorize → conditional upscale | Skips detect, OCR, merge, translate, mask, inpaint, and render; does not force a ratio, so an empty ratio keeps the colorized result or the original |
 | Inpaint Only | Main input image | Main output image; the branch clears `text_regions` and does not render translation | Conditional colorize → upscale → detect → fill detected lines with literal `TEXT` → merge → mask → inpaint | Skips OCR, translation, and rendering; may return an uninpainted image when no lines/mask/merged regions exist; an AI renderer skips real inpainting and uses the working image |
 | Replace Translation | Raw image; a same-name translated image must exist in the work directory | Main output image; the re-render branch can write an inpainted image and JSON, the direct-paste branch writes neither nor PSD | Both images conditional colorize → upscale → detect → OCR → merge → region pairing → inpaint and render, or paste text directly | Does not call a translation service; forces `disable_auto_wrap=true` and `layout_mode='strict'`; `enable_template_alignment=true` uses direct paste, and `paste_mask_dilation_pixels` is consumed only by that branch |
+| Detect Only | Main input image | Project JSON marked `detect_only: true` (boxes + cached detection masks); editor base when colorization/upscaling is enabled; no main output image | Conditional colorize → upscale → detect → merge → write project JSON | Skips OCR, text color, translation, mask refinement, inpainting, and rendering; single-item batch; does not require translation/OCR API keys |
+| Translate from Existing Boxes | Main input image; requires existing project JSON with saved boxes | Main output image, inpainted image, updated project JSON (written back unconditionally when resuming from `detect_only` to clear the flag) | Conditional colorize → upscale → load JSON boxes/masks → OCR → text color → translate → mask → inpaint → render | Skips detection; fails explicitly without falling back when JSON is missing; supports HQ batching and can also be triggered from the editor toolbar’s “Resume Translation” button |
 
 A workflow’s display name describes its goal and does not always auto-enable the related model: for example, Upscale Only does not force a ratio and the source may still run an enabled colorizer first; Colorize Only does not force the colorizer from `none` to a concrete implementation.
 
 ### Workflow mutual exclusion and concurrency
 
-When the GUI switches, the eight boolean fields are mutually exclusive. When the combo box is synced from an existing configuration, the source priority is: Replace Translation, Inpaint Only, Upscale Only, Colorize Only, Import Translation, Translate JSON Only, Export Original Text, Export Translation, Normal. Manual JSON, service requests, or other entry points can provide combinations, but runtime dispatch handles them with a fixed priority; there is no “run simultaneously” contract.
+When the GUI switches, all ten boolean fields are mutually exclusive. When the combo box is synced from an existing configuration, `workflow_stages.py#resolve_workflow_mode()` resolves highest index first: Translate from Existing Boxes, Detect Only, Replace Translation, Inpaint Only, Upscale Only, Colorize Only, Import Translation, Translate JSON Only, Export Original Text, Export Translation, Normal. Manual JSON, service requests, or other entry points can provide combinations, but runtime dispatch handles them with a fixed priority; there is no “run simultaneously” contract.
 
-`batch_concurrent` is incompatible with Import Translation, JSON-only, both exports, Colorize Only, Upscale Only, Inpaint Only, and Replace Translation; both the desktop controller and the core treat these modes as non-concurrent. Special modes do not become concurrent pipelines just because the UI still saves a concurrent configuration.
+`batch_concurrent` is incompatible with Import Translation, JSON-only, both exports, Colorize Only, Upscale Only, Inpaint Only, Replace Translation, Detect Only, and Translate from Existing Boxes; both the desktop controller and the core treat these modes as non-concurrent. Special modes do not become concurrent pipelines just because the UI still saves a concurrent configuration.
 
 ## Task limitations
 

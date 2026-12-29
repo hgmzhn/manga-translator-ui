@@ -36,7 +36,7 @@
   - **AMD 显卡**：支持 ROCm（实验性）
     - 支持的显卡：**仅 RX 7000/9000 系列（RDNA 3/4）**
     - ⚠️ RX 5000/6000 系列请使用 CPU 版本
-    - ⚠️ Windows AMD 可使用实验性 AMD 发布便携包或维护脚本；要求受支持显卡和 AMD 26.2.2 驱动
+    - ⚠️ Windows AMD 可使用实验性 AMD 发布便携包或维护脚本；要求受支持显卡（RDNA 3 / 3.5 / 4）和 Windows 11 + AMD Adrenalin 26.11.2+ 驱动
     - ⚠️ Windows 上 ROCm 支持有限，Linux 下体验更好
 - **存储空间**：10 GB SSD
 
@@ -94,7 +94,7 @@
 
 ### 依赖管理说明
 
-依赖声明在 `pyproject.toml`（`cpu` / `cuda13.0` / `cuda12.6` / `rocm7.2.1` / `metal` 五个互斥 dependency groups），并由 `uv.lock` 锁定版本。便携安装脚本直接把依赖装入自带的 `packaging\python`，**不会创建 `.venv`**；`.venv` 仅用于源码开发。
+依赖声明在 `pyproject.toml`（`cpu` / `cuda13.0` / `cuda12.6` / `rocm10.2` / `metal` 五个互斥 dependency groups），并由 `uv.lock` 锁定版本。便携安装脚本直接把依赖装入自带的 `packaging\python`，**不会创建 `.venv`**；`.venv` 仅用于源码开发。
 
 ### 启动程序
 
@@ -125,7 +125,7 @@
 - `manga-translator-cpu-vX.Y.Z.7z.001`：兼容性最好，不需要独立显卡。
 - `manga-translator-cuda13.0-vX.Y.Z.7z.001`：RTX 50 系必须选择此版本；其他支持 CUDA 13.0 的 NVIDIA 显卡也可使用。
 - `manga-translator-cuda12.6-vX.Y.Z.7z.001`：GeForce 10 系必须选择此版本；RTX 50 系不能使用。
-- `manga-translator-rocm7.2.1-vX.Y.Z.7z.001`：实验性 Radeon ROCm 7.2.1 版本，需要受支持的 AMD 显卡和 AMD 26.2.2 驱动。
+- `manga-translator-rocm10.2-vX.Y.Z.7z.001`：实验性 AMD ROCm 10.2 版本，需要受支持的 AMD 显卡（RDNA 3 / 3.5 / 4）和 Windows 11 + AMD Adrenalin 26.11.2+ 驱动。
 
 > CUDA 13.0 已不支持 Turing 之前的 NVIDIA 架构。GTX 1060/1070/1080 等 GeForce 10 系列不要下载 CUDA 13.0 包，必须使用 CUDA 12.6 包。
 
@@ -168,7 +168,7 @@ cd manga-translator-ui
 
 ### 2. 安装依赖
 
-依赖声明在 `pyproject.toml`。`cpu` / `cuda13.0` / `cuda12.6` / `rocm7.2.1` / `metal` 五个 dependency groups 互斥，只选择一个后端：
+依赖声明在 `pyproject.toml`。`cpu` / `cuda13.0` / `cuda12.6` / `rocm10.2` / `metal` 五个 dependency groups 互斥，只选择一个后端：
 
 ```bash
 # NVIDIA CUDA 13.0（源码开发默认）
@@ -180,8 +180,8 @@ uv sync --no-default-groups --group cuda12.6
 # CPU
 uv sync --no-default-groups --group cpu
 
-# Linux AMD ROCm 7.2；Windows 使用安装器提供的 ROCm 7.2.1 流程
-uv sync --no-default-groups --group rocm7.2.1
+# Linux AMD ROCm 10.2；Windows 使用安装器提供的 ROCm 10.2 按架构安装流程
+uv sync --no-default-groups --group rocm10.2
 
 # Apple Silicon / Metal
 uv sync --no-default-groups --group metal
@@ -468,7 +468,7 @@ chmod +x Unix-Install-or-Update.sh
 - 克隆项目代码
 - 使用 `uv` 安装 Python 3.12
 - 创建项目本地 `.venv`
-- 进入双语 Python 菜单，由 `launch.py` 选择并安装 `cpu`、`cuda13.0`、`cuda12.6`、`rocm7.2.1` 或 `metal`
+- 进入双语 Python 菜单，由 `launch.py` 选择并安装 `cpu`、`cuda13.0`、`cuda12.6`、`rocm10.2` 或 `metal`
 
 启动时仅会询问一次 `Start installation now? [Y/n]`；正常确认后，初始化过程不会再次要求确认，完成即进入双语菜单。
 

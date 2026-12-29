@@ -477,8 +477,27 @@ class BatchEditPanel(CardWidget):
     # ─── 外部注入 ───
 
     def set_catalog_snapshot(self, snapshot) -> None:
-        """由 MainWindow 在主页文件列表快照就绪时推入。"""
-        self._json_by_file = dict(getattr(snapshot, "json_by_file", {}) or {})
+        """由 MainWindow 在主页文件列表快照就绪时推入（排除仅检测草稿）。"""
+        detect_only_jsons: set[str] = set()
+
+        def _collect_detect_only(nodes) -> None:
+            for node in nodes:
+                if getattr(node, "detect_only", False) and getattr(node, "json_path", None):
+                    detect_only_jsons.add(os.path.normcase(os.path.abspath(node.json_path)))
+                children = getattr(node, "children", ())
+                if children:
+                    _collect_detect_only(children)
+
+        _collect_detect_only(getattr(snapshot, "roots", ()))
+        raw_map = dict(getattr(snapshot, "json_by_file", {}) or {})
+        if detect_only_jsons:
+            self._json_by_file = {
+                path: jp
+                for path, jp in raw_map.items()
+                if jp and os.path.normcase(os.path.abspath(jp)) not in detect_only_jsons
+            }
+        else:
+            self._json_by_file = raw_map
         self._update_scope_label()
 
     def set_editor_context(

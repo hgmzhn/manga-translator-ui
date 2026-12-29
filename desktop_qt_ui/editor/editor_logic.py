@@ -227,8 +227,10 @@ class EditorLogic(QObject):
         source_path: str,
         output_path: str | None = None,
         json_path: str | None = None,
+        *,
+        detect_only: bool | None = None,
     ) -> None:
-        """实时同步单张图片已翻译状态、编辑器文件列表以及文档预取缓存。"""
+        """实时同步单张图片已翻译/已检测状态、编辑器文件列表以及文档预取缓存。"""
         if not source_path:
             return
         resolved_source = self._source_by_key.get(
@@ -239,10 +241,12 @@ class EditorLogic(QObject):
             resolved_source,
             json_path=json_path,
             output_path=output_path,
+            detect_only=detect_only,
         )
         self.file_model.mark_file_translated(
             resolved_source,
             json_path or output_path,
+            detect_only=bool(detect_only) if detect_only is not None else False,
         )
         self.file_item_translated.emit(resolved_source, output_path, json_path)
         if getattr(self.controller, "document_service", None) is not None:

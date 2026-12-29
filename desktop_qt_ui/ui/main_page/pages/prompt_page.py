@@ -1,4 +1,5 @@
-from PyQt6.QtCore import Qt
+from PyQt6 import sip
+from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtWidgets import QHBoxLayout, QSplitter, QVBoxLayout, QWidget
 from qfluentwidgets import (
     BodyLabel,
@@ -10,6 +11,7 @@ from qfluentwidgets import (
     TitleLabel,
 )
 
+from ui.main_page.layout import _get_asset_item_filename
 from ui.secondary_pages.prompt_preview import PromptPreviewPanel
 
 
@@ -82,6 +84,30 @@ def create_prompt_page(self) -> QWidget:
 
     page_layout.addWidget(prompt_splitter, 1)
 
+    self._pending_double_click_prompt = ""
+    self._prompt_apply_timer = QTimer(self.prompt_list_widget)
+    self._prompt_apply_timer.setSingleShot(True)
+    self._prompt_apply_timer.setInterval(0)
+
+    def _on_prompt_item_double_clicked(item):
+        filename = _get_asset_item_filename(item)
+        if not filename:
+            return
+        self._pending_double_click_prompt = filename
+        self._prompt_apply_timer.start()
+
+    def _apply_pending_double_clicked_prompt():
+        expected = self._pending_double_click_prompt
+        self._pending_double_click_prompt = ""
+        list_widget = getattr(self, "prompt_list_widget", None)
+        if not expected or list_widget is None or sip.isdeleted(list_widget):
+            return
+        if _get_asset_item_filename(list_widget.currentItem()) != expected:
+            return
+        self._apply_selected_prompt()
+
+    self._prompt_apply_timer.timeout.connect(_apply_pending_double_clicked_prompt)
+
     self.prompt_new_button.clicked.connect(self._create_new_prompt)
     self.prompt_copy_button.clicked.connect(self._copy_selected_prompt)
     self.prompt_rename_button.clicked.connect(self._rename_selected_prompt)
@@ -89,7 +115,7 @@ def create_prompt_page(self) -> QWidget:
     self.prompt_refresh_button.clicked.connect(self._refresh_prompt_manager)
     self.prompt_open_dir_button.clicked.connect(self.controller.open_dict_directory)
     self.prompt_apply_button.clicked.connect(self._apply_selected_prompt)
-    self.prompt_list_widget.itemDoubleClicked.connect(lambda _: self._apply_selected_prompt())
+    self.prompt_list_widget.itemDoubleClicked.connect(_on_prompt_item_double_clicked)
     self.prompt_list_widget.currentItemChanged.connect(self._on_prompt_selection_changed)
     self.prompt_preview_panel.edit_requested.connect(self._open_prompt_editor)
     return page

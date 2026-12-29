@@ -297,6 +297,9 @@ class EditorShortcutManager(ShortcutManager):
         if self.is_text_widget(focused_widget):
             # 如果焦点在文本控件上，让文本控件处理粘贴
             focused_widget.paste()
+        elif self._paste_file_paths(focused_widget):
+            # 焦点在编辑器文件列表：粘贴系统剪贴板里的文件/文件夹
+            return
         else:
             # 否则根据是否有选中区域决定粘贴行为
             selected_regions = self.editor_view.model.get_selection()
@@ -326,6 +329,20 @@ class EditorShortcutManager(ShortcutManager):
                     self._paste_paste_overlay_at_cursor()
                 else:
                     self._paste_new_region_at_cursor()
+
+    @staticmethod
+    def _paste_file_paths(focused_widget) -> bool:
+        """焦点在文件列表时，把剪贴板里的文件/文件夹交给列表处理。"""
+        widget = focused_widget
+        while widget is not None:
+            handler = getattr(widget, "paste_paths_from_clipboard", None)
+            if callable(handler):
+                try:
+                    return bool(handler())
+                except Exception:
+                    return False
+            widget = widget.parentWidget()
+        return False
 
     def _paste_paste_overlay_at_cursor(self) -> None:
         """无选中区域且有贴片剪贴板：粘贴贴片到鼠标位置。

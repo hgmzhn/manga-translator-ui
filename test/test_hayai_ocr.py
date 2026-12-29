@@ -1,56 +1,176 @@
 import asyncio
+import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import _bootstrap  # noqa: F401
 import numpy as np
+from PIL import Image
 import torch
 import transformers
 
-from manga_translator.config import Ocr
+from desktop_qt_ui.core.config_models import AppSettings
+from manga_translator.config import Ocr, OcrConfig
+from manga_translator.ocr import dispatch, get_ocr, ocr_cache, prepare, unload
+from manga_translator.ocr.common import OfflineOCR
 from manga_translator.ocr.model_hayai import ModelHayaiOCR
+from manga_translator.utils import Quadrilateral
 
 
 def test_hayai_model_is_registered_and_uses_local_model_tree():
-    assert Ocr.hayai_ocr_v2.value == "hayai_ocr_v2"
-    assert ModelHayaiOCR.MODEL_DIR_NAME == "hayai-ocr-v2"
-    assert ModelHayaiOCR._MODEL_MAPPING["model"]["file"] == str(
-        Path("hayai-ocr-v2") / "model.safetensors"
-    )
-    assert ModelHayaiOCR._MODEL_MAPPING["processor"]["file"] == str(
-        Path("hayai-ocr-v2") / "processor" / "preprocessor_config.json"
-    )
-    assert "color_model" in ModelHayaiOCR._MODEL_MAPPING
-    assert "color_dict" in ModelHayaiOCR._MODEL_MAPPING
-    assert ModelHayaiOCR._MODEL_MAPPING["color_model"]["url"][0].endswith(
-        "ocr_ar_48px.ckpt"
-    )
-    assert ModelHayaiOCR._MODEL_MAPPING["color_dict"]["url"][0].endswith(
-        "alphabet-all-v7.txt"
-    )
+    assert Ocr.hayai_ocr.value == "hayai_ocr"
+    assert Ocr.hayai_ocr_v2 is Ocr.hayai_ocr
+    assert Ocr("hayai_ocr_v2") is Ocr.hayai_ocr
+
+    option_values = [member.value for member in Ocr]
+    assert option_values.count("hayai_ocr") == 1
+    assert "hayai_ocr_v2" not in option_values
+
+    assert ModelHayaiOCR.MODEL_DIR_NAME == "hayai-ocr-v2.7-supernova"
+    for key, filename in (
+        ("readme", "README.md"),
+        ("config", "config.json"),
+        ("configuration", "configuration_hayai.py"),
+        ("model", "model.safetensors"),
+        ("modeling", "modeling_hayai.py"),
+        ("preprocessor_config", "preprocessor_config.json"),
+        ("processing", "processing_hayai.py"),
+        ("processor_config", "processor_config.json"),
+        ("tokenizer", "tokenizer.json"),
+        ("tokenizer_config", "tokenizer_config.json"),
+    ):
+        mapping = ModelHayaiOCR._MODEL_MAPPING[key]
+        assert mapping["file"] == str(Path("hayai-ocr-v2.7-supernova") / filename)
+        assert len(mapping["url"]) == 3
+        assert mapping["url"][0].startswith(
+            "https://www.modelscope.cn/models/hgmzhn/manga-translator-ui/resolve/master/hayai-ocr-v2.7-supernova/"
+        )
+        assert mapping["url"][1].startswith(
+            "https://hf-mirror.com/JustANormalTinkerer/hayai-ocr-v2.7-supernova/resolve/"
+        )
+        assert mapping["url"][2].startswith(
+            "https://huggingface.co/JustANormalTinkerer/hayai-ocr-v2.7-supernova/resolve/"
+        )
+        assert "/resolve/main/" not in mapping["url"][1]
+        assert "/resolve/main/" not in mapping["url"][2]
+
+    assert "color_model" not in ModelHayaiOCR._MODEL_MAPPING
+    assert "color_dict" not in ModelHayaiOCR._MODEL_MAPPING
 
 
-def test_hayai_loader_uses_local_model_and_processor(monkeypatch, tmp_path):
+def test_hayai_legacy_config_name_migrates_cleanly():
+    backend_cfg = OcrConfig.model_validate(
+        {"ocr": "hayai_ocr_v2", "secondary_ocr": "hayai_ocr_v2"}
+    )
+    assert backend_cfg.ocr is Ocr.hayai_ocr
+    assert backend_cfg.secondary_ocr is Ocr.hayai_ocr
+
+    desktop_cfg = AppSettings.model_validate(
+        {
+            "ocr": {"ocr": "hayai_ocr_v2", "secondary_ocr": "hayai_ocr_v2"},
+            "app": {"editor_ocr": "hayai_ocr_v2"},
+        }
+    )
+    assert desktop_cfg.ocr.ocr == "hayai_ocr"
+    assert desktop_cfg.ocr.secondary_ocr == "hayai_ocr"
+    assert desktop_cfg.app.editor_ocr == "hayai_ocr"
+
+    ocr_cache.clear()
+    try:
+        assert get_ocr("hayai_ocr_v2") is get_ocr(Ocr.hayai_ocr)
+    finally:
+        ocr_cache.clear()
+
+
+def test_hayai_legacy_name_prepare_dispatch_and_unload(monkeypatch):
+    events = []
+
+    class FakeHayaiOCR(OfflineOCR):
+        _MODEL_MAPPING = {}
+
+        def __init__(self):
+            super().__init__()
+            self._downloaded = True
+
+        async def download(self, force=False):
+            events.append("download")
+
+        async def _load(self, device: str):
+            events.append(("load", device))
+
+        async def _unload(self):
+            events.append("unload")
+
+        async def _infer(self, image, textlines, config, verbose=False, bubble_mask=None):
+            events.append(("infer", len(textlines)))
+            return textlines
+
+    monkeypatch.setitem(
+        __import__("manga_translator.ocr", fromlist=["OCRS"]).OCRS,
+        Ocr.hayai_ocr,
+        FakeHayaiOCR,
+    )
+
+    async def scenario():
+        ocr_cache.clear()
+        await prepare("hayai_ocr_v2", device="cpu")
+        assert Ocr.hayai_ocr in ocr_cache
+        assert ocr_cache[Ocr.hayai_ocr].is_loaded()
+
+        await unload("hayai_ocr_v2")
+        assert Ocr.hayai_ocr not in ocr_cache
+        assert "unload" in events
+
+        events.clear()
+        img = np.zeros((16, 16, 3), dtype=np.uint8)
+        result = await dispatch("hayai_ocr_v2", img, [], OcrConfig(ocr="hayai_ocr_v2"), device="cpu")
+        assert result == []
+        assert Ocr.hayai_ocr in ocr_cache
+
+        await unload("hayai_ocr_v2")
+        assert Ocr.hayai_ocr not in ocr_cache
+        assert "unload" in events
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        ocr_cache.clear()
+
+
+def test_hayai_loader_injects_offline_vision_config_and_unloads(monkeypatch, tmp_path):
     calls = {}
+
+    class FakeConfig:
+        d_vision = 768
+        n_vision_layers = 12
+        vision_config = None
+
+    class FakeProcessor:
+        def __init__(self):
+            self.tokenizer = object()
 
     class FakeModel:
         def to(self, device):
             calls["to"] = device
             return self
 
+        def drop_ids_head(self):
+            calls["drop_ids_head"] = True
+
         def eval(self):
             calls["eval"] = True
             return self
 
-    class FakeTokenizer:
-        pass
+        def reset_inference_cache(self):
+            calls["reset_inference_cache"] = True
+
+    def load_config(path, **kwargs):
+        calls["config"] = (Path(path), kwargs)
+        return FakeConfig()
 
     def load_processor(path, **kwargs):
         calls["processor"] = (Path(path), kwargs)
-        return object()
-
-    def load_tokenizer(path, **kwargs):
-        calls["tokenizer"] = (Path(path), kwargs)
-        return FakeTokenizer()
+        return FakeProcessor()
 
     def load_model(path, **kwargs):
         calls["model"] = (Path(path), kwargs)
@@ -58,14 +178,14 @@ def test_hayai_loader_uses_local_model_and_processor(monkeypatch, tmp_path):
 
     monkeypatch.setattr(ModelHayaiOCR, "_MODEL_DIR", str(tmp_path))
     monkeypatch.setattr(
-        transformers.AutoImageProcessor,
+        transformers.AutoConfig,
         "from_pretrained",
-        staticmethod(load_processor),
+        staticmethod(load_config),
     )
     monkeypatch.setattr(
-        transformers.PreTrainedTokenizerFast,
+        transformers.AutoProcessor,
         "from_pretrained",
-        staticmethod(load_tokenizer),
+        staticmethod(load_processor),
     )
     monkeypatch.setattr(
         transformers.AutoModel,
@@ -74,58 +194,141 @@ def test_hayai_loader_uses_local_model_and_processor(monkeypatch, tmp_path):
     )
 
     ocr = ModelHayaiOCR.__new__(ModelHayaiOCR)
-    async def load_color_model(device):
-        calls["color_device"] = device
-    ocr._load_color_model = load_color_model
     asyncio.run(ocr._load("cpu"))
 
-    model_path = tmp_path / "ocr" / "hayai-ocr-v2"
-    processor_path = model_path / "processor"
-    assert calls["processor"] == (processor_path, {"local_files_only": True})
-    assert calls["tokenizer"] == (model_path, {"local_files_only": True})
-    assert calls["model"] == (
+    model_path = tmp_path / "ocr" / "hayai-ocr-v2.7-supernova"
+    assert calls["config"] == (
         model_path,
-        {
-            "trust_remote_code": True,
-            "local_files_only": True,
-            "dtype": torch.float32,
-            "device_map": None,
-        },
+        {"trust_remote_code": True, "local_files_only": True},
     )
+    assert calls["processor"] == (
+        model_path,
+        {"trust_remote_code": True, "local_files_only": True},
+    )
+    loaded_path, model_kwargs = calls["model"]
+    assert loaded_path == model_path
+    assert isinstance(model_kwargs["config"].vision_config, transformers.Siglip2VisionConfig)
+    assert model_kwargs["config"].vision_config.hidden_size == 768
+    assert model_kwargs["config"].vision_config.num_hidden_layers == 12
+    assert model_kwargs["config"].vision_config.num_patches == 256
+    assert model_kwargs["trust_remote_code"] is True
+    assert model_kwargs["local_files_only"] is True
+    assert model_kwargs["dtype"] is torch.float32
+    assert model_kwargs["device_map"] is None
     assert calls["to"] == "cpu"
+    assert calls["drop_ids_head"] is True
     assert calls["eval"] is True
-    assert calls["color_device"] == "cpu"
+    assert ocr.tokenizer is ocr.processor.tokenizer
+    assert ocr.model_dtype is torch.float32
+
+    asyncio.run(ocr._unload())
+    assert calls["reset_inference_cache"] is True
+    assert ocr.model is None
+    assert ocr.processor is None
+    assert ocr.tokenizer is None
+    assert ocr.model_dtype is None
 
 
-def test_hayai_recognition_passes_native_crop_inputs():
-    calls = {}
+def test_hayai_recognition_single_and_bucketed_batch_with_fallback():
+    calls = []
 
     class FakeProcessor:
-        def __call__(self, **kwargs):
-            calls["processor"] = kwargs
-            return {"pixel_values": torch.zeros((1, 3, 16, 16))}
+        def plan_batches(self, images, batch_size=16):
+            # Reorder indices across two tiers to verify index mapping preservation.
+            return [
+                (128, [2, 0], [images[2], images[0]]),
+                (256, [1], [images[1]]),
+            ]
 
     class FakeModel:
-        def generate(self, **kwargs):
-            calls["generate"] = kwargs
-            return ["识别结果"]
-
-    class FakeTokenizer:
-        def decode(self, ids, **kwargs):
-            calls["decode"] = (ids, kwargs)
-            return "识别结果"
+        def ocr(self, images, processor, **kwargs):
+            calls.append((images, kwargs))
+            if isinstance(images, list):
+                if kwargs["max_patches"] == 128:
+                    return ["框2", "框0"]
+                return ["框1"]
+            return "单框识别"
 
     ocr = ModelHayaiOCR.__new__(ModelHayaiOCR)
+    ocr.logger = SimpleNamespace(warning=lambda *a, **k: None)
     ocr.processor = FakeProcessor()
     ocr.model = FakeModel()
-    ocr.tokenizer = FakeTokenizer()
     ocr.device = "cpu"
+    ocr.model_dtype = torch.float32
 
-    text = ocr._recognize_single(np.zeros((24, 36, 3), dtype=np.uint8), "ignored")
+    single_text = ocr._recognize_single(np.zeros((24, 36, 3), dtype=np.uint8), "ignored")
+    assert single_text == "单框识别"
+    single_img, single_kwargs = calls[0]
+    assert single_img.size == (36, 24)
+    assert single_kwargs["max_patches"] == "auto"
+    assert single_kwargs["use_cuda_graph"] is False
 
-    assert text == "识别结果"
-    assert calls["processor"]["images"][0].size == (36, 24)
-    assert calls["processor"]["max_num_patches"] == 256
-    assert calls["generate"]["tokenizer"] is ocr.tokenizer
-    assert calls["generate"]["num_beams"] == 4
-    assert calls["generate"]["repetition_penalty"] == 1.0
+    crops = [
+        np.zeros((20, 30, 3), dtype=np.uint8),
+        np.zeros((40, 60, 3), dtype=np.uint8),
+        np.zeros((16, 24, 3), dtype=np.uint8),
+    ]
+    pil_crops = [Image.fromarray(c) for c in crops]
+    texts, errors = ocr._recognize_batch(pil_crops)
+    assert texts == ["框0", "框1", "框2"]
+    assert errors == [None, None, None]
+
+    # Verify batch failure runs per-crop fallback outside the except block and drops tracebacks.
+    fallback_active_exc = []
+
+    class FlakyModel:
+        def ocr(self, images, processor, **kwargs):
+            if isinstance(images, list):
+                raise RuntimeError("boom batch")
+            fallback_active_exc.append(sys.exc_info()[1])
+            if images.size == (60, 40):
+                raise ValueError("bad crop")
+            return f"ok-{images.size[0]}"
+
+    ocr.model = FlakyModel()
+    texts_fb, errors_fb = ocr._recognize_batch(pil_crops)
+    assert texts_fb == ["ok-30", "", "ok-24"]
+    assert fallback_active_exc == [None, None, None]
+    assert errors_fb[0] is None
+    assert isinstance(errors_fb[1], ValueError)
+    assert errors_fb[1].__traceback__ is None
+    assert errors_fb[2] is None
+
+
+def test_hayai_infer_batches_ocr_and_sets_default_colors():
+    class FakeProcessor:
+        def plan_batches(self, images, batch_size=16):
+            return [(256, list(range(len(images))), images)]
+
+    class FakeModel:
+        def ocr(self, images, processor, **kwargs):
+            return [f"text-{i}" for i in range(len(images))]
+
+    ocr = ModelHayaiOCR.__new__(ModelHayaiOCR)
+    ocr.logger = SimpleNamespace(
+        info=lambda *a, **k: None,
+        warning=lambda *a, **k: None,
+        error=lambda *a, **k: None,
+        debug=lambda *a, **k: None,
+    )
+    ocr.processor = FakeProcessor()
+    ocr.model = FakeModel()
+    ocr.device = "cpu"
+    ocr.use_gpu = False
+    ocr.model_dtype = torch.float32
+
+    img = np.full((300, 300, 3), 255, dtype=np.uint8)
+    quads = [
+        Quadrilateral(pts=np.array([[10, 10], [110, 10], [110, 50], [10, 50]]), text="", prob=1.0),
+        Quadrilateral(pts=np.array([[10, 80], [130, 80], [130, 120], [10, 120]]), text="", prob=1.0),
+        Quadrilateral(pts=np.array([[10, 150], [150, 150], [150, 190], [10, 190]]), text="", prob=1.0),
+    ]
+
+    result = asyncio.run(ocr._infer(img, quads, OcrConfig(ocr=Ocr.hayai_ocr)))
+    assert len(result) == 3
+    assert [q.text for q in result] == ["text-0", "text-1", "text-2"]
+    assert all(q.prob == 0.9 for q in result)
+    for q in result:
+        assert (q.fg_r, q.fg_g, q.fg_b) == (0, 0, 0)
+        assert (q.bg_r, q.bg_g, q.bg_b) == (255, 255, 255)
+        assert getattr(q, "_has_native_color", False) is False

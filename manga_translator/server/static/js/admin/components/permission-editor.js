@@ -242,6 +242,10 @@ class PermissionEditor {
         if (key === 'layout_mode') {
             return this.t(`layout_mode_${value}`, value);
         }
+        // 文字颜色识别模式
+        if (key === 'text_color_mode') {
+            return this.t(`text_color_mode_${value}`, value);
+        }
         // Real-CUGAN 模型
         if (key === 'realcugan_model') {
             const modelKey = value.replace(/-/g, '_').replace(/\./g, '_');
@@ -258,6 +262,9 @@ class PermissionEditor {
             return value;
         }
         if (key === 'font_family') return value;
+        if (key === 'outside_bubble_font_family') {
+            return value ? value : this.t('outside_bubble_font_placeholder', '跟随主字体（不启用）');
+        }
         return value;
     }
     
@@ -420,7 +427,7 @@ class PermissionEditor {
                 <h3>${this.t('label_translator', '翻译器')}</h3>
                 ${this.createFormRow(this.t('label_translator', '翻译器'), this.createSelect('translator', 'translator', opts.translator), '', 'translator', 'translator')}
                 ${this.createFormRow(this.t('label_target_lang', '目标语言'), this.createSelect('translator', 'target_lang', opts.target_lang), '', 'translator', 'target_lang')}
-                ${this.createFormRow(this.t('label_keep_lang', '保留源语言'), this.createSelect('translator', 'keep_lang', opts.keep_lang), this.t('desc_translator_keep_lang', '合并文本框后，按识别出的源语言过滤后续处理区域；不匹配的区域会保持原图，不擦除、不翻译、不渲染。设为不过滤则禁用。'), 'translator', 'keep_lang')}
+                ${this.createFormRow(this.t('label_keep_lang', '保留源语言'), this.createSelect('translator', 'keep_lang', opts.keep_lang), this.t('desc_translator_keep_lang', '合并文本框后，按源语言所属文字体系过滤后续处理区域（同文字体系语种不互相区分，纯汉字在中日文间共用）；不匹配的区域会保持原图，不擦除、不翻译、不渲染。设为不过滤则禁用。'), 'translator', 'keep_lang')}
                 ${this.createFormRow(this.t('label_high_quality_prompt_path', '自定义提示词'), this.createSelect('translator', 'high_quality_prompt_path', opts.high_quality_prompt_path), '', 'translator', 'high_quality_prompt_path')}
                 ${this.createFormRow(this.t('label_extract_glossary', '自动提取新术语'), this.createCheckbox('translator', 'extract_glossary'), '自动从翻译中提取新术语并保存到提示词文件', 'translator', 'extract_glossary')}
                 ${this.createFormRow(this.t('label_enable_streaming', '启用流式传输'), this.createCheckbox('translator', 'enable_streaming'), this.t('desc_translator_enable_streaming', '启用后优先使用流式传输；关闭后始终使用普通非流式请求。'), 'translator', 'enable_streaming')}
@@ -431,6 +438,7 @@ class PermissionEditor {
                 <h3>${this.t('label_ocr', 'OCR设置')}</h3>
                 ${this.createFormRow(this.t('label_ocr', 'OCR模型'), this.createSelect('ocr', 'ocr', opts.ocr), '', 'ocr', 'ocr')}
                 ${this.createFormRow(this.t('label_secondary_ocr', '备用OCR'), this.createSelect('ocr', 'secondary_ocr', opts.secondary_ocr), '', 'ocr', 'secondary_ocr')}
+                ${this.createFormRow(this.t('label_text_color_mode', '文字取色方式'), this.createSelect('ocr', 'text_color_mode', opts.text_color_mode || ['image', '48px']), this.t('desc_ocr_text_color_mode', '选择文字前景与描边颜色的估计方式：原图分析直接从原图像素计算（默认，零模型下载、零显存占用、速度快），对所有 OCR 生效（含 32px/48px/48px_ctc，会覆盖其原生取色）；48px 模型使用 48px 神经网络预测颜色（保留兼容，若 OCR 本身已原生取色则直接复用不重复运行）。若在排版中设置了固定字体颜色（render.font_color），则对应颜色会被覆盖（同时指定前景色与背景色时跳过取色）。'), 'ocr', 'text_color_mode')}
                 ${this.createFormRow(this.t('label_use_hybrid_ocr', '启用混合OCR'), this.createCheckbox('ocr', 'use_hybrid_ocr'), '', 'ocr', 'use_hybrid_ocr')}
                 ${this.createFormRow(this.t('label_min_text_length', '最小文本长度'), this.createInput('ocr', 'min_text_length', 'number'), '', 'ocr', 'min_text_length')}
                 ${this.createFormRow(this.t('label_ignore_bubble', '忽略非气泡文本'), this.createInput('ocr', 'ignore_bubble', 'number', '0', '1', '0.01'), '忽略非气泡区域文本的阈值(0-1)，0=禁用，0.01-0.3=宽松，0.3-0.7=中等，0.7-1.0=严格', 'ocr', 'ignore_bubble')}
@@ -544,7 +552,9 @@ class PermissionEditor {
             <div class="form-section">
                 <h3>${this.t('label_font_family', '字体设置')}</h3>
                 ${this.createFormRow(this.t('label_font_family', '字体'), this.createSelect('render', 'font_family', opts.font_family), '', 'render', 'font_family')}
+                ${this.createFormRow(this.t('label_outside_bubble_font_family', '框外文字字体'), this.createSelect('render', 'outside_bubble_font_family', ['', ...(opts.outside_bubble_font_family || opts.font_family || [])]), '', 'render', 'outside_bubble_font_family')}
                 ${this.createFormRow(this.t('label_disable_system_fonts', '禁止使用系统字体库'), this.createCheckbox('render', 'disable_system_fonts'), '', 'render', 'disable_system_fonts')}
+                ${this.createFormRow(this.t('label_display_font_filename', '字体按文件名显示'), this.createCheckbox('render', 'display_font_filename'), '', 'render', 'display_font_filename')}
                 ${this.createFormRow(this.t('label_font_size', '字体大小'), this.createInput('render', 'font_size', 'number'), '', 'render', 'font_size')}
                 ${this.createFormRow(this.t('label_font_size_offset', '字体大小偏移量'), this.createInput('render', 'font_size_offset', 'number'), '', 'render', 'font_size_offset')}
                 ${this.createFormRow(this.t('label_font_size_minimum', '最小字体大小'), this.createInput('render', 'font_size_minimum', 'number'), '', 'render', 'font_size_minimum')}
@@ -569,6 +579,7 @@ class PermissionEditor {
                 ${this.createFormRow(this.t('label_check_br_and_retry', 'AI断句检查'), this.createCheckbox('render', 'check_br_and_retry'), '检查翻译是否包含换行标记并重试', 'render', 'check_br_and_retry')}
                 ${this.createFormRow(this.t('label_strict_smart_scaling', 'AI断句自动扩大文字下不扩大文本框'), this.createCheckbox('render', 'strict_smart_scaling'), '智能缩放模式下防止文本框扩展', 'render', 'strict_smart_scaling')}
                 ${this.createFormRow(this.t('label_balloon_fill_mask_layout', '气泡蒙版排版'), this.createCheckbox('render', 'balloon_fill_mask_layout'), this.t('desc_render_balloon_fill_mask_layout', '无显式断行时按气泡蒙版最大内接范围自动断句；有显式断行时保留断点，以文本框中心为锚点并扩大字号搜索范围；后续文字框与已有文字框重叠时，缩小到最大不重叠字号。默认关闭。'), 'render', 'balloon_fill_mask_layout')}
+                ${this.createFormRow(this.t('label_page_font_consistency', '页级字号一致性'), this.createCheckbox('render', 'page_font_consistency'), this.t('desc_render_page_font_consistency', '以整页气泡内对白的基准字号统一字号，避免短译文过度放大或椭圆形气泡无端缩字；保留大字标题与小字旁注差异，同步对齐连体气泡并自动避让重叠。默认关闭。'), 'render', 'page_font_consistency')}
             </div>
         `;
     }

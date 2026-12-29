@@ -8,7 +8,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from desktop_qt_ui.core.git_update_helpers import (
+    SUPPORTED_BRANCHES,
     commits_behind,
+    current_branch,
     current_commit,
     fetch_origin,
     git_executable,
@@ -31,6 +33,16 @@ class UpdateInfo:
     current_commit: str = ""
     latest_commit: str = ""
     commits_behind: int = 0
+    current_branch: str = ""
+    target_branch: str = ""
+
+    @property
+    def is_branch_switch(self) -> bool:
+        return (
+            self.current_branch in SUPPORTED_BRANCHES
+            and self.target_branch in SUPPORTED_BRANCHES
+            and self.current_branch != self.target_branch
+        )
 
     @property
     def is_update_available(self) -> bool:
@@ -40,7 +52,7 @@ class UpdateInfo:
             and compare_versions(self.latest_version, self.current_version) > 0
         )
         commit_update = self.commits_behind > 0
-        return version_update or commit_update
+        return version_update or commit_update or self.is_branch_switch
 
 
 def _version_parts(version: str) -> tuple[int, ...]:
@@ -70,6 +82,10 @@ def fetch_latest_release(
     """Check origin with the same Git comparison used by the maintenance tool."""
     root = Path(__file__).resolve().parents[2]
     executable = git_executable(root)
+    local_branch, detached = current_branch(root, executable=executable)
+    detected_branch = (
+        local_branch if (not detached and local_branch in SUPPORTED_BRANCHES) else ""
+    )
     branch = branch or update_branch(root, executable=executable)
     local_commit = current_commit(root, executable=executable)
     if local_commit == "unknown":
@@ -111,6 +127,8 @@ def fetch_latest_release(
         current_commit=local_commit,
         latest_commit=latest_commit,
         commits_behind=behind,
+        current_branch=detected_branch,
+        target_branch=branch,
     )
 
 def launch_update_maintenance(branch: str | None = None) -> bool:

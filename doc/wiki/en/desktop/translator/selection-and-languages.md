@@ -15,7 +15,7 @@ This guide documents desktop translator selection, target language, and source-l
 
 - `translator.translator` selects OpenAI, Gemini, Sakura, high-quality variants, no translation, or original text. It changes the translation implementation, not endpoint rotation within one provider.
 - `translator.target_lang` stores a three-letter code used as the target of an individual translation request.
-- `translator.keep_lang` filters regions after text-line merging by detected source language. Non-matching regions remain unchanged and are not inpainted, translated, or rendered.
+- `translator.keep_lang` filters regions after text-line merging by the source language's writing system. Non-matching regions remain unchanged and are not inpainted, translated, or rendered.
 - `translator.no_text_lang_skip` controls whether text already detected as the target language may be skipped. Enabling “Don't Skip Target Lang” forces it through translation.
 - API Key/Base/Model, `failover`/`round_robin`, prompts, glossary, streaming, RPM, and quality retries belong to API-management or other translator pages.
 
@@ -26,7 +26,7 @@ This guide documents desktop translator selection, target language, and source-l
 1. Open Settings and select the “Translation” tab.
 2. Choose an implementation in “Translator”. Display text comes from the localized UI mapping, not directly from internal enum names.
 3. Choose a language in “Target Language”. Display text comes from the interface language files and is reverse-mapped when saved; for example, “English” is stored as `ENG`.
-4. In “Keep Source Language”, choose a source language or “No Filter”. With a language selected, only regions detected as that language continue to translation and later image processing.
+4. In “Keep Source Language”, choose a source language or “No Filter”. With a language selected, only regions matching that source language's writing system continue to translation and later image processing.
 5. Enable “Don't Skip Target Lang” to force target-language text through translation. Changes update memory immediately and are persisted by the configuration service.
 
 The translator feature selector in API Management writes the same “Translator” setting and refreshes the required credential groups; it is not a separate translator setting. API slots only change the request endpoint inside the selected provider.
@@ -57,7 +57,7 @@ Default: `CHS`.
 
 ### Keep Source Language
 
-The “Keep Source Language” combo box is in Settings → Translation and filters regions after text-line merging by detected source language: choose “No Filter” to disable filtering; with a language selected, only regions detected as that language continue to translation and later image processing, and non-matching regions remain unchanged without erasure, translation, or rendering. The available languages are Simplified Chinese, Traditional Chinese, English, Japanese, Korean, and so on; the exact set is decided by the backend.
+The “Keep Source Language” combo box is in Settings → Translation and filters regions after text-line merging by the source language's writing system: choose “No Filter” to disable filtering; with a language selected, only regions matching that script family continue to translation and later image processing (same-script languages such as English/Spanish/French/German or Russian/Ukrainian are grouped together, and pure Han characters are shared across Chinese and Japanese), and non-matching regions remain unchanged without erasure, translation, or rendering. The available languages are Simplified Chinese, Traditional Chinese, English, Japanese, Korean, and so on; the exact set is decided by the backend.
 
 Default: `none` (No Filter).
 

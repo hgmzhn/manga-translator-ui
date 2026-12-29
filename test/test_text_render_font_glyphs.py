@@ -44,6 +44,37 @@ class FontRuntimeSimulationTest(unittest.TestCase):
         with patch.object(_fonts.QGuiApplication, "instance", return_value=None):
             self.assertEqual(_fonts.register_font_file("missing.ttf"), [])
 
+    def test_register_font_file_falls_back_to_from_data_on_path_failure(self):
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            font_path = Path(tmpdir) / "[한글] sample.ttf"
+            font_bytes = b"fake-ttf-bytes"
+            font_path.write_bytes(font_bytes)
+            key = _fonts._font_registration_key(str(font_path))
+            try:
+                with (
+                    patch.object(_fonts.QGuiApplication, "instance", return_value=object()),
+                    patch.object(_fonts.QFontDatabase, "addApplicationFont", return_value=-1),
+                    patch.object(
+                        _fonts.QFontDatabase, "addApplicationFontFromData", return_value=42
+                    ) as add_from_data,
+                    patch.object(
+                        _fonts.QFontDatabase,
+                        "applicationFontFamilies",
+                        return_value=["FallbackTestFamily"],
+                    ),
+                ):
+                    families = _fonts.register_font_file(str(font_path))
+                self.assertEqual(families, ["FallbackTestFamily"])
+                add_from_data.assert_called_once_with(font_bytes)
+            finally:
+                _fonts._font_registration_ids.pop(key, None)
+                _fonts._font_file_signatures.pop(key, None)
+                _fonts._font_families_cache.pop(key, None)
+                _fonts._font_original_names.pop(key, None)
+
     def test_raw_font_uses_exact_cache_entry(self):
         state = _fonts.FontState()
         cached = object()

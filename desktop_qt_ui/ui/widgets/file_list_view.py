@@ -28,12 +28,15 @@ from PyQt6.QtGui import (
     QFontMetrics,
     QImage,
     QImageReader,
+    QKeySequence,
     QMouseEvent,
     QPainter,
     QPen,
     QPixmap,
 )
 from PyQt6.QtWidgets import (
+    QAbstractItemView,
+    QApplication,
     QStyle,
     QStyledItemDelegate,
     QStyleOptionViewItem,
@@ -113,6 +116,8 @@ def _resolve_thumbnail_source_path(
                 if isinstance(raw, dict) and raw:
                     entry = raw.get(os.path.abspath(file_path)) or next(iter(raw.values()))
                     if isinstance(entry, dict):
+                        if entry.get("detect_only"):
+                            return file_path
                         last_output = entry.get("last_output_path")
                         if (
                             isinstance(last_output, str)
@@ -209,6 +214,7 @@ class _CatalogItem:
         "size",
         "output_path",
         "output_mtime_ns",
+        "detect_only",
         "parent",
         "children",
         "row",
@@ -223,7 +229,8 @@ class _CatalogItem:
         self.source_root = node.source_root
         self.mtime_ns = node.mtime_ns
         self.size = node.size
-        self.output_path = getattr(node, "output_path", None)
+        self.detect_only = bool(getattr(node, "detect_only", False))
+        self.output_path = None if self.detect_only else getattr(node, "output_path", None)
         self.output_mtime_ns = 0
         if self.output_path:
             try:
@@ -310,13 +317,14 @@ class FileCatalogModel(QAbstractItemModel):
         return Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
 
     def set_snapshot(self, snapshot: FileCatalogSnapshot) -> None:
-        previous_outputs: dict[str, tuple[Optional[str], int, Optional[str]]] = {}
+        previous_outputs: dict[str, tuple[Optional[str], int, Optional[str], bool]] = {}
         for key, prev_item in self._path_items.items():
             if prev_item.output_path or prev_item.json_path:
                 previous_outputs[key] = (
                     prev_item.output_path,
                     prev_item.output_mtime_ns,
                     prev_item.json_path,
+                    prev_item.detect_only,
                 )
         self.beginResetModel()
         self.snapshot = snapshot
@@ -327,12 +335,13 @@ class FileCatalogModel(QAbstractItemModel):
             preserved = previous_outputs.get(key)
             if preserved is None:
                 continue
-            prev_output, prev_mtime, prev_json = preserved
-            if not item.output_path and prev_output:
+            prev_output, prev_mtime, prev_json, prev_detect_only = preserved
+            if not item.detect_only and not item.output_path and prev_output:
                 item.output_path = prev_output
                 item.output_mtime_ns = prev_mtime
             if not item.json_path and prev_json and os.path.isfile(prev_json):
                 item.json_path = prev_json
+                item.detect_only = prev_detect_only
         self.endResetModel()
 
     def mark_file_translated(
@@ -341,16 +350,24 @@ class FileCatalogModel(QAbstractItemModel):
         *,
         output_path: Optional[str] = None,
         json_path: Optional[str] = None,
+        detect_only: Optional[bool] = None,
         snapshot: Optional[FileCatalogSnapshot] = None,
     ) -> tuple[str, ...]:
-        """增量更新模型中匹配图片的已翻译路径与输出时间戳。"""
+        """增量更新模型中匹配图片的已翻译/已检测路径与输出时间戳。"""
         if not source_path:
             return ()
+        from services.file_list_data_service import is_detect_only_json
+
         target_key = canonical_path_key(source_path)
         norm_json = os.path.abspath(os.path.normpath(json_path)) if json_path else None
+        resolved_detect_only = (
+            bool(detect_only)
+            if detect_only is not None
+            else (is_detect_only_json(norm_json) if norm_json else False)
+        )
         norm_output = None
         output_mtime_ns = 0
-        if output_path:
+        if output_path and not resolved_detect_only:
             ext = os.path.splitext(output_path)[1].lower()
             if ext in SUPPORTED_IMAGE_EXTENSIONS:
                 candidate = os.path.abspath(os.path.normpath(output_path))
@@ -375,7 +392,11 @@ class FileCatalogModel(QAbstractItemModel):
                 item.json_path = norm_json
             elif not item.json_path and norm_output:
                 item.json_path = norm_output
-            if norm_output:
+            item.detect_only = resolved_detect_only if item.json_path else False
+            if resolved_detect_only:
+                item.output_path = None
+                item.output_mtime_ns = 0
+            elif norm_output:
                 item.output_path = norm_output
                 item.output_mtime_ns = output_mtime_ns
             updated_paths.append(item.path)
@@ -393,6 +414,7 @@ class FileCatalogModel(QAbstractItemModel):
                 source_path,
                 json_path=norm_json,
                 output_path=norm_output,
+                detect_only=resolved_detect_only,
             )
         return tuple(updated_paths)
 
@@ -585,11 +607,17 @@ class FileCatalogDelegate(QStyledItemDelegate):
                 int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft),
                 metrics.elidedText(text, Qt.TextElideMode.ElideMiddle, title_rect.width()),
             )
-            translated = bool(getattr(node, "json_path", None))
-            if translated:
+            has_json = bool(getattr(node, "json_path", None))
+            detect_only = has_json and bool(getattr(node, "detect_only", False))
+            if detect_only:
+                status_color = QColor("#64B5F6" if dark else "#1A73E8")
+                status_label = self._translate("Detected")
+            elif has_json:
                 status_color = QColor("#6BCB77" if dark else "#0F9D58")
+                status_label = self._translate("Translated")
             else:
                 status_color = QColor(255, 255, 255, 150) if dark else QColor(0, 0, 0, 130)
+                status_label = self._translate("Untranslated")
             status_rect = QRect(text_rect.left(), rect.top() + 23, text_rect.width(), 18)
             dot_rect = QRect(status_rect.left(), status_rect.center().y() - 3, 6, 6)
             painter.setPen(Qt.PenStyle.NoPen)
@@ -599,7 +627,7 @@ class FileCatalogDelegate(QStyledItemDelegate):
             painter.drawText(
                 status_rect.adjusted(12, 0, 0, 0),
                 int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft),
-                self._translate("Translated" if translated else "Untranslated"),
+                status_label,
             )
         else:
             painter.drawText(
@@ -1098,9 +1126,10 @@ class FileListView(TreeView):
         output_path: Optional[str] = None,
         json_path: Optional[str] = None,
         *,
+        detect_only: Optional[bool] = None,
         snapshot: Optional[FileCatalogSnapshot] = None,
     ) -> tuple[str, ...]:
-        """将列表中对应源图片标记为已翻译并重新请求缩略图。"""
+        """将列表中对应源图片标记为已翻译/已检测并重新请求缩略图。"""
         existing_item = self.catalog_model.item_for_path(source_path) if source_path else None
         old_cache_key = (
             (*existing_item.thumbnail_key, self._thumbnail_size)
@@ -1111,6 +1140,7 @@ class FileListView(TreeView):
             source_path,
             output_path=output_path,
             json_path=json_path,
+            detect_only=detect_only,
             snapshot=snapshot,
         )
         if not updated_paths:
@@ -1187,3 +1217,43 @@ class FileListView(TreeView):
         if paths:
             self.files_dropped.emit(paths)
         event.acceptProposedAction()
+
+    # --- 剪贴板粘贴：与拖放共用 files_dropped 通道 ---
+
+    @staticmethod
+    def clipboard_local_paths() -> list[str]:
+        """系统剪贴板里的本地文件/文件夹路径（去重、保持顺序）。"""
+        clipboard = QApplication.clipboard()
+        mime = clipboard.mimeData() if clipboard is not None else None
+        if mime is None or not mime.hasUrls():
+            return []
+        paths: list[str] = []
+        seen: set[str] = set()
+        for url in mime.urls():
+            path = url.toLocalFile()
+            if not path or not os.path.exists(path):
+                continue
+            key = canonical_path_key(path)
+            if key in seen:
+                continue
+            seen.add(key)
+            paths.append(path)
+        return paths
+
+    def paste_paths_from_clipboard(self) -> bool:
+        """把剪贴板里的文件/文件夹追加进列表；没有可粘贴路径时返回 False。"""
+        paths = self.clipboard_local_paths()
+        if not paths:
+            return False
+        self.files_dropped.emit(paths)
+        return True
+
+    def keyPressEvent(self, event) -> None:
+        if (
+            event.matches(QKeySequence.StandardKey.Paste)
+            and self.state() != QAbstractItemView.State.EditingState
+            and self.paste_paths_from_clipboard()
+        ):
+            event.accept()
+            return
+        super().keyPressEvent(event)

@@ -66,6 +66,15 @@ class EditorSession:
         document = self._document
         return None if document is None else document.source_path
 
+    def is_detect_only(self) -> bool:
+        document = self._document
+        return False if document is None else bool(document.detect_only)
+
+    def set_detect_only(self, value: bool) -> None:
+        document = self._document
+        if document is not None:
+            document.detect_only = bool(value)
+
     def get_image(self) -> Any:
         document = self._document
         return None if document is None else document.source_image

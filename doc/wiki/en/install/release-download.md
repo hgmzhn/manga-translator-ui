@@ -13,15 +13,15 @@ Current GitHub Releases contain a **complete Windows portable directory**, not t
 
 ## How current release packages are built
 
-When a version tag triggers `.github/workflows/build-and-release.yml`, the release workflow creates CPU, CUDA 13.0, CUDA 12.6, and ROCm 7.2.1 portable packages separately:
+When a version tag triggers `.github/workflows/build-and-release.yml`, the release workflow creates CPU, CUDA 13.0, CUDA 12.6, and ROCm 10.2 portable packages separately:
 
 1. CI first downloads `manga-translator-ui-portable.7z` from the `portable` release. This base already contains Python 3.12, uv, and `PortableGit`; the tagged source tree is then overlaid. PortableGit is retained from the base instead of being downloaded again for every version build.
 2. It exports the matching dependency group from the locked `uv.lock` and installs those packages directly into `packaging/python` inside the archive.
-3. The ROCm 7.2.1 variant separately installs the Windows Radeon ROCm 7.2.1 SDK and matching PyTorch build; the `cuda13.0` dependency group uses PyTorch cu130, while `cuda12.6` uses PyTorch cu126.
+3. The ROCm 10.2 variant separately installs Windows ROCm 10.2 PyTorch/Torchvision wheels (bundling consumer RDNA 3 / 3.5 / 4 `device-gfx*` targets) from AMD's `whl-next` index; the `cuda13.0` dependency group uses PyTorch cu130, while `cuda12.6` uses PyTorch cu126.
 4. It adds the model files and smoke-tests PyQt6, PyTorch, and ONNX Runtime.
 5. It creates approximately 1990 MiB 7-Zip volumes and attaches every volume to the versioned GitHub Release.
 
-> `packaging/build_packages.py` and the PyInstaller specs remain available for local builds, but current CPU, CUDA 13.0, CUDA 12.6, and ROCm 7.2.1 GitHub Release assets use the portable-Python workflow above. It is therefore normal for the release directory not to contain `app.exe`.
+> `packaging/build_packages.py` and the PyInstaller specs remain available for local builds, but current CPU, CUDA 13.0, CUDA 12.6, and ROCm 10.2 GitHub Release assets use the portable-Python workflow above. It is therefore normal for the release directory not to contain `app.exe`.
 
 ## Download and choose a variant
 
@@ -32,9 +32,9 @@ Open the latest version on [GitHub Releases](https://github.com/hgmzhn/manga-tra
 | `manga-translator-cpu-vX.Y.Z.7z.*` | Any Windows x64 computer; use it without a discrete GPU or when compatibility is uncertain | CPU PyTorch / ONNX Runtime |
 | `manga-translator-cuda13.0-vX.Y.Z.7z.*` | Required for RTX 50-series GPUs; other NVIDIA GPUs with CUDA 13.0 support may also use it | CUDA 13.0 / PyTorch cu130 |
 | `manga-translator-cuda12.6-vX.Y.Z.7z.*` | Required for GeForce 10-series GPUs; RTX 50-series GPUs cannot use it | CUDA 12.6 / PyTorch cu126 |
-| `manga-translator-rocm7.2.1-vX.Y.Z.7z.*` | AMD GPUs supported by Windows ROCm | Experimental Radeon ROCm 7.2.1; AMD driver 26.2.2 is required |
+| `manga-translator-rocm10.2-vX.Y.Z.7z.*` | AMD GPUs supported by Windows ROCm (RDNA 3 / 3.5 / 4) | Experimental AMD ROCm 10.2; Windows 11 + AMD Adrenalin 26.11.2+ driver is required |
 
-The ROCm 7.2.1 package works only with supported AMD GPUs. Use the CPU package when uncertain, and never mix volumes from different runtimes.
+The ROCm 10.2 package works only with supported AMD GPUs. Use the CPU package when uncertain, and never mix volumes from different runtimes.
 
 > CUDA 13.0 no longer supports NVIDIA architectures before Turing. GeForce 10-series GPUs are forced to CUDA 12.6; non-RTX 50-series GPUs also fall back to CUDA 12.6 when compute capability cannot be detected.
 
@@ -67,7 +67,7 @@ Do not copy another variant's `packaging/python` over the current one. The three
 - **Extraction fails**: verify that every volume has the same version and hardware prefix, finished downloading, and is being extracted from `.001`.
 - **The launcher exits immediately**: install the x64 Visual C++ runtime, check whether antivirus quarantined scripts, DLLs, or Python files, then run `Win-Install-or-Update.bat` to inspect the environment.
 - **The NVIDIA build cannot use the GPU**: update the driver and confirm that it supports the CUDA version selected by the package; use the CPU package if the problem remains.
-- **The AMD build cannot load PyTorch**: confirm that the GPU is supported by Windows ROCm 7.2.1 and install AMD driver 26.2.2; use the CPU package when unsupported.
+- **The AMD build cannot load PyTorch**: confirm that the GPU is supported by Windows ROCm 10.2 (RDNA 3 / 3.5 / 4) and install Windows 11 + AMD Adrenalin 26.11.2+ driver; use the CPU package when unsupported.
 
 ## Related pages
 

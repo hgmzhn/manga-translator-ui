@@ -82,6 +82,7 @@ class FileService:
                 image_data = data[image_key]
 
             regions = image_data.get('regions', [])
+            overlays['detect_only'] = bool(image_data.get('detect_only', False))
 
             config = self.config_service.get_config()
             default_target_lang = config.translator.target_lang if config else None

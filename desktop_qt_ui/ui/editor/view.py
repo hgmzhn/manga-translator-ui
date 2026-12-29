@@ -118,6 +118,7 @@ class EditorView(QWidget):
     EDITOR_SETTING_DEFAULTS = {
         "editor_snap_enabled": False,
         "editor_center_scale_enabled": False,
+        "editor_long_strip_mode": False,
         "editor_rich_text_popup_enabled": True,
         "editor_rich_text_popup_pinned": False,
         "editor_auto_save_on_switch": True,
@@ -126,6 +127,8 @@ class EditorView(QWidget):
         "editor_auto_rich_text_rules": True,
         "editor_delete_and_recover": False,
     }
+    LONG_STRIP_HINT_MIN_HEIGHT = 1800
+    LONG_STRIP_HINT_MIN_ASPECT_RATIO = 2.8
 
     def __init__(
         self,
@@ -147,6 +150,8 @@ class EditorView(QWidget):
         editor_settings = self._read_editor_settings()
         self._snap_enabled = editor_settings["editor_snap_enabled"]
         self._center_scale_enabled = editor_settings["editor_center_scale_enabled"]
+        self._long_strip_mode = editor_settings["editor_long_strip_mode"]
+        self._long_strip_hint_shown = False
         self._rich_text_popup_enabled = editor_settings[
             "editor_rich_text_popup_enabled"
         ]
@@ -189,6 +194,7 @@ class EditorView(QWidget):
             self,
             snap_enabled=self._snap_enabled,
             center_scale_enabled=self._center_scale_enabled,
+            long_strip_mode=self._long_strip_mode,
             rich_text_popup_enabled=self._rich_text_popup_enabled,
             rich_text_popup_pinned=self._rich_text_popup_pinned,
             auto_save_on_switch=editor_settings["editor_auto_save_on_switch"],
@@ -232,6 +238,7 @@ class EditorView(QWidget):
         # --- 应用编辑器样式（与主页统一） ---
         self._apply_editor_style()
         self._apply_initial_splitter_sizes()
+        self._sync_resume_translate_toolbar_state()
 
     def _t(self, key: str, **kwargs) -> str:
         """翻译辅助方法"""
@@ -273,6 +280,15 @@ class EditorView(QWidget):
                 self.toolbar.set_center_scale_enabled(enabled)
             if self.graphics_view is not None:
                 self.graphics_view.set_center_scale_enabled(enabled)
+        elif key == "editor_long_strip_mode":
+            changed = enabled != self._long_strip_mode
+            self._long_strip_mode = enabled
+            if self.toolbar is not None:
+                self.toolbar.set_long_strip_mode(enabled)
+            if self.graphics_view is not None:
+                self.graphics_view.set_long_strip_mode(
+                    enabled, apply_fit=changed and enabled
+                )
         elif key == "editor_rich_text_popup_enabled":
             changed = enabled != self._rich_text_popup_enabled
             self._rich_text_popup_enabled = enabled
@@ -327,6 +343,8 @@ class EditorView(QWidget):
     def _persist_editor_setting(self, key: str, enabled: bool) -> None:
         """Apply and persist a toolbar editor flag through one path."""
         enabled = bool(enabled)
+        if key == "editor_long_strip_mode":
+            self._long_strip_hint_shown = True
         self._apply_editor_setting(key, enabled)
         if self.config_service is None:
             return
@@ -551,6 +569,138 @@ class EditorView(QWidget):
             self.rich_text_editor.flush_pending_changes()
         return self.controller.export_image()
 
+    def _collect_detected_page_paths(self) -> list[str]:
+        """收集编辑器文件列表中处于「已检测」状态的原图路径（保持顺序去重）。"""
+        import os
+        from services.file_list_data_service import canonical_path_key
+
+        targets: list[str] = []
+        seen: set[str] = set()
+        file_model = getattr(self.logic, "file_model", None)
+        for item in getattr(file_model, "files", ()) or ():
+            if not getattr(item, "detect_only", False) or not getattr(item, "path", None):
+                continue
+            norm = os.path.abspath(os.path.normpath(item.path))
+            key = canonical_path_key(norm)
+            if key not in seen:
+                seen.add(key)
+                targets.append(norm)
+
+        current_path = self.model.get_source_image_path() if self.model is not None else None
+        if current_path and hasattr(self.model, "is_detect_only") and self.model.is_detect_only():
+            norm = os.path.abspath(os.path.normpath(current_path))
+            key = canonical_path_key(norm)
+            if key not in seen:
+                seen.add(key)
+                targets.append(norm)
+        return targets
+
+    def _collect_editor_folder_map(self, file_paths: list[str]) -> dict[str, str]:
+        """复用编辑器源目录信息，保持输出子目录结构与主页一致（未命中项留空以便回退主页目录映射）。"""
+        import os
+
+        source_folders = list((getattr(self.logic, "_source_folders", None) or {}).values())
+        folder_map: dict[str, str] = {}
+        for path in file_paths:
+            norm_path = os.path.abspath(os.path.normpath(path))
+            for folder in source_folders:
+                if self.logic._path_is_within(norm_path, folder):
+                    folder_map[norm_path] = folder
+                    break
+        return folder_map
+
+    def _sync_resume_translate_toolbar_state(self, *_args):
+        """同步工具栏「继续翻译」入口状态。"""
+        if self.toolbar is None:
+            return
+        current_path = self.model.get_source_image_path() if self.model is not None else None
+        detected_count = len(self._collect_detected_page_paths())
+        state_manager = getattr(self.app_logic, "state_manager", None)
+        is_translating = bool(state_manager.is_translating()) if state_manager is not None else False
+        if not is_translating and getattr(self, "_was_resume_translating", False):
+            document_service = getattr(self.controller, "document_service", None)
+            if document_service is not None and hasattr(document_service, "clear_pending_reload"):
+                document_service.clear_pending_reload()
+        self._was_resume_translating = is_translating
+        self.toolbar.update_resume_translate_state(
+            has_current_image=bool(current_path),
+            detected_count=detected_count,
+            is_translating=is_translating,
+        )
+
+    def _ensure_current_editor_saved_before_resume(self, *, force_save_if_missing_json: bool = False) -> bool:
+        """继续翻译前将编辑器未保存的修框结果同步落盘。"""
+        from manga_translator.utils.path_manager import find_json_path
+
+        source_path = self.model.get_source_image_path() if self.model is not None else None
+        if not source_path:
+            return True
+        export_service = getattr(self.controller, "export_service", None)
+        is_dirty = bool(export_service.has_unsaved_changes()) if export_service is not None else False
+        missing_json = force_save_if_missing_json and not find_json_path(source_path)
+        if is_dirty or missing_json:
+            return bool(self.save_editor_state())
+        return True
+
+    def _on_resume_current_page_requested(self):
+        """在编辑器内直接对当前页执行「基于已有框翻译」。"""
+        import os
+        from manga_translator.workflow_stages import WorkflowMode
+
+        source_path = self.model.get_source_image_path() if self.model is not None else None
+        if not source_path:
+            return
+        regions = self.model.get_regions() or []
+        if not regions:
+            toast_manager = self.controller.get_toast_manager()
+            if toast_manager is not None:
+                toast_manager.show_info(
+                    self._t("No text boxes on current page. Please run detection or add text boxes first."),
+                    3000,
+                )
+            return
+        if not self._ensure_current_editor_saved_before_resume(force_save_if_missing_json=True):
+            return
+        target = os.path.abspath(os.path.normpath(source_path))
+        started = self.app_logic.start_workflow_task_for_files(
+            [target],
+            WorkflowMode.TRANSLATE_FROM_BOXES,
+            origin="editor",
+            folder_map=self._collect_editor_folder_map([target]),
+            force_overwrite=True,
+        )
+        if started:
+            document_service = getattr(self.controller, "document_service", None)
+            if document_service is not None and hasattr(document_service, "mark_pending_reload"):
+                document_service.mark_pending_reload([target])
+
+    def _on_resume_all_detected_requested(self):
+        """在编辑器内直接对列表里所有「已检测」页执行「基于已有框翻译」。"""
+        from manga_translator.workflow_stages import WorkflowMode
+
+        if not self._ensure_current_editor_saved_before_resume(force_save_if_missing_json=False):
+            return
+        targets = self._collect_detected_page_paths()
+        if not targets:
+            toast_manager = self.controller.get_toast_manager()
+            if toast_manager is not None:
+                toast_manager.show_info(
+                    self._t("No detected pages waiting for translation in the current list."),
+                    3000,
+                )
+            return
+        started = self.app_logic.start_workflow_task_for_files(
+            targets,
+            WorkflowMode.TRANSLATE_FROM_BOXES,
+            origin="editor",
+            folder_map=self._collect_editor_folder_map(targets),
+            force_overwrite=True,
+        )
+        if started:
+            document_service = getattr(self.controller, "document_service", None)
+            if document_service is not None and hasattr(document_service, "mark_pending_reload"):
+                document_service.mark_pending_reload(targets)
+
     def _on_replace_all_clicked(self):
         """在所有译文中执行查找和替换"""
         find_text = self.find_input.text()
@@ -572,13 +722,59 @@ class EditorView(QWidget):
         """处理分布按钮点击。"""
         self.controller.distribute_regions(mode)
 
-    def _on_perspective_convert(self):
-        """将选中文本框转换为透视四边形（角点可自由拖动）。"""
-        self.graphics_view.convert_selected_to_perspective()
+    @staticmethod
+    def _extract_image_dimensions(image) -> tuple[int, int]:
+        """从 PIL Image / NumPy ndarray / QImage / QPixmap 读取 (width, height)。"""
+        if image is None:
+            return 0, 0
+        width_fn = getattr(image, "width", None)
+        height_fn = getattr(image, "height", None)
+        if callable(width_fn) and callable(height_fn):
+            try:
+                return int(width_fn()), int(height_fn())
+            except Exception:
+                pass
+        size = getattr(image, "size", None)
+        if isinstance(size, tuple) and len(size) == 2:
+            try:
+                return int(size[0]), int(size[1])
+            except Exception:
+                pass
+        shape = getattr(image, "shape", None)
+        if shape is not None and len(shape) >= 2:
+            try:
+                return int(shape[1]), int(shape[0])
+            except Exception:
+                pass
+        return 0, 0
 
-    def _on_perspective_reset(self):
-        """将选中的透视文本框恢复为矩形（取四边形包围盒）。"""
-        self.graphics_view.reset_selected_to_rect()
+    @classmethod
+    def _is_long_strip_image(cls, image) -> bool:
+        """高宽比 >= 2.8 且高度 >= 1800 px 视为条漫/竖拼长图。"""
+        width, height = cls._extract_image_dimensions(image)
+        if width <= 0 or height < cls.LONG_STRIP_HINT_MIN_HEIGHT:
+            return False
+        return (float(height) / float(width)) >= cls.LONG_STRIP_HINT_MIN_ASPECT_RATIO
+
+    def _maybe_show_long_strip_hint(self, layers=None) -> bool:
+        """首次打开条漫且未开启长条模式时，每会话最多弹一次轻提示，不自动改开关。"""
+        if self._long_strip_hint_shown or self._long_strip_mode or layers is None:
+            return False
+        source_image = getattr(layers, "source_image", None)
+        if not self._is_long_strip_image(source_image):
+            return False
+        get_toast = getattr(self.controller, "get_toast_manager", None)
+        toast_manager = get_toast() if callable(get_toast) else None
+        if toast_manager is None:
+            return False
+        self._long_strip_hint_shown = True
+        toast_manager.show_info(
+            self._t(
+                "Long-strip image detected. Click the Long-Strip Mode button on the toolbar for fit-width scrolling."
+            ),
+            4000,
+        )
+        return True
 
     def _on_selection_changed_for_toolbar(self, selected_indices: list):
         """根据选区数量更新对齐/分布按钮的启用状态。"""
@@ -876,6 +1072,9 @@ class EditorView(QWidget):
         for signal, slot in (
             (self.model.regions_changed, self.region_list_view.on_regions_changed),
             (self.model.regions_changed, self._on_regions_changed_for_rich_editor),
+            (self.model.regions_changed, self._sync_resume_translate_toolbar_state),
+            (self.model.display_layers_changed, self._sync_resume_translate_toolbar_state),
+            (self.model.display_layers_changed, self._maybe_show_long_strip_hint),
             (
                 self.model.brush_size_changed,
                 self.property_panel.on_model_brush_size_changed,
@@ -916,12 +1115,14 @@ class EditorView(QWidget):
             (self.file_list.files_dropped, self.logic.add_files_from_paths),
             (self.logic.file_list_loading, self.file_list.set_loading),
             (self.logic.file_snapshot_changed, self.file_list.set_snapshot),
+            (self.logic.file_snapshot_changed, self._sync_resume_translate_toolbar_state),
             (
                 self.logic.file_item_translated,
                 lambda src, out, jsn: self.file_list.mark_file_translated(
                     src, out, jsn, snapshot=self.logic._snapshot
                 ),
             ),
+            (self.logic.file_item_translated, self._sync_resume_translate_toolbar_state),
             (self.logic.file_list_error, self.file_list.set_error),
         ):
             signal.connect(slot)
@@ -929,6 +1130,14 @@ class EditorView(QWidget):
         for signal, slot in (
             (self.toolbar.save_requested, self.save_editor_state),
             (self.toolbar.export_requested, self.export_image),
+            (
+                self.toolbar.resume_current_page_requested,
+                self._on_resume_current_page_requested,
+            ),
+            (
+                self.toolbar.resume_all_detected_requested,
+                self._on_resume_all_detected_requested,
+            ),
             (self.toolbar.undo_requested, self.controller.undo),
             (self.toolbar.redo_requested, self.controller.redo),
             (self.toolbar.zoom_in_requested, self.graphics_view.zoom_in),
@@ -941,19 +1150,12 @@ class EditorView(QWidget):
             ),
             (self.toolbar.align_requested, self._on_align_requested),
             (self.toolbar.distribute_requested, self._on_distribute_requested),
-            (
-                self.toolbar.perspective_convert_requested,
-                self._on_perspective_convert,
-            ),
-            (
-                self.toolbar.perspective_reset_requested,
-                self._on_perspective_reset,
-            ),
         ):
             signal.connect(slot)
         for signal, key in (
             (self.toolbar.snap_enabled_changed, "editor_snap_enabled"),
             (self.toolbar.center_scale_enabled_changed, "editor_center_scale_enabled"),
+            (self.toolbar.long_strip_mode_changed, "editor_long_strip_mode"),
             (self.toolbar.auto_save_on_switch_changed, "editor_auto_save_on_switch"),
             (
                 self.toolbar.auto_export_on_switch_changed,
@@ -977,6 +1179,12 @@ class EditorView(QWidget):
             signal.connect(partial(self._persist_editor_setting, key))
         if self.config_service is not None:
             self.config_service.config_changed.connect(self._on_config_changed)
+        state_manager = getattr(self.app_logic, "state_manager", None)
+        if state_manager is not None and hasattr(state_manager, "is_translating_changed"):
+            state_manager.is_translating_changed.connect(
+                self._sync_resume_translate_toolbar_state,
+                type=Qt.ConnectionType.QueuedConnection,
+            )
 
         for signal, slot in (
             (
@@ -1146,6 +1354,7 @@ class EditorView(QWidget):
         )
         self.graphics_view.set_snap_enabled(self._snap_enabled)
         self.graphics_view.set_center_scale_enabled(self._center_scale_enabled)
+        self.graphics_view.set_long_strip_mode(self._long_strip_mode)
         self.original_compare_view.set_source_view(self.graphics_view)
         edit_canvas_layout.addWidget(self.graphics_view)
         # Keep QObject ownership under the editor page (theme refresh/lifetime),

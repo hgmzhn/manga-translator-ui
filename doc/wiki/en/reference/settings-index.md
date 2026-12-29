@@ -11,7 +11,7 @@ lastUpdated: true
 
 Use this page when you need to find which settings tab a parameter belongs to, what its stored key and UI text are, and where its detailed explanation lives. It aggregates every visible parameter of the seven settings tabs into one index and links each row to the matching settings page or parameter anchor. Parameter semantics, the three default tiers, consumers, and runtime behavior are covered on the corresponding settings pages; this guide only summarizes and links back, without restating standalone file documentation.
 
-For the settings shell, description panel, and import/export, see [Settings Shell, Descriptions, and Config Import/Export](../desktop/settings/shell-description-import-export.md). For the full value/i18n mapping of every enum option, see [UI Options Reference](./options-i18n-matrix.md). For the nine-workflow stage matrix, see [Workflow Matrix](./workflow-matrix.md).
+For the settings shell, description panel, and import/export, see [Settings Shell, Descriptions, and Config Import/Export](../desktop/settings/shell-description-import-export.md). For the full value/i18n mapping of every enum option, see [UI Options Reference](./options-i18n-matrix.md). For the eleven-workflow stage matrix, see [Workflow Matrix](./workflow-matrix.md).
 
 ## How to use this page {#how-to-use}
 
@@ -22,7 +22,7 @@ Follow this order:
 3. Use the “Jump to” link to open the parameter section on the settings page; rows without a dedicated explicit anchor link to the page itself.
 4. Defaults, dependencies, consumers, and runtime behavior always come from the settings page you land on; this guide does not expand them.
 
-This guide focuses on the visible parameter rows of the settings page. `settings_tab_layout.json` has 110 entries, of which 109 render as visible parameters; the remaining one (`render.font_color`) is not rendered because its release default is `null` and it has no control branch. Interface language, theme, system proxy, update checks, and the automatic-update preference belong to About Application and are not settings-page parameter rows. The following are out of scope: API-management credentials, addresses, models, slots, and rotation strategies; editor property-panel parameters; prompt lists and batch-management schemes; and the full processing steps of the nine workflows.
+This guide focuses on the visible parameter rows of the settings page. `settings_tab_layout.json` has 110 entries, of which 109 render as visible parameters; the remaining one (`render.font_color`) is not rendered because its release default is `null` and it has no control branch. Interface language, theme, system proxy, update checks, and the automatic-update preference belong to About Application and are not settings-page parameter rows. The following are out of scope: API-management credentials, addresses, models, slots, and rotation strategies; editor property-panel parameters; prompt lists and batch-management schemes; and the full processing steps of the eleven workflows.
 
 ## Settings tabs and pages {#settings-tabs}
 
@@ -156,7 +156,9 @@ The 29 parameters of this tab are explained in [Typesetting and Rendering](../de
 | --- | --- | --- | --- |
 | `render.renderer` | Renderer | 渲染器 | [Page](../desktop/settings/typesetting-and-rendering.md) |
 | `render.font_family` | Font | 字体 | [Page](../desktop/settings/typesetting-and-rendering.md) |
+| `render.outside_bubble_font_family` | Outside-Bubble Font | 框外文字字体 | [Page](../desktop/settings/typesetting-and-rendering.md) |
 | `render.disable_system_fonts` | Disable System Fonts | 禁止使用系统字体库 | [Page](../desktop/settings/typesetting-and-rendering.md) |
+| `render.display_font_filename` | Display Fonts by Filename | 字体按文件名显示 | [Page](../desktop/settings/typesetting-and-rendering.md) |
 | `render.ai_renderer_prompt_path` | AI Renderer Prompt | AI 渲染提示词 | [Page](../desktop/settings/typesetting-and-rendering.md) |
 | `render.ai_renderer_concurrency` | AI Renderer Concurrency | AI 渲染并发数 | [Page](../desktop/settings/typesetting-and-rendering.md) |
 | `render.alignment` | Alignment | 对齐方式 | [Page](../desktop/settings/typesetting-and-rendering.md) |
@@ -207,8 +209,8 @@ The 12 parameters of this tab span two pages: text export, direct-paste, and tem
 ## Coverage boundary and backlinks {#coverage-and-backlinks}
 
 - Backlinks: this page is the aggregated jump entry for the settings topic pages; the detailed explanation remains on each topic page.
-- Sibling reference pages: the full value/i18n mapping of enum options is in [UI Options Reference](./options-i18n-matrix.md), the nine-workflow stage matrix in [Workflow Matrix](./workflow-matrix.md), the per-page source-evidence summary in [Code Index](./source-evidence-index.md), and debug artifacts in [Debug Artifact Index](./debug-artifact-index.md).
-- Values written back by other controls instead of being settings rows: `upscale.realcugan_model` is written by the upscaler combo (see [Upscale and Colorization](../desktop/settings/upscale-and-colorization.md)); the eight workflow flags (`cli.generate_and_export`, `cli.template`, `cli.translate_json_only`, `cli.load_text`, `cli.colorize_only`, `cli.upscale_only`, `cli.inpaint_only`, `cli.replace_translation`) are set by the workflow dropdown in the translation workspace (see [Mode-Specific Workflows and Template Alignment](../desktop/settings/mode-specific.md)). Editor preferences (`editor_*`, including the menu-written `app.editor_rich_text_popup_pinned`) belong to `AppSection` but are not rendered as General rows.
+- Sibling reference pages: the full value/i18n mapping of enum options is in [UI Options Reference](./options-i18n-matrix.md), the eleven-workflow stage matrix in [Workflow Matrix](./workflow-matrix.md), the per-page source-evidence summary in [Code Index](./source-evidence-index.md), and debug artifacts in [Debug Artifact Index](./debug-artifact-index.md).
+- Values written back by other controls instead of being settings rows: `upscale.realcugan_model` is written by the upscaler combo (see [Upscale and Colorization](../desktop/settings/upscale-and-colorization.md)); the ten workflow flags (`cli.generate_and_export`, `cli.template`, `cli.translate_json_only`, `cli.load_text`, `cli.colorize_only`, `cli.upscale_only`, `cli.inpaint_only`, `cli.replace_translation`, `cli.detect_only`, `cli.translate_from_boxes`) are set by the workflow dropdown in the translation workspace (see [Mode-Specific Workflows and Template Alignment](../desktop/settings/mode-specific.md)). Editor preferences (`editor_*`, including the menu-written `app.editor_rich_text_popup_pinned` and `app.editor_long_strip_mode`) belong to `AppSection` but are not rendered as General rows.
 - Runtime lists (fonts, model names, API presets, prompt files, batch schemes) come from the local machine or user configuration and are not part of this index's fixed catalog.
 
 ## Developer Guide {#developer-guide}

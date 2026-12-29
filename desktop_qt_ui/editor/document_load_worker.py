@@ -118,6 +118,7 @@ class DocumentLoadWorker:
             paint_overlay_image=paint_overlay_image,
             stamp_overlay_image=stamp_overlay_image,
             paste_overlays=json_overlays.get("paste_overlays") or [],
+            detect_only=bool(json_overlays.get("detect_only", False)),
         )
 
     def _submit_aux_loads(

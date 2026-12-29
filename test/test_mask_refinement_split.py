@@ -86,6 +86,67 @@ def test_seam_textline_is_reconstructed_from_an_uncut_context_crop(monkeypatch):
         np.testing.assert_array_equal(result, mask)
 
 
+def test_bubble_clip_line_protect_does_not_restore_empty_block_corner_over_bubble_border(monkeypatch):
+    import asyncio
+    from manga_translator import mask_refinement as mr
+    from manga_translator.utils import TextBlock
+
+    h, w = 160, 160
+    raw_image = np.full((h, w, 3), 255, dtype=np.uint8)
+    # Two adjacent bubbles separated by a vertical border gap at x=60..64.
+    bubble_mask = np.zeros((h, w), dtype=np.uint8)
+    bubble_mask[20:140, 10:60] = 255    # left small bubble
+    bubble_mask[10:140, 65:150] = 255   # right large bubble
+
+    # Left text strokes stay inside left bubble; right text strokes sit in upper-right
+    # of right box (leaving an empty bottom-left corner in right box overlapping x=60..64).
+    raw_mask = np.zeros((h, w), dtype=np.uint8)
+    raw_mask[80:120, 20:52] = 255       # left bubble text
+    raw_mask[20:70, 90:135] = 255       # right bubble text (top-right only)
+    # Also place a genuine stroke right on the inner edge of right bubble wall (x=66)
+    # where 1% erosion clips it, to verify real strokes are still protected.
+    raw_mask[30:40, 65:68] = 255
+
+    left_region = TextBlock(
+        lines=[[[20, 80], [52, 80], [52, 120], [20, 120]]],
+        texts=["a"],
+        font_size=16,
+    )
+    right_region = TextBlock(
+        lines=[[[58, 20], [135, 20], [135, 125], [58, 125]]],
+        texts=["b"],
+        font_size=20,
+    )
+
+    # Simulate over-dilated refined mask crossing the shared border at x=60..64 (y=80..120).
+    def fake_complete_mask(_img, _mask, _textlines, **_kwargs):
+        out = np.zeros(_mask.shape[:2], dtype=np.uint8)
+        sh, sw = out.shape[:2]
+        sx, sy = sw / float(w), sh / float(h)
+        out[int(75 * sy):int(125 * sy), int(16 * sx):int(70 * sx)] = 255
+        out[int(20 * sy):int(72 * sy), int(64 * sx):int(138 * sx)] = 255
+        return out
+
+    monkeypatch.setattr(mr, "complete_mask", fake_complete_mask)
+
+    refined = asyncio.run(
+        mr.dispatch(
+            [left_region, right_region],
+            raw_image,
+            raw_mask,
+            method="fit_text",
+            limit_mask_dilation_to_bubble_mask=True,
+            bubble_mask=bubble_mask,
+        )
+    )
+
+    # Shared bubble border at x=60..64, y=80..120 falls inside right_region's empty
+    # bottom-left corner and MUST stay unmasked (0 pixels restored onto border).
+    assert int(np.count_nonzero(refined[80:120, 60:65])) == 0
+    # Genuine text stroke on the right bubble edge (x=65..68, y=30..40) IS still protected.
+    assert int(np.count_nonzero(refined[30:40, 65:68])) > 0
+
+
 if __name__ == "__main__":
     import pytest
 

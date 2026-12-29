@@ -280,7 +280,7 @@ class MainWindow(FluentWindow):
             self,
         )
         self.editor_view.setObjectName("editor_page")
-        self.addSubInterface(
+        self._main_navigation_items["editor"] = self.addSubInterface(
             self.editor_view,
             FIF.EDIT,
             self._t("Editor View"),
@@ -627,7 +627,7 @@ class MainWindow(FluentWindow):
     def _change_language(self, locale_code: str):
         """切换语言"""
         if self.i18n and self.i18n.set_locale(locale_code):
-            self._apply_qt_translator(locale_code)
+            self._apply_qt_translator(self.i18n.get_current_locale())
             # 保存语言设置到配置
             config = self.config_service.get_config()
             config.app.ui_language = locale_code
@@ -716,18 +716,24 @@ class MainWindow(FluentWindow):
         source_path = info.get("source_path")
         output_path = info.get("output_path")
         json_path = info.get("json_path")
+        detect_only = info.get("detect_only")
+        if detect_only is not None:
+            detect_only = bool(detect_only)
         if not source_path:
             return
+        effective_output_path = None if detect_only else output_path
 
         self._file_catalog_snapshot = self._file_catalog_snapshot.with_file_translated(
             source_path,
             json_path=json_path,
-            output_path=output_path,
+            output_path=effective_output_path,
+            detect_only=detect_only,
         )
         self.main_view.file_list.mark_file_translated(
             source_path,
-            output_path=output_path,
+            output_path=effective_output_path,
             json_path=json_path,
+            detect_only=detect_only,
             snapshot=self._file_catalog_snapshot,
         )
         if hasattr(self.main_view, "batch_edit_panel"):
@@ -737,8 +743,9 @@ class MainWindow(FluentWindow):
         if self.editor_logic is not None:
             self.editor_logic.on_file_translated(
                 source_path,
-                output_path=output_path,
+                output_path=effective_output_path,
                 json_path=json_path,
+                detect_only=detect_only,
             )
 
     @pyqtSlot(list)
@@ -754,7 +761,33 @@ class MainWindow(FluentWindow):
             # 翻译会新建/更新 JSON 元数据；先刷新完整快照，编辑器打开请求会自动等待。
             self._request_main_file_snapshot()
 
-            if not self._should_prompt_open_results_in_editor():
+            task_origin = getattr(self.app_logic, "_last_completed_task_origin", "main")
+            if task_origin == "editor":
+                toast_manager = (
+                    self.editor_controller.get_toast_manager()
+                    if getattr(self, "editor_controller", None) is not None
+                    else None
+                )
+                if toast_manager is not None:
+                    toast_manager.show_success(
+                        self._t(
+                            "Editor translation completed ({count} file(s) updated).",
+                            count=len(saved_files),
+                        ),
+                        3000,
+                    )
+                return
+
+            from manga_translator.workflow_stages import (
+                WorkflowMode,
+                resolve_workflow_mode,
+            )
+
+            completed_mode = getattr(self.app_logic, "_last_completed_task_mode", None)
+            if completed_mode is None:
+                completed_mode = resolve_workflow_mode(self.config_service.get_config())
+
+            if not self._should_prompt_open_results_in_editor(completed_mode):
                 return
 
             # qfluentwidgets 的无边框对话框若以最小化主窗口为父窗口弹出，
@@ -764,17 +797,30 @@ class MainWindow(FluentWindow):
 
             from PyQt6.QtWidgets import QMessageBox
 
+            is_detect_only = completed_mode is WorkflowMode.DETECT_ONLY
+            prompt_text = (
+                self._t(
+                    "Detection completed, {count} files saved.\n\nOpen results in editor to review boxes?",
+                    count=len(saved_files),
+                )
+                if is_detect_only
+                else self._t(
+                    "Translation completed, {count} files saved.\n\nOpen results in editor?",
+                    count=len(saved_files),
+                )
+            )
             reply = show_error_dialog(
                 self,
                 self._t("Task Completed"),
                 "",
-                self._t(
-                    "Translation completed, {count} files saved.\n\nOpen results in editor?",
-                    count=len(saved_files),
-                ),
+                prompt_text,
                 icon=QMessageBox.Icon.Question,
                 buttons=QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                default_button=QMessageBox.StandardButton.No,
+                default_button=(
+                    QMessageBox.StandardButton.Yes
+                    if is_detect_only
+                    else QMessageBox.StandardButton.No
+                ),
             )
 
             if reply == QMessageBox.StandardButton.Yes:
@@ -785,29 +831,21 @@ class MainWindow(FluentWindow):
 
             traceback.print_exc()
 
-    def _should_prompt_open_results_in_editor(self) -> bool:
+    def _should_prompt_open_results_in_editor(self, workflow_mode=None) -> bool:
         """Only prompt for workflows that produce editor-meaningful results."""
         try:
-            config = self.config_service.get_config()
-            cli = getattr(config, "cli", None)
-            if cli is None:
-                return True
-
-            if getattr(cli, "replace_translation", False):
-                return True
-
-            if getattr(cli, "load_text", False):
-                return True
-
-            incompatible_modes = (
-                getattr(cli, "translate_json_only", False),
-                getattr(cli, "template", False),
-                getattr(cli, "generate_and_export", False),
-                getattr(cli, "colorize_only", False),
-                getattr(cli, "upscale_only", False),
-                getattr(cli, "inpaint_only", False),
+            from manga_translator.workflow_stages import (
+                get_workflow_spec,
+                resolve_workflow_plan,
             )
-            return not any(incompatible_modes)
+
+            if workflow_mode is not None:
+                return get_workflow_spec(workflow_mode).prompt_open_in_editor
+
+            config = self.config_service.get_config()
+            if getattr(config, "cli", None) is None:
+                return True
+            return resolve_workflow_plan(config).prompt_open_in_editor
         except Exception as e:
             self.logger.warning(f"Failed to determine whether to show editor prompt; showing it by default: {e}")
             return True
@@ -954,6 +992,7 @@ class MainWindow(FluentWindow):
             "replacements": self._t("Replacement Rules"),
             "rich_text_rules": self._t("Rich Text Rules"),
             "batch_edit": self._t("Batch Management"),
+            "editor": self._t("Editor View"),
         }
         for key, text in nav_labels.items():
             item = getattr(self, "_main_navigation_items", {}).get(key)

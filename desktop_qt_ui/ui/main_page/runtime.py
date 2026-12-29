@@ -1,5 +1,11 @@
 from PyQt6.QtCore import QTimer
 
+from manga_translator.workflow_stages import (
+    apply_workflow_mode_to_cli,
+    get_workflow_spec,
+    resolve_workflow_mode,
+)
+
 def _set_progress_state(self, state: str):
     return
 
@@ -19,41 +25,16 @@ def update_workflow_mode_description(self, index: int | None = None):
         else:
             index = 0
 
-    mode_keys = {
-        0: "Normal Translation",
-        1: "Export Translation",
-        2: "Export Original Text",
-        3: "Translate JSON Only",
-        4: "Import Translation and Render",
-        5: "Colorize Only",
-        6: "Upscale Only",
-        7: "Inpaint Only",
-        8: "Replace Translation",
-    }
-    tip_keys = {
-        0: "Tip: Standard translation pipeline with detection, OCR, translation and rendering",
-        1: "Tip: After exporting, check manga_translator_work/translations/ for imagename_translated.txt files",
-        2: "Tip: After exporting, manually translate imagename_original.txt in manga_translator_work/originals/, then use 'Import Translation and Render' mode",
-        3: "Tip: Requires existing JSON data. The app reads original text from JSON, translates it, writes results back to JSON, and deletes imagename_original.txt after success",
-        4: "Tip: Will read TXT files from manga_translator_work/originals/ or translations/ and render (prioritize _original.txt)",
-        5: "Tip: Only colorize images, no detection, OCR, translation or rendering",
-        6: "Tip: Only upscale images, no detection, OCR, translation or rendering",
-        7: "Tip: Detect text regions and inpaint to output clean images, no translation or rendering",
-        8: "Tip: Place translated images in manga_translator_work/translated_images with matching filenames. The app extracts translated text, matches regions on raw images, inpaints originals, and renders translated text.",
-    }
+    spec = get_workflow_spec(index)
     try:
         local_json_export = bool(
             self.config_service.get_config().cli.export_from_local_json
         )
     except Exception:
         local_json_export = False
-    if local_json_export:
-        tip_keys[1] = "Tip: Reads existing local JSON and exports translated text only; no detection, OCR, API translation, or JSON write-back"
-        tip_keys[2] = "Tip: Reads existing local JSON and exports original text only; no detection, OCR, API translation, or JSON write-back"
-    mode_key = mode_keys.get(index, mode_keys[0])
-    tip_key = tip_keys.get(index, tip_keys[0])
+    tip_key = spec.resolve_tip_key(export_from_local_json=local_json_export)
     if hasattr(self, "translation_page_title"):
-        self.translation_page_title.setText(self._t(mode_key))
+        self.translation_page_title.setText(self._t(spec.label_key))
     self.translation_page_subtitle.setText(self._t(tip_key))
 
 
@@ -167,26 +148,10 @@ def sync_workflow_mode_from_config(self):
     """从配置同步下拉框的选择。"""
     try:
         config = self.config_service.get_config()
+        spec = get_workflow_spec(resolve_workflow_mode(config))
         self.workflow_mode_combo.blockSignals(True)
         try:
-            if config.cli.replace_translation:
-                self.workflow_mode_combo.setCurrentIndex(8)
-            elif config.cli.inpaint_only:
-                self.workflow_mode_combo.setCurrentIndex(7)
-            elif config.cli.upscale_only:
-                self.workflow_mode_combo.setCurrentIndex(6)
-            elif config.cli.colorize_only:
-                self.workflow_mode_combo.setCurrentIndex(5)
-            elif config.cli.load_text:
-                self.workflow_mode_combo.setCurrentIndex(4)
-            elif config.cli.translate_json_only:
-                self.workflow_mode_combo.setCurrentIndex(3)
-            elif config.cli.template:
-                self.workflow_mode_combo.setCurrentIndex(2)
-            elif config.cli.generate_and_export:
-                self.workflow_mode_combo.setCurrentIndex(1)
-            else:
-                self.workflow_mode_combo.setCurrentIndex(0)
+            self.workflow_mode_combo.setCurrentIndex(spec.ui_index)
         finally:
             self.workflow_mode_combo.blockSignals(False)
         update_workflow_mode_description(self, self.workflow_mode_combo.currentIndex())
@@ -197,32 +162,7 @@ def sync_workflow_mode_from_config(self):
 def on_workflow_mode_changed(self, index: int):
     """处理翻译流程模式改变并持久化。"""
     config = self.config_service.get_config()
-
-    config.cli.load_text = False
-    config.cli.translate_json_only = False
-    config.cli.template = False
-    config.cli.generate_and_export = False
-    config.cli.colorize_only = False
-    config.cli.upscale_only = False
-    config.cli.inpaint_only = False
-    config.cli.replace_translation = False
-
-    if index == 1:
-        config.cli.generate_and_export = True
-    elif index == 2:
-        config.cli.template = True
-    elif index == 3:
-        config.cli.translate_json_only = True
-    elif index == 4:
-        config.cli.load_text = True
-    elif index == 5:
-        config.cli.colorize_only = True
-    elif index == 6:
-        config.cli.upscale_only = True
-    elif index == 7:
-        config.cli.inpaint_only = True
-    elif index == 8:
-        config.cli.replace_translation = True
+    apply_workflow_mode_to_cli(config, index)
 
     self.config_service.set_config(config)
     self.config_service.save_config_file()
@@ -237,24 +177,8 @@ def update_start_button_text(self):
 
     try:
         config = self.config_service.get_config()
-        if config.cli.replace_translation:
-            self.start_button.setText(self._t("Start Replace Translation"))
-        elif config.cli.inpaint_only:
-            self.start_button.setText(self._t("Start Inpainting"))
-        elif config.cli.upscale_only:
-            self.start_button.setText(self._t("Start Upscaling"))
-        elif config.cli.colorize_only:
-            self.start_button.setText(self._t("Start Colorizing"))
-        elif config.cli.translate_json_only:
-            self.start_button.setText(self._t("Start JSON Translation"))
-        elif config.cli.load_text:
-            self.start_button.setText(self._t("Import Translation and Render"))
-        elif config.cli.template:
-            self.start_button.setText(self._t("Generate Original Text Template"))
-        elif config.cli.generate_and_export:
-            self.start_button.setText(self._t("Export Translation"))
-        else:
-            self.start_button.setText(self._t("Start Translation"))
+        spec = get_workflow_spec(resolve_workflow_mode(config))
+        self.start_button.setText(self._t(spec.start_button_key))
     except Exception as e:
         self.start_button.setText(self._t("Start Translation"))
         print(f"Could not update button text: {e}")

@@ -24,6 +24,7 @@ from manga_translator.config import (
     InpaintPrecision,
     Ocr,
     Renderer,
+    TextColorMode,
     Translator,
     Upscaler,
 )
@@ -152,6 +153,10 @@ class MainAppLogic(QObject):
         self._shutdown_started = False
         self._stop_requested = False
         self.current_task_id = 0  # 任务ID，用于区分不同的翻译任务
+        self._active_task_origin = "main"
+        self._active_task_mode = None
+        self._last_completed_task_origin = "main"
+        self._last_completed_task_mode = None
         self.saved_files_count = 0
         self.completed_output_sources: Dict[str, str] = {}
         self._last_progress_log_at = 0.0
@@ -243,21 +248,14 @@ class MainAppLogic(QObject):
         return section_label
 
     def _validate_runtime_api_requirements(self, config) -> bool:
+        import inspect
         from PyQt6.QtWidgets import QMessageBox
-        cli = getattr(config, "cli", None)
-        if (
-            cli is not None
-            and getattr(cli, "export_from_local_json", False)
-            and (
-                getattr(cli, "generate_and_export", False)
-                or (
-                    getattr(cli, "template", False)
-                    and getattr(cli, "save_text", False)
-                )
-            )
-        ):
-            return True
+        from manga_translator.workflow_stages import resolve_workflow_plan
 
+        workflow_plan = resolve_workflow_plan(config)
+        required_sections = workflow_plan.required_api_sections
+        if not required_sections:
+            return True
 
         api_candidate_validator = getattr(
             getattr(self, "main_view", None),
@@ -265,6 +263,21 @@ class MainAppLogic(QObject):
             None,
         )
         if callable(api_candidate_validator):
+            try:
+                params = inspect.signature(api_candidate_validator).parameters
+                accepts_sections = (
+                    "required_sections" in params
+                    or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD
+                        for p in params.values()
+                    )
+                )
+            except (TypeError, ValueError):
+                accepts_sections = False
+            if accepts_sections:
+                return bool(
+                    api_candidate_validator(required_sections=required_sections)
+                )
             return bool(api_candidate_validator())
 
         env_vars = self._collect_runtime_env_values()
@@ -1164,6 +1177,10 @@ class MainAppLogic(QObject):
                 'strict': self._t("layout_mode_strict"),
                 'balloon_fill': self._t("layout_mode_balloon_fill")
             },
+            "text_color_mode": {
+                "image": self._t("text_color_mode_image"),
+                "48px": self._t("text_color_mode_48px"),
+            },
                 "realcugan_model": {
                     "2x-conservative": self._t("realcugan_2x_conservative"),
                     "2x-conservative-pro": self._t("realcugan_2x_conservative_pro"),
@@ -1236,6 +1253,7 @@ class MainAppLogic(QObject):
                     "ocr": self._t("label_ocr"),
                     "use_hybrid_ocr": self._t("label_use_hybrid_ocr"),
                     "secondary_ocr": self._t("label_secondary_ocr"),
+                    "text_color_mode": self._t("label_text_color_mode"),
                     "min_text_length": self._t("label_min_text_length"),
                     "ignore_bubble": self._t("label_ignore_bubble"),
                     "use_model_bubble_filter": self._t("label_use_model_bubble_filter"),
@@ -1273,7 +1291,9 @@ class MainAppLogic(QObject):
                     "blur_radius": self._t("label_blur_radius"),
                     "renderer": self._t("label_renderer"),
                     "font_family": self._t("label_font_family"),
+                    "outside_bubble_font_family": self._t("label_outside_bubble_font_family"),
                     "disable_system_fonts": self._t("label_disable_system_fonts"),
+                    "display_font_filename": self._t("label_display_font_filename"),
                     "alignment": self._t("label_alignment"),
                     "disable_font_border": self._t("label_disable_font_border"),
                     "disable_auto_wrap": self._t("label_disable_auto_wrap"),
@@ -1289,6 +1309,7 @@ class MainAppLogic(QObject):
                     "check_br_and_retry": self._t("label_check_br_and_retry"),
                     "strict_smart_scaling": self._t("label_strict_smart_scaling"),
                     "balloon_fill_mask_layout": self._t("label_balloon_fill_mask_layout"),
+                    "page_font_consistency": self._t("label_page_font_consistency"),
                     "enable_template_alignment": self._t("label_enable_template_alignment"),
                     "paste_mask_dilation_pixels": self._t("label_paste_mask_dilation_pixels"),
                     "ai_renderer_concurrency": self._t("label_ai_renderer_concurrency"),
@@ -1404,6 +1425,7 @@ class MainAppLogic(QObject):
             "inpainting_precision": [member.value for member in InpaintPrecision],
             "ocr": [member.value for member in Ocr],
             "secondary_ocr": [member.value for member in Ocr],
+            "text_color_mode": [member.value for member in TextColorMode],
             "ocr_vl_language_hint": [
                 "auto",
                 "multilingual",
@@ -1486,6 +1508,7 @@ class MainAppLogic(QObject):
     @pyqtSlot()
     def import_config(self):
         """导入配置（保留现有的敏感信息）"""
+        import copy
         import json
 
         from PyQt6.QtWidgets import QFileDialog, QMessageBox
@@ -1511,7 +1534,7 @@ class MainAppLogic(QObject):
             current_dict = current_config.model_dump()
             
             # 保留当前的 app 配置（路径等临时信息）
-            preserved_app = current_dict.get('app', {})
+            preserved_app = copy.deepcopy(current_dict.get('app', {}))
             
             # 深度合并配置
             def deep_update(target, source):
@@ -1532,7 +1555,8 @@ class MainAppLogic(QObject):
             new_config = AppSettings.model_validate(current_dict)
             self.config_service.set_config(new_config)
             self.config_service.save_config_file()
-            
+            self.state_manager.set_current_config(new_config)
+
             # 通知UI更新 - 与首次加载/重新加载保持一致，直接发原始 dump,
             # 避免 None → '不使用' 这类有损转换让下游 UI 的 None 判定失效
             self.config_loaded.emit(new_config.model_dump())
@@ -1844,8 +1868,8 @@ class MainAppLogic(QObject):
         from PyQt6.QtWidgets import QMessageBox
         QMessageBox.critical(None, "扫描失败", f"扫描文件时出错:\n{error_msg}")
 
-    def _start_translation_worker(self, files_to_process, task_config):
-        """启动翻译工作线程（内部方法，由扫描完成后调用）"""
+    def _start_translation_worker(self, files_to_process, task_config, *, file_to_folder_map=None):
+        """启动翻译工作线程（内部方法，由扫描完成后或编辑器一键续翻调用）"""
         self.saved_files_count = 0
         self.completed_output_sources.clear()
         self._last_progress_log_at = 0.0
@@ -1855,12 +1879,17 @@ class MainAppLogic(QObject):
         self.current_task_id += 1
         task_id = self.current_task_id
         
+        effective_folder_map = (
+            dict(file_to_folder_map)
+            if file_to_folder_map is not None
+            else self.file_to_folder_map.copy()
+        )
         translation_worker = TranslationRunnable(
             files=files_to_process,
             config_dict=task_config,
             output_folder=task_config.get("app", {}).get("last_output_path", ""),
             root_dir=self.config_service.root_dir,
-            file_to_folder_map=self.file_to_folder_map.copy(),
+            file_to_folder_map=effective_folder_map,
             finished_callback=lambda results: self.on_task_finished(results, task_id),
             error_callback=lambda error: self.on_task_error(error, task_id),
             progress_callback=lambda current, total, message: self.on_task_progress(
@@ -1954,7 +1983,128 @@ class MainAppLogic(QObject):
             return
 
         # 启动后台文件扫描
+        from manga_translator.workflow_stages import resolve_workflow_mode
+
+        self._active_task_origin = "main"
+        self._active_task_mode = resolve_workflow_mode(config)
         self.start_file_scanning(config.model_dump())
+
+    def start_workflow_task_for_files(
+        self,
+        file_paths: List[str],
+        workflow_mode,
+        *,
+        origin: str = "editor",
+        folder_map: Optional[Dict[str, Optional[str]]] = None,
+        force_overwrite: bool = True,
+        force_save_text: bool = True,
+    ) -> bool:
+        """针对指定文件列表以一次性流程模式启动后台任务，不改写全局配置与主页文件列表。"""
+        import copy
+        from PyQt6.QtWidgets import QMessageBox
+        from core.config_models import AppSettings
+        from manga_translator.workflow_stages import (
+            apply_workflow_mode_to_cli,
+            resolve_workflow_mode,
+        )
+
+        if self.state_manager.is_translating():
+            self._ui_log("A task is already running.", "WARNING")
+            return False
+        self._stop_requested = False
+
+        self._scan_future = None if self._scan_future and self._scan_future.done() else self._scan_future
+        self._translate_future = (
+            None if self._translate_future and self._translate_future.done() else self._translate_future
+        )
+        self._cleanup_future = (
+            None if self._cleanup_future and self._cleanup_future.done() else self._cleanup_future
+        )
+        if any(
+            future is not None and not future.done()
+            for future in (self._scan_future, self._translate_future, self._cleanup_future)
+        ):
+            self._ui_log("The previous task is still finishing in the background. Please try again later.", "WARNING")
+            return False
+
+        if hasattr(self, "main_view") and self.main_view and hasattr(self.main_view, "_flush_all_pending_env_vars"):
+            self.main_view._flush_all_pending_env_vars(wait=False)
+
+        config = self.config_service.get_config()
+        output_path = config.app.last_output_path
+        if not output_path or not os.path.isdir(output_path):
+            self._ui_log(f"Invalid output directory: {output_path}", "WARNING")
+            QMessageBox.warning(
+                None,
+                self._t("Invalid Output Directory"),
+                self._t("Please set a valid output directory!"),
+            )
+            return False
+
+        unique_files: List[str] = []
+        seen_keys: set[str] = set()
+        for raw_path in file_paths or []:
+            if not raw_path:
+                continue
+            normalized = os.path.abspath(os.path.normpath(raw_path))
+            key = self._path_key(normalized)
+            if key in seen_keys or not os.path.isfile(normalized):
+                continue
+            seen_keys.add(key)
+            unique_files.append(normalized)
+
+        if not unique_files:
+            self._ui_log("No valid image files provided for scoped workflow task.", "WARNING")
+            return False
+
+        task_config = copy.deepcopy(config.model_dump())
+        apply_workflow_mode_to_cli(task_config, workflow_mode)
+        if force_overwrite:
+            task_config.setdefault("cli", {})["overwrite"] = True
+        if force_save_text:
+            task_config.setdefault("cli", {})["save_text"] = True
+
+        task_settings = AppSettings.model_validate(task_config)
+        try:
+            if not self._validate_runtime_api_requirements(task_settings):
+                return False
+        except Exception as e:
+            self._ui_log(f"API key validation failed; translation was not started: {e}", "ERROR")
+            QMessageBox.warning(
+                None,
+                self._t("API Keys Required"),
+                self._t("Unable to validate API Keys (.env). Please check the log and try again."),
+            )
+            return False
+
+        if not self.config_service.flush_pending_writes():
+            self._ui_log("Failed to flush pending config writes; scoped task aborted.", "ERROR")
+            return False
+
+        effective_folder_map: Dict[str, Optional[str]] = {}
+        provided_by_key = {
+            self._path_key(k): v for k, v in (folder_map or {}).items()
+        }
+        existing_by_key = {
+            self._path_key(k): v for k, v in self.file_to_folder_map.items()
+        }
+        for path in unique_files:
+            key = self._path_key(path)
+            if provided_by_key.get(key) is not None:
+                effective_folder_map[path] = provided_by_key[key]
+            elif key in existing_by_key:
+                effective_folder_map[path] = existing_by_key[key]
+            else:
+                effective_folder_map[path] = None
+
+        self._active_task_origin = origin
+        self._active_task_mode = resolve_workflow_mode(task_config)
+        self._start_translation_worker(
+            unique_files,
+            task_config,
+            file_to_folder_map=effective_folder_map,
+        )
+        return True
 
     def on_task_finished(self, results, task_id):
         """处理后端已经保存完成的任务结果。"""
@@ -2044,6 +2194,8 @@ class MainAppLogic(QObject):
                 pass
             
             # 使用列表副本发送信号，避免引用问题
+            self._last_completed_task_origin = getattr(self, "_active_task_origin", "main")
+            self._last_completed_task_mode = getattr(self, "_active_task_mode", None)
             self.task_completed.emit(list(saved_files))
             if failed_count > 0:
                 self.error_dialog_requested.emit(self._build_task_failure_dialog_message())
@@ -2430,6 +2582,38 @@ class TranslationWorker(QObject):
             parts.append(f"已失败 {failed_count} 张")
         return " | ".join(parts)
     
+    def _build_file_completed_payload(self, ctx) -> Optional[dict]:
+        if not self._is_running:
+            return None
+        if self._get_context_value(ctx, 'translation_error'):
+            return None
+        if not (
+            self._get_context_value(ctx, 'success')
+            or self._get_context_value(ctx, 'result') is not None
+        ):
+            return None
+        source_path = self._get_context_value(ctx, 'image_name')
+        if not source_path:
+            return None
+        output_path = self._get_context_value(ctx, 'output_path')
+        json_path = self._get_context_value(ctx, 'json_path')
+        if not json_path:
+            from manga_translator.utils.path_manager import find_json_path
+            json_path = find_json_path(source_path)
+        is_skipped = bool(self._get_context_value(ctx, 'skipped', False))
+        if is_skipped:
+            from services.file_list_data_service import is_detect_only_json
+            is_detect_only = is_detect_only_json(json_path) if json_path else False
+        else:
+            is_detect_only = bool(self._get_context_value(ctx, 'detect_only_complete', False))
+        return {
+            'source_path': os.path.abspath(os.path.normpath(source_path)),
+            'output_path': os.path.abspath(os.path.normpath(output_path)) if output_path else None,
+            'json_path': os.path.abspath(os.path.normpath(json_path)) if json_path else None,
+            'detect_only': is_detect_only,
+            'skipped': is_skipped,
+        }
+
     def _calculate_output_path(self, image_path: str, save_info: dict) -> str:
         """
         计算输出文件的完整路径（用于预检查文件是否存在）
@@ -2898,29 +3082,9 @@ class TranslationWorker(QObject):
 
             def file_completed_hook(ctx):
                 try:
-                    if not self._is_running:
-                        return
-                    if self._get_context_value(ctx, 'translation_error'):
-                        return
-                    if not (
-                        self._get_context_value(ctx, 'success')
-                        or self._get_context_value(ctx, 'result') is not None
-                    ):
-                        return
-                    source_path = self._get_context_value(ctx, 'image_name')
-                    if not source_path:
-                        return
-                    output_path = self._get_context_value(ctx, 'output_path')
-                    json_path = self._get_context_value(ctx, 'json_path')
-                    if not json_path:
-                        from manga_translator.utils.path_manager import find_json_path
-                        json_path = find_json_path(source_path)
-                    file_completed_signal.emit({
-                        'source_path': os.path.abspath(os.path.normpath(source_path)),
-                        'output_path': os.path.abspath(os.path.normpath(output_path)) if output_path else None,
-                        'json_path': os.path.abspath(os.path.normpath(json_path)) if json_path else None,
-                        'skipped': bool(self._get_context_value(ctx, 'skipped', False)),
-                    })
+                    payload = self._build_file_completed_payload(ctx)
+                    if payload is not None:
+                        file_completed_signal.emit(payload)
                 except Exception:
                     pass
 
@@ -3004,40 +3168,12 @@ class TranslationWorker(QObject):
             }
 
             
-            # 确定翻译流程模式
-            workflow_mode = 'Normal Translation'
-            workflow_tip = ""
-            cli_config = self.config_dict.get('cli', {})
-            if cli_config.get('upscale_only', False):
-                workflow_mode = 'Upscale Only'
-                workflow_tip = 'Tip: Only upscale images, no detection, OCR, translation or rendering'
-            elif cli_config.get('colorize_only', False):
-                workflow_mode = 'Colorize Only'
-                workflow_tip = 'Tip: Only colorize images, no detection, OCR, translation or rendering'
-            elif cli_config.get('generate_and_export', False):
-                workflow_mode = 'Export Translation'
-                tip_key = (
-                    "Tip: Reads existing local JSON and exports translated text only; no detection, OCR, API translation, or JSON write-back"
-                    if cli_config.get("export_from_local_json", False)
-                    else "Tip: After exporting, check manga_translator_work/translations/ for imagename_translated.txt files"
-                )
-                workflow_tip = tip_key
-            elif cli_config.get('template', False):
-                workflow_mode = 'Export Original Text'
-                tip_key = (
-                    "Tip: Reads existing local JSON and exports original text only; no detection, OCR, API translation, or JSON write-back"
-                    if cli_config.get("export_from_local_json", False)
-                    else "Tip: After exporting, manually translate imagename_original.txt in manga_translator_work/originals/, then use 'Import Translation and Render' mode"
-                )
-                workflow_tip = tip_key
-            elif cli_config.get('load_text', False):
-                workflow_mode = 'Import Translation and Render'
-                workflow_tip = 'Tip: Will read TXT files from manga_translator_work/originals/ or translations/ and render (prioritize _original.txt)'
-            elif cli_config.get('translate_json_only', False):
-                workflow_mode = 'Translate JSON Only'
-                workflow_tip = 'Tip: Requires existing JSON data. The app reads original text from JSON, translates it, writes results back to JSON, and deletes imagename_original.txt after success'
-                 
-                # TXT导入JSON的预处理已经统一到翻译器入口（manga_translator.py），这里不再需要
+            # 确定翻译流程模式（统一由 workflow_stages 解析）
+            from manga_translator.workflow_stages import resolve_workflow_plan
+
+            workflow_plan = resolve_workflow_plan(self.config_dict)
+            workflow_mode = workflow_plan.spec.label_key
+            workflow_tip = workflow_plan.tip_key
 
             total_images = len(self.files)
             progress_context["detail"] = "处理中"

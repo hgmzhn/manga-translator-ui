@@ -51,7 +51,7 @@ The installer first uses the declared dependency sources and, on failure, falls 
 
 ### Dependency group conflicts {#dependency-groups}
 
-`pyproject.toml` declares five mutually exclusive hardware groups: `cpu`, `cuda13.0`, `cuda12.6`, `rocm7.2.1`, and `metal`. Source-development `uv sync` defaults to `cuda13.0`, `packaging`, and `test`, while maintenance disables defaults and selects one hardware group. Layering another backend into the same environment, or mixing ONNX Runtime and Torch from different CUDA/ROCm indexes, causes DLL, Torch, or ONNX Runtime conflicts. When the installed PyTorch type differs from the selected backend, the launcher reports the mismatch and reinstalls the chosen runtime.
+`pyproject.toml` declares five mutually exclusive hardware groups: `cpu`, `cuda13.0`, `cuda12.6`, `rocm10.2`, and `metal`. Source-development `uv sync` defaults to `cuda13.0`, `packaging`, and `test`, while maintenance disables defaults and selects one hardware group. Layering another backend into the same environment, or mixing ONNX Runtime and Torch from different CUDA/ROCm indexes, causes DLL, Torch, or ONNX Runtime conflicts. When the installed PyTorch type differs from the selected backend, the launcher reports the mismatch and reinstalls the chosen runtime.
 
 ### Runtime environment not found {#missing-environment}
 

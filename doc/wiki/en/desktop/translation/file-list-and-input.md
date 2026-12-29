@@ -26,13 +26,14 @@ The translation page input card has three buttons. The file dialog remembers the
 1. Click “Add Files” and choose one or more supported images or archives in the file dialog.
 2. Click “Add Folder” and choose one or more directories in the folder selector. Folder scanning recurses into child directories.
 3. You can also drag files or folders into the file-list area. The Qt drop handler accepts local file URLs and sends their paths through the same input coordinator used by the buttons.
-4. The same path is not added twice. Adding a parent folder supersedes separately added paths below it; adding a path already covered by a listed parent does not create another source.
+4. `Ctrl+C` / `Ctrl+V` (`Command+C` / `Command+V` on macOS) works too: copy images or folders in Explorer/Finder, then press paste on the translation page (when focus is not in a text field) or with the editor's right-hand file list focused. Both the tree and card views read local URLs from the system clipboard and emit the same `files_dropped` signal, so it is identical to dropping.
+5. The same path is not added twice. Adding a parent folder supersedes separately added paths below it; adding a path already covered by a listed parent does not create another source.
 
 With nothing selected, “Clear List” removes all input sources and the exclusion records for items in the list. Selecting images or folders changes the button to “Clear Selected”, which removes only the selected items. Removal does not delete files from disk. While a task is running, adding, removing, and clearing are rejected and a warning is logged.
 
 ### Folder rows, thumbnails, and selection removal
 
-Folders retain compact tree rows with an expansion arrow, folder icon, name, and file count. Newly added folders start collapsed. Double-clicking a folder or clicking its arrow lays out its image thumbnails directly below it; subsequent folders follow in the same scrolling area. Images show a thumbnail, file name, and “Translated” or “Untranslated” status according to whether an associated translation JSON was found during the scan. Archives show an archive icon.
+Folders retain compact tree rows with an expansion arrow, folder icon, name, and file count. Newly added folders start collapsed. Double-clicking a folder or clicking its arrow lays out its image thumbnails directly below it; subsequent folders follow in the same scrolling area. Images show a thumbnail, file name, and one of three states—green “Translated”, blue “Detected” (`detect_only: true` draft), or gray “Untranslated”—according to the associated translation JSON discovered during the scan. Archives show an archive icon.
 
 - Click an image to select it and double-click to open it in the editor. Checkboxes, Ctrl, and Shift support multiple selection. Opening a folder does not leave that folder selected for removal.
 - Visible image thumbnails load asynchronously and use a bounded cache. A thumbnail read failure leaves the file node in place instead of turning it into a list-scan failure.
@@ -46,7 +47,7 @@ Folders retain compact tree rows with an expansion arrow, folder icon, name, and
 | --- | --- | --- |
 | Empty | The list shows “Drag and drop files or folders here / or click the buttons above to add” and a dashed area | Click “Add Files” or “Add Folder”, or drop local paths |
 | Loading | The existing list stays visible; an empty list shows “正在加载文件列表...” | Wait for the background scan; an older result cannot replace a newer request |
-| Ready | The folder tree, counts, thumbnails, and “Translated”/“Untranslated” status are visible | Select files, expand directories, or remove an item |
+| Ready | The folder tree, counts, thumbnails, and “Translated”/“Detected”/“Untranslated” status are visible | Select files, expand directories, or remove an item |
 | Error | The list model is cleared and the specific message is shown in an error color | Correct the path or permissions and add it again; do not copy private paths from the error into a public report |
 
 If the scan started with a task finds no valid images, the application shows “File List Empty” and “Please add image files to translate!”. An archive that cannot be extracted, or an unsupported file, is not a valid image input by itself.
@@ -71,7 +72,7 @@ flowchart TD
 
 Directories use natural sorting, so `file2` comes before `file10`; duplicate sources are removed using a normalized path key. Scanning skips directories named `manga_translator_work`, preventing a previous task’s project files from becoming new input.
 
-An image node retains its source image path and any discovered JSON path. The scanner checks `<image-dir>/manga_translator_work/json/<stem>_translations.json` first, then the legacy image-directory location. The translation status means only that an associated JSON was found at scan time; it does not mean that the current task translated successfully.
+An image node retains its source image path, any discovered JSON path, and whether that JSON is a detect-only draft (`detect_only`). The scanner checks `<image-dir>/manga_translator_work/json/<stem>_translations.json` first, then the legacy image-directory location: no JSON shows “Untranslated”, a JSON carrying `detect_only: true` shows “Detected”, and any other existing JSON shows “Translated”. The status therefore reflects the current associated JSON metadata on disk rather than guaranteeing the current task succeeded.
 
 ### Archive handling when a task starts
 

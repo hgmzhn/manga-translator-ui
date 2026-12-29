@@ -451,7 +451,7 @@ async def get_config_options(
     
     If session token is provided, also includes user's uploaded fonts.
     """
-    from manga_translator.config import Alignment, Direction, InpaintPrecision
+    from manga_translator.config import Alignment, Direction, InpaintPrecision, TextColorMode
     from manga_translator.detection import Detector
     from manga_translator.image_formats import (
         OUTPUT_IMAGE_FORMATS,
@@ -528,6 +528,7 @@ async def get_config_options(
         'inpainting_precision': [member.value for member in InpaintPrecision],
         'ocr': _get_server_ocr_options(),
         'secondary_ocr': _get_server_ocr_options(),
+        'text_color_mode': [member.value for member in TextColorMode],
         'translator': _get_server_translator_options(),
         'target_lang': list(VALID_LANGUAGES),
         'keep_lang': _get_server_keep_lang_options(),
@@ -540,6 +541,7 @@ async def get_config_options(
             '4x-conservative', '4x-no-denoise', '4x-denoise3x'
         ],
         'font_family': all_font_families,
+        'outside_bubble_font_family': all_font_families,
         'high_quality_prompt_path': all_prompt_paths,
         'layout_mode': ['smart_scaling', 'strict', 'balloon_fill'],
         'ocr_vl_language_hint': [

@@ -170,6 +170,75 @@ def is_valuable_text(text):
 def count_valuable_text(text: str) -> int:
     return sum([1 for ch in text if is_valuable_char(ch)])
 
+
+_KANA_LETTER_RE = re.compile(r'[\u3041-\u3096\u309d-\u309f\u30a1-\u30fa\u30fd-\u30ff\u31f0-\u31ff]')
+
+
+def is_non_linguistic_symbol_char(ch: str) -> bool:
+    """判断字符是否为与语种无关的装饰/符号/标点/数字/emoji 控制符。"""
+    if not ch:
+        return True
+    if ch.isspace() or ch.isdigit():
+        return True
+    cp = ord(ch)
+    if cp in (0xFE0E, 0xFE0F, 0x20E3) or 0xE0100 <= cp <= 0xE01EF:
+        return True
+    cat = unicodedata.category(ch)
+    return cat.startswith(('P', 'S', 'Z', 'C', 'N')) or cat == 'Me'
+
+
+def _fold_all_caps_for_langid(cleaned: str) -> str:
+    """将全大写或大写占主导的漫画文本/词块转为小写，同时保留正常首字母大写文本。"""
+    upper_count = sum(1 for ch in cleaned if ch.isupper())
+    if upper_count == 0:
+        return cleaned
+
+    lower_count = sum(1 for ch in cleaned if ch.islower())
+    if lower_count == 0 or (upper_count >= 2 and upper_count >= lower_count * 3):
+        return cleaned.lower()
+
+    def _fold_token(match: re.Match) -> str:
+        token = match.group(0)
+        token_upper = sum(1 for ch in token if ch.isupper())
+        token_lower = sum(1 for ch in token if ch.islower())
+        if token_upper >= 2 and token_upper > token_lower:
+            return token.lower()
+        return token
+
+    return re.sub(r'\S+', _fold_token, cleaned)
+
+
+def clean_text_for_langid(text: str) -> str:
+    """在喂给 py3langid 之前剥离 emoji、特殊符号、波浪号及变体选择符，
+    避免多字节 UTF-8 符号（如 ❤️、♡、♪、～、〜）在字节 n-gram 模型中被误判成中/日文；
+    同时将全大写文本/词块（常见于拉丁/西里尔漫画字体）转为小写，避免 py3langid 因大小写敏感而误判。
+    """
+    normalized = unicodedata.normalize('NFKC', str(text or ''))
+    if not normalized:
+        return ''
+    has_kana = bool(_KANA_LETTER_RE.search(normalized))
+    out: List[str] = []
+    for ch in normalized:
+        cp = ord(ch)
+        if cp in (0xFE0E, 0xFE0F, 0x200D, 0x20E3) or 0xE0100 <= cp <= 0xE01EF:
+            continue
+        if ch == '\u30fc' and not has_kana:
+            out.append(' ')
+            continue
+        cat = unicodedata.category(ch)
+        if cat.startswith(('S', 'C', 'N')) or cat == 'Me':
+            out.append(' ')
+            continue
+        if cat.startswith('P'):
+            if ch in ("'", "-", "\u2019"):
+                out.append(ch)
+            else:
+                out.append(' ')
+            continue
+        out.append(ch)
+    cleaned = re.sub(r'\s+', ' ', ''.join(out)).strip()
+    return _fold_all_caps_for_langid(cleaned)
+
 def is_right_to_left_char(ch):
     """Checks whether the char belongs to a right to left alphabet."""
     # Arabic (from https://stackoverflow.com/a/49346768)
@@ -1394,6 +1463,35 @@ def square_pad_resize(img: np.ndarray, tgt_size: int):
         img = cv2.resize(img, (tgt_size, tgt_size), interpolation=cv2.INTER_LINEAR)
 
     return img, down_scale_ratio, pad_h, pad_w
+
+_SINGLE_PAGE_MAX_ASPECT_RATIO = 1.5
+
+
+def get_page_resolution_scale(
+    img_h: int,
+    img_w: int,
+    base_size: float = 1024.0,
+    max_single_page_aspect: float = _SINGLE_PAGE_MAX_ASPECT_RATIO,
+) -> float:
+    """估算等效单页的分辨率缩放倍率（默认以 1024px 为 1.0）。
+
+    常规单页漫画（高宽比 <= 1.5）直接使用长边 / base_size；
+    对韩漫/条漫等极端长宽比拼接长图，长边反映的是拼接页数而非单页像素密度（DPI），
+    此时按短边折算等效单页长边（min(long_side, max_single_page_aspect * short_side)），
+    避免形态学半径、切缝宽度与容差像素被整条长度错误放大。
+    """
+    if img_h <= 0 or img_w <= 0 or base_size <= 0:
+        return 1.0
+    short_side = float(min(img_h, img_w))
+    long_side = float(max(img_h, img_w))
+    eff_long = min(long_side, float(max_single_page_aspect) * short_side)
+    return eff_long / float(base_size)
+
+
+def calc_conjoined_bubble_seam_px(img_h: int, img_w: int) -> int:
+    """计算连体气泡切缝刻画与页级排版桥接共用的像素宽度。"""
+    return max(2, int(round(get_page_resolution_scale(img_h, img_w) * 2.0)))
+
 
 def build_det_rearrange_plan(
     img: np.ndarray,

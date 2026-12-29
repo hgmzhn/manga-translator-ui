@@ -29,8 +29,8 @@ jobs:
           package-label: cuda12.6
           source-ref: tag
           torch-index: https://download.pytorch.org/whl/cu126
-        - variant: rocm7.2.1
-          package-label: rocm7.2.1
+        - variant: rocm10.2
+          package-label: rocm10.2
           source-ref: tag
           torch-index: https://pypi.org/simple
     steps:
@@ -80,7 +80,7 @@ jobs:
         Set-Content -LiteralPath (Join-Path $portableDir 'packaging\VERSION') -Value ('${{ github.ref_name }}' -replace '^v', '') -Encoding utf8
         "PORTABLE_DIR=$portableDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
     - name: Install ${{ matrix.variant }} dependencies into bundled Python
-      if: ${{ matrix.variant != 'rocm7.2.1' }}
+      if: ${{ matrix.variant != 'rocm10.2' }}
       shell: pwsh
       run: |
         $ErrorActionPreference = 'Stop'
@@ -95,41 +95,39 @@ jobs:
         } finally {
           Remove-Item $requirements -Force -ErrorAction SilentlyContinue
         }
-    - name: Install ROCm 7.2.1 base dependencies into bundled Python
-      if: ${{ matrix.variant == 'rocm7.2.1' }}
+    - name: Install ROCm 10.2 base dependencies into bundled Python
+      if: ${{ matrix.variant == 'rocm10.2' }}
       shell: pwsh
       run: |
         $ErrorActionPreference = 'Stop'
         $uv = Join-Path $env:PORTABLE_DIR 'packaging\uv.exe'
         $python = Join-Path $env:PORTABLE_DIR 'packaging\python\python.exe'
-        $requirements = Join-Path $env:RUNNER_TEMP 'requirements-portable-rocm7.2.1.txt'
+        $requirements = Join-Path $env:RUNNER_TEMP 'requirements-portable-rocm10.2.txt'
         try {
-          & $uv export --locked --no-hashes --no-default-groups --group rocm7.2.1 --no-emit-package torch --no-emit-package torchvision --format requirements.txt --output-file $requirements
-          if ($LASTEXITCODE -ne 0) { throw 'Failed to export locked ROCm 7.2.1 base dependencies.' }
+          & $uv export --locked --no-hashes --no-default-groups --group rocm10.2 --no-emit-package torch --no-emit-package torchvision --format requirements.txt --output-file $requirements
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to export locked ROCm 10.2 base dependencies.' }
           & $uv pip install --python $python --no-deps --requirement $requirements
-          if ($LASTEXITCODE -ne 0) { throw 'Failed to install ROCm 7.2.1 base dependencies into bundled Python.' }
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to install ROCm 10.2 base dependencies into bundled Python.' }
         } finally {
           Remove-Item $requirements -Force -ErrorAction SilentlyContinue
         }
-    - name: Install Windows ROCm 7.2.1 runtime
-      if: ${{ matrix.variant == 'rocm7.2.1' }}
+    - name: Install Windows ROCm 10.2 runtime
+      if: ${{ matrix.variant == 'rocm10.2' }}
       shell: pwsh
       run: |
         $ErrorActionPreference = 'Stop'
+        $uv = Join-Path $env:PORTABLE_DIR 'packaging\uv.exe'
         $python = Join-Path $env:PORTABLE_DIR 'packaging\python\python.exe'
-        & $python -m pip uninstall torch torchvision torchaudio -y
+        & $python -m pip uninstall torch torchvision torchaudio rocm rocm-sdk-core rocm-sdk-devel rocm-sdk-libraries rocm-sdk-libraries-custom -y
         if ($LASTEXITCODE -ne 0) { throw 'Failed to remove the non-ROCm PyTorch runtime.' }
-        & $python -m pip install --no-cache-dir `
-          'https://repo.radeon.com/rocm/windows/rocm-rel-7.2.1/rocm_sdk_core-7.2.1-py3-none-win_amd64.whl' `
-          'https://repo.radeon.com/rocm/windows/rocm-rel-7.2.1/rocm_sdk_devel-7.2.1-py3-none-win_amd64.whl' `
-          'https://repo.radeon.com/rocm/windows/rocm-rel-7.2.1/rocm_sdk_libraries_custom-7.2.1-py3-none-win_amd64.whl' `
-          'https://repo.radeon.com/rocm/windows/rocm-rel-7.2.1/rocm-7.2.1.tar.gz'
-        if ($LASTEXITCODE -ne 0) { throw 'Failed to install the ROCm 7.2.1 SDK.' }
-        & $python -m pip install --no-cache-dir `
-          'https://repo.radeon.com/rocm/windows/rocm-rel-7.2.1/torch-2.9.1%2Brocm7.2.1-cp312-cp312-win_amd64.whl' `
-          'https://repo.radeon.com/rocm/windows/rocm-rel-7.2.1/torchaudio-2.9.1%2Brocm7.2.1-cp312-cp312-win_amd64.whl' `
-          'https://repo.radeon.com/rocm/windows/rocm-rel-7.2.1/torchvision-0.24.1%2Brocm7.2.1-cp312-cp312-win_amd64.whl'
-        if ($LASTEXITCODE -ne 0) { throw 'Failed to install the ROCm 7.2.1 PyTorch runtime.' }
+        $rocmExtras = 'device-gfx1100,device-gfx1101,device-gfx1102,device-gfx1103,device-gfx1150,device-gfx1151,device-gfx1152,device-gfx1153,device-gfx1200,device-gfx1201'
+        & $uv pip install --python $python `
+          --index-url 'https://stable.repo.amd.com/rocm/whl-next/' `
+          --extra-index-url 'https://pypi.org/simple' `
+          --index-strategy unsafe-best-match `
+          "torch[$rocmExtras]==2.15.0+rocm10.2.0" `
+          "torchvision[$rocmExtras]==0.29.2+rocm10.2.0"
+        if ($LASTEXITCODE -ne 0) { throw 'Failed to install the ROCm 10.2 PyTorch runtime.' }
     - name: Clean dependency caches
       shell: pwsh
       run: |
@@ -159,7 +157,7 @@ jobs:
           Remove-Item $modelArchive -Force -ErrorAction SilentlyContinue
         }
     - name: Smoke test bundled runtime
-      if: ${{ matrix.variant != 'rocm7.2.1' }}
+      if: ${{ matrix.variant != 'rocm10.2' }}
       shell: pwsh
       run: |
         $ErrorActionPreference = 'Stop'
@@ -167,15 +165,15 @@ jobs:
         # PyQt6 must load last; its Qt DLL paths can break torch/onnxruntime resolution on Windows.
         & $python -c "import torch, onnxruntime, PyQt6; print(torch.__version__, onnxruntime.__version__)"
         if ($LASTEXITCODE -ne 0) { throw 'Bundled runtime import smoke test failed.' }
-    - name: Smoke test ROCm 7.2.1 bundled runtime metadata
-      if: ${{ matrix.variant == 'rocm7.2.1' }}
+    - name: Smoke test ROCm 10.2 bundled runtime metadata
+      if: ${{ matrix.variant == 'rocm10.2' }}
       shell: pwsh
       run: |
         $ErrorActionPreference = 'Stop'
         $python = Join-Path $env:PORTABLE_DIR 'packaging\python\python.exe'
         # PyQt6 must load last; its Qt DLL paths can break onnxruntime resolution on Windows.
-        & $python -c "from importlib.metadata import version; import onnxruntime, PyQt6; v = version('torch'); assert 'rocm7.2.1' in v, v; print(v, onnxruntime.__version__)"
-        if ($LASTEXITCODE -ne 0) { throw 'ROCm 7.2.1 bundled runtime metadata smoke test failed.' }
+        & $python -c "from importlib.metadata import version; import onnxruntime, PyQt6; v = version('torch'); tv = version('torchvision'); r = version('rocm'); assert 'rocm10.2' in v, v; assert 'rocm10.2' in tv, tv; assert r.startswith('10.2'), r; print(v, tv, r, onnxruntime.__version__)"
+        if ($LASTEXITCODE -ne 0) { throw 'ROCm 10.2 bundled runtime metadata smoke test failed.' }
     - name: Archive ${{ matrix.package-label }} portable package
       shell: pwsh
       run: |

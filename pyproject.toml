@@ -4,7 +4,7 @@
 #   uv sync                                      # 默认：NVIDIA CUDA 13.0 + 打包/测试工具
 #   uv sync --no-default-groups --group cuda12.6 # NVIDIA CUDA 12.6 版
 #   uv sync --no-default-groups --group cpu      # CPU 版
-#   uv sync --no-default-groups --group rocm7.2.1 # Linux AMD ROCm 7.2.1 版
+#   uv sync --no-default-groups --group rocm10.2 # Linux AMD ROCm 10.2 版
 #   uv sync --no-default-groups --group metal    # macOS Apple Silicon (MPS) 版
 
 [project]
@@ -62,6 +62,8 @@ dependencies = [
     "scipy==1.16.1",
     # YOLO OBB / MangaLens 气泡检测运行时依赖 ultralytics
     "ultralytics==8.4.14",
+    # Koharu Layout HighRes (RF-DETR Seg 2XL) 运行时依赖
+    "rfdetr==1.7.0",
     # sentencepiece 已移除，改用 tokenizers 库 (use_fast=True)
     "setuptools==83.0.0",
     "Shapely==2.1.1",
@@ -129,21 +131,51 @@ gpu = [
     "numpy>=2.0,<2.3",
     "xformers==0.0.35",
 ]
-# AMD ROCm：Linux 使用 PyTorch 官方 ROCm 7.2 索引；Windows 安装器使用 Radeon ROCm 7.2.1。
-# Windows ROCm 依赖由 packaging/launch.py 按 ROCm SDK -> PyTorch 顺序安装。
-"rocm7.2.1" = [
+# AMD ROCm：Linux 使用 PyTorch 官方 ROCm 10.2 索引；Windows 安装器使用 AMD ROCm 10.2 whl-next 索引。
+# Windows ROCm 依赖由 packaging/launch.py 按检测到的 GPU gfx 架构安装对应 device wheel。
+"rocm10.2" = [
     "onnxruntime==1.28.0",
     "ctranslate2==4.8.1",
     "huggingface-hub==1.26.0",
     "numpy>=2.0,<2.3",
-    "torch==2.13.0; sys_platform == 'linux' and platform_machine == 'x86_64'",
-    "torchvision==0.28.0; sys_platform == 'linux' and platform_machine == 'x86_64'",
-    "triton-rocm==3.7.1; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "torch==2.16.0; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "torchvision==0.29.2; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "triton-rocm==3.9.0; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    # torch==2.16.0+rocm10.2 传递依赖 rocm[device-all,libraries]==10.2.*，而 PyPI 存在 0.1.0 占位包；
+    # 在依赖组中显式列出并通过 [tool.uv.sources] 绑定到 pytorch-rocm102 显式索引。
+    "rocm[device-all,libraries]==10.2.0; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "rocm-sdk-core==10.2.0; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "rocm-sdk-libraries==10.2.0; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "rocm-sdk-device-gfx1010==10.2.0; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "rocm-sdk-device-gfx1011==10.2.0; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "rocm-sdk-device-gfx1012==10.2.0; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "rocm-sdk-device-gfx1030==10.2.0; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "rocm-sdk-device-gfx1031==10.2.0; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "rocm-sdk-device-gfx1032==10.2.0; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "rocm-sdk-device-gfx1033==10.2.0; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "rocm-sdk-device-gfx1034==10.2.0; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "rocm-sdk-device-gfx1035==10.2.0; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "rocm-sdk-device-gfx1036==10.2.0; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "rocm-sdk-device-gfx1100==10.2.0; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "rocm-sdk-device-gfx1101==10.2.0; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "rocm-sdk-device-gfx1102==10.2.0; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "rocm-sdk-device-gfx1103==10.2.0; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "rocm-sdk-device-gfx1150==10.2.0; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "rocm-sdk-device-gfx1151==10.2.0; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "rocm-sdk-device-gfx1152==10.2.0; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "rocm-sdk-device-gfx1153==10.2.0; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "rocm-sdk-device-gfx1200==10.2.0; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "rocm-sdk-device-gfx1201==10.2.0; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "rocm-sdk-device-gfx1250==10.2.0; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "rocm-sdk-device-gfx908==10.2.0; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "rocm-sdk-device-gfx90a==10.2.0; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "rocm-sdk-device-gfx942==10.2.0; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "rocm-sdk-device-gfx950==10.2.0; sys_platform == 'linux' and platform_machine == 'x86_64'",
 ]
 metal = [
-    # 使用默认 PyPI 源，自动安装 MPS 版本
-    "torch==2.13.0",
-    "torchvision==0.28.0",
+    # 使用默认 PyPI 源，自动安装 MPS 版本（>=2.15.0 修复 MetalShaderLibrary 多线程竞态闪退）
+    "torch==2.15.0",
+    "torchvision==0.29.2",
     # macOS 不支持 GPU 版 onnxruntime
     "onnxruntime==1.28.0",
     "ctranslate2==4.8.1",
@@ -171,7 +203,7 @@ conflicts = [
         { group = "cpu" },
         { group = "cuda13.0" },
         { group = "cuda12.6" },
-        { group = "rocm7.2.1" },
+        { group = "rocm10.2" },
         { group = "metal" },
     ],
 ]
@@ -187,16 +219,100 @@ torch = [
     { index = "pytorch-cpu", group = "cpu" },
     { index = "pytorch-cu130", group = "cuda13.0" },
     { index = "pytorch-cu126", group = "cuda12.6" },
-    { index = "pytorch-rocm72", group = "rocm7.2.1", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" },
+    { index = "pytorch-rocm102", group = "rocm10.2", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" },
 ]
 torchvision = [
     { index = "pytorch-cpu", group = "cpu" },
     { index = "pytorch-cu130", group = "cuda13.0" },
     { index = "pytorch-cu126", group = "cuda12.6" },
-    { index = "pytorch-rocm72", group = "rocm7.2.1", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" },
+    { index = "pytorch-rocm102", group = "rocm10.2", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" },
 ]
 triton-rocm = [
-    { index = "pytorch-rocm72", group = "rocm7.2.1", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" },
+    { index = "pytorch-rocm102", group = "rocm10.2", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" },
+]
+rocm = [
+    { index = "pytorch-rocm102", group = "rocm10.2", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" },
+]
+rocm-sdk-core = [
+    { index = "pytorch-rocm102", group = "rocm10.2", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" },
+]
+rocm-sdk-libraries = [
+    { index = "pytorch-rocm102", group = "rocm10.2", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" },
+]
+rocm-sdk-device-gfx1010 = [
+    { index = "pytorch-rocm102", group = "rocm10.2", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" },
+]
+rocm-sdk-device-gfx1011 = [
+    { index = "pytorch-rocm102", group = "rocm10.2", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" },
+]
+rocm-sdk-device-gfx1012 = [
+    { index = "pytorch-rocm102", group = "rocm10.2", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" },
+]
+rocm-sdk-device-gfx1030 = [
+    { index = "pytorch-rocm102", group = "rocm10.2", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" },
+]
+rocm-sdk-device-gfx1031 = [
+    { index = "pytorch-rocm102", group = "rocm10.2", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" },
+]
+rocm-sdk-device-gfx1032 = [
+    { index = "pytorch-rocm102", group = "rocm10.2", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" },
+]
+rocm-sdk-device-gfx1033 = [
+    { index = "pytorch-rocm102", group = "rocm10.2", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" },
+]
+rocm-sdk-device-gfx1034 = [
+    { index = "pytorch-rocm102", group = "rocm10.2", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" },
+]
+rocm-sdk-device-gfx1035 = [
+    { index = "pytorch-rocm102", group = "rocm10.2", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" },
+]
+rocm-sdk-device-gfx1036 = [
+    { index = "pytorch-rocm102", group = "rocm10.2", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" },
+]
+rocm-sdk-device-gfx1100 = [
+    { index = "pytorch-rocm102", group = "rocm10.2", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" },
+]
+rocm-sdk-device-gfx1101 = [
+    { index = "pytorch-rocm102", group = "rocm10.2", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" },
+]
+rocm-sdk-device-gfx1102 = [
+    { index = "pytorch-rocm102", group = "rocm10.2", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" },
+]
+rocm-sdk-device-gfx1103 = [
+    { index = "pytorch-rocm102", group = "rocm10.2", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" },
+]
+rocm-sdk-device-gfx1150 = [
+    { index = "pytorch-rocm102", group = "rocm10.2", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" },
+]
+rocm-sdk-device-gfx1151 = [
+    { index = "pytorch-rocm102", group = "rocm10.2", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" },
+]
+rocm-sdk-device-gfx1152 = [
+    { index = "pytorch-rocm102", group = "rocm10.2", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" },
+]
+rocm-sdk-device-gfx1153 = [
+    { index = "pytorch-rocm102", group = "rocm10.2", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" },
+]
+rocm-sdk-device-gfx1200 = [
+    { index = "pytorch-rocm102", group = "rocm10.2", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" },
+]
+rocm-sdk-device-gfx1201 = [
+    { index = "pytorch-rocm102", group = "rocm10.2", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" },
+]
+rocm-sdk-device-gfx1250 = [
+    { index = "pytorch-rocm102", group = "rocm10.2", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" },
+]
+rocm-sdk-device-gfx908 = [
+    { index = "pytorch-rocm102", group = "rocm10.2", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" },
+]
+rocm-sdk-device-gfx90a = [
+    { index = "pytorch-rocm102", group = "rocm10.2", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" },
+]
+rocm-sdk-device-gfx942 = [
+    { index = "pytorch-rocm102", group = "rocm10.2", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" },
+]
+rocm-sdk-device-gfx950 = [
+    { index = "pytorch-rocm102", group = "rocm10.2", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" },
 ]
 xformers = [
     { index = "pytorch-cu130", group = "cuda13.0" },
@@ -248,6 +364,6 @@ url = "https://download.pytorch.org/whl/cu126"
 explicit = true
 
 [[tool.uv.index]]
-name = "pytorch-rocm72"
-url = "https://download.pytorch.org/whl/rocm7.2"
+name = "pytorch-rocm102"
+url = "https://download.pytorch.org/whl/rocm10.2"
 explicit = true

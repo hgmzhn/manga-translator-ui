@@ -7,6 +7,7 @@ from PyQt6.QtWidgets import (
 )
 from qfluentwidgets import BodyLabel, CaptionLabel, CardWidget, ProgressBar
 
+from manga_translator.workflow_stages import WORKFLOW_SPECS
 from services import get_config_service, get_i18n_manager
 from services.update_service import UpdateChecker, UpdateInfo, launch_update_maintenance
 from ui.main_page import dynamic_settings as main_view_dynamic
@@ -20,6 +21,8 @@ from ui.main_page.pages.about_page import (
     _open_about_directory,
     _open_about_url,
     create_about_page,
+    detect_initial_update_branch,
+    format_branch_label,
     refresh_about_page_texts,
     set_about_update_status,
     show_update_dialog,
@@ -139,7 +142,7 @@ class MainView(QObject):
         self._active_api_tasks = {}
         self._update_check_in_progress = False
         self._latest_update_info: UpdateInfo | None = None
-        self._update_branch = "main"
+        self._update_branch = detect_initial_update_branch()
         self.update_checker = UpdateChecker(self)
         self.update_checker.check_finished.connect(self._on_update_check_finished)
         self.update_checker.check_failed.connect(self._on_update_check_failed)
@@ -239,7 +242,13 @@ class MainView(QObject):
     def _on_update_check_finished(self, info: UpdateInfo):
         self._latest_update_info = info
         if info.is_update_available:
-            if info.commits_behind > 0:
+            if info.is_branch_switch:
+                self._set_about_update_status(
+                    "Branch Switch Available Status",
+                    branch=format_branch_label(self._t, info.target_branch),
+                    version=info.latest_version,
+                )
+            elif info.commits_behind > 0:
                 self._set_about_update_status(
                     "Commit Update Available Status", count=info.commits_behind
                 )
@@ -264,7 +273,12 @@ class MainView(QObject):
 
     def start_update_maintenance(self) -> bool:
         """Launch the existing packaging/launch.py maintenance workflow."""
-        started = launch_update_maintenance(self._update_branch)
+        target_branch = (
+            self._latest_update_info.target_branch
+            if self._latest_update_info and self._latest_update_info.target_branch
+            else self._update_branch
+        )
+        started = launch_update_maintenance(target_branch)
         if started:
             self._set_about_update_status("Update Process Started")
             parent = self._dialog_parent()
@@ -302,6 +316,10 @@ class MainView(QObject):
     @pyqtSlot(dict)
     def set_parameters(self, config: dict):
         main_view_dynamic.set_parameters(self, config)
+        if hasattr(self, "workflow_mode_combo"):
+            self._sync_workflow_mode_from_config()
+        if hasattr(self, "start_button"):
+            self.update_start_button_text()
 
     def _show_setting_description(self, key: str, name: str, description: str):
         """更新右侧描述面板"""
@@ -383,6 +401,10 @@ class MainView(QObject):
         if hasattr(self, "about_page"):
             self._refresh_about_page_texts()
         self.refresh_tab_titles()
+        if hasattr(self, "populate_theme_combo"):
+            self.populate_theme_combo()
+        if hasattr(self, "populate_language_combo"):
+            self.populate_language_combo()
 
 
         if hasattr(self, "translation_page_title"):
@@ -424,17 +446,7 @@ class MainView(QObject):
             try:
                 self.workflow_mode_combo.clear()
                 self.workflow_mode_combo.addItems(
-                    [
-                        self._t("Normal Translation"),
-                        self._t("Export Translation"),
-                        self._t("Export Original Text"),
-                        self._t("Translate JSON Only"),
-                        self._t("Import Translation and Render"),
-                        self._t("Colorize Only"),
-                        self._t("Upscale Only"),
-                        self._t("Inpaint Only"),
-                        self._t("Replace Translation"),
-                    ]
+                    [self._t(spec.label_key) for spec in WORKFLOW_SPECS]
                 )
                 self.workflow_mode_combo.setCurrentIndex(current_index)
             finally:
@@ -460,7 +472,11 @@ class MainView(QObject):
             self.settings_desc_key.setText("")
         if hasattr(self, "settings_desc_text"):
             self.settings_desc_text.setText(self._t("Settings Desc Placeholder"))
-        self._refresh_dynamic_setting_texts()
+        if getattr(self, "_settings_ui_ready", False) or getattr(self, "_env_api_groups_signature", None) is not None:
+            self._clear_dynamic_settings()
+            self._create_dynamic_settings()
+        else:
+            self._refresh_dynamic_setting_texts()
 
         if hasattr(self, "env_page_title_label"):
             self.env_page_title_label.setText(self._t("API Management"))
@@ -501,6 +517,8 @@ class MainView(QObject):
             self.prompt_delete_button.setText(self._t("Delete"))
         if hasattr(self, "prompt_preview_panel") and hasattr(self.prompt_preview_panel, "refresh_ui_texts"):
             self.prompt_preview_panel.refresh_ui_texts()
+        if hasattr(self, "_refresh_prompt_manager"):
+            self._refresh_prompt_manager()
 
         if hasattr(self, "replacements_page_title_label"):
             self.replacements_page_title_label.setText(self._t("Replacement Rules"))
@@ -535,10 +553,21 @@ class MainView(QObject):
         self._settings_ui_ready = False
         self._settings_rendered_signature = None
         self._settings_pending_signature = None
+        self._settings_rendered_structure_signature = None
+        self._settings_pending_structure_signature = None
         self._env_api_groups_signature = None
+        self._env_api_groups_structure_signature = None
 
-        if hasattr(self, "env_group_container_layout"):
-            main_view_dynamic._clear_layout_widgets(self.env_group_container_layout)
+        for layout_attr in (
+            "env_preset_layout",
+            "env_group_container_layout",
+            "ocr_container_layout",
+            "color_container_layout",
+            "render_container_layout",
+        ):
+            layout = getattr(self, layout_attr, None)
+            if layout is not None:
+                main_view_dynamic._clear_layout_widgets(layout)
 
         for panel in getattr(self, "tab_frames", {}).values():
             if panel and panel.layout():

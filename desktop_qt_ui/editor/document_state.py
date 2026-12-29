@@ -132,6 +132,7 @@ class DocumentSnapshot:
     paint_overlay_image: Any = None
     stamp_overlay_image: Any = None
     paste_overlays: list[dict] = field(default_factory=list)
+    detect_only: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -367,6 +368,7 @@ class EditorDocument:
     inpaint: InpaintState = field(default_factory=InpaintState)
     _source_rgb: Optional[np.ndarray] = None
     paste_overlays: list[dict] = field(default_factory=list)
+    detect_only: bool = False
 
     @classmethod
     def from_snapshot(
@@ -395,6 +397,7 @@ class EditorDocument:
             mask_revision=0,
             inpaint_display_image=snapshot.image,
             paste_overlays=copy.deepcopy(snapshot.paste_overlays),
+            detect_only=bool(snapshot.detect_only),
         )
         stored = snapshot.inpaint_sidecar
         current_mask = masks.effective()

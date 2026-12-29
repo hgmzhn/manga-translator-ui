@@ -153,19 +153,25 @@ def get_pytorch_index_candidates(primary_index_url):
 
 # ============================================================
 # pyproject.toml dependency groups 读取
-# 依赖声明在 pyproject.toml 中：公共依赖 + cpu/cuda13.0/cuda12.6/rocm7.2.1/metal 五个后端组
+# 依赖声明在 pyproject.toml 中：公共依赖 + cpu/cuda13.0/cuda12.6/rocm10.2/metal 五个后端组
 # ============================================================
 PYPROJECT_FILE = PATH_ROOT / 'pyproject.toml'
-DEP_VARIANTS = ('cpu', 'cuda13.0', 'cuda12.6', 'rocm7.2.1', 'metal')
+DEP_VARIANTS = ('cpu', 'cuda13.0', 'cuda12.6', 'rocm10.2', 'metal')
+LEGACY_VARIANT_ALIASES = {
+    'rocm7.2.1': 'rocm10.2',
+    'rocm': 'rocm10.2',
+    'amd': 'rocm10.2',
+}
 
 _pyproject_cache = None
 
 
 def normalize_variant(name):
-    """校验并规范化依赖方案。"""
+    """校验并规范化依赖方案（兼容旧方案别名如 rocm7.2.1）。"""
     if not name:
         return None
     name = str(name).strip().lower()
+    name = LEGACY_VARIANT_ALIASES.get(name, name)
     return name if name in DEP_VARIANTS else None
 
 
@@ -460,7 +466,7 @@ PYTORCH_SOURCE_PACKAGES = [
     'oneccl', 'oneccl-devel', 'onemkl-sycl-blas', 'onemkl-sycl-dft',
     'onemkl-sycl-lapack', 'onemkl-sycl-rng', 'onemkl-sycl-sparse',
     # 其他 PyTorch 生态依赖
-    'triton', 'fbgemm-gpu', 'fbgemm-gpu-genai', 'flashinfer',
+    'triton', 'triton-rocm', 'rocm', 'fbgemm-gpu', 'fbgemm-gpu-genai', 'flashinfer',
     'flashinfer-python', 'vllm', 'cuda-bindings', 'dpcpp-cpp-rt',
     'mpi-rt', 'tcmlib'
 ]
@@ -478,6 +484,19 @@ def is_pytorch_source_package(pkg_name):
         if pkg_lower.startswith(prefix):
             return True
     return False
+
+
+def build_uninstall_command(packages, uv=None):
+    """构建包卸载命令：优先使用 uv pip uninstall，兼容不含 pip 的 uv venv。"""
+    if isinstance(packages, str):
+        pkg_args = packages.strip()
+    else:
+        pkg_args = " ".join(packages)
+    if uv is None:
+        uv = find_uv()
+    if uv:
+        return f'{uv} pip uninstall --python "{python}" {pkg_args}'
+    return f'"{python}" -m pip uninstall {pkg_args} -y'
 
 
 def find_uv():
@@ -1100,6 +1119,294 @@ def detect_gpu(interactive=True):
     return "CPU", "", None, None, None, None
 
 
+WINDOWS_ROCM_INDEX_URL = "https://stable.repo.amd.com/rocm/whl-next/"
+WINDOWS_ROCM_TORCH_VERSION = "2.15.0+rocm10.2.0"
+WINDOWS_ROCM_TORCHVISION_VERSION = "0.29.2+rocm10.2.0"
+WINDOWS_ROCM_DRIVER_REQUIREMENT = "Windows 11 + AMD Adrenalin 26.11.2+"
+WINDOWS_ROCM_DEFAULT_GFX_TARGETS = (
+    "gfx1100", "gfx1101", "gfx1102", "gfx1103",
+    "gfx1150", "gfx1151", "gfx1152", "gfx1153",
+    "gfx1200", "gfx1201",
+)
+WINDOWS_ROCM_AVAILABLE_GFX_EXTRAS = frozenset({
+    *WINDOWS_ROCM_DEFAULT_GFX_TARGETS,
+    "gfx1010", "gfx1011", "gfx1012",
+    "gfx1030", "gfx1031", "gfx1032", "gfx1033", "gfx1034", "gfx1035", "gfx1036",
+    "gfx908", "gfx90a",
+})
+ROCM_GFX_FAMILY_PACKAGES = {
+    "gfx1100": ("gfx110x",),
+    "gfx1101": ("gfx110x",),
+    "gfx1102": ("gfx110x",),
+    "gfx1103": ("gfx110x",),
+    "gfx1150": ("gfx115x",),
+    "gfx1151": ("gfx115x",),
+    "gfx1152": ("gfx115x",),
+    "gfx1153": ("gfx115x",),
+    "gfx1200": ("gfx12-0",),
+    "gfx1201": ("gfx12-0",),
+}
+ROCM_DEVICE_PACKAGE_PREFIXES = (
+    "amd-torch-device-",
+    "amd-torchvision-device-",
+    "rocm-sdk-device-",
+)
+ROCM_FAMILY_TAGS = frozenset(
+    tag for tags in ROCM_GFX_FAMILY_PACKAGES.values() for tag in tags
+)
+
+
+def normalize_rocm_gfx_arch(raw_arch):
+    """把 gcnArchName（如 'gfx1103:xnack-'）规范化为纯架构名（如 'gfx1103'）。"""
+    import re
+    base = (raw_arch or "").strip().lower().split(":", 1)[0]
+    return base if re.fullmatch(r"gfx[0-9a-z]+", base) else None
+
+
+def detect_local_rocm_gfx_archs():
+    """在子进程中枚举本机全部可见 AMD ROCm GPU 的真实 gcnArchName 列表。
+
+    临时清除 HIP/ROCR/CUDA 可见设备过滤变量，确保双 A 卡（独显 + 核显）
+    同时被识别，避免误删另一张卡的架构包。检测失败或非 ROCm 环境返回空列表。
+    """
+    code = """
+import torch
+if not (getattr(torch.version, 'hip', None) and torch.cuda.is_available()):
+    raise SystemExit(0)
+archs = []
+for idx in range(torch.cuda.device_count()):
+    props = torch.cuda.get_device_properties(idx)
+    arch = getattr(props, 'gcnArchName', '') or ''
+    if arch:
+        archs.append(arch)
+print('\\n'.join(archs))
+"""
+    clean_env = os.environ.copy()
+    for var in ("HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES"):
+        clean_env.pop(var, None)
+    try:
+        result = subprocess.run(
+            [python, "-c", code],
+            capture_output=True,
+            text=True,
+            timeout=PYTORCH_DETECTION_TIMEOUT,
+            encoding="utf-8",
+            errors="ignore",
+            env=clean_env,
+        )
+    except Exception:
+        return []
+    if result.returncode != 0:
+        return []
+    archs = []
+    for line in result.stdout.splitlines():
+        normalized = normalize_rocm_gfx_arch(line)
+        if normalized and normalized not in archs:
+            archs.append(normalized)
+    return sorted(archs)
+
+
+def list_installed_rocm_device_packages():
+    """返回当前环境中已安装的 ROCm 按架构拆分包名列表（小写规范化）。"""
+    import importlib.metadata
+
+    def _normalize_pkg_name(name):
+        return (name or "").strip().lower().replace("_", "-")
+
+    pkgs = []
+    try:
+        if os.path.abspath(python) == os.path.abspath(sys.executable):
+            raw_names = [
+                dist.metadata.get("Name") or ""
+                for dist in importlib.metadata.distributions()
+            ]
+        else:
+            res = subprocess.run(
+                [
+                    python,
+                    "-c",
+                    "import importlib.metadata as m; "
+                    "print('\\n'.join((d.metadata.get('Name') or '') for d in m.distributions()))",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                encoding="utf-8",
+                errors="ignore",
+            )
+            if res.returncode != 0:
+                return []
+            raw_names = res.stdout.splitlines()
+        seen = set()
+        for raw in raw_names:
+            name = _normalize_pkg_name(raw)
+            if name and name not in seen and name.startswith(ROCM_DEVICE_PACKAGE_PREFIXES):
+                seen.add(name)
+                pkgs.append(name)
+    except Exception:
+        return []
+    return sorted(pkgs)
+
+
+def has_multiple_rocm_device_packages(installed_packages=None):
+    """判断是否安装了多套 AMD ROCm 单芯片架构包（常见于离线多架构便携包）。"""
+    pkgs = (
+        list_installed_rocm_device_packages()
+        if installed_packages is None
+        else installed_packages
+    )
+    chip_tags = set()
+    for pkg in pkgs:
+        norm = (pkg or "").strip().lower().replace("_", "-")
+        for prefix in ROCM_DEVICE_PACKAGE_PREFIXES:
+            if norm.startswith(prefix):
+                tag = norm[len(prefix):]
+                if tag and tag not in ROCM_FAMILY_TAGS:
+                    chip_tags.add(tag)
+                break
+    return len(chip_tags) > 1
+
+
+def find_redundant_rocm_device_packages(installed_packages, local_gfx_archs):
+    """计算可安全卸载的非本机 AMD ROCm 架构包列表。
+
+    安全守则：
+    - local_gfx_archs 为空时绝不删除任何包；
+    - 本机架构必须至少命中 1 个已安装的单芯片包，防止未知/未入包核显导致全删；
+    - 始终保留本机全部可见 GPU 的单芯片包及其依赖的家族共享包（gfx110x/115x/12-0）。
+    """
+    normalized_local = []
+    for raw in local_gfx_archs or ():
+        arch = normalize_rocm_gfx_arch(raw)
+        if arch and arch not in normalized_local:
+            normalized_local.append(arch)
+    if not normalized_local:
+        return []
+
+    keep_tags = set(normalized_local)
+    for arch in normalized_local:
+        keep_tags.update(ROCM_GFX_FAMILY_PACKAGES.get(arch, ()))
+
+    matched_local_chip = False
+    candidates = []
+    for pkg in installed_packages or ():
+        norm = (pkg or "").strip().lower().replace("_", "-")
+        matched_prefix = None
+        for prefix in ROCM_DEVICE_PACKAGE_PREFIXES:
+            if norm.startswith(prefix):
+                matched_prefix = prefix
+                break
+        if matched_prefix is None:
+            continue
+        tag = norm[len(matched_prefix):]
+        if tag in normalized_local:
+            matched_local_chip = True
+        if tag not in keep_tags:
+            candidates.append(norm)
+
+    if not matched_local_chip:
+        return []
+    return sorted(set(candidates))
+
+
+def prune_unused_rocm_device_packages(*, interactive=True, quiet_if_none=False):
+    """按本机全部可见 AMD GPU 安全卸载冗余的 ROCm 10.2 架构包以释放磁盘空间。"""
+    if sys.platform != "win32":
+        if not quiet_if_none:
+            print(L(
+                "[信息] 仅 Windows 多架构便携包需要清理非本机 AMD 架构包。",
+                "[INFO] Pruning unused AMD architecture packages is only needed on Windows portable builds.",
+            ))
+        return True
+
+    installed_device_pkgs = list_installed_rocm_device_packages()
+    if not has_multiple_rocm_device_packages(installed_device_pkgs):
+        if not quiet_if_none:
+            print(L(
+                "[信息] 当前环境未检测到多余的 AMD ROCm 架构包，无需清理。",
+                "[INFO] No redundant AMD ROCm architecture packages were found.",
+            ))
+        return True
+
+    local_archs = detect_local_rocm_gfx_archs()
+    if not local_archs:
+        if not quiet_if_none:
+            print(L(
+                "[跳过] 未通过 ROCm 检测到可用的本机 AMD GPU，为防止误删已跳过清理。",
+                "[SKIP] No active local AMD ROCm GPU detected; skipping cleanup to avoid breaking the runtime.",
+            ))
+        return True
+
+    redundant = find_redundant_rocm_device_packages(installed_device_pkgs, local_archs)
+    if not redundant:
+        if not quiet_if_none:
+            print(L(
+                "[信息] 当前没有可安全清理的冗余 AMD ROCm 架构包。",
+                "[INFO] No redundant AMD ROCm architecture packages can be safely removed.",
+            ))
+        return True
+
+    kept_families = sorted({
+        fam for arch in local_archs for fam in ROCM_GFX_FAMILY_PACKAGES.get(arch, ())
+    })
+    kept_summary = ", ".join(local_archs + kept_families)
+    print()
+    print("=" * 50)
+    print(L("检测到冗余的 AMD ROCm 多架构包", "Redundant AMD ROCm Architecture Packages Found"))
+    print("=" * 50)
+    print(L(f"本机检测到的 AMD GPU 架构（将保留）: {kept_summary}",
+            f"Detected local AMD GPU arch(s) (will keep): {kept_summary}"))
+    print(L(f"可安全卸载的非本机架构包数量: {len(redundant)} 个（约可释放 3~5 GB 磁盘空间）",
+            f"Unused architecture packages to remove: {len(redundant)} (~3-5 GB disk space)"))
+    print(L("提示: 如果该便携包需要在多台不同型号 AMD 显卡的电脑间移动使用，请选择 n 保留全部架构。",
+            "Note: Choose 'n' if you move this portable folder across PCs with different AMD GPUs."))
+    print()
+
+    if not interactive:
+        return True
+
+    confirm = input(L(
+        "是否清理这些非本机 AMD 架构包? (y/n, 默认n): ",
+        "Remove these unused AMD architecture packages? (y/n, default n): ",
+    )).strip().lower()
+    if confirm not in ("y", "yes"):
+        print(L("已保留全部 AMD 架构包。", "Kept all AMD architecture packages."))
+        return True
+
+    uninstall_cmd = build_uninstall_command(redundant)
+    try:
+        run(
+            uninstall_cmd,
+            L("正在卸载非本机 AMD ROCm 架构包...", "Uninstalling unused AMD ROCm architecture packages..."),
+            L("卸载冗余 AMD 架构包失败", "Failed to uninstall unused AMD architecture packages"),
+            live=True,
+        )
+        print(L("[OK] 冗余 AMD ROCm 架构包已清理完成。",
+                "[OK] Unused AMD ROCm architecture packages removed."))
+        return True
+    except Exception as exc:
+        print(L(f"[警告] 清理冗余 AMD 架构包时出错: {exc}",
+                f"[WARNING] Failed to prune unused AMD architecture packages: {exc}"))
+        return False
+
+
+def build_windows_rocm_install_specs(amd_gfx_version=None):
+    """构建 Windows ROCm 10.2 的 torch/torchvision 安装规格。
+
+    识别到具体 Windows gfx 架构时只拉取单架构 device wheel，避免下载无关架构；
+    无法识别具体架构时回退到消费级 RDNA 3/3.5/4 多架构集合。
+    """
+    gfx = (amd_gfx_version or "").strip().lower()
+    if gfx in WINDOWS_ROCM_AVAILABLE_GFX_EXTRAS:
+        extras = f"device-{gfx}"
+    else:
+        extras = ",".join(f"device-{target}" for target in WINDOWS_ROCM_DEFAULT_GFX_TARGETS)
+    return [
+        f"torch[{extras}]=={WINDOWS_ROCM_TORCH_VERSION}",
+        f"torchvision[{extras}]=={WINDOWS_ROCM_TORCHVISION_VERSION}",
+    ]
+
+
 def detect_amd_gfx_version(gpu_name):
     """根据 AMD 显卡名称检测对应的 gfx 版本
     
@@ -1109,71 +1416,112 @@ def detect_amd_gfx_version(gpu_name):
         return None, None, False
     
     gpu_name_upper = gpu_name.upper()
+    is_linux = sys.platform != 'win32'
     
-    # AMD 显卡型号到 gfx 版本的映射（Windows ROCm 7.2.1 + PyTorch 支持列表）
+    # AMD 显卡型号到 gfx 版本的映射（ROCm 10.2 + PyTorch 2.15/2.16）
     amd_gpu_mapping = {
-        # CDNA 数据中心系列 - 支持
-        'gfx94X-dcgpu': {
-            'keywords': ['MI300A', 'MI300X'],
-            'name': 'CDNA (MI300A/MI300X)',
+        # RDNA 4 架构 (RX 9000 系列) - 支持
+        'gfx1201': {
+            'keywords': ['9070 XT', '9070 GRE', 'RX 9070', 'R9700'],
+            'name': 'RDNA 4 (RX 9070 系列 / AI PRO R9700)',
             'has_torch': True
         },
-        'gfx950-dcgpu': {
-            'keywords': ['MI350X', 'MI355X'],
-            'name': 'CDNA (MI350X/MI355X)',
-            'has_torch': True
-        },
-
-        # RDNA 3 架构 - 支持的具体型号
-        'gfx110X-dgpu': {
-            'keywords': ['RX 7900 XTX', '7900 XTX', 'RX 7800 XT', '7800 XT', 'RX 7700S', '7700S', 'FRAMEWORK LAPTOP 16'],
-            'name': 'RDNA 3 (RX 7900 XTX / RX 7800 XT / RX 7700S)',
+        'gfx1200': {
+            'keywords': ['9060 XT', 'RX 9060'],
+            'name': 'RDNA 4 (RX 9060 系列)',
             'has_torch': True
         },
 
-        # Strix Halo iGPU - 支持
+        # RDNA 3.5 APU (Strix Halo / Strix Point / Krackan Point) - 支持
         'gfx1151': {
-            'keywords': ['STRIX HALO'],
-            'name': 'Strix Halo iGPU',
+            'keywords': ['STRIX HALO', '8060S', '8050S', '8040S'],
+            'name': 'RDNA 3.5 Strix Halo (Radeon 8060S / 8050S / 8040S)',
+            'has_torch': True
+        },
+        'gfx1150': {
+            'keywords': ['890M', '880M'],
+            'name': 'RDNA 3.5 Strix Point APU (Radeon 890M / 880M)',
+            'has_torch': True
+        },
+        'gfx1152': {
+            'keywords': ['860M', '840M'],
+            'name': 'RDNA 3.5 Krackan Point APU (Radeon 860M / 840M)',
+            'has_torch': True
+        },
+        'gfx1153': {
+            'keywords': ['820M'],
+            'name': 'RDNA 3.5 APU (Radeon 820M)',
             'has_torch': True
         },
 
-        # RDNA 4 架构 - 支持的具体型号
-        'gfx120X-all': {
-            'keywords': ['RX 9060 XT', 'RX 9060', 'RX 9070 XT', 'RX 9070'],
-            'name': 'RDNA 4 (RX 9060/9070 系列)',
+        # RDNA 3 架构 (RX 7000 / PRO W7000 / Radeon 780M 等) - 支持
+        'gfx1100': {
+            'keywords': ['7900 XTX', '7900 XT', '7900 GRE', '7900M', 'W7900', 'W7800'],
+            'name': 'RDNA 3 (RX 7900 系列 / PRO W7900/W7800)',
             'has_torch': True
         },
-
-        # RDNA 3 APU 核显 - 官方不支持但可越狱加速
+        'gfx1101': {
+            'keywords': ['7800 XT', '7700 XT', 'W7700'],
+            'name': 'RDNA 3 (RX 7800 XT / RX 7700 XT / PRO W7700)',
+            'has_torch': True
+        },
+        'gfx1102': {
+            'keywords': ['7700S', '7600 XT', '7600S', '7600M', 'RX 7600', 'W7600', 'W7500', 'FRAMEWORK LAPTOP 16'],
+            'name': 'RDNA 3 (RX 7600 / RX 7700S / PRO W7600/W7500)',
+            'has_torch': True
+        },
         'gfx1103': {
             'keywords': ['780M', '760M', '740M'],
-            'name': 'RDNA 3 APU (Radeon 780M / 760M / 740M) - 越狱加速',
+            'name': 'RDNA 3 APU (Radeon 780M / 760M / 740M)',
+            'has_torch': True
+        },
+
+        # CDNA 数据中心系列 - 仅 Linux 支持
+        'gfx942': {
+            'keywords': ['MI300A', 'MI300X'],
+            'name': 'CDNA 3 (MI300A/MI300X)',
+            'has_torch': is_linux
+        },
+        'gfx950': {
+            'keywords': ['MI350X', 'MI355X'],
+            'name': 'CDNA 4 (MI350X/MI355X)',
+            'has_torch': is_linux
+        },
+
+        # RDNA 2 架构 (RX 6000 系列) - 索引存在实验性 wheel，未官方验证，允许强制安装
+        'gfx1030': {
+            'keywords': ['6950', '6900', '6800'],
+            'name': 'RDNA 2 (RX 6800/6900 系列) - 实验性/未验证',
+            'has_torch': False
+        },
+        'gfx1031': {
+            'keywords': ['6750', '6700'],
+            'name': 'RDNA 2 (RX 6700 系列) - 实验性/未验证',
+            'has_torch': False
+        },
+        'gfx1032': {
+            'keywords': ['6650', '6600'],
+            'name': 'RDNA 2 (RX 6600 系列) - 实验性/未验证',
+            'has_torch': False
+        },
+        'gfx1034': {
+            'keywords': ['6500', '6400'],
+            'name': 'RDNA 2 (RX 6500/6400 系列) - 实验性/未验证',
             'has_torch': False
         },
 
-        # RDNA 3.5 APU 核显 - 官方不支持但可越狱加速
-        'gfx1150': {
-            'keywords': ['890M', '880M', '860M'],
-            'name': 'RDNA 3.5 APU (Radeon 890M / 880M / 860M) - 越狱加速',
+        # RDNA 1 架构 (RX 5000 系列) - 实验性/未验证
+        'gfx1010': {
+            'keywords': ['5700', '5600'],
+            'name': 'RDNA 1 (RX 5700/5600 系列) - 实验性/未验证',
             'has_torch': False
         },
-        
-        # 以下架构不支持 torch（已验证）
-        # RDNA 2 架构 (RX 6000 系列) - 不支持
-        'gfx103X-dgpu': {
-            'keywords': ['RX 6', '6900', '6800', '6700', '6600', '6500', '6400'],
-            'name': 'RDNA 2 (RX 6000 系列) - 不支持 PyTorch',
+        'gfx1012': {
+            'keywords': ['5500'],
+            'name': 'RDNA 1 (RX 5500 系列) - 实验性/未验证',
             'has_torch': False
         },
-        
-        # RDNA 1 架构 (RX 5000 系列) - 不支持
-        'gfx101X-dgpu': {
-            'keywords': ['RX 5', '5700', '5600', '5500'],
-            'name': 'RDNA 1 (RX 5000 系列) - 不支持 PyTorch',
-            'has_torch': False
-        },
-        
+
         # Vega 架构 - 不支持
         'gfx90X-dcgpu': {
             'keywords': ['VEGA', 'RADEON VII', 'MI25', 'MI50', 'MI60'],
@@ -1193,13 +1541,13 @@ def detect_amd_gfx_version(gpu_name):
 
 def print_supported_amd_gpu_types():
     """打印当前支持的 AMD 显卡类型"""
-    print('当前支持的 AMD 显卡类型:')
-    print('  - MI300A / MI300X (gfx94X-dcgpu)')
-    print('  - MI350X / MI355X (gfx950-dcgpu)')
-    print('  - RX 7900 XTX / RX 7800 XT / RX 7700S (Framework Laptop 16) (gfx110X-dgpu)')
-    print('  - AMD Strix Halo iGPU (gfx1151)')
-    print('  - RX 9060 / RX 9060 XT / RX 9070 / RX 9070 XT (gfx120X-all)')
-    print('  ⚠️  Windows 版 ROCm 7.2.1 PyTorch 需要 AMD 显卡驱动 26.2.2')
+    print('当前支持的 AMD 显卡类型 (ROCm 10.2):')
+    print('  - RDNA 4: RX 9070 / RX 9070 XT / AI PRO R9700 (gfx1201), RX 9060 / RX 9060 XT (gfx1200)')
+    print('  - RDNA 3.5 APU: Strix Halo 8060S/8050S (gfx1151), Radeon 890M/880M (gfx1150), 860M/840M (gfx1152), 820M (gfx1153)')
+    print('  - RDNA 3 独显: RX 7900 系列 (gfx1100), RX 7800/7700 XT (gfx1101), RX 7600 / RX 7700S (gfx1102)')
+    print('  - RDNA 3 APU: Radeon 780M / 760M / 740M (gfx1103)')
+    print('  - Linux 数据中心: MI300A / MI300X (gfx942), MI350X / MI355X (gfx950)')
+    print(f'  ⚠️  Windows 版 ROCm 10.2 PyTorch 需要 {WINDOWS_ROCM_DRIVER_REQUIREMENT}')
 
 
 def choose_when_amd_unsupported():
@@ -1231,18 +1579,54 @@ VC_REDIST_X64_URL = "https://aka.ms/vs/17/release/vc_redist.x64.exe"
 PYTORCH_RUNTIME_BROKEN_MARKERS = ("安装损坏", "WinError 1114", "DLL")
 
 
+def extract_rocm_version(torch_version):
+    """从 torch.__version__ 提取真实的 ROCm 发行版本号（如 2.15.0+rocm10.2.0 -> 10.2.0）。"""
+    import re
+    match = re.search(r'\+rocm([0-9]+(?:\.[0-9]+)*)', str(torch_version or ''), re.IGNORECASE)
+    return match.group(1) if match else None
+
+
+def format_rocm_pytorch_detail(torch_version, hip_version):
+    """区分 ROCm 发行版本与底层 HIP 版本，避免将 HIP 版本号误标为 ROCm 版本。"""
+    rocm_ver = extract_rocm_version(torch_version)
+    hip_ver = str(hip_version or '').strip()
+    if rocm_ver and hip_ver and rocm_ver != hip_ver:
+        return f"ROCm {rocm_ver} / HIP {hip_ver}"
+    if rocm_ver:
+        return f"ROCm {rocm_ver}"
+    if hip_ver:
+        return f"HIP {hip_ver}"
+    return "ROCm"
+
+
+def is_rocm102_version(version_text):
+    """判断已安装的 PyTorch 版本字符串是否已属于 ROCm 10.2。"""
+    rocm_ver = extract_rocm_version(version_text)
+    return bool(rocm_ver and (rocm_ver == "10.2" or rocm_ver.startswith("10.2.")))
+
+
 def detect_installed_pytorch_version():
     """检测当前安装的PyTorch版本类型(CPU/GPU/Metal)"""
     try:
         # 在子进程中检测，避免在主进程中加载 torch DLL
         # 这样可以在需要时卸载 torch
         code = """
+import re
 import sys
 try:
     import torch
     # 检查 AMD ROCm
     if hasattr(torch.version, 'hip') and torch.version.hip:
-        print(f"AMD|ROCm {torch.version.hip}")
+        hip_ver = str(torch.version.hip).strip()
+        match = re.search(r'\\+rocm([0-9]+(?:\\.[0-9]+)*)', str(getattr(torch, '__version__', '')), re.IGNORECASE)
+        rocm_ver = match.group(1) if match else None
+        if rocm_ver and hip_ver and rocm_ver != hip_ver:
+            detail = f"ROCm {rocm_ver} / HIP {hip_ver}"
+        elif rocm_ver:
+            detail = f"ROCm {rocm_ver}"
+        else:
+            detail = f"HIP {hip_ver}"
+        print(f"AMD|{detail}")
     # 检查 NVIDIA CUDA
     elif torch.cuda.is_available():
         cuda_version = torch.version.cuda
@@ -1296,7 +1680,7 @@ def dependency_variant_from_pytorch(pytorch_type, detail):
     if pytorch_type == "Metal":
         return 'metal'
     if pytorch_type in ("AMD", "ROCm"):
-        return 'rocm7.2.1'
+        return 'rocm10.2'
     if pytorch_type == "CPU":
         return 'cpu'
     return None
@@ -1503,14 +1887,25 @@ def ensure_pytorch_runtime_ready():
     return False
 
 
-def cleanup_stale_torchaudio(requirements_file):
-    """Remove an obsolete torchaudio installation unless the ROCm variant needs it."""
-    if normalize_variant(requirements_file) == 'rocm7.2.1':
-        return True
+def _build_package_installed_check_command(package_name):
+    """构建不依赖 pip 的子进程包存在性检查命令。"""
+    code = (
+        "import importlib.metadata, sys\n"
+        "try:\n"
+        f"    importlib.metadata.distribution({package_name!r})\n"
+        "except importlib.metadata.PackageNotFoundError:\n"
+        "    sys.exit(1)\n"
+    )
+    return [python, '-c', code]
 
-    show_command = [python, '-m', 'pip', 'show', 'torchaudio']
+
+def cleanup_stale_torchaudio(requirements_file):
+    """Remove an obsolete torchaudio installation (not required by any backend)."""
+    _ = requirements_file
+
+    check_command = _build_package_installed_check_command('torchaudio')
     try:
-        installed = subprocess.run(show_command, capture_output=True, text=True, check=False)
+        installed = subprocess.run(check_command, capture_output=True, text=True, check=False)
     except OSError as exc:
         print(f'无法检查残留的 torchaudio: {exc}')
         return False
@@ -1520,7 +1915,7 @@ def cleanup_stale_torchaudio(requirements_file):
     print('检测到残留的 torchaudio，正在卸载...')
     try:
         run(
-            f'"{python}" -m pip uninstall torchaudio -y',
+            build_uninstall_command('torchaudio'),
             "卸载残留 torchaudio",
             "无法卸载 torchaudio",
             live=True,
@@ -1530,7 +1925,7 @@ def cleanup_stale_torchaudio(requirements_file):
         return False
 
     try:
-        remaining = subprocess.run(show_command, capture_output=True, text=True, check=False)
+        remaining = subprocess.run(check_command, capture_output=True, text=True, check=False)
     except OSError as exc:
         print(f'无法确认 torchaudio 是否已卸载: {exc}')
         return False
@@ -1625,10 +2020,11 @@ def prepare_environment(args):
         if requirements_file is None:
             print(f'错误: 无效的依赖方案 "{args.requirements}"，可选: {", ".join(DEP_VARIANTS)}')
             return False, None
-        # 如果手动指定了 amd 方案，需要检测 gfx 版本并安装 AMD PyTorch
-        if requirements_file == 'rocm7.2.1':
+        # 如果手动指定了 amd/rocm 方案，需要检测 gfx 版本并安装 AMD PyTorch
+        if requirements_file == 'rocm10.2':
             use_amd_pytorch = True
             detected_installed_amd = False
+            already_on_rocm102 = False
             # 尝试从环境中检测已安装的 AMD PyTorch 版本（在子进程中检测）
             try:
                 code = """
@@ -1636,7 +2032,7 @@ import sys
 try:
     import torch
     if hasattr(torch.version, 'hip') and torch.version.hip:
-        print(f"installed|{torch.version.hip}")
+        print(f"installed|{torch.__version__} (HIP {torch.version.hip})")
     else:
         print("not_amd|")
 except:
@@ -1646,7 +2042,7 @@ except:
                     [python, '-c', code],
                     capture_output=True,
                     text=True,
-                    timeout=10,
+                    timeout=PYTORCH_DETECTION_TIMEOUT,
                     encoding='utf-8',
                     errors='ignore'
                 )
@@ -1655,63 +2051,70 @@ except:
                     output = result.stdout.strip()
                     if output.startswith('installed|'):
                         detected_installed_amd = True
-                        rocm_version = output.split('|')[1]
+                        rocm_version = output.split('|', 1)[1]
                         # 已安装 AMD ROCm PyTorch，获取版本信息
                         print('\n检测到已安装 AMD ROCm PyTorch')
-                        print(f'ROCm 版本: {rocm_version}')
+                        print(f'当前版本: {rocm_version}')
                         print()
                         
-                        # 询问是否更新
-                        update_choice = input('是否更新 AMD ROCm PyTorch? (y/n, 默认n): ').strip().lower()
-                        if update_choice in ['y', 'yes']:
-                            # 自动检测 gfx 版本
-                            detected_gfx, arch_name, has_torch = detect_amd_gfx_version(gpu_name) if gpu_name else (None, None, False)
-                            
-                            if detected_gfx and has_torch:
-                                print(f'\n自动识别架构: {arch_name}')
-                                print(f'对应 gfx 版本: {detected_gfx}')
-                                print('✓ 使用自动检测到的 gfx 版本')
-                                amd_gfx_version = detected_gfx
-                            elif detected_gfx and not has_torch:
-                                print(f'\n⚠️  警告: {detected_gfx} 不支持 AMD ROCm PyTorch')
-                                user_action = choose_when_amd_unsupported()
-                                if user_action == 'exit':
-                                    print('已取消安装，请确认显卡型号和驱动版本后重试。')
-                                    sys.exit(0)
-                                elif user_action == 'force_amd':
-                                    print('⚠️  已选择强制安装 AMD 版本，兼容性无法保证。')
-                                    use_amd_pytorch = True
-                                    amd_gfx_version = detected_gfx
-                                else:
-                                    requirements_file = 'cpu'
-                                    use_amd_pytorch = False
-                            else:
-                                print('\n⚠️  无法自动检测到受支持的 AMD gfx 版本')
-                                user_action = choose_when_amd_unsupported()
-                                if user_action == 'exit':
-                                    print('已取消安装，请确认显卡型号和驱动版本后重试。')
-                                    sys.exit(0)
-                                elif user_action == 'force_amd':
-                                    print('⚠️  已选择强制安装 AMD 版本，兼容性无法保证。')
-                                    use_amd_pytorch = True
-                                else:
-                                    requirements_file = 'cpu'
-                                    use_amd_pytorch = False
-                        else:
+                        if is_rocm102_version(rocm_version):
+                            print('✓ 当前已是 AMD ROCm 10.2 PyTorch，无需重复安装。')
+                            already_on_rocm102 = True
                             use_amd_pytorch = False
+                        else:
+                            # 仅旧版 ROCm（如 7.2.1）才询问是否更新到 ROCm 10.2
+                            update_choice = input('是否更新到 AMD ROCm 10.2 PyTorch? (y/n, 默认n): ').strip().lower()
+                            if update_choice in ['y', 'yes']:
+                                # 自动检测 gfx 版本
+                                detected_gfx, arch_name, has_torch = detect_amd_gfx_version(gpu_name) if gpu_name else (None, None, False)
+
+                                if detected_gfx and has_torch:
+                                    print(f'\n自动识别架构: {arch_name}')
+                                    print(f'对应 gfx 版本: {detected_gfx}')
+                                    print('✓ 使用自动检测到的 gfx 版本')
+                                    amd_gfx_version = detected_gfx
+                                elif detected_gfx and not has_torch:
+                                    print(f'\n⚠️  警告: {detected_gfx} 不在官方验证的 AMD ROCm PyTorch 支持列表中')
+                                    user_action = choose_when_amd_unsupported()
+                                    if user_action == 'exit':
+                                        print('已取消安装，请确认显卡型号和驱动版本后重试。')
+                                        sys.exit(0)
+                                    elif user_action == 'force_amd':
+                                        print('⚠️  已选择强制安装 AMD 版本，兼容性无法保证。')
+                                        use_amd_pytorch = True
+                                        amd_gfx_version = detected_gfx
+                                    else:
+                                        requirements_file = 'cpu'
+                                        use_amd_pytorch = False
+                                else:
+                                    print('\n⚠️  无法自动检测到受支持的 AMD gfx 版本')
+                                    user_action = choose_when_amd_unsupported()
+                                    if user_action == 'exit':
+                                        print('已取消安装，请确认显卡型号和驱动版本后重试。')
+                                        sys.exit(0)
+                                    elif user_action == 'force_amd':
+                                        print('⚠️  已选择强制安装 AMD 版本，兼容性无法保证。')
+                                        use_amd_pytorch = True
+                                    else:
+                                        requirements_file = 'cpu'
+                                        use_amd_pytorch = False
+                            else:
+                                use_amd_pytorch = False
             except Exception:
                 # 检测失败，继续
                 pass
             
             if not use_amd_pytorch:
                 # 未安装或非 AMD PyTorch
-                if requirements_file == 'rocm7.2.1':
-                    if detected_installed_amd:
+                if requirements_file == 'rocm10.2':
+                    if already_on_rocm102:
+                        pass
+                    elif detected_installed_amd:
                         print('\n检测到已安装 AMD ROCm PyTorch，本次不更新。')
                     else:
                         print('\n未检测到 AMD ROCm PyTorch')
-                        print('[INFO] 手动指定了 amd 方案，但未安装 AMD PyTorch')
-                        print('[INFO] 如需安装 AMD PyTorch，请运行 步骤1-首次安装.bat')
+                        print('[INFO] 手动指定了 rocm10.2 方案，但未安装 AMD PyTorch')
+                        print('[INFO] 如需安装 AMD PyTorch，请运行安装流程重新选择')
                 else:
                     print(f'\n✓ 使用: {requirements_file} (CPU版本)')
                 use_amd_pytorch = False
@@ -1857,9 +2260,9 @@ except:
             
             print()
             print('AMD GPU 支持选项:')
-            print('  [1] AMD ROCm GPU 版本 (实验性,需要兼容的 AMD 显卡)')
-            print('  [2] CPU 版本 (推荐,兼容性好)')
-            print('  ⚠️ Windows 版 ROCm 7.2.1 PyTorch 需要 AMD 显卡驱动 26.2.2')
+            print('  [1] AMD ROCm 10.2 GPU 版本 (实验性,需要兼容的 AMD 显卡)')
+            print('  [2] CPU 版本 (兼容性好)')
+            print(f'  ⚠️ Windows 版 ROCm 10.2 PyTorch 需要 {WINDOWS_ROCM_DRIVER_REQUIREMENT}')
             print()
             
             if detected_gfx and has_torch:
@@ -1875,7 +2278,7 @@ except:
                     print('已取消安装，请确认显卡型号和驱动版本后重试。')
                     sys.exit(0)
                 elif user_action == 'force_amd':
-                    requirements_file = 'rocm7.2.1'
+                    requirements_file = 'rocm10.2'
                     use_amd_pytorch = True
                     amd_gfx_version = detected_gfx
                     print('⚠️  已选择强制安装 AMD 版本，兼容性无法保证。')
@@ -1886,16 +2289,16 @@ except:
                     print(f'✓ 使用: {requirements_file} (CPU版本)')
             else:
                 while True:
-                    choice = input('请选择 (1/2, 默认2): ').strip()
-                    if choice == '1':
+                    choice = input('请选择 (1/2, 默认1): ').strip()
+                    if choice in ['', '1']:
                         amd_gfx_version = detected_gfx
-                        requirements_file = 'rocm7.2.1'  # 使用专用的 AMD 依赖方案
+                        requirements_file = 'rocm10.2'  # 使用专用的 AMD ROCm 10.2 依赖方案
                         use_amd_pytorch = True
                         print(f'✓ 自动识别并使用: {amd_gfx_version}')
-                        print(f'✓ 将使用 AMD ROCm PyTorch ({amd_gfx_version})')
+                        print(f'✓ 将使用 AMD ROCm 10.2 PyTorch ({amd_gfx_version})')
                         print(f'✓ 依赖方案: {requirements_file}')
                         break
-                    elif choice in ['', '2']:
+                    elif choice == '2':
                         requirements_file = 'cpu'
                         print(f'✓ 使用: {requirements_file} (CPU版本)')
                         break
@@ -1938,26 +2341,16 @@ except:
                 elif choice == '2':
                     # AMD GPU（纯自动检测）
                     print()
-                    print('✓ 支持 PyTorch 的 AMD gfx 版本:')
-                    print('  - gfx94X-dcgpu: MI300A / MI300X')
-                    print('  - gfx950-dcgpu: MI350X / MI355X')
-                    print('  - gfx110X-dgpu: RX 7900 XTX / RX 7800 XT / RX 7700S (Framework Laptop 16)')
-                    print('  - gfx1151:      AMD Strix Halo iGPU')
-                    print('  - gfx120X-all:  RX 9060 / RX 9060 XT / RX 9070 / RX 9070 XT')
-                    print()
-                    print('✗ 不支持 PyTorch 的版本:')
-                    print('  - gfx101X-dgpu: RX 5000 系列')
-                    print('  - gfx103X-dgpu: RX 6000 系列')
-                    print('  - gfx90X-dcgpu: Vega / Radeon VII')
+                    print_supported_amd_gpu_types()
                     print()
 
                     detected_gfx, arch_name, has_torch = detect_amd_gfx_version(gpu_name) if gpu_name else (None, None, False)
                     if detected_gfx and has_torch:
                         amd_gfx_version = detected_gfx
-                        requirements_file = 'rocm7.2.1'
+                        requirements_file = 'rocm10.2'
                         use_amd_pytorch = True
                         print(f'✓ 自动识别架构: {arch_name}')
-                        print(f'✓ 将使用 AMD ROCm PyTorch ({amd_gfx_version})')
+                        print(f'✓ 将使用 AMD ROCm 10.2 PyTorch ({amd_gfx_version})')
                         print(f'✓ 依赖方案: {requirements_file}')
                         break
                     else:
@@ -1966,7 +2359,7 @@ except:
                             print('已取消安装，请确认显卡型号和驱动版本后重试。')
                             sys.exit(0)
                         elif user_action == 'force_amd':
-                            requirements_file = 'rocm7.2.1'
+                            requirements_file = 'rocm10.2'
                             use_amd_pytorch = True
                             amd_gfx_version = detected_gfx
                             print('⚠️  已选择强制安装 AMD 版本，兼容性无法保证。')
@@ -2042,12 +2435,16 @@ except:
     if need_reinstall or use_amd_pytorch:
         print('正在卸载现有的 PyTorch...')
         print('[提示] 请确保没有其他 Python 进程正在运行')
+        uninstall_pkgs = "torch torchvision torchaudio"
+        if windows_amd_install or requirements_file == 'rocm10.2':
+            uninstall_pkgs += " rocm rocm-sdk-core rocm-sdk-devel rocm-sdk-libraries rocm-sdk-libraries-custom"
         
         # 尝试多次卸载，处理文件占用问题
+        uninstall_cmd = build_uninstall_command(uninstall_pkgs)
         max_retries = 3
         for retry in range(max_retries):
             try:
-                run(f'"{python}" -m pip uninstall torch torchvision torchaudio -y', "卸载 PyTorch", "无法卸载 PyTorch", live=True)
+                run(uninstall_cmd, "卸载 PyTorch", "无法卸载 PyTorch", live=True)
                 break
             except Exception as e:
                 if retry < max_retries - 1:
@@ -2058,60 +2455,90 @@ except:
                     print('警告: PyTorch 卸载失败，将尝试强制覆盖安装')
                     print(f'错误: {e}')
         
-        # 强制清理 pip 缓存，避免使用缓存的错误版本
-        print('正在清理 pip 缓存...')
+        # 强制清理 pip 缓存，避免使用缓存的错误版本（无 pip 的 uv venv 静默跳过）
         try:
-            run(f'"{python}" -m pip cache purge', "清理缓存", "无法清理缓存")
-        except:
+            subprocess.run(
+                f'"{python}" -m pip cache purge',
+                shell=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+        except Exception:
             pass
     
-    # Windows AMD 需要先安装 Radeon ROCm SDK，再安装配套 PyTorch wheels。
-    # Linux AMD 的 ROCm 依赖由 amd dependency group 统一交给 uv 处理。
+    # Windows AMD 通过 AMD 官方 ROCm 10.2 whl-next 索引按 GPU gfx 架构安装对应 device wheel。
+    # Linux AMD 的 ROCm 依赖由 rocm10.2 dependency group 统一交给 uv/pip 处理。
     if windows_amd_install:
+        rocm_specs = build_windows_rocm_install_specs(amd_gfx_version)
         print('\n' + '=' * 50)
-        print('正在安装 AMD ROCm PyTorch')
+        print('正在安装 AMD ROCm 10.2 PyTorch')
         print('=' * 50)
-        if amd_gfx_version:
-            print(f'gfx 版本: {amd_gfx_version}')
-        print('模式: ROCm SDK 7.2.1 固定 URL 安装')
-        print('⚠️  前置要求: Windows 版 ROCm 7.2.1 PyTorch 必须安装 AMD 显卡驱动 26.2.2')
+        if amd_gfx_version and amd_gfx_version.lower() in WINDOWS_ROCM_AVAILABLE_GFX_EXTRAS:
+            print(f'目标架构: {amd_gfx_version}（单架构按需安装）')
+        else:
+            print('目标架构: RDNA 3 / 3.5 / 4 消费级全架构集合')
+        print(f'PyTorch 版本: {WINDOWS_ROCM_TORCH_VERSION} / torchvision {WINDOWS_ROCM_TORCHVISION_VERSION}')
+        print(f'索引源: {WINDOWS_ROCM_INDEX_URL}')
+        print(f'⚠️  前置要求: Windows 版 ROCm 10.2 PyTorch 必须安装 {WINDOWS_ROCM_DRIVER_REQUIREMENT}')
         print()
 
-        # 第1步：先安装 ROCm SDK 依赖
-        rocm_sdk_urls = [
-            "https://repo.radeon.com/rocm/windows/rocm-rel-7.2.1/rocm_sdk_core-7.2.1-py3-none-win_amd64.whl",
-            "https://repo.radeon.com/rocm/windows/rocm-rel-7.2.1/rocm_sdk_devel-7.2.1-py3-none-win_amd64.whl",
-            "https://repo.radeon.com/rocm/windows/rocm-rel-7.2.1/rocm_sdk_libraries_custom-7.2.1-py3-none-win_amd64.whl",
-            "https://repo.radeon.com/rocm/windows/rocm-rel-7.2.1/rocm-7.2.1.tar.gz",
-        ]
+        quoted_specs = " ".join(f'"{spec}"' for spec in rocm_specs)
+        extra_indexes = []
+        for candidate in ([index_url] if index_url else []) + ["https://pypi.org/simple/"] + MIRROR_URLS:
+            normalized = normalize_index_url(candidate)
+            if normalized and normalized not in extra_indexes:
+                extra_indexes.append(normalized)
 
-        # 第2步：再安装 PyTorch 三件套
-        rocm_torch_urls = [
-            "https://repo.radeon.com/rocm/windows/rocm-rel-7.2.1/torch-2.9.1%2Brocm7.2.1-cp312-cp312-win_amd64.whl",
-            "https://repo.radeon.com/rocm/windows/rocm-rel-7.2.1/torchaudio-2.9.1%2Brocm7.2.1-cp312-cp312-win_amd64.whl",
-            "https://repo.radeon.com/rocm/windows/rocm-rel-7.2.1/torchvision-0.24.1%2Brocm7.2.1-cp312-cp312-win_amd64.whl",
-        ]
+        uv = find_uv()
+        installed_rocm = False
+        last_rocm_error = None
+        if uv:
+            os.environ.setdefault('UV_CACHE_DIR', str(PATH_ROOT / 'packaging' / 'uv_cache'))
+            for extra_idx in extra_indexes[:2]:
+                install_cmd = (
+                    f'{uv} pip install --python "{python}"'
+                    f' --index-url "{WINDOWS_ROCM_INDEX_URL}"'
+                    f' --extra-index-url "{extra_idx}"'
+                    f' --index-strategy unsafe-best-match'
+                    f' {quoted_specs}'
+                )
+                try:
+                    run(install_cmd, "正在安装 AMD ROCm 10.2 PyTorch (uv)", "AMD ROCm 10.2 PyTorch 安装失败", live=True)
+                    installed_rocm = True
+                    break
+                except Exception as exc:
+                    last_rocm_error = exc
+                    print(f'[警告] 使用额外索引 {extra_idx} 安装失败，尝试回退...')
+        else:
+            for extra_idx in extra_indexes[:2]:
+                trusted = build_trusted_host_args([WINDOWS_ROCM_INDEX_URL, extra_idx])
+                install_cmd = (
+                    f'"{python}" -m pip install --no-cache-dir'
+                    f' --index-url "{WINDOWS_ROCM_INDEX_URL}"'
+                    f' --extra-index-url "{extra_idx}"'
+                    f'{trusted} {quoted_specs}'
+                )
+                try:
+                    run(install_cmd, "正在安装 AMD ROCm 10.2 PyTorch (pip)", "AMD ROCm 10.2 PyTorch 安装失败", live=True)
+                    installed_rocm = True
+                    break
+                except Exception as exc:
+                    last_rocm_error = exc
+                    print(f'[警告] 使用额外索引 {extra_idx} 安装失败，尝试回退...')
 
-        sdk_urls_str = " ".join([f'"{u}"' for u in rocm_sdk_urls])
-        torch_urls_str = " ".join([f'"{u}"' for u in rocm_torch_urls])
-        install_sdk_cmd = f'"{python}" -m pip install --no-cache-dir {sdk_urls_str}'
-        install_torch_cmd = f'"{python}" -m pip install --no-cache-dir {torch_urls_str}'
-
-        try:
-            run(install_sdk_cmd, "步骤 1/2: 安装 AMD ROCm SDK 依赖", "AMD ROCm SDK 依赖安装失败", live=True)
-            run(install_torch_cmd, "步骤 2/2: 安装 AMD ROCm PyTorch", "AMD ROCm PyTorch 安装失败", live=True)
-            print('\n✓ AMD ROCm PyTorch 安装完成')
+        if installed_rocm:
+            print('\n✓ AMD ROCm 10.2 PyTorch 安装完成')
             print('\n⚠️  注意:')
-            print('  - AMD ROCm PyTorch 是实验性功能')
-            print('  - 首次运行可能需要编译某些操作')
-            print('  - 如果遇到问题,请使用 CPU 版本')
-        except Exception as e:
-            print(f'\n✗ AMD ROCm PyTorch 安装失败: {e}')
+            print(f'  - Windows 版 ROCm 10.2 需要 {WINDOWS_ROCM_DRIVER_REQUIREMENT}')
+            print('  - 首次运行部分模型可能需要 MIOpen 内核预热（后续运行会复用缓存）')
+            print('  - 如果遇到兼容性问题，可随时切回 CPU 版本')
+        else:
+            print(f'\n✗ AMD ROCm 10.2 PyTorch 安装失败: {last_rocm_error}')
             print('\n建议:')
-            print('  1. 检查网络连接')
-            print('  2. 确认 Python 版本为 3.12')
+            print('  1. 检查网络连接（ROCm 索引源为 https://stable.repo.amd.com/rocm/whl-next/）')
+            print('  2. 确认 Python 版本为 3.12 且系统已安装最新 AMD Adrenalin 驱动')
             print('  3. 如果仍有问题,请使用 CPU 版本重新安装')
-            # 安装失败，返回失败状态
             return False, None
 
     # 检查并安装其他依赖
@@ -2126,8 +2553,7 @@ except:
             # 只有 Windows AMD 用户才会在前面单独安装 PyTorch，其他平台从 dependency group 安装。
             if windows_amd_install:
                 print('跳过依赖方案中的 PyTorch（AMD ROCm 已单独安装）')
-                # 排除 PyTorch 及其生态包（这些包依赖 torch，会触发 torch 安装）
-                pytorch_related = ['torch', 'torchvision', 'torchaudio', 'xformers', 'torchsummary', 'open_clip_torch']
+                pytorch_related = ['torch', 'torchvision', 'torchaudio', 'xformers', 'rocm', 'triton-rocm']
                 run_pip_requirements(requirements_file, f"{requirements_file} 方案依赖（跳过PyTorch）", exclude_packages=pytorch_related)
             else:
                 run_pip_requirements(requirements_file, f"{requirements_file} 方案依赖")
@@ -2138,8 +2564,8 @@ except:
     else:
         print('依赖已满足 ✓')
 
-    # 旧版本残留会因 ABI 不匹配导致 transformers 加载 libtorchaudio.pyd 失败。
-    # AMD ROCm 方案需要配套的 torchaudio，其他方案必须清理并确认卸载成功。
+    # 旧版本残留会因 ABI 不匹配导致 transformers 加载 libtorchaudio.pyd 失败，
+    # 所有后端（包括 ROCm 10.2）均不再需要 torchaudio，必须清理并确认卸载成功。
     if not cleanup_stale_torchaudio(requirements_file):
         raise RuntimeError('无法卸载残留的 torchaudio')
 
@@ -2721,6 +3147,11 @@ def check_all_updates():
     """检查所有更新（代码+依赖）并返回检查结果"""
     ensure_git_safe_directory()
     update_branch = get_update_branch()
+    local_branch, detached = (
+        get_current_branch()
+        if UPDATE_BRANCH_OVERRIDE in SUPPORTED_BRANCHES
+        else (update_branch, False)
+    )
     print()
     print("=" * 40)
     print("正在检查所有更新...")
@@ -2786,10 +3217,16 @@ def check_all_updates():
         except Exception:
             remote_commit = "unknown"
     
-    # 判断是否需要更新：版本号不同 或 提交不同
+    # 判断是否需要更新：跨分支切换、版本号不同 或 提交不同
+    branch_differs = (
+        not detached
+        and local_branch in SUPPORTED_BRANCHES
+        and update_branch in SUPPORTED_BRANCHES
+        and local_branch != update_branch
+    )
     version_differs = (current_version != remote_version and remote_version != "unknown")
     commit_differs = (local_commit != remote_commit and remote_commit != "unknown" and local_commit != "unknown")
-    code_needs_update = (not fetch_ok) or version_differs or commit_differs
+    code_needs_update = (not fetch_ok) or branch_differs or version_differs or commit_differs
     
     print(f"  当前版本: {current_version}")
     print(f"  远程版本: {remote_version}")
@@ -2799,7 +3236,9 @@ def check_all_updates():
     if not fetch_ok:
         print("  状态: [无法获取远程更新，请切换镜像源或检查网络后重试]")
     elif code_needs_update:
-        if version_differs:
+        if branch_differs:
+            print(f"  状态: [需要更新 - 切换分支 ({local_branch} -> {update_branch})]")
+        elif version_differs:
             print("  状态: [需要更新 - 版本不同]")
         else:
             print("  状态: [需要更新 - 有新提交]")
@@ -3055,6 +3494,8 @@ def run_full_update(args, automatic=False):
         print()
         print(L("[信息] 代码和依赖都已是最新，已完成残留依赖清理",
                 "[INFO] Code and dependencies are current; stale dependencies were cleaned"))
+        if not automatic and normalize_variant(req_file) == 'rocm10.2':
+            prune_unused_rocm_device_packages(interactive=True, quiet_if_none=True)
         return True
 
 
@@ -3103,6 +3544,8 @@ def run_full_update(args, automatic=False):
         print("=" * 40)
         print(L("[完成] 更新完成", "[DONE] Update complete"))
         print("=" * 40)
+    if not automatic and normalize_variant(req_file) == 'rocm10.2':
+        prune_unused_rocm_device_packages(interactive=True, quiet_if_none=True)
     return True
 
 
@@ -3142,6 +3585,9 @@ def maintenance_menu(resume_action=None, automatic=False):
 
     while True:
         branch, detached = get_current_branch()
+        show_rocm_prune = (
+            sys.platform == "win32" and has_multiple_rocm_device_packages()
+        )
         print()
         note = L(" (tag/游离状态)", " (tag/detached)") if detached else ""
         print(L(f"当前分支: {branch}{note}    镜像源: {get_mirror_display_name()}",
@@ -3157,9 +3603,13 @@ def maintenance_menu(resume_action=None, automatic=False):
         print(L("[6] 重新检查版本", "[6] Re-check version"))
         print(L("[7] 切换语言 (中文/English)", "[7] Language (中文/English)"))
         print(L("[8] 退出", "[8] Exit"))
+        if show_rocm_prune:
+            print(L("[9] 清理非本机 AMD ROCm 架构包 (释放便携包磁盘空间)",
+                    "[9] Prune unused AMD ROCm architecture packages (free disk space)"))
         print()
 
-        choice = input(L("请选择 (1-8): ", "Select (1-8): ")).strip()
+        max_choice = 9 if show_rocm_prune else 8
+        choice = input(L(f"请选择 (1-{max_choice}): ", f"Select (1-{max_choice}): ")).strip()
 
         if choice == '1':
             run_install(args)
@@ -3192,6 +3642,10 @@ def maintenance_menu(resume_action=None, automatic=False):
             print(L("退出", "Exit"))
             break
 
+        elif show_rocm_prune and choice == '9':
+            prune_unused_rocm_device_packages(interactive=True, quiet_if_none=False)
+            input(L("\n按回车键继续...", "\nPress Enter to continue..."))
+
         else:
             print(L("无效选项", "Invalid option"))
 
@@ -3211,12 +3665,22 @@ def main():
         default=None,
         help=argparse.SUPPRESS,
     )
+    parser.add_argument(
+        "--prune-rocm-archs",
+        action="store_true",
+        help="按本机可见 AMD GPU 清理多余的 ROCm 10.2 架构包",
+    )
     resume_group = parser.add_mutually_exclusive_group()
     resume_group.add_argument('--resume-install', action='store_true', help=argparse.SUPPRESS)
     resume_group.add_argument('--resume-update', action='store_true', help=argparse.SUPPRESS)
     args = parser.parse_args()
     AUTO_UPDATE_MODE = bool(args.auto_update)
     UPDATE_BRANCH_OVERRIDE = args.branch
+
+    if args.prune_rocm_archs:
+        init_language()
+        os.chdir(PATH_ROOT)
+        return 0 if prune_unused_rocm_device_packages(interactive=True, quiet_if_none=False) else 1
 
     resume_action = None
     if args.resume_install:

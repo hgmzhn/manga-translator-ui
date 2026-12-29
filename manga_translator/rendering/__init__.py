@@ -37,8 +37,10 @@ from .chinese_linebreak import (
     bubble_mask_overflow_pixels,
     choose_chinese_bubble_linebreak_with_trace,
     download_chinese_linebreak_models_if_enabled,
+    is_chinese_linebreak_debug_recording,
 )
 from .text_replacement_layout import prepare_text_replacements_for_layout, sync_translation_raw_from_layout
+from .page_font_layout import extract_bubble_mask_crop, plan_page_font_layout
 from .text_render_eng import apply_manga2eng_line_breaks
 from .rich_text import (
     ensure_rich_text_document,
@@ -100,8 +102,8 @@ def _estimate_effect_padding(
     if stroke_ratio <= 0.0:
         return 0.0
 
-    # 与 text_render.py 中 bg_size 计算保持一致
-    return float(max(int(font_size * stroke_ratio), 1))
+    # 与描边外扩宽度保持一致（向上取整，避免小字号下偏小）
+    return float(max(math.ceil(font_size * stroke_ratio), 1))
 
 
 def _has_explicit_line_breaks(text: str) -> bool:
@@ -1151,7 +1153,10 @@ def _resolve_region_layout_center(
     config: Config,
     anchor_mode: str = 'top',
     render_value=None,
+    center_override: Optional[tuple] = None,
 ) -> tuple:
+    if center_override is not None:
+        return (float(center_override[0]), float(center_override[1]))
     if anchor_mode in ('center', 'center_box'):
         return tuple(region.center)
     if anchor_mode != 'top':
@@ -1183,6 +1188,7 @@ def _calc_region_dst_points_for_font(
     letter_spacing_multiplier: float,
     config: Config,
     anchor_mode: str = 'top',
+    center_override: Optional[tuple] = None,
 ) -> Optional[np.ndarray]:
     # F24：富文本渲染值在此解析一次；锚点计算与 dst 计算（以及掩码二分的
     # 每一步）复用同一实例，不再重复解析 dict。
@@ -1199,6 +1205,7 @@ def _calc_region_dst_points_for_font(
         config=config,
         anchor_mode=anchor_mode,
         render_value=render_value,
+        center_override=center_override,
     )
     dst_points, body_world = calc_box_from_font(
         int(max(font_size, 1)),
@@ -1302,7 +1309,12 @@ def _finalize_region_font_sizes(
 ) -> None:
     """Apply global size settings once, then measure with the final rich-text styles."""
     for index, (region, anchor_mode) in enumerate(zip(text_regions, anchor_modes)):
-        if region is None or anchor_mode is None:
+        if region is None:
+            continue
+        center_override = getattr(region, '_page_font_center_override', None)
+        if hasattr(region, '_page_font_center_override'):
+            delattr(region, '_page_font_center_override')
+        if anchor_mode is None:
             continue
         if not skip_font_scaling:
             region.font_size = _apply_final_font_constraints(region.font_size, config)
@@ -1318,6 +1330,7 @@ def _finalize_region_font_sizes(
                 letter_spacing_multiplier=_resolve_letter_spacing_multiplier(region, config),
                 config=config,
                 anchor_mode=anchor_mode,
+                center_override=center_override,
             )
         except Exception as exc:
             logger.exception(f"Final font measurement failed for region {index}: {exc}")
@@ -1349,6 +1362,7 @@ def resize_regions_to_font_size(
     skip_font_scaling: bool = False,
     skip_text_replacements: bool = False,
     bubble_mask: Optional[np.ndarray] = None,
+    bubble_seams: Optional[List[Tuple[int, int, np.ndarray]]] = None,
 ):
     """Finish automatic layout before applying global font-size settings."""
     dst_points_list, anchor_modes, debug_img = _layout_regions_to_font_size(
@@ -1360,6 +1374,7 @@ def resize_regions_to_font_size(
         skip_font_scaling=skip_font_scaling,
         skip_text_replacements=skip_text_replacements,
         bubble_mask=bubble_mask,
+        bubble_seams=bubble_seams,
     )
     _finalize_region_font_sizes(
         text_regions,
@@ -1383,6 +1398,7 @@ def _layout_regions_to_font_size(
     skip_font_scaling: bool = False,
     skip_text_replacements: bool = False,
     bubble_mask: Optional[np.ndarray] = None,
+    bubble_seams: Optional[List[Tuple[int, int, np.ndarray]]] = None,
 ):
     """
     Calculate automatic layout without applying global font-size settings.
@@ -1408,12 +1424,22 @@ def _layout_regions_to_font_size(
         debug_img = cv2.cvtColor(original_img, cv2.COLOR_RGB2BGR)
         logger.debug("Created debug image for balloon_fill visualization")
 
+    page_font_consistency_active = (
+        bool(getattr(config.render, 'page_font_consistency', False))
+        and not skip_font_scaling
+        and _resolve_configured_fixed_font_size(config) <= 0
+    )
+
     balloon_fill_mask = None
     balloon_fill_label_map = None
     balloon_fill_label_count = None
     # skip_font_scaling（编辑器授权布局）恒用 center_box 锚点，气泡蒙版不参与摆放；
     # 仅 verbose 调试图仍需要蒙版做可视化
-    if mode == 'balloon_fill' and original_img is not None and (not skip_font_scaling or return_debug_img):
+    if (
+        (mode == 'balloon_fill' or page_font_consistency_active)
+        and original_img is not None
+        and (not skip_font_scaling or return_debug_img)
+    ):
         try:
             if bubble_mask is None:
                 logger.warning("balloon_fill image context has no bubble mask, skip global bubble mask")
@@ -1474,6 +1500,9 @@ def _layout_regions_to_font_size(
 
     dst_points_list = []
     anchor_modes: List[Optional[str]] = [None] * len(text_regions)
+    region_bubble_masks: List[Optional[object]] = (
+        [None] * len(text_regions) if page_font_consistency_active else []
+    )
     placed_regions: list[tuple[np.ndarray, Optional[np.ndarray]]] = []
     for region_idx, region in enumerate(text_regions):
         if region is None:
@@ -1623,14 +1652,17 @@ def _layout_regions_to_font_size(
             bubble_layout_rect = None
 
             lines_fully_enclosed = False
-            if mode == 'balloon_fill' and original_img is not None:
+            if (mode == 'balloon_fill' or page_font_consistency_active) and original_img is not None:
                 try:
                     if balloon_fill_mask is not None and np.count_nonzero(balloon_fill_mask) > 0:
                         region_bubble_mask = _build_region_reference_mask(
                             region, balloon_fill_mask, balloon_fill_label_map, balloon_fill_label_count
                         )
+                        if page_font_consistency_active:
+                            region_bubble_masks[region_idx] = extract_bubble_mask_crop(region_bubble_mask)
                     lines_fully_enclosed = (
-                        np.count_nonzero(region_bubble_mask) > 0
+                        region_bubble_mask is not None
+                        and np.count_nonzero(region_bubble_mask) > 0
                         and _region_lines_fully_inside_mask(region, region_bubble_mask)
                     )
                 except Exception as exc:
@@ -1789,6 +1821,29 @@ def _layout_regions_to_font_size(
 
 
 
+            # 页级字号一致性模式：断句已完成，交由整页统一规划字号与逐行气泡适配，
+            # 跳过单块独立缩放；若开启调试图，仅绘制 OCR 红框与单块气泡黄框，
+            # 最终绿色渲染框由 _finalize_region_font_sizes 统一绘制。
+            if page_font_consistency_active:
+                if debug_img is not None:
+                    try:
+                        ocr_poly = np.asarray(region.min_rect).reshape(-1, 2).astype(np.int32)
+                        if ocr_poly.shape[0] >= 4:
+                            cv2.polylines(debug_img, [ocr_poly], True, (0, 0, 255), 2)
+                        if region_bubble_mask is not None and np.count_nonzero(region_bubble_mask) > 0:
+                            contours, _ = cv2.findContours(
+                                np.where(region_bubble_mask > 0, 255, 0).astype(np.uint8),
+                                cv2.RETR_EXTERNAL,
+                                cv2.CHAIN_APPROX_SIMPLE,
+                            )
+                            if contours:
+                                cv2.drawContours(debug_img, contours, -1, (0, 255, 255), 2)
+                    except Exception:
+                        pass
+                region.font_size = int(max(target_font_size, layout_min_font_size))
+                dst_points_list.append(region.min_rect)
+                continue
+
             # 断句完成后不再按 BR 二次分支：统一用最终文本计算按框适配字号
             # （strict 的布局上限）与候选字号/候选尺寸（smart_scaling、
             # balloon_fill 的缩放输入）。
@@ -1943,14 +1998,19 @@ def _layout_regions_to_font_size(
                                 stroke_width=_resolve_region_stroke_width(region, config),
                             )
                             total_budget = float(single_width if render_horizontally else single_height)
-                            linebreak_snapshot = build_chinese_linebreak_debug_snapshot(
-                                no_br_source_text,
-                                font_size=preferred_font_size,
-                                target_segments=candidate_n,
-                                total_budget=total_budget,
-                                line_budget=line_budget,
-                                horizontal=render_horizontally,
-                                letter_spacing=letter_spacing_multiplier,
+                            record_semantic_debug = is_chinese_linebreak_debug_recording(config)
+                            linebreak_snapshot = (
+                                build_chinese_linebreak_debug_snapshot(
+                                    no_br_source_text,
+                                    font_size=preferred_font_size,
+                                    target_segments=candidate_n,
+                                    total_budget=total_budget,
+                                    line_budget=line_budget,
+                                    horizontal=render_horizontally,
+                                    letter_spacing=letter_spacing_multiplier,
+                                )
+                                if record_semantic_debug
+                                else None
                             )
 
                             original_candidate_text = region.translation
@@ -2015,70 +2075,71 @@ def _layout_regions_to_font_size(
                                 preferred_dst_points = chosen_semantic_candidate.dst_points
                                 preferred_fits = chosen_semantic_candidate.fits
                                 overflow_candidate_dst_points = None if preferred_fits else chosen_semantic_candidate.dst_points
-                                append_chinese_linebreak_debug_record(
-                                    config,
-                                    {
-                                        "stage": "bubble_mask_choice",
-                                        "region_index": region_idx,
-                                        "input": no_br_source_text,
-                                        "current_candidate": original_candidate_text,
-                                        "direction": "h" if render_horizontally else "v",
-                                        "font_size": preferred_font_size,
-                                        "target_segments": expected_candidate_n,
-                                        "ocr_box_xywh": np.asarray(region.xywh).tolist() if getattr(region, "xywh", None) is not None else None,
-                                        "ocr_box_size": {"width": float(line_box_width), "height": float(line_box_height)},
-                                        "bubble_inscribed_rect": {
-                                            "width": float(bubble_w),
-                                            "height": float(bubble_h),
-                                            "line_budget": float(line_budget),
-                                        },
-                                        "single_line_required": {"width": float(single_width), "height": float(single_height)},
-                                        "total_budget": float(total_budget),
-                                        "mask": {
-                                            "encoding": "png_base64",
-                                            "width": int(region_bubble_mask.shape[1]) if region_bubble_mask is not None else 0,
-                                            "height": int(region_bubble_mask.shape[0]) if region_bubble_mask is not None else 0,
-                                            "nonzero_pixels": int(np.count_nonzero(region_bubble_mask)) if region_bubble_mask is not None else 0,
-                                            "data": _encode_mask_png_base64(region_bubble_mask),
-                                        },
-                                        "linebreak_snapshot": linebreak_snapshot,
-                                        "selected": {
-                                            "text_with_br": chosen_semantic_candidate.text_with_br,
-                                            "segments": int(chosen_semantic_candidate.n_segments),
-                                            "required": {
-                                                "width": float(chosen_semantic_candidate.required_width),
-                                                "height": float(chosen_semantic_candidate.required_height),
+                                if record_semantic_debug:
+                                    append_chinese_linebreak_debug_record(
+                                        config,
+                                        {
+                                            "stage": "bubble_mask_choice",
+                                            "region_index": region_idx,
+                                            "input": no_br_source_text,
+                                            "current_candidate": original_candidate_text,
+                                            "direction": "h" if render_horizontally else "v",
+                                            "font_size": preferred_font_size,
+                                            "target_segments": expected_candidate_n,
+                                            "ocr_box_xywh": np.asarray(region.xywh).tolist() if getattr(region, "xywh", None) is not None else None,
+                                            "ocr_box_size": {"width": float(line_box_width), "height": float(line_box_height)},
+                                            "bubble_inscribed_rect": {
+                                                "width": float(bubble_w),
+                                                "height": float(bubble_h),
+                                                "line_budget": float(line_budget),
                                             },
-                                            "fits": bool(chosen_semantic_candidate.fits),
-                                            "overflow_pixels": int(chosen_semantic_candidate.overflow_pixels),
-                                            "dst_points": np.asarray(chosen_semantic_candidate.dst_points).tolist()
-                                            if chosen_semantic_candidate.dst_points is not None
-                                            else None,
-                                        },
-                                        "candidate_evaluations": semantic_choice.evaluations,
-                                        "candidates": [
-                                            {
-                                                "rank": rank,
-                                                "score": list(score),
-                                                "selected": candidate.text_with_br == chosen_semantic_candidate.text_with_br,
-                                                "text_with_br": candidate.text_with_br,
-                                                "segments": int(candidate.n_segments),
-                                                "semantic_penalty": int(score[1]),
+                                            "single_line_required": {"width": float(single_width), "height": float(single_height)},
+                                            "total_budget": float(total_budget),
+                                            "mask": {
+                                                "encoding": "png_base64",
+                                                "width": int(region_bubble_mask.shape[1]) if region_bubble_mask is not None else 0,
+                                                "height": int(region_bubble_mask.shape[0]) if region_bubble_mask is not None else 0,
+                                                "nonzero_pixels": int(np.count_nonzero(region_bubble_mask)) if region_bubble_mask is not None else 0,
+                                                "data": _encode_mask_png_base64(region_bubble_mask),
+                                            },
+                                            "linebreak_snapshot": linebreak_snapshot,
+                                            "selected": {
+                                                "text_with_br": chosen_semantic_candidate.text_with_br,
+                                                "segments": int(chosen_semantic_candidate.n_segments),
                                                 "required": {
-                                                    "width": float(candidate.required_width),
-                                                    "height": float(candidate.required_height),
+                                                    "width": float(chosen_semantic_candidate.required_width),
+                                                    "height": float(chosen_semantic_candidate.required_height),
                                                 },
-                                                "fits": bool(candidate.fits),
-                                                "overflow_pixels": int(candidate.overflow_pixels),
-                                                "dst_points": np.asarray(candidate.dst_points).tolist()
-                                                if candidate.dst_points is not None
+                                                "fits": bool(chosen_semantic_candidate.fits),
+                                                "overflow_pixels": int(chosen_semantic_candidate.overflow_pixels),
+                                                "dst_points": np.asarray(chosen_semantic_candidate.dst_points).tolist()
+                                                if chosen_semantic_candidate.dst_points is not None
                                                 else None,
-                                            }
-                                            for rank, (score, candidate) in enumerate(semantic_choice.candidates, start=1)
-                                        ],
-                                    },
-                                )
-                            else:
+                                            },
+                                            "candidate_evaluations": semantic_choice.evaluations,
+                                            "candidates": [
+                                                {
+                                                    "rank": rank,
+                                                    "score": list(score),
+                                                    "selected": candidate.text_with_br == chosen_semantic_candidate.text_with_br,
+                                                    "text_with_br": candidate.text_with_br,
+                                                    "segments": int(candidate.n_segments),
+                                                    "semantic_penalty": int(score[1]),
+                                                    "required": {
+                                                        "width": float(candidate.required_width),
+                                                        "height": float(candidate.required_height),
+                                                    },
+                                                    "fits": bool(candidate.fits),
+                                                    "overflow_pixels": int(candidate.overflow_pixels),
+                                                    "dst_points": np.asarray(candidate.dst_points).tolist()
+                                                    if candidate.dst_points is not None
+                                                    else None,
+                                                }
+                                                for rank, (score, candidate) in enumerate(semantic_choice.candidates, start=1)
+                                            ],
+                                        },
+                                    )
+                            elif record_semantic_debug:
                                 append_chinese_linebreak_debug_record(
                                     config,
                                     {
@@ -2427,7 +2488,26 @@ def _layout_regions_to_font_size(
                 )
         except Exception:
             raise
-        
+
+    if page_font_consistency_active and img is not None and hasattr(img, 'shape') and len(img.shape) >= 2:
+        plan_page_font_layout(
+            img_shape=(int(img.shape[0]), int(img.shape[1])),
+            text_regions=text_regions,
+            region_bubble_masks=region_bubble_masks,
+            global_bubble_mask=balloon_fill_mask,
+            bubble_seams=bubble_seams,
+            anchor_modes=anchor_modes,
+            dst_points_list=dst_points_list,
+            config=config,
+            render_value_fn=_region_render_value,
+            resolve_horizontal_fn=_resolve_region_render_horizontal,
+            resolve_line_spacing_fn=_resolve_line_spacing_multiplier,
+            resolve_letter_spacing_fn=_resolve_letter_spacing_multiplier,
+            resolve_stroke_width_fn=_resolve_region_stroke_width,
+            effect_padding_fn=_estimate_effect_padding,
+            resolve_center_fn=_resolve_region_layout_center,
+        )
+
     # Add legend to debug image
     if return_debug_img and debug_img is not None:
         # Add legend in top-left corner
@@ -2451,6 +2531,7 @@ async def dispatch(
     skip_text_replacements: bool = False,
     render_alpha: Optional[np.ndarray] = None,
     bubble_mask: Optional[np.ndarray] = None,
+    bubble_seams: Optional[List[Tuple[int, int, np.ndarray]]] = None,
     ):
 
     if config is None:
@@ -2491,6 +2572,7 @@ async def dispatch(
         skip_font_scaling=skip_font_scaling,
         skip_text_replacements=skip_text_replacements,
         bubble_mask=bubble_mask,
+        bubble_seams=bubble_seams,
     )
     sync_translation_raw_from_layout(
         text_regions,

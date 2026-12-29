@@ -22,6 +22,19 @@ from .generic import (
 from .log import get_logger
 
 
+def is_mps_device(device) -> bool:
+    """Return True when the target torch device string/object refers to Apple MPS."""
+    return str(device or '').strip().lower().startswith('mps')
+
+
+def ensure_serial_mps_loading(device) -> bool:
+    """Disable transformers async threaded weight loading on MPS to avoid Metal shader cache races."""
+    if is_mps_device(device):
+        os.environ.setdefault('HF_DEACTIVATE_ASYNC_LOAD', '1')
+        return True
+    return False
+
+
 class InfererModule(ABC):
     def __init__(self):
         self.logger = get_logger(self.__class__.__name__)
@@ -387,6 +400,7 @@ class ModelWrapper(ABC):
         '''
         Loads models into memory. Has to be called before `forward`.
         '''
+        ensure_serial_mps_loading(device)
         if not self.is_downloaded():
             await self.download()
         if not self.is_loaded():

@@ -51,13 +51,13 @@ uv sync --no-default-groups --group cuda12.6
 uv sync --no-default-groups --group cpu
 
 # Linux AMD ROCm (experimental)
-uv sync --no-default-groups --group rocm7.2.1
+uv sync --no-default-groups --group rocm10.2
 
 # macOS Apple Silicon / Metal
 uv sync --no-default-groups --group metal
 ```
 
-Windows users generally choose CUDA 13.0, CUDA 12.6, or CPU. Windows AMD users should use the installer's ROCm 7.2.1 flow rather than treating the Linux ROCm command as the fixed Windows-wheel procedure.
+Windows users generally choose CUDA 13.0, CUDA 12.6, or CPU. Windows AMD users should use the installer's ROCm 10.2 flow rather than treating the Linux ROCm command as the Windows wheel procedure.
 
 ### Start the source application
 
@@ -106,10 +106,10 @@ The maintenance mode's `prepare_environment` detects the device and checks the i
 ## Environment and compatibility {#dependencies}
 
 - **Python version**: `pyproject.toml` and the launcher both constrain Python to 3.12; Python 3.13 is rejected. Check `uv run --no-sync python --version`, not only the system `python`.
-- **Mutually exclusive groups**: `cpu`, `cuda13.0`, `cuda12.6`, `rocm7.2.1`, and `metal` are mutually exclusive under `[tool.uv].conflicts`. Do not install multiple backend groups into one environment.
+- **Mutually exclusive groups**: `cpu`, `cuda13.0`, `cuda12.6`, `rocm10.2`, and `metal` are mutually exclusive under `[tool.uv].conflicts`. Do not install multiple backend groups into one environment.
 - **Default groups**: the project defaults to `cuda13.0`, `packaging`, and `test`; other runtime environments use `--no-default-groups` and do not install the `test` group.
 - **NVIDIA**: `cuda13.0` uses `pytorch-cu130`, while `cuda12.6` uses `pytorch-cu126`. RTX 50-series GPUs require CUDA 13.0; if the current driver does not support it, update the NVIDIA driver first. GeForce 10-series GPUs must use CUDA 12.6.
-- **ROCm**: the Linux `rocm7.2.1` group uses the ROCm 7.2 index and platform-marked torch/torchvision/triton. On Windows, the launcher installs ROCm SDK 7.2.1 and fixed PyTorch wheels; driver and gfx architecture determine compatibility.
+- **ROCm**: the Linux `rocm10.2` group uses the ROCm 10.2 index and platform-marked torch/torchvision/triton/rocm packages. On Windows, the launcher installs ROCm 10.2 PyTorch/Torchvision wheels per detected GPU `gfx` architecture from AMD's `whl-next` index; driver (Adrenalin 26.11.2+) and `gfx` architecture determine compatibility.
 - **Metal**: `metal` targets Apple Silicon macOS with MPS PyTorch, CPU ONNX Runtime, and Cocoa from normal PyPI; do not select it on Windows.
 - **Switching conflicts**: if the installed PyTorch type differs from the target, the launcher may uninstall `torch`, `torchvision`, and `torchaudio` and purge the pip cache. Close other Python processes using PyTorch first.
 - **Models and network**: dependency installation does not mean model downloads are complete; detector, OCR, translator, and inpainting models may download on first use or read local model files. Do not place credentials or proxy settings in public scripts.

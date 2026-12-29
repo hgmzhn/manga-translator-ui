@@ -112,17 +112,20 @@ def _rgba_for_paint_part(
     return _rgba_from_alpha_pair(text_alpha, border_alpha, fill_color, stroke_color)
 
 
-def _stroke_alpha_from_text_alpha(text_alpha: np.ndarray, stroke_px: int):
+def _stroke_alpha_from_text_alpha(text_alpha: np.ndarray, stroke_px: float):
     if text_alpha is None or text_alpha.size == 0:
         return np.zeros((0, 0), dtype=np.uint8), 0, 0
-    pad = max(1, int(stroke_px)) + 1
+    stroke_width = max(float(stroke_px), 0.0)
+    pad = math.ceil(stroke_width) + 1 if stroke_width > 0.0 else 0
+    if pad <= 0:
+        return text_alpha.copy(), 0, 0
     padded = cv2.copyMakeBorder(
         text_alpha, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=0
     )
     fg_mask = (padded >= 128).astype(np.uint8) * 255
     bg_mask = cv2.bitwise_not(fg_mask)
     dist = cv2.distanceTransform(bg_mask, cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
-    stroke_region = np.clip((stroke_px + 0.5 - dist), 0.0, 1.0)
+    stroke_region = np.clip((stroke_width + 0.5 - dist), 0.0, 1.0)
     stroke_alpha = (stroke_region * 255).astype(np.uint8)
     return np.maximum(stroke_alpha, padded), -pad, -pad
 
@@ -149,12 +152,12 @@ def _crop_rgba_fixed(canvas: np.ndarray, x0: int, x1: int, y0: int, y1: int):
 def _stroke_pad_px(font_size: int, stroke_ratio: float) -> int:
     """描边给字形图层带来的四边外扩（像素）。
 
-    与 _stroke_alpha_from_text_alpha 的 pad 公式一致，度量与绘制共用。
+    与 _rasterize_stroked_path / _stroke_alpha_from_text_alpha 的 pad 公式一致，
+    度量与绘制共用。
     """
-    if stroke_ratio <= 0:
+    if stroke_ratio <= 0 or font_size <= 0:
         return 0
-    stroke_px = max(round(stroke_ratio * font_size), 1)
-    return max(1, int(stroke_px)) + 1
+    return math.ceil(float(stroke_ratio) * float(font_size)) + 1
 
 
 def _paste_rgba(dst: np.ndarray, src: np.ndarray, x: int, y: int):
@@ -703,6 +706,6 @@ def _bitmap_ink_rect(
 def _stroke_bitmap_from_alpha(
     text_alpha: np.ndarray, font_size: int, stroke_ratio: float
 ):
-    stroke_px = max(round(stroke_ratio * font_size), 1)
+    stroke_px = float(stroke_ratio) * float(font_size)
     bitmap, _, _ = _stroke_alpha_from_text_alpha(text_alpha, stroke_px)
     return None if bitmap.size == 0 else bitmap

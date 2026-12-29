@@ -38,7 +38,7 @@ This document provides detailed installation steps, system requirements, first-r
   - **AMD GPU**: ROCm support is experimental
     - Supported cards: **RX 7000 / 9000 only**
     - ⚠️ RX 5000 / 6000 should use the CPU build
-    - ⚠️ Windows AMD can use the experimental AMD portable release or the maintenance installer; a supported GPU and AMD driver 26.2.2 are required
+    - ⚠️ Windows AMD can use the experimental AMD portable release or the maintenance installer; a supported GPU (RDNA 3 / 3.5 / 4) and Windows 11 + AMD Adrenalin 26.11.2+ driver are required
     - ⚠️ ROCm support on Windows is limited. Linux usually works better
 - **Storage**: SSD with 10 GB or more free space
 
@@ -96,7 +96,7 @@ The menu detects your system language and displays Chinese or English automatica
 
 ### Dependency management
 
-Dependencies are declared in `pyproject.toml` (five mutually exclusive dependency groups: `cpu` / `cuda13.0` / `cuda12.6` / `rocm7.2.1` / `metal`) and locked with `uv.lock`. The portable installer installs them directly into bundled `packaging\python`; it **does not create `.venv`**. `.venv` is only for source development.
+Dependencies are declared in `pyproject.toml` (five mutually exclusive dependency groups: `cpu` / `cuda13.0` / `cuda12.6` / `rocm10.2` / `metal`) and locked with `uv.lock`. The portable installer installs them directly into bundled `packaging\python`; it **does not create `.venv`**. `.venv` is only for source development.
 
 ### Start the program
 
@@ -127,7 +127,7 @@ Go to [GitHub Releases](https://github.com/hgmzhn/manga-translator-ui/releases).
 - `manga-translator-cpu-vX.Y.Z.7z.001`: best compatibility; no dedicated GPU required.
 - `manga-translator-cuda13.0-vX.Y.Z.7z.001`: required for RTX 50-series GPUs; other NVIDIA GPUs with CUDA 13.0 support may also use it.
 - `manga-translator-cuda12.6-vX.Y.Z.7z.001`: required for GeForce 10-series GPUs; RTX 50-series GPUs cannot use it.
-- `manga-translator-rocm7.2.1-vX.Y.Z.7z.001`: experimental Radeon ROCm 7.2.1; requires a supported AMD GPU and AMD driver 26.2.2.
+- `manga-translator-rocm10.2-vX.Y.Z.7z.001`: experimental AMD ROCm 10.2; requires a supported AMD GPU (RDNA 3 / 3.5 / 4) and Windows 11 + AMD Adrenalin 26.11.2+ driver.
 
 > CUDA 13.0 no longer supports NVIDIA architectures before Turing. GeForce 10-series GPUs such as the GTX 1060/1070/1080 must use the CUDA 12.6 package and must not download the CUDA 13.0 package.
 
@@ -170,7 +170,7 @@ cd manga-translator-ui
 
 ### 2. Install dependencies
 
-Dependencies are declared in `pyproject.toml`. The five dependency groups `cpu` / `cuda13.0` / `cuda12.6` / `rocm7.2.1` / `metal` are mutually exclusive; select one backend:
+Dependencies are declared in `pyproject.toml`. The five dependency groups `cpu` / `cuda13.0` / `cuda12.6` / `rocm10.2` / `metal` are mutually exclusive; select one backend:
 
 ```bash
 # NVIDIA CUDA 13.0 (source-development default)
@@ -182,8 +182,8 @@ uv sync --no-default-groups --group cuda12.6
 # CPU
 uv sync --no-default-groups --group cpu
 
-# Linux AMD ROCm 7.2; Windows uses the installer's ROCm 7.2.1 flow
-uv sync --no-default-groups --group rocm7.2.1
+# Linux AMD ROCm 10.2; Windows uses the installer's per-GPU ROCm 10.2 flow
+uv sync --no-default-groups --group rocm10.2
 
 # Apple Silicon / Metal
 uv sync --no-default-groups --group metal
@@ -425,7 +425,7 @@ The script automatically:
 - Clones the project
 - Installs Python 3.12 through `uv`
 - Creates a project-local `.venv`
-- Opens the bilingual Python menu; `launch.py` selects and installs `cpu`, `cuda13.0`, `cuda12.6`, `rocm7.2.1`, or `metal`
+- Opens the bilingual Python menu; `launch.py` selects and installs `cpu`, `cuda13.0`, `cuda12.6`, `rocm10.2`, or `metal`
 
 At startup, the script asks only once: `Start installation now? [Y/n]`. After confirmation, the normal bootstrap flow proceeds directly to the bilingual menu.
 

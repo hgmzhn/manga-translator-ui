@@ -45,7 +45,7 @@
 依赖不再使用 `requirements_*.txt`，全部声明在 `pyproject.toml` 中：
 
 - `[project].dependencies`：公共依赖；
-- `[dependency-groups]`：`cpu` / `cuda13.0` / `cuda12.6` / `rocm7.2.1` / `metal` 五个互斥后端组，以及 Docker 内部 `gpu` 兼容别名、独立的 `packaging` 打包组和 `test` 测试组；
+- `[dependency-groups]`：`cpu` / `cuda13.0` / `cuda12.6` / `rocm10.2` / `metal` 五个互斥后端组，以及 Docker 内部 `gpu` 兼容别名、独立的 `packaging` 打包组和 `test` 测试组；
 - `[tool.uv].default-groups`：源码开发默认使用 `cuda13.0` + `packaging` + `test`；
 - `[[tool.uv.index]]` + `[tool.uv.sources].torch`：`cuda13.0` 绑定 `.../cu130`，`cuda12.6` 绑定 `.../cu126`，两者位于同一源码分支。
 - `tool.uv.sources` 中 url/git 类型来源（如 pydensecrf）按平台 marker 解析成 `name @ url` 形式交给安装器。
@@ -99,12 +99,12 @@
 - 通过 `nvidia-smi` 读取驱动版本和 CUDA 版本，正则**兼容新旧输出格式**：`CUDA Version: 12.8` 与新版的 `CUDA UMD Version: 13.3`；
 - CUDA ≥ 13.0 时默认推荐 `cuda13.0`（cu130）；CUDA 12.x 时选择 `cuda12.6`（cu126），不切换 Git 分支。
 
-### 4.4 AMD（Linux ROCm 7.2 / Windows Radeon ROCm 7.2.1）
+### 4.4 AMD（Linux ROCm 10.2 / Windows ROCm 10.2）
 
 - `detect_amd_gfx_version()` 按显卡名称映射 gfx 架构。支持 PyTorch 的有：MI300/MI350 系列、RX 7900 XTX / 7800 XT / 7700S（gfx110X-dgpu）、Strix Halo iGPU（gfx1151）、RX 9060/9070 系列（gfx120X-all）；RX 5000/6000、Vega 明确不支持；
 - 不支持或无法识别时提供选择：CPU（默认）/ 强制安装 AMD（实验性）/ 退出；
-- Linux AMD 使用 `pyproject.toml` 中的 PyTorch ROCm 7.2 索引，并由 uv 安装 `torch`、`torchvision` 和 `triton-rocm`；
-- Windows AMD 保留 `packaging/launch.py` 中的两阶段固定 URL 安装：先装 Radeon ROCm SDK，再装配套 Torch wheels，前置要求 [AMD 显卡驱动 26.2.2](https://www.amd.com/en/resources/support-articles/release-notes/RN-RAD-WIN-26-2-2.html)；
+- Linux AMD 使用 `pyproject.toml` 中的 PyTorch ROCm 10.2 索引，并由 uv 安装 `torch`、`torchvision`、`triton-rocm` 与 `rocm` SDK；
+- Windows AMD 由 `packaging/launch.py` 从 AMD 官方 ROCm 10.2 `whl-next` 索引按检测到的 GPU `gfx` 架构安装对应 `device-<gfx>` Torch/Torchvision wheels（自动拉取 `rocm` 运行时），前置要求 Windows 11 + AMD Adrenalin 26.11.2+ 驱动；
 - 不自动设置 `HSA_OVERRIDE_GFX_VERSION`。需要该变量时由用户在当前启动会话中显式设置，不写入系统或项目持久化配置。
 
 ### 4.5 Apple Silicon

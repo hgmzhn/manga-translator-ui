@@ -27,7 +27,7 @@ The current source of dependency truth is `pyproject.toml` and `uv.lock`. `requi
 > GeForce 10-series GPUs must use CUDA 12.6. RTX 50-series GPUs require CUDA 13.0. If the current driver does not support it, update the NVIDIA driver first.
 | AMD GPU | RX 7000/9000 series only (RDNA 3/4); ROCm is experimental. Use the CPU build on RX 5000/6000 | — |
 
-> Windows AMD users can choose the experimental AMD portable release or install through the maintenance script. Both require a supported GPU, Radeon ROCm 7.2.1, and AMD driver 26.2.2; this remains an experimental Windows path.
+> Windows AMD users can choose the experimental AMD portable release or install through the maintenance script. Both require a supported GPU (RDNA 3 / 3.5 / 4), ROCm 10.2, and Windows 11 + AMD Adrenalin 26.11.2+ driver; this remains an experimental Windows path.
 
 ## Pre-install checks
 
@@ -42,7 +42,7 @@ The current source of dependency truth is `pyproject.toml` and `uv.lock`. `requi
 | NVIDIA CUDA 13.0 (source-development default) | `uv sync` | Default `cuda13.0`, `packaging`, and `test` groups; PyTorch uses cu130 |
 | NVIDIA CUDA 12.6 | `uv sync --no-default-groups --group cuda12.6` | PyTorch uses cu126 from the same source branch |
 | CPU | `uv sync --no-default-groups --group cpu` | CPU PyTorch and `onnxruntime` |
-| Linux AMD ROCm | `uv sync --no-default-groups --group rocm7.2.1` | Uses the ROCm 7.2 index; the Windows installer uses the fixed ROCm 7.2.1 runtime |
+| Linux AMD ROCm | `uv sync --no-default-groups --group rocm10.2` | Uses the PyTorch ROCm 10.2 index; the Windows installer uses AMD's ROCm 10.2 `whl-next` index per GPU architecture |
 | macOS Apple Silicon | `uv sync --no-default-groups --group metal` | PyPI PyTorch/MPS; CPU ONNX Runtime |
 
 Source installation steps: install Git, uv, and Python 3.12 → run `git clone https://github.com/hgmzhn/manga-translator-ui.git` and enter the repository root → run the matching `uv sync` command from the table above → launch with `uv run --no-sync`. `uv.lock` pins the resolution; use `uv sync --locked` when you need to verify consistency.
@@ -62,7 +62,7 @@ After installation, desktop controls change runtime behavior but do not replace 
 
 ## What the installer does
 
-Common runtime dependencies are `[project].dependencies`; hardware backends, packaging, and test tools are in `[dependency-groups]`. `default-groups = ["cuda13.0", "packaging", "test"]` makes source-development `uv sync` use CUDA 13.0 and install developer tooling. The installer disables default groups and selects exactly one hardware group, so it does not check the `test` group. `conflicts` marks `cpu`, `cuda13.0`, `cuda12.6`, `rocm7.2.1`, and `metal` as mutually exclusive. PyTorch and torchvision bind to explicit indexes per group; both CUDA groups include `xformers`, while Metal does not use a CUDA index.
+Common runtime dependencies are `[project].dependencies`; hardware backends, packaging, and test tools are in `[dependency-groups]`. `default-groups = ["cuda13.0", "packaging", "test"]` makes source-development `uv sync` use CUDA 13.0 and install developer tooling. The installer disables default groups and selects exactly one hardware group, so it does not check the `test` group. `conflicts` marks `cpu`, `cuda13.0`, `cuda12.6`, `rocm10.2`, and `metal` as mutually exclusive. PyTorch and torchvision bind to explicit indexes per group; both CUDA groups include `xformers`, while Metal does not use a CUDA index.
 
 ```mermaid
 flowchart TD
@@ -71,7 +71,7 @@ flowchart TD
     C -->|cuda13.0| D["CUDA 13.0 + onnxruntime-gpu + xformers"]
     C -->|cuda12.6| E["CUDA 12.6 + onnxruntime-gpu + xformers"]
     C -->|cpu| F["CPU PyTorch + onnxruntime"]
-    C -->|rocm7.2.1| G["Linux ROCm 7.2 conditional dependencies / Windows ROCm 7.2.1"]
+    C -->|rocm10.2| G["Linux ROCm 10.2 conditional dependencies / Windows ROCm 10.2"]
     C -->|metal| H["macOS PyTorch MPS + CPU ONNX Runtime"]
     D --> I["Common runtime dependencies"]
     E --> I
@@ -86,7 +86,7 @@ Installation and models are separate stages. `manga_translator/utils/inference.p
 
 - **CPU**: no CUDA/ROCm; broadly compatible, but speed is limited by CPU and memory.
 - **NVIDIA GPU**: the CUDA 13.0 group uses `onnxruntime-gpu==1.28.0`; the CUDA 12.6 group uses `onnxruntime-gpu==1.26.0` because PyPI switched the default GPU package to CUDA 13 starting with ONNX Runtime 1.27. Each group matches its CUDA-specific PyTorch and xformers packages; the driver must support that CUDA version.
-- **AMD ROCm**: Linux x86_64 uses `pytorch-rocm72`; Windows AMD uses the installer to install the Radeon ROCm SDK and matching PyTorch wheels in two stages. This path is experimental.
+- **AMD ROCm**: Linux x86_64 uses `pytorch-rocm102`; Windows AMD uses the installer to pull per-GPU `device-<gfx>` PyTorch/Torchvision wheels (and ROCm 10.2 SDK) from AMD's `whl-next` index. This path is experimental.
 - **Metal**: Apple Silicon uses PyTorch/MPS from PyPI and does not install CUDA, `onnxruntime-gpu`, or `xformers`.
 
 Do not append another backend to the same environment or mix `onnxruntime` with `onnxruntime-gpu` or Torch packages from different CUDA/ROCm indexes. Create a new environment, or cleanly resync one group, when changing backends.

@@ -39,16 +39,15 @@ Older versions grouped the interface into broad settings tabs. In the current de
   - Current UI location: `Settings` -> `Translation` -> `Target Language`
   - Common choices include `Simplified Chinese`, `Traditional Chinese`, `English`, `Japanese`, `Korean`, and more.
 
-- **`Keep Source Language` (`keep_lang`)**: after text-box merging, filter which regions continue through later processing by detected source language. Non-matching regions stay unchanged and are not inpainted, translated, or rendered.
+- **`Keep Source Language` (`keep_lang`)**: after text-box merging, filter which regions continue through later processing by the source language's writing system. Non-matching regions stay unchanged and are not inpainted, translated, or rendered.
   - Current UI location: `Settings` -> `Translation` -> `Keep Source Language`
   - Default: `none` / `No Filter`
-  - Use case: when translating English-release Japanese manga, keep only English text and try to skip Japanese titles, sound effects, or decorative text that should stay unchanged.
+  - Use case: when translating English/Spanish/Russian/etc. releases of Japanese manga or Korean manhwa, keep dialogue in the target writing system and skip untranslated Japanese/Korean/Chinese titles, sound effects, or decorative text.
   - Pipeline stage: this only affects the normal `OCR -> text-box merge -> inpaint / translation / render` main flow, and runs after region merging.
-  - English rule: pure Latin letters, numbers, spaces, and common English punctuation are prioritized as `ENG`.
-  - Japanese rule: text containing hiragana or katakana is prioritized as `JPN`.
-  - Shared CJK rule: if text contains only Han characters and no kana, the app does not force a strict Chinese-vs-Japanese split. It treats it as shared CJK text, so `CHS`, `CHT`, and `JPN` all keep it. This avoids accidental filtering of short terms such as `開始` or `決戦`.
+  - Script-family rule: matching is deterministic by Unicode writing system (for example, Latin languages such as `ENG`/`ESP`/`FRA`/`DEU` share the Latin group, `RUS`/`UKR` share Cyrillic, `ARA`/`PER` share Arabic, while Thai, Korean Hangul, and Japanese kana are distinct). Same-script languages are not separated from each other so short or ALL-CAPS comic bubbles are not mistakenly dropped.
+  - Japanese and shared CJK rule: text containing hiragana or katakana is classified as `JPN`. If text contains Han characters without kana or Hangul, it is treated as shared CJK text so `CHS`, `CHT`, and `JPN` all keep it (avoiding accidental filtering of short terms such as `開始` or `決戦`).
   - Usage suggestions:
-    - for English comics, `paddleocr_latin` is recommended, together with `Keep Source Language = ENG`
+    - for English, Spanish, or other Latin-script comics, select the corresponding source language (e.g. `ENG`, `ESP`) together with `paddleocr_latin` or `hayai_ocr`
     - if you do not want to filter any text, keep it at `none`
 
 - **`Enable Streaming` (`enable_streaming`)**: control whether supported translators prefer streaming responses.
@@ -304,6 +303,7 @@ Older versions grouped the interface into broad settings tabs. In the current de
   - `default`: default detector (`DBNet + ResNet34`)
   - `ctd`: comic text detector
   - `craft`: CRAFT detector
+  - `koharu_layout_highres`: high-resolution instance segmentation detector (RF-DETR Seg 2XL, 1920px) outputting block-level dialogue and SFX, with native SFX filtering, bubble-mask reuse (skips MangaLens), and panel reuse (skips Kumiko); recommended `text_threshold` is around `0.30`. Best paired with block/multi-line OCRs (`hayai_ocr`, `mocr`, `paddleocr_vl`, `openai_ocr`, `gemini_ocr`), while single-line OCRs (`48px`, `48px_ctc`, `32px`, `paddleocr*`) are also supported via automatic glyph-projection line splitting. On GPU, half-precision errors or non-finite outputs automatically fall back to FP32, and the inference dtype can also be overridden via `MANGA_KOHARU_DTYPE=fp32|fp16|bf16`.
 
 - **`Detection Size` (`detection_size`)**: image scale size used during detection.
   - Current UI location: `Settings` -> `Detection` -> `Detection Size`
@@ -345,15 +345,13 @@ Older versions grouped the interface into broad settings tabs. In the current de
   - In `Export Original Text` / `Export Translation`: the imported boxes are used directly and the mask is not saved to JSON
   - In `Import Translation and Render`: the JSON text boxes are not overwritten; imported YOLO boxes are only used when the JSON is missing a mask and one must be generated
 
-- **`Enable YOLO Detection` (`use_yolo_obb`)**: use YOLO oriented bounding boxes as assisted detection.
+- **`Enable YOLO Detection` (`use_yolo_obb`)**: use YOLO oriented bounding boxes as assisted detection (automatically skipped when using `koharu_layout_highres`).
   - Current UI location: `Settings` -> `Detection` -> `Enable YOLO Detection`
   - Helps improve detection accuracy
 
-- **`SFX Filter` (`use_sfx_filter`)**: filter main-detector boxes that lack YOLO support. Disabled by default.
-  - Keep a main box when it is fully wrapped by a YOLO `other` box
-  - Keep a main box when its overlap with another YOLO OBB box reaches `yolo_obb_overlap_threshold`
-  - Filter it when neither condition is met, reducing false detections from sound effects and decorative text
-  - Requires `use_yolo_obb`
+- **`SFX Filter` (`use_sfx_filter`)**: filter sound-effect (SFX) detection boxes. Disabled by default.
+  - With `koharu_layout_highres`: filters natively using the model's own `onomatopoeia` class and bubble masks (**does not require `use_yolo_obb`**)
+  - With other detectors (requires `use_yolo_obb`): keeps a main box when it is fully wrapped by a YOLO `other` box or overlaps another YOLO OBB box at or above `yolo_obb_overlap_threshold`; filters it otherwise
 
 - **`YOLO Confidence Threshold` (`yolo_obb_conf`)**: confidence threshold for YOLO-assisted detection.
   - Current UI location: `Settings` -> `Detection` -> `YOLO Confidence Threshold`
@@ -461,6 +459,22 @@ Older versions grouped the interface into broad settings tabs. In the current de
   - The list combines fonts installed in the operating system with font files from the project `fonts` directory
   - Click `Open Directory` beside the selector to open the project font directory
   - Add a `.ttf`, `.otf`, or `.ttc` file there, then reopen the dropdown to refresh the list; no restart is required
+  - Dropdown search matches both internal font names and custom filenames from the project `fonts` directory
+
+- **`Outside-Bubble Font` (`outside_bubble_font_family`)**: optional font automatically applied to text regions detected outside speech bubbles (`< 30%` overlap with the bubble mask), while dialogue inside bubbles keeps the main `font_family`.
+  - Current UI location: `Settings` -> `Typesetting` -> `Outside-Bubble Font`
+  - Works with all detectors by reusing the detector's native bubble mask or the built-in bubble detector
+  - Default: empty (follows the main font); click `Reset` beside the selector to clear
+  - Written to each region's `font_family` so it can be fine-tuned per box in the editor without overwriting existing explicit fonts
+
+- **`Disable System Fonts` (`disable_system_fonts`)**: when enabled, font dropdowns only list fonts from the project `fonts` directory and exclude operating-system fonts.
+  - Current UI location: `Settings` -> `Typesetting` -> `Disable System Fonts`
+  - Default: `false`
+
+- **`Display Fonts by Filename` (`display_font_filename`)**: when enabled, fonts from the `fonts` directory are displayed and sorted by their custom filenames (without extension) in font dropdowns, while system fonts keep their font names.
+  - Current UI location: `Settings` -> `Typesetting` -> `Display Fonts by Filename`
+  - Default: `false`
+  - Saved `font_family` values, rendering, and editable PSD export remain unchanged
 
 - **`Disable Font Border` (`disable_font_border`)**: disable text border / stroke.
   - Current UI location: `Settings` -> `Typesetting` -> `Disable Font Border`
@@ -548,6 +562,12 @@ Older versions grouped the interface into broad settings tabs. In the current de
 - **`Don't Expand Box on Auto Enlarge` (`strict_smart_scaling`)**: strict smart-scaling mode for AI line breaks.
   - Current UI location: `Settings` -> `Typesetting` -> `Don't Expand Box on Auto Enlarge`
   - Keeps the original text-box size unchanged and only shrinks the font to fit
+
+- **`Page Font Size Consistency` (`page_font_consistency`)**: unify dialogue font sizes around a page-level baseline (off by default).
+  - Current UI location: `Settings` -> `Typesetting` -> `Page Font Size Consistency`
+  - Prevents short translations from blowing up and avoids oval-bubble over-shrinking via per-line bubble distance-field checks
+  - Preserves oversized titles, in-bubble SFX, and small free-text notes, aligns conjoined bubbles, keeps text strictly inside bubble boundaries, and makes a best-effort pass to avoid cross-region overlaps and out-of-bounds text (shrinking down to 1px when possible; extreme overlapping anchors may still overlap if no smaller font separates them)
+  - Works with any detector (reusing the bubble mask cache) while leaving editor authored sizes (`skip_font_scaling`) and fixed `render.font_size` untouched
 
 - **`Enable Direct Paste Mode` (`enable_template_alignment`)**: enable direct paste mode for `Replace Translation`.
   - Current UI location: `Settings` -> `Mode Specific` -> `Replace Translation` -> `Enable Direct Paste Mode`
@@ -706,6 +726,12 @@ Older versions grouped the interface into broad settings tabs. In the current de
   - Current UI location: `Settings` -> `OCR` -> `Secondary OCR`
   - For Japanese manga, if the primary OCR is `48px`, `mocr` is a good secondary OCR
 
+- **`Text Color Estimation` (`text_color_mode`)**: choose how foreground text and outline colors are estimated (default: `image`).
+  - Current UI location: `Settings` -> `OCR` -> `Advanced` -> `Text Color Estimation`
+  - `image` (`Image Analysis (Recommended)`): estimates foreground and outline colors directly from the original image pixels with zero extra model downloads, zero VRAM overhead, and fast CPU execution; applies to all OCR engines (including `32px`/`48px`/`48px_ctc`, overriding their native colors) and removes the `48px` color-model dependency from `hayai_ocr`, `paddleocr_vl`, `paddleocr`, `mocr`, `openai_ocr`, and `gemini_ocr`
+  - `48px` (`48px Model (Legacy)`): runs the standalone 48px neural color estimator (reusing `models/ocr/ocr_ar_48px.ckpt`); automatically skips duplicate inference when the OCR engine already produces native 48px/32px colors
+  - Explicit `render.font_color` overrides the corresponding color (setting both foreground and background skips estimation)
+
 - **`Minimum Text Length` (`min_text_length`)**: minimum text length; shorter text is filtered out.
   - Current UI location: `Settings` -> `OCR` -> `Minimum Text Length`
 
@@ -770,7 +796,7 @@ Older versions grouped the interface into broad settings tabs. In the current de
 - **`Mask Dilation Offset` (`mask_dilation_offset`)**: mask dilation offset.
   - Current UI location: `Settings` -> `Inpainting` -> `Mask Dilation Offset`
   - Default: `70`
-  - Controls how far the text-erasure mask expands
+  - Controls how far the text-erasure mask expands (when using `koharu_layout_highres`, whose raw text mask already provides fuller coverage, or low-resolution images, `10-20` is usually sufficient)
 
 ### Filter List
 

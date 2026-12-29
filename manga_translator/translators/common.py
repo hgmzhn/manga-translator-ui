@@ -75,6 +75,56 @@ KEEP_LANGUAGES = {
     'CAT': 'Catalan',
 }
 
+# Script-family tokens used by post-merge keep_lang filtering.
+# Comic text is often short and ALL-CAPS, so filtering by Unicode writing
+# system is deterministic and avoids same-script misclassification (e.g.
+# Spanish/French/Italian/Russian bubbles dropped by py3langid).
+KEEP_LANG_SCRIPT_LATIN = 'LATIN'
+KEEP_LANG_SCRIPT_CYRILLIC = 'CYRILLIC'
+KEEP_LANG_SCRIPT_ARABIC = 'ARABIC'
+KEEP_LANG_SCRIPT_THAI = 'THAI'
+KEEP_LANG_SCRIPT_HANGUL = 'KOR'
+KEEP_LANG_SCRIPT_KANA = 'JPN'
+KEEP_LANG_SCRIPT_BOPOMOFO = 'BOPOMOFO'
+KEEP_LANG_SCRIPT_CJK_SHARED = 'CJK_SHARED'
+
+KEEP_LANGUAGE_SCRIPT_FAMILIES = {
+    'CHS': frozenset({KEEP_LANG_SCRIPT_CJK_SHARED, KEEP_LANG_SCRIPT_BOPOMOFO}),
+    'CHT': frozenset({KEEP_LANG_SCRIPT_CJK_SHARED, KEEP_LANG_SCRIPT_BOPOMOFO}),
+    'JPN': frozenset({KEEP_LANG_SCRIPT_KANA, KEEP_LANG_SCRIPT_CJK_SHARED}),
+    'KOR': frozenset({KEEP_LANG_SCRIPT_HANGUL}),
+    'THA': frozenset({KEEP_LANG_SCRIPT_THAI}),
+    'ARA': frozenset({KEEP_LANG_SCRIPT_ARABIC}),
+    'PER': frozenset({KEEP_LANG_SCRIPT_ARABIC}),
+    'RUS': frozenset({KEEP_LANG_SCRIPT_CYRILLIC}),
+    'UKR': frozenset({KEEP_LANG_SCRIPT_CYRILLIC}),
+    # Serbian and Montenegrin officially use both Cyrillic and Latin scripts.
+    'SRP': frozenset({KEEP_LANG_SCRIPT_CYRILLIC, KEEP_LANG_SCRIPT_LATIN}),
+    'CNR': frozenset({KEEP_LANG_SCRIPT_CYRILLIC, KEEP_LANG_SCRIPT_LATIN}),
+    'CSY': frozenset({KEEP_LANG_SCRIPT_LATIN}),
+    'NLD': frozenset({KEEP_LANG_SCRIPT_LATIN}),
+    'ENG': frozenset({KEEP_LANG_SCRIPT_LATIN}),
+    'FRA': frozenset({KEEP_LANG_SCRIPT_LATIN}),
+    'DEU': frozenset({KEEP_LANG_SCRIPT_LATIN}),
+    'HUN': frozenset({KEEP_LANG_SCRIPT_LATIN}),
+    'ITA': frozenset({KEEP_LANG_SCRIPT_LATIN}),
+    'POL': frozenset({KEEP_LANG_SCRIPT_LATIN}),
+    'PTB': frozenset({KEEP_LANG_SCRIPT_LATIN}),
+    'ROM': frozenset({KEEP_LANG_SCRIPT_LATIN}),
+    'ESP': frozenset({KEEP_LANG_SCRIPT_LATIN}),
+    'TRK': frozenset({KEEP_LANG_SCRIPT_LATIN}),
+    'VIN': frozenset({KEEP_LANG_SCRIPT_LATIN}),
+    'HRV': frozenset({KEEP_LANG_SCRIPT_LATIN}),
+    'IND': frozenset({KEEP_LANG_SCRIPT_LATIN}),
+    'FIL': frozenset({KEEP_LANG_SCRIPT_LATIN}),
+    'SWE': frozenset({KEEP_LANG_SCRIPT_LATIN}),
+    'DAN': frozenset({KEEP_LANG_SCRIPT_LATIN}),
+    'NOR': frozenset({KEEP_LANG_SCRIPT_LATIN}),
+    'FIN': frozenset({KEEP_LANG_SCRIPT_LATIN}),
+    'MSA': frozenset({KEEP_LANG_SCRIPT_LATIN}),
+    'CAT': frozenset({KEEP_LANG_SCRIPT_LATIN}),
+}
+
 ISO_639_1_TO_VALID_LANGUAGES = {
     'zh': 'CHS',
     'ja': 'JPN',
@@ -481,11 +531,12 @@ class _OpenAIResponse:
 
     class Choice:
         class Message:
-            def __init__(self, content):
+            def __init__(self, content, refusal=None):
                 self.content = content
+                self.refusal = refusal
 
-        def __init__(self, message_content, finish_reason):
-            self.message = self.Message(message_content)
+        def __init__(self, message_content, finish_reason, refusal=None, *, has_message=True):
+            self.message = self.Message(message_content, refusal=refusal) if has_message else None
             self.finish_reason = finish_reason
 
     class Usage:
@@ -495,14 +546,30 @@ class _OpenAIResponse:
             self.completion_tokens = completion_tokens
 
     def __init__(self, data):
+        data = data if isinstance(data, dict) else {}
         self.model = data.get('model', '')
-        self.choices = [
-            self.Choice(
-                choice['message']['content'],
-                choice.get('finish_reason', 'stop')
+        self.choices = []
+        for choice in data.get('choices') or []:
+            if not isinstance(choice, dict):
+                self.choices.append(self.Choice(None, 'stop', has_message=False))
+                continue
+            message = choice.get('message')
+            finish_reason = choice.get('finish_reason', 'stop')
+            if not isinstance(message, dict):
+                self.choices.append(self.Choice(None, finish_reason, has_message=False))
+                continue
+            refusal = message.get('refusal')
+            has_refusal = bool(refusal.strip()) if isinstance(refusal, str) else bool(refusal)
+            if 'content' not in message and not has_refusal:
+                self.choices.append(self.Choice(None, finish_reason, has_message=False))
+                continue
+            self.choices.append(
+                self.Choice(
+                    message.get('content'),
+                    finish_reason,
+                    refusal=refusal,
+                )
             )
-            for choice in data.get('choices', [])
-        ]
         usage_data = data.get('usage', {})
         self.usage = self.Usage(
             usage_data.get('total_tokens', 0),
@@ -1922,14 +1989,8 @@ class CommonTranslator(InfererModule):
                 
                 # AI 断句逻辑：获取 original_region_count
                 if enable_ai_break:
-                    region_count = 1
-                    # 尝试从 text_regions 获取
-                    if text_regions and region_idx < len(text_regions):
-                        region = text_regions[region_idx]
-                        if hasattr(region, 'lines') and region.lines is not None:
-                            region_count = len(region.lines)
-                        elif isinstance(region, dict) and 'lines' in region:
-                            region_count = len(region['lines'])
+                    region = text_regions[region_idx] if (text_regions and region_idx < len(text_regions)) else None
+                    region_count = CommonTranslator._resolve_region_line_count(region) if region is not None else 1
                     
                     # 如果获取失败（比如纯文本模式下 text_regions 为空），回退到数换行符
                     if region_count == 1 and text:
@@ -1959,6 +2020,25 @@ class CommonTranslator(InfererModule):
             'text_regions': getattr(ctx, 'text_regions', []) if ctx else []
         }]
         return self._build_unified_user_prompt(batch_data, ctx, prev_context, retry_attempt, retry_reason, is_image_mode=False)
+
+    @staticmethod
+    def _resolve_region_line_count(region) -> int:
+        """获取文本块的原始行/列数；整块检测器仅产出 1 个框但提供 estimated_line_count 时优先使用估计值。"""
+        line_count = 1
+        if hasattr(region, 'lines') and region.lines is not None:
+            line_count = len(region.lines)
+        elif isinstance(region, dict) and 'lines' in region and region['lines'] is not None:
+            line_count = len(region['lines'])
+
+        if line_count <= 1:
+            est = (
+                region.get('estimated_line_count')
+                if isinstance(region, dict)
+                else getattr(region, 'estimated_line_count', None)
+            )
+            if isinstance(est, (int, float)) and int(est) > line_count:
+                line_count = int(est)
+        return max(1, int(line_count))
 
     def _validate_br_markers(self, translations: List[str], queries: List[str] = None, ctx=None, batch_indices: List[int] = None, batch_data: List = None, split_level: int = 0) -> bool:
         """
@@ -1997,39 +2077,31 @@ class CommonTranslator(InfererModule):
 
         # 提取每个翻译对应的区域数
         region_counts = []
-        single_region_indices = []  # 已确认是单区域（region_count < 2）的翻译下标
+        single_region_indices = []  # 已确认应严格按 N=1 清理断句标记的翻译下标
+
+        resolved_regions = []
         if ctx and hasattr(ctx, 'text_regions') and ctx.text_regions:
             for idx in range(len(translations)):
-                # 确定实际的region索引
-                if batch_indices and idx < len(batch_indices):
-                    region_idx = batch_indices[idx]
-                else:
-                    region_idx = idx
-
-                if region_idx < len(ctx.text_regions):
-                    region = ctx.text_regions[region_idx]
-                    region_count = len(region.lines) if hasattr(region, 'lines') else 1
-                    region_counts.append(region_count)
-                    if region_count < 2:
-                        single_region_indices.append(idx)
-                else:
-                    region_counts.append(1)  # 默认为1
+                region_idx = batch_indices[idx] if (batch_indices and idx < len(batch_indices)) else idx
+                resolved_regions.append(ctx.text_regions[region_idx] if region_idx < len(ctx.text_regions) else None)
         elif batch_data:
-            # HQ翻译器使用batch_data
+            # HQ翻译器使用batch_data（多页批次时按顺序展开）
+            batch_regions = [
+                region
+                for data in batch_data
+                if isinstance(data, dict)
+                for region in (data.get('text_regions') or [])
+            ]
             for idx in range(len(translations)):
-                region_idx = idx
-                for data in batch_data:
-                    if 'text_regions' in data and data['text_regions'] and region_idx < len(data['text_regions']):
-                        region = data['text_regions'][region_idx]
-                        region_count = len(region.lines) if hasattr(region, 'lines') else 1
-                        region_counts.append(region_count)
-                        if region_count < 2:
-                            single_region_indices.append(idx)
-                        break
-                else:
-                    region_counts.append(1)
+                resolved_regions.append(batch_regions[idx] if idx < len(batch_regions) else None)
         else:
-            region_counts = [1] * len(translations)  # 默认都为1
+            resolved_regions = [None] * len(translations)
+
+        for idx, region in enumerate(resolved_regions):
+            region_count = CommonTranslator._resolve_region_line_count(region) if region is not None else 1
+            region_counts.append(region_count)
+            if region_count < 2:
+                single_region_indices.append(idx)
 
         # 单区域清理（与「AI断句检查」开关无关，只依赖 AI 断句开启）：
         # 模型不遵守 N=1 规则返回 [BR]/<br>/【BR】 时，统一清理成单行，

@@ -92,6 +92,7 @@ class Detector(str, Enum):
     dbconvnext = "dbconvnext"
     ctd = "ctd"
     craft = "craft"
+    koharu_layout_highres = "koharu_layout_highres"
     # paddle = "paddle"  # 已移除（需要 rusty_manga_image_translator）
     none = "none"
 
@@ -121,9 +122,21 @@ class Ocr(str, Enum):
     paddleocr_latin = "paddleocr_latin"
     paddleocr_thai = "paddleocr_thai"
     paddleocr_vl = "paddleocr_vl"  # PaddleOCR-VL for Manga (VLM-based OCR)
-    hayai_ocr_v2 = "hayai_ocr_v2"  # Hayai OCR v2 crop-level VLM
+    hayai_ocr = "hayai_ocr"  # Hayai OCR v2.7 Supernova crop-level VLM
+    hayai_ocr_v2 = "hayai_ocr"  # Legacy enum alias; excluded from list(Ocr)
     openai_ocr = "openai_ocr"
     gemini_ocr = "gemini_ocr"
+
+    @classmethod
+    def _missing_(cls, value):
+        if value == "hayai_ocr_v2":
+            return cls.hayai_ocr
+        raise ValueError(f"{value} is not a valid {cls.__name__}")
+
+
+class TextColorMode(str, Enum):
+    image = "image"
+    ocr48px = "48px"
 
 class Translator(str, Enum):
     openai = "openai"
@@ -194,6 +207,8 @@ class RenderConfig(BaseModel):
     """Enable bubble-based English typesetting (balloon mask line breaking) and force horizontal rendering."""
     font_family: Optional[str] = None
     """Qt font family, optionally suffixed with ``::style``, used for rendering."""
+    outside_bubble_font_family: Optional[str] = None
+    """Optional Qt font family automatically applied to text regions detected outside speech bubbles."""
     font_color: Optional[str] = None
     """Overwrite the text fg/bg color detected by the OCR model. Use hex string without the "#" such as FFFFFF for a white foreground or FFFFFF:000000 to also have a black background around the text."""
     line_spacing: Optional[float] = None
@@ -208,6 +223,8 @@ class RenderConfig(BaseModel):
     """The layout mode to use for rendering. Options: 'smart_scaling', 'strict', 'balloon_fill'"""
     balloon_fill_mask_layout: bool = False
     """Lay out balloon-fill text against the bubble mask while preserving explicit line breaks."""
+    page_font_consistency: bool = False
+    """Unify dialogue font sizes across a page (Koharu-style page median anchor, per-line bubble fit, conjoined-bubble alignment, and collision guard)."""
     stroke_width: float = 0.07
     """Stroke/border width ratio relative to font size. Default is 0.07 (7%). Set to 0 to disable stroke."""
     enable_template_alignment: bool = False
@@ -270,7 +287,7 @@ class TranslatorConfig(BaseModel):
     target_lang: str = 'ENG' #todo: validate VALID_LANGUAGES #todo: convert to enum
     """Destination language"""
     keep_lang: str = 'none'
-    """After text merging, keep only regions detected as this source language for later processing. Filtered regions remain unchanged. Use 'none' to disable."""
+    """After text merging, keep only regions matching this source language's writing system for later processing. Filtered regions remain unchanged. Use 'none' to disable."""
     enable_streaming: bool = True
     """Enable unified streaming transport for supported AI translators."""
     no_text_lang_skip: bool = False
@@ -442,6 +459,19 @@ class OcrConfig(BaseModel):
     """Enable hybrid OCR mode, using a secondary OCR engine if the primary one fails."""
     secondary_ocr: Ocr = Ocr.ocr48px
     """Secondary OCR to use in hybrid mode."""
+    text_color_mode: TextColorMode = TextColorMode.image
+    """Text color and outline estimation backend: 'image' (pure pixel analysis) or '48px' (48px neural model)."""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _migrate_legacy_ocr_names(cls, data: Any):
+        if not isinstance(data, dict):
+            return data
+        normalized = dict(data)
+        for field_name in ("ocr", "secondary_ocr"):
+            if normalized.get(field_name) == "hayai_ocr_v2":
+                normalized[field_name] = Ocr.hayai_ocr.value
+        return normalized
     min_text_length: int = 0
     """Minimum text length of a text region"""
     ignore_bubble: float = 0.0

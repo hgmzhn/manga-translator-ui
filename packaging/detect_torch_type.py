@@ -4,6 +4,7 @@
 检测虚拟环境中安装的 PyTorch 版本类型（CPU/GPU）
 """
 
+import re
 import sys
 
 def detect_torch_type():
@@ -13,8 +14,16 @@ def detect_torch_type():
         
         # 检查是否是 AMD ROCm 版本
         if hasattr(torch.version, 'hip') and torch.version.hip:
-            # AMD ROCm PyTorch
-            return "AMD", f"rocm{torch.version.hip}" if torch.version.hip else "rocm"
+            # 优先从 torch.__version__ 提取真实 ROCm 版本（如 +rocm10.2.0），
+            # 避免把底层 HIP 版本号（如 7.17.26434）误当作 ROCm 版本。
+            match = re.search(
+                r'\+rocm([0-9]+(?:\.[0-9]+)*)',
+                str(getattr(torch, '__version__', '')),
+                re.IGNORECASE,
+            )
+            if match:
+                return "AMD", f"rocm{match.group(1)}"
+            return "AMD", f"hip{torch.version.hip}" if torch.version.hip else "rocm"
         
         # 检查是否支持 CUDA (NVIDIA)
         elif torch.cuda.is_available():
@@ -44,7 +53,7 @@ def get_dependency_group():
     if torch_type == "GPU":
         return "cuda12.6" if (variant or "").startswith("cu12") else "cuda13.0"
     elif torch_type == "AMD":
-        return "rocm7.2.1"
+        return "rocm10.2"
     elif torch_type == "Metal":
         return "metal"
     elif torch_type == "CPU":

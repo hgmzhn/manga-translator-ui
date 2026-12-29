@@ -222,6 +222,13 @@ class EditorControllerExportService:
                 )
             else:
                 self._export_service.delete_inpainted_image(source_path)
+            has_any_translation = any(
+                isinstance(r, dict) and str(r.get("translation") or "").strip()
+                for r in regions
+            )
+            if (mask is not None and bool(np.any(mask))) or has_any_translation:
+                if hasattr(self.model, "set_detect_only"):
+                    self.model.set_detect_only(False)
             document_service = getattr(self.controller, "document_service", None)
             if document_service is not None and hasattr(
                 document_service, "invalidate_prefetched_document"

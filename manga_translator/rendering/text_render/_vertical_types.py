@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Optional, Union
+from typing import Any, Optional, Union
 
 import numpy as np
 
@@ -22,6 +22,7 @@ class VerticalGlyphBase:
     advance_x: int
     glyph_left: float
     frame_width: int
+    path: Any = None
 
 
 @dataclass(frozen=True)

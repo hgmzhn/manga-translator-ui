@@ -37,7 +37,7 @@ Use this page when a rule must do more than change text: it also adjusts font si
 
 ### Style summary and filtering {#style-summary}
 
-- The “Rich Text Style” column button shows an abbreviation summary of the set fields: `B` bold, `I` italic, `U` underline, `ST` strikethrough, `C` color, `%` scale, `WH` width/height stretch, `S` font size, `F` font family, `O` stroke, `OS` outer stroke, `G` glow, `D` emphasis, `FA` force advance, `K` kerning, `PK` pre kerning, `LK` line kerning, `NK` next kerning, `XY/Rot` other transforms, `R` ruby, `T` TCY.
+- The “Rich Text Style” column button shows an abbreviation summary of the set fields: `B` bold, `I` italic, `U` underline, `ST` strikethrough, `C` color, `%` scale, `WH` width/height stretch, `S` font size, `F` font family, `O` stroke, `OS` outer stroke, `G` glow, `BL` blur, `BL°` blur direction, `D` emphasis, `FA` force advance, `K` kerning, `PK` pre kerning, `LK` line kerning, `NK` next kerning, `XY/Rot` other transforms, `R` ruby, `T` TCY.
 - The filter box “Type to filter by pattern / style / comment...” also matches the style JSON, so you can locate rules by typing a color value or a font size.
 
 ## Style fields {#style-fields}
@@ -68,7 +68,7 @@ Check the box to lay out the matched run horizontally inside vertical text, for 
 
 #### Ruby Text {#field-ruby}
 
-Enter ruby text and enable the field; the matched span is wrapped in a ruby node and the ruby text renders beside the annotated characters. An empty value is equivalent to no ruby.
+Enter ruby text and enable the field; the matched span is wrapped in a ruby node and the ruby text renders beside the annotated characters. An empty value is equivalent to no ruby. Body-style inheritance (`rubyInherit: true`) is enabled by default so ruby text inherits body stroke, glow, blur, and similar styles; you can toggle it per ruby node on the `R` row in the floating rich-text editor.
 
 #### Italic Angle {#field-italic}
 
@@ -109,6 +109,10 @@ Set the outer stroke color and width; the outer stroke sits farther out than Str
 #### Glow {#field-glow}
 
 Set the glow color and blur value to add a halo around matched text.
+
+#### Blur and Direction {#field-blur}
+
+Set the blur strength (`blur`, range `0–1`, Gaussian blur radius scaled relative to font size) and an optional direction angle (`blurAngle`, `0–360°`, producing a clear-to-blurred gradient along that direction). Style presets saved from the floating rich-text editor with “Radial” (`blurRadial`) or “Vertical Shake” (`blurMotion` / `blurMotionDistance`) also survive when loaded into a rule and take effect during rendering.
 
 #### Spacing {#field-kernings}
 

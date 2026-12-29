@@ -27,7 +27,7 @@ lastUpdated: true
 > GeForce 10 系必须使用 CUDA 12.6。RTX 50 系必须使用 CUDA 13.0；如当前驱动不支持，请先更新 NVIDIA 驱动。
 | AMD GPU | 仅 RX 7000/9000 系列（RDNA 3/4），ROCm 为实验性支持；RX 5000/6000 请使用 CPU 版 | — |
 
-> Windows AMD 可选择实验性的 AMD 发布便携包或通过维护脚本安装；两者均要求受支持的显卡、Radeon ROCm 7.2.1 和 AMD 26.2.2 驱动。ROCm 在 Windows 上仍属实验性路径。
+> Windows AMD 可选择实验性的 AMD 发布便携包或通过维护脚本安装；两者均要求受支持的显卡（RDNA 3 / 3.5 / 4）、ROCm 10.2 和 Windows 11 + AMD Adrenalin 26.11.2+ 驱动。ROCm 在 Windows 上仍属实验性路径。
 
 ## 安装前检查
 
@@ -42,7 +42,7 @@ lastUpdated: true
 | NVIDIA CUDA 13.0（源码开发默认） | `uv sync` | 默认 `cuda13.0`、`packaging` 与 `test` 组；PyTorch 使用 cu130 |
 | NVIDIA CUDA 12.6 | `uv sync --no-default-groups --group cuda12.6` | PyTorch 使用 cu126；与 CUDA 13.0 组位于同一源码分支 |
 | CPU | `uv sync --no-default-groups --group cpu` | CPU PyTorch 与 `onnxruntime` |
-| Linux AMD ROCm | `uv sync --no-default-groups --group rocm7.2.1` | 使用 ROCm 7.2 索引；Windows 安装器使用 ROCm 7.2.1 固定运行时 |
+| Linux AMD ROCm | `uv sync --no-default-groups --group rocm10.2` | 使用 PyTorch ROCm 10.2 索引；Windows 安装器从 AMD `whl-next` 索引按 GPU 架构安装对应 wheel |
 | macOS Apple Silicon | `uv sync --no-default-groups --group metal` | PyPI PyTorch/MPS；ONNX Runtime 仍为 CPU 版 |
 
 源码安装步骤：安装 Git、uv 和 Python 3.12 → `git clone https://github.com/hgmzhn/manga-translator-ui.git` 并进入仓库根目录 → 按上表执行对应的 `uv sync` 命令 → 用 `uv run --no-sync` 启动。`uv.lock` 已锁定版本，必要时用 `uv sync --locked` 校验一致性。
@@ -62,7 +62,7 @@ lastUpdated: true
 
 ## 安装脚本做了什么
 
-公共运行依赖在 `[project].dependencies`，硬件后端、打包和测试工具在 `[dependency-groups]`。`default-groups = ["cuda13.0", "packaging", "test"]` 使源码开发的 `uv sync` 默认采用 CUDA 13.0 并安装开发工具；安装器显式禁用默认组，只选择一个硬件组，因此不会检查 `test` 组。`conflicts` 声明 `cpu`、`cuda13.0`、`cuda12.6`、`rocm7.2.1`、`metal` 互斥。PyTorch/torchvision 按组绑定显式索引，两个 CUDA 组包含 `xformers`，Metal 不使用 CUDA 索引。
+公共运行依赖在 `[project].dependencies`，硬件后端、打包和测试工具在 `[dependency-groups]`。`default-groups = ["cuda13.0", "packaging", "test"]` 使源码开发的 `uv sync` 默认采用 CUDA 13.0 并安装开发工具；安装器显式禁用默认组，只选择一个硬件组，因此不会检查 `test` 组。`conflicts` 声明 `cpu`、`cuda13.0`、`cuda12.6`、`rocm10.2`、`metal` 互斥。PyTorch/torchvision 按组绑定显式索引，两个 CUDA 组包含 `xformers`，Metal 不使用 CUDA 索引。
 
 ```mermaid
 flowchart TD
@@ -71,7 +71,7 @@ flowchart TD
     C -->|cuda13.0| D["CUDA 13.0 + onnxruntime-gpu + xformers"]
     C -->|cuda12.6| E["CUDA 12.6 + onnxruntime-gpu + xformers"]
     C -->|cpu| F["CPU PyTorch + onnxruntime"]
-    C -->|rocm7.2.1| G["Linux ROCm 7.2 条件依赖 / Windows ROCm 7.2.1"]
+    C -->|rocm10.2| G["Linux ROCm 10.2 条件依赖 / Windows ROCm 10.2"]
     C -->|metal| H["macOS PyTorch MPS + CPU ONNX Runtime"]
     D --> I["公共运行依赖"]
     E --> I
@@ -86,7 +86,7 @@ flowchart TD
 
 - **CPU**：不需要 CUDA/ROCm，兼容性高但速度受 CPU/内存限制。
 - **NVIDIA GPU**：CUDA 13.0 组使用 `onnxruntime-gpu==1.28.0`；CUDA 12.6 组使用 `onnxruntime-gpu==1.26.0`，因为 PyPI 从 ONNX Runtime 1.27 起默认发布 CUDA 13 构建。两组分别匹配对应 CUDA 的 PyTorch 与 xformers；驱动需支持对应 CUDA。
-- **AMD ROCm**：Linux x86_64 由 `pytorch-rocm72` 提供；Windows AMD 由安装器先装 Radeon ROCm SDK、再装配套 PyTorch wheels，属实验性路径。
+- **AMD ROCm**：Linux x86_64 由 `pytorch-rocm102` 提供；Windows AMD 由安装器从 AMD `whl-next` 索引按检测到的 GPU `gfx` 架构安装对应 `device-<gfx>` PyTorch/Torchvision wheels（自动拉取 ROCm 10.2 运行时），属实验性路径。
 - **Metal**：Apple Silicon 使用 PyPI PyTorch/MPS，不装 CUDA、`onnxruntime-gpu` 或 `xformers`。
 
 不要在同一环境追加另一后端，或混用 `onnxruntime` 与 `onnxruntime-gpu`、不同 CUDA/ROCm 索引的 Torch。更换后端应新建环境或清理后按一组同步。

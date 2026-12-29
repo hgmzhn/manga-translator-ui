@@ -247,6 +247,11 @@ def register_font_file(path: str) -> list:
     original_names = []
     try:
         font_id = QFontDatabase.addApplicationFont(path)
+        if font_id < 0:
+            # Windows 下非系统 ANSI 代码页路径（如英文系统上的中文文件名、中文系统上的韩文文件名）
+            # 在 Qt offscreen/FreeType 路径打开可能失败，改为通过 Python Unicode 读取字节注册。
+            with open(path, 'rb') as font_file:
+                font_id = QFontDatabase.addApplicationFontFromData(font_file.read())
         families = list(QFontDatabase.applicationFontFamilies(font_id)) if font_id >= 0 else []
         if any(qt_family_is_ambiguous(name) for name in families):
             sanitized, original_names = _sanitized_font_bytes(path)

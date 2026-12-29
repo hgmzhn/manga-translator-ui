@@ -25,6 +25,7 @@ class FileItem:
     path: str  # 文件路径
     file_type: FileType  # 文件类型
     json_path: str | None = None  # JSON路径（如果是原图）
+    detect_only: bool = False  # 仅检测状态（有框无译文）
 
 
 class FileListModel:
@@ -66,12 +67,19 @@ class FileListModel:
         """Return the item with the same canonical path identity."""
         return self._path_index.get(canonical_path_key(file_path))
 
-    def mark_file_translated(self, file_path: str, json_path: str | None = None) -> bool:
-        """将已存在于模型中的文件标记为已翻译状态。"""
+    def mark_file_translated(
+        self,
+        file_path: str,
+        json_path: str | None = None,
+        *,
+        detect_only: bool = False,
+    ) -> bool:
+        """将已存在于模型中的文件标记为已翻译或已检测状态。"""
         item = self.get_file_item(file_path)
         if item is None:
             return False
         item.file_type = FileType.SOURCE
+        item.detect_only = bool(detect_only)
         if json_path:
             item.json_path = json_path
         elif not item.json_path:
@@ -81,13 +89,33 @@ class FileListModel:
     def replace_from_snapshot(self, snapshot) -> None:
         """用后台快照一次性替换编辑器列表，不在 GUI 线程读取元数据。"""
         self.clear()
+        detect_only_by_key: dict[str, bool] = {}
+
+        def _collect_nodes(nodes) -> None:
+            for node in nodes:
+                if getattr(node, "json_path", None):
+                    detect_only_by_key[canonical_path_key(node.path)] = bool(
+                        getattr(node, "detect_only", False)
+                    )
+                    if getattr(node, "source_path", None):
+                        detect_only_by_key[canonical_path_key(node.source_path)] = bool(
+                            getattr(node, "detect_only", False)
+                        )
+                children = getattr(node, "children", ())
+                if children:
+                    _collect_nodes(children)
+
+        _collect_nodes(getattr(snapshot, "roots", ()))
+
         for file_path in snapshot.editor_files:
             normalized = os.path.abspath(os.path.normpath(file_path))
             json_path = snapshot.json_by_file.get(normalized)
+            key = canonical_path_key(normalized)
             item = FileItem(
                 path=normalized,
                 file_type=FileType.SOURCE if json_path else FileType.UNTRANSLATED,
                 json_path=json_path,
+                detect_only=bool(detect_only_by_key.get(key, False)) if json_path else False,
             )
             self.files.append(item)
-            self._path_index[canonical_path_key(normalized)] = item
+            self._path_index[key] = item

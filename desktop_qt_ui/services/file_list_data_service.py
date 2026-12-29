@@ -44,6 +44,7 @@ class FileCatalogNode:
     mtime_ns: int = 0
     size: int = 0
     output_path: Optional[str] = None
+    detect_only: bool = False
 
     @property
     def name(self) -> str:
@@ -52,6 +53,29 @@ class FileCatalogNode:
     @property
     def thumbnail_key(self) -> tuple[str, int, int]:
         return canonical_path_key(self.path), self.mtime_ns, self.size
+
+
+_DETECT_ONLY_FLAG_RE = re.compile(r'"detect_only"\s*:\s*true\b')
+
+
+def is_detect_only_json(json_path: Optional[str]) -> bool:
+    """Fast check whether a translation JSON file represents a detect-only draft."""
+    if not json_path or not os.path.isfile(json_path):
+        return False
+    try:
+        file_size = os.path.getsize(json_path)
+        with open(json_path, "rb") as handle:
+            head = handle.read(4096)
+            if _DETECT_ONLY_FLAG_RE.search(head.decode("utf-8", errors="ignore")):
+                return True
+            if file_size > 4096:
+                handle.seek(max(0, file_size - 8192))
+                tail = handle.read(8192)
+                if _DETECT_ONLY_FLAG_RE.search(tail.decode("utf-8", errors="ignore")):
+                    return True
+    except OSError:
+        return False
+    return False
 
 
 @dataclass(frozen=True, slots=True)
@@ -151,8 +175,9 @@ class FileCatalogSnapshot:
         *,
         json_path: Optional[str] = None,
         output_path: Optional[str] = None,
+        detect_only: Optional[bool] = None,
     ) -> "FileCatalogSnapshot":
-        """在不重新扫描磁盘的情况下，基于路径坐标索引 O(depth) 增量更新单个图片的已翻译元数据。"""
+        """在不重新扫描磁盘的情况下，基于路径坐标索引 O(depth) 增量更新单个图片的已翻译/已检测元数据。"""
         if not source_path or not self.roots:
             return self
 
@@ -163,8 +188,13 @@ class FileCatalogSnapshot:
             return self
 
         norm_json = os.path.abspath(os.path.normpath(json_path)) if json_path else None
+        resolved_detect_only = (
+            bool(detect_only)
+            if detect_only is not None
+            else (is_detect_only_json(norm_json) if norm_json else False)
+        )
         norm_output = None
-        if output_path:
+        if output_path and not resolved_detect_only:
             ext = os.path.splitext(output_path)[1].lower()
             if ext in SUPPORTED_IMAGE_EXTENSIONS:
                 norm_output = os.path.abspath(os.path.normpath(output_path))
@@ -176,9 +206,14 @@ class FileCatalogSnapshot:
         ) -> tuple[FileCatalogNode, bool]:
             if not rel_coord:
                 new_json = norm_json or node.json_path
-                new_output = norm_output or node.output_path
+                new_output = None if resolved_detect_only else (norm_output or node.output_path)
+                new_detect_only = resolved_detect_only if new_json else False
                 matched_paths.append((node.path, node.source_path))
-                if new_json == node.json_path and new_output == node.output_path:
+                if (
+                    new_json == node.json_path
+                    and new_output == node.output_path
+                    and new_detect_only == node.detect_only
+                ):
                     return node, False
                 return (
                     FileCatalogNode(
@@ -192,6 +227,7 @@ class FileCatalogSnapshot:
                         mtime_ns=node.mtime_ns,
                         size=node.size,
                         output_path=new_output,
+                        detect_only=new_detect_only,
                     ),
                     True,
                 )
@@ -217,6 +253,7 @@ class FileCatalogSnapshot:
                     mtime_ns=node.mtime_ns,
                     size=node.size,
                     output_path=node.output_path,
+                    detect_only=node.detect_only,
                 ),
                 True,
             )
@@ -459,9 +496,12 @@ class _CatalogBuilder:
         kind = KIND_ARCHIVE if extension in SUPPORTED_ARCHIVE_EXTENSIONS else KIND_IMAGE
         source_path: Optional[str] = None
         json_path: Optional[str] = None
+        detect_only = False
         if kind == KIND_IMAGE:
             source_path = self._resolve_source_path(normalized)
             json_path = self._find_json_path(source_path)
+            if json_path:
+                detect_only = is_detect_only_json(json_path)
             self.image_files.append(normalized)
             editor_key = canonical_path_key(source_path)
             if editor_key not in self._seen_editor_files:
@@ -483,6 +523,7 @@ class _CatalogBuilder:
             source_root=source_root,
             mtime_ns=mtime_ns,
             size=size,
+            detect_only=detect_only,
         )
 
     def _load_translation_map(self, folder_path: str) -> dict[str, str]:

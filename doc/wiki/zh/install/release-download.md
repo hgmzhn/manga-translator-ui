@@ -13,15 +13,15 @@ lastUpdated: true
 
 ## 当前发布包如何生成
 
-版本标签触发 `.github/workflows/build-and-release.yml` 后，发布流程会分别构建 CPU、CUDA 13.0、CUDA 12.6 和 ROCm 7.2.1 四种便携包：
+版本标签触发 `.github/workflows/build-and-release.yml` 后，发布流程会分别构建 CPU、CUDA 13.0、CUDA 12.6 和 ROCm 10.2 四种便携包：
 
 1. CI 先从 `portable` 标签下载 `manga-translator-ui-portable.7z`；这个便携基础包已包含 Python 3.12、uv 和 `PortableGit`，随后再覆盖为当前标签的代码。`PortableGit` 会从基础包保留下来，不会在每次版本构建时重复下载。
 2. 从已锁定的 `uv.lock` 导出对应依赖组，把依赖直接安装进包内的 `packaging/python`。
-3. ROCm 7.2.1 包单独安装 Windows Radeon ROCm 7.2.1 SDK 和配套 PyTorch；`cuda13.0` 依赖组使用 PyTorch cu130，`cuda12.6` 依赖组使用 PyTorch cu126。
+3. ROCm 10.2 包单独从 AMD 官方 `whl-next` 索引安装 Windows ROCm 10.2 PyTorch/Torchvision（内置消费级 RDNA 3 / 3.5 / 4 `device-gfx*` 目标）；`cuda13.0` 依赖组使用 PyTorch cu130，`cuda12.6` 依赖组使用 PyTorch cu126。
 4. 把模型文件放进包内，执行 PyQt6、PyTorch、ONNX Runtime 冒烟检查。
 5. 使用 7-Zip 按约 1990 MiB 分卷，上传全部分卷到对应版本的 GitHub Release。
 
-> 仓库中的 `packaging/build_packages.py` 和 PyInstaller spec 仍可用于本地构建，但当前 GitHub Release 的 CPU、CUDA 13.0、CUDA 12.6、ROCm 7.2.1 下载附件走的是上述“便携 Python + 已安装依赖”流程，所以发布包里没有 `app.exe` 属于正常现象。
+> 仓库中的 `packaging/build_packages.py` 和 PyInstaller spec 仍可用于本地构建，但当前 GitHub Release 的 CPU、CUDA 13.0、CUDA 12.6、ROCm 10.2 下载附件走的是上述“便携 Python + 已安装依赖”流程，所以发布包里没有 `app.exe` 属于正常现象。
 
 ## 下载与选择版本
 
@@ -32,9 +32,9 @@ lastUpdated: true
 | `manga-translator-cpu-vX.Y.Z.7z.*` | 所有 Windows x64 电脑；无独显或不确定兼容性时选它 | CPU PyTorch / ONNX Runtime |
 | `manga-translator-cuda13.0-vX.Y.Z.7z.*` | RTX 50 系必须选择；其他支持 CUDA 13.0 的 NVIDIA 显卡也可使用 | CUDA 13.0 / PyTorch cu130 |
 | `manga-translator-cuda12.6-vX.Y.Z.7z.*` | GeForce 10 系必须选择；RTX 50 系不能使用 | CUDA 12.6 / PyTorch cu126 |
-| `manga-translator-rocm7.2.1-vX.Y.Z.7z.*` | 受 Windows ROCm 支持的 AMD 显卡 | 实验性 Radeon ROCm 7.2.1；要求 AMD 26.2.2 驱动 |
+| `manga-translator-rocm10.2-vX.Y.Z.7z.*` | 受 Windows ROCm 支持的 AMD 显卡（RDNA 3 / 3.5 / 4） | 实验性 AMD ROCm 10.2；要求 Windows 11 + AMD Adrenalin 26.11.2+ 驱动 |
 
-ROCm 7.2.1 包只适用于其支持范围内的 AMD 显卡。无法确认兼容性时先使用 CPU 包；不要把不同运行时的分卷混在一起。
+ROCm 10.2 包只适用于其支持范围内的 AMD 显卡。无法确认兼容性时先使用 CPU 包；不要把不同运行时的分卷混在一起。
 
 > CUDA 13.0 已不支持 Turing 之前的 NVIDIA 架构。GeForce 10 系强制选择 CUDA 12.6；非 RTX 50 系显卡无法读取计算能力时也会保守回退到 CUDA 12.6。
 
@@ -67,7 +67,7 @@ ROCm 7.2.1 包只适用于其支持范围内的 AMD 显卡。无法确认兼容�
 - **无法解压**：确认同一版本、同一硬件前缀的所有分卷都已下载完成，并从 `.001` 开始解压。
 - **双击后闪退**：先安装 x64 Visual C++ 运行库，确认杀毒软件没有隔离脚本、DLL 或 Python 文件，再运行 `Win-Install-or-Update.bat` 检查环境。
 - **NVIDIA 版无法加载 GPU**：更新显卡驱动并确认其支持所选包的 CUDA 版本；仍失败时改用 CPU 包。
-- **AMD 版无法加载 PyTorch**：确认显卡在 Windows ROCm 7.2.1 支持范围内并安装 AMD 26.2.2 驱动；不兼容时改用 CPU 包。
+- **AMD 版无法加载 PyTorch**：确认显卡在 Windows ROCm 10.2（RDNA 3 / 3.5 / 4）支持范围内并安装 Windows 11 + AMD Adrenalin 26.11.2+ 驱动；不兼容时改用 CPU 包。
 
 ## 关联页面
 

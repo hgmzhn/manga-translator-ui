@@ -21,8 +21,13 @@ from .text_render import (
     get_string_width,
     select_hyphenator,
 )
-from .chinese_linebreak import append_chinese_linebreak_debug_record, layout_chinese_cjk
+from .chinese_linebreak import (
+    append_chinese_linebreak_debug_record,
+    is_chinese_linebreak_debug_recording,
+    layout_chinese_cjk,
+)
 from ..utils.log import get_logger
+from ..utils.textblock import resolve_effective_region_line_count
 from ..config import Config
 
 logger = get_logger('render')
@@ -283,12 +288,52 @@ def _current_region_direction_mismatch(region: Any) -> bool:
 
 
 def should_force_no_wrap_single_region(region: Any) -> bool:
-    return bool(
-        region is not None
-        and hasattr(region, "lines")
-        and len(region.lines) == 1
-        and not _current_region_direction_mismatch(region)
+    if region is None or not hasattr(region, "lines") or len(region.lines) != 1:
+        return False
+    if resolve_effective_region_line_count(region) > 1:
+        return False
+    return not _current_region_direction_mismatch(region)
+
+
+def _should_relax_block_box_no_wrap(
+    region: Any,
+    clean_text: str,
+    font_size: int,
+    horizontal: bool,
+    bw: float,
+    bh: float,
+    config: Any = None,
+    letter_spacing_multiplier: float = 1.0,
+) -> bool:
+    """整块检测框（is_block_box）的无 [BR] 译文兜底：
+    当强行排单行会导致长边/短边比例严重失衡（短边足以容纳 >=2 行/列）时放行自动换行，
+    避免漏断句的长译文被硬压成极细单列。
+    """
+    if region is None or not bool(getattr(region, "is_block_box", False)):
+        return False
+    if not clean_text or len(clean_text.strip()) < 4:
+        return False
+    if bw <= 0 or bh <= 0:
+        return False
+    _, req_w, req_h = _measure_unwrapped_required_size(
+        clean_text,
+        max(8, int(font_size)),
+        horizontal,
+        config=config,
+        letter_spacing_multiplier=letter_spacing_multiplier,
     )
+    if req_w <= 0 or req_h <= 0:
+        return False
+    if horizontal:
+        req_along, req_cross = float(req_w), float(req_h)
+        along_box, cross_box = float(bw), float(bh)
+    else:
+        req_along, req_cross = float(req_h), float(req_w)
+        along_box, cross_box = float(bh), float(bw)
+    if req_cross <= 0 or along_box <= 0:
+        return False
+    single_line_waste_ratio = (req_along / req_cross) * (cross_box / along_box)
+    return single_line_waste_ratio >= 2.2
 
 # ---------------------------------------------------------------------------
 # 竖排换行引擎（完全内嵌，不依赖 text_render.calc_vertical）
@@ -1517,7 +1562,7 @@ def solve_no_br_layout(
     initial_font = current_font
 
     def finish(result: NoBrLayoutResult, reason: str) -> NoBrLayoutResult:
-        if semantic_debug:
+        if semantic_debug and is_chinese_linebreak_debug_recording(config):
             expected_segments = (
                 int(debug_expected_segments)
                 if isinstance(debug_expected_segments, (int, float)) and debug_expected_segments > 0
@@ -1551,6 +1596,18 @@ def solve_no_br_layout(
                 },
             )
         return result
+
+    if force_no_wrap_single_region and _should_relax_block_box_no_wrap(
+        current_region,
+        clean_text,
+        current_font,
+        horizontal,
+        bw,
+        bh,
+        config=config,
+        letter_spacing_multiplier=letter_spacing_multiplier,
+    ):
+        force_no_wrap_single_region = False
 
     if force_no_wrap_single_region:
         current_font = max(safe_min_font, min(int(seed_font_size), safe_max_font))

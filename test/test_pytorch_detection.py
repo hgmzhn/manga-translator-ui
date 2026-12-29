@@ -73,3 +73,63 @@ def test_official_pytorch_index_url_requires_exact_https_hostname():
     assert not launch.is_official_pytorch_index_url(
         "https://download.pytorch.org@evil.example/whl/cu130"
     )
+
+
+def test_rocm_version_formatting_distinguishes_rocm_and_hip():
+    launch = load_launch("launch_rocm_format_test")
+
+    assert launch.extract_rocm_version("2.15.0+rocm10.2.0") == "10.2.0"
+    assert launch.extract_rocm_version("2.15.0+rocm10.2.0 (HIP 7.17.26434)") == "10.2.0"
+    assert launch.extract_rocm_version("2.9.1+rocm7.2.1") == "7.2.1"
+    assert launch.extract_rocm_version("2.15.0+cpu") is None
+
+    assert (
+        launch.format_rocm_pytorch_detail("2.15.0+rocm10.2.0", "7.17.26434")
+        == "ROCm 10.2.0 / HIP 7.17.26434"
+    )
+    assert launch.format_rocm_pytorch_detail("2.15.0", "7.17.26434") == "HIP 7.17.26434"
+    assert launch.format_rocm_pytorch_detail("2.15.0+rocm10.2.0", "10.2.0") == "ROCm 10.2.0"
+
+    assert launch.is_rocm102_version("2.15.0+rocm10.2.0 (HIP 7.17.26434)")
+    assert launch.is_rocm102_version("2.15.0+rocm10.2")
+    assert not launch.is_rocm102_version("2.9.1+rocm7.2.1 (HIP 7.2.53211)")
+    assert not launch.is_rocm102_version("2.16.0+rocm10.20.0 (HIP 8.0)")
+
+
+def test_detect_torch_type_script_prefers_rocm_version_from_torch_version(monkeypatch):
+    spec = importlib.util.spec_from_file_location(
+        "detect_torch_type_rocm_test", ROOT / "packaging" / "detect_torch_type.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+
+    fake_torch = type(
+        "FakeTorch",
+        (),
+        {
+            "__version__": "2.15.0+rocm10.2.0",
+            "version": type("V", (), {"hip": "7.17.26434", "cuda": None})(),
+            "cuda": type("C", (), {"is_available": staticmethod(lambda: True)})(),
+            "backends": type("B", (), {"mps": type("M", (), {"is_available": staticmethod(lambda: False)})()})(),
+        },
+    )()
+    monkeypatch.setitem(__import__("sys").modules, "torch", fake_torch)
+
+    assert module.detect_torch_type() == ("AMD", "rocm10.2.0")
+    assert module.get_dependency_group() == "rocm10.2"
+
+    fake_torch_hip_only = type(
+        "FakeTorchHipOnly",
+        (),
+        {
+            "__version__": "2.15.0",
+            "version": type("V", (), {"hip": "7.17.26434", "cuda": None})(),
+            "cuda": type("C", (), {"is_available": staticmethod(lambda: True)})(),
+            "backends": type("B", (), {"mps": type("M", (), {"is_available": staticmethod(lambda: False)})()})(),
+        },
+    )()
+    monkeypatch.setitem(__import__("sys").modules, "torch", fake_torch_hip_only)
+
+    assert module.detect_torch_type() == ("AMD", "hip7.17.26434")
+    assert module.get_dependency_group() == "rocm10.2"

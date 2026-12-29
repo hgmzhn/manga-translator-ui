@@ -355,6 +355,12 @@ class EditorModel(QObject):
     def get_paste_overlays(self) -> List[Dict[str, Any]]:
         return self.session.get_paste_overlays()
 
+    def is_detect_only(self) -> bool:
+        return self.session.is_detect_only()
+
+    def set_detect_only(self, value: bool) -> None:
+        self.session.set_detect_only(value)
+
     def set_paste_overlays(self, overlays: List[Dict[str, Any]]) -> None:
         """规范化并整表替换贴片列表；变化时广播 paste_overlays_changed。"""
         if self.session.set_paste_overlays(overlays):

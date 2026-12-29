@@ -164,6 +164,7 @@ class Model48pxCTCOCR(OfflineOCR):
                         cur_region.bg_r = 255
                         cur_region.bg_g = 255
                         cur_region.bg_b = 255
+                        cur_region._has_native_color = False
                     else:
                         cur_region.text.append('')
                         cur_region.update_font_colors(np.array([0, 0, 0]), np.array([255, 255, 255]))
@@ -186,6 +187,7 @@ class Model48pxCTCOCR(OfflineOCR):
                     cur_region.bg_r = br
                     cur_region.bg_g = bg
                     cur_region.bg_b = bb
+                    cur_region._has_native_color = True
                 else:
                     cur_region.text.append(txt)
                     cur_region.update_font_colors(np.array([fr, fg, fb]), np.array([br, bg, bb]))
@@ -584,7 +586,7 @@ def test_inference():
         for chid in pred_chars_index:
             ch = dictionary[chid]
             if ch == '<SP>':
-                ch == ' '
+                ch = ' '
             seq.append(ch)
         print(''.join(seq))
 

@@ -445,14 +445,31 @@ class ExportService:
                 target_data["last_export_dir"] = existing_export_dir
                 self.logger.info(f"Preserving existing export directory: {existing_export_dir}")
 
+        # 保留“仅检测”阶段缓存的原始笔画掩码、气泡掩码与分镜框，避免编辑器修框保存时丢失
+        for cache_key in ("detect_mask_raw", "detect_bubble_mask", "detect_panels"):
+            if cache_key not in target_data and existing_image_data.get(cache_key) is not None:
+                target_data[cache_key] = existing_image_data[cache_key]
+
+        if existing_image_data.get("detect_only") and not target_data.get("mask_raw"):
+            regions = target_data.get("regions") or []
+            has_any_translation = any(
+                isinstance(r, dict) and str(r.get("translation") or "").strip()
+                for r in regions
+            )
+            if not has_any_translation:
+                target_data["detect_only"] = True
+                target_data["skip_font_scaling"] = False
+
     def _normalize_regions_for_backend(
         self,
         regions_data: List[Dict[str, Any]],
         config: Optional[Dict[str, Any]] = None,
+        *,
+        fill_default_font_family: bool = True,
     ) -> List[Dict[str, Any]]:
         """把编辑器 region 规整为 load_text 兼容的字典列表（lines 形状、颜色、方向等）。"""
         default_region_font_family = ""
-        if config:
+        if fill_default_font_family and config:
             render_config = config.get("render", {})
             default_region_font_family = render_config.get("font_family") or ""
 
@@ -658,11 +675,34 @@ class ExportService:
         paste_overlays: Optional[List[Dict[str, Any]]] = None,
     ):
         """保存区域数据到JSON文件的内部实现"""
-        save_data = self._normalize_regions_for_backend(regions_data, config)
+        existing_image_data = (
+            self._read_existing_image_data(json_path, image_key)
+            if preserve_existing_preprocess_flags
+            else {}
+        )
+        has_effective_mask = mask is not None and bool(np.any(mask))
+        is_detect_only_draft = bool(
+            preserve_existing_preprocess_flags
+            and existing_image_data.get("detect_only")
+            and not has_effective_mask
+            and not any(
+                isinstance(r, dict) and str(r.get("translation") or "").strip()
+                for r in (regions_data or [])
+            )
+        )
+        save_data = self._normalize_regions_for_backend(
+            regions_data,
+            config,
+            fill_default_font_family=not is_detect_only_draft,
+        )
 
         # load_text模式期望的格式：字典，键为图片路径，值为包含regions的字典
         # image_key 由调用方传入（可以是完整路径或文件名）
-        formatted_data = {image_key: {"regions": save_data}}
+        formatted_data = (
+            {image_key: {"detect_only": True, "regions": save_data}}
+            if is_detect_only_draft
+            else {image_key: {"regions": save_data}}
+        )
 
         # 添加超分和上色配置信息
         if config:
@@ -683,19 +723,13 @@ class ExportService:
                 formatted_data[image_key]["colorizer"] = colorizer
                 self.logger.info(f"Recording colorization information in JSON: colorizer={colorizer}")
 
-        if preserve_existing_preprocess_flags:
-            existing_image_data = self._read_existing_image_data(json_path, image_key)
-            self._preserve_existing_preprocess_flags(
-                formatted_data[image_key], existing_image_data
-            )
-
         if last_export_dir:
             formatted_data[image_key]["last_export_dir"] = os.path.normpath(
                 last_export_dir
             )
 
-        # 如果有蒙版数据，则添加到JSON中
-        if mask is not None:
+        # 如果有蒙版数据，则添加到JSON中（仅检测草稿且蒙版为空时不写入空 mask_raw，避免误触发修补）
+        if mask is not None and (has_effective_mask or not is_detect_only_draft):
             self.logger.info("Including precomputed mask (edited refined mask) in exported JSON.")
             # 使用base64编码保存蒙版，避免JSON文件过大
             import base64
@@ -710,6 +744,12 @@ class ExportService:
             )
             self.logger.info(
                 "Mask saved as base64 and marked as refined; backend will skip mask refinement"
+            )
+
+        # 必须在写入 mask_raw 之后再决定是否保留 detect_only，防止涂蒙版后保存仍残留 detect_only: true
+        if preserve_existing_preprocess_flags:
+            self._preserve_existing_preprocess_flags(
+                formatted_data[image_key], existing_image_data
             )
         if skip_text_replacements:
             formatted_data[image_key]["skip_text_replacements"] = True

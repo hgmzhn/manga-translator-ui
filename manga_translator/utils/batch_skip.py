@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from ..config import Translator
+from ..workflow_stages import WorkflowMode, resolve_workflow_plan
 from .generic import Context
 from .path_manager import (
     find_json_path,
@@ -71,7 +72,9 @@ def _skip_decision(
     if not save_info or save_info.get("overwrite", True):
         return None
 
-    if translator.translate_json_only:
+    workflow = resolve_workflow_plan(translator)
+
+    if workflow.mode is WorkflowMode.TRANSLATE_JSON_ONLY:
         required_path = get_original_txt_path(image_path, create_dir=False)
         if not os.path.exists(required_path):
             return SkipDecision(
@@ -81,7 +84,7 @@ def _skip_decision(
             )
         return None
 
-    if translator.template and translator.save_text:
+    if workflow.template_export_only:
         output_path = get_original_txt_path(image_path, create_dir=False)
         if os.path.exists(output_path):
             return SkipDecision(
@@ -91,7 +94,7 @@ def _skip_decision(
             )
         return None
 
-    if translator.generate_and_export:
+    if workflow.mode is WorkflowMode.EXPORT_TRANSLATION:
         output_path = get_translated_txt_path(image_path, create_dir=False)
         if os.path.exists(output_path):
             return SkipDecision(
@@ -101,17 +104,23 @@ def _skip_decision(
             )
         return None
 
+    if workflow.mode is WorkflowMode.DETECT_ONLY:
+        existing_json = find_json_path(image_path)
+        if existing_json and os.path.exists(existing_json):
+            return SkipDecision(
+                reason="existing_detected_json",
+                message=f"Detection JSON already exists: {os.path.basename(existing_json)}",
+                output_path=image_path,
+            )
+        return None
+
     output_path = translator._calculate_output_path(image_path, save_info)
     if not os.path.exists(output_path):
         return None
 
     translator_type = getattr(getattr(config, "translator", None), "translator", None)
     context_eligible = (
-        not translator.load_text
-        and not translator.colorize_only
-        and not translator.upscale_only
-        and not translator.inpaint_only
-        and not translator.replace_translation
+        workflow.context_eligible_on_skip
         and translator_type
         in {
             Translator.openai,

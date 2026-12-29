@@ -58,11 +58,6 @@ def test_paddleocr_vl_16_uses_native_transformers_loader(monkeypatch, tmp_path):
     )
 
     ocr = ModelPaddleOCRVL.__new__(ModelPaddleOCRVL)
-
-    async def skip_color_model(_device):
-        pass
-
-    ocr._load_color_model = skip_color_model
     asyncio.run(ocr._load("cpu"))
 
     expected_path = tmp_path / "ocr" / "PaddleOCR-VL-1.6"
@@ -101,12 +96,7 @@ def test_paddleocr_vl_recognition_keeps_native_vertical_crop():
         seen["recognition"] = region.copy()
         return "お・・・"
 
-    def estimate_colors(source_image, _q, direction):
-        seen["color_source"] = source_image
-        seen["color_direction"] = direction
-
     ocr._recognize_single = recognize
-    ocr._estimate_colors_48px = estimate_colors
     ocr._cleanup_ocr_memory = lambda *_args: None
 
     result = asyncio.run(ocr._infer(
@@ -116,6 +106,7 @@ def test_paddleocr_vl_recognition_keeps_native_vertical_crop():
     ))
 
     assert np.array_equal(seen["recognition"], image)
-    assert seen["color_source"] is image
-    assert seen["color_direction"] == "v"
+    assert result[0].assigned_direction == "v"
     assert result[0].text == "お・・・"
+    assert (result[0].fg_r, result[0].fg_g, result[0].fg_b) == (0, 0, 0)
+    assert (result[0].bg_r, result[0].bg_g, result[0].bg_b) == (255, 255, 255)

@@ -1,4 +1,14 @@
-from PyQt6.QtWidgets import QGridLayout, QHBoxLayout, QVBoxLayout, QWidget
+from PyQt6.QtGui import QKeySequence
+from PyQt6.QtWidgets import (
+    QApplication,
+    QGridLayout,
+    QHBoxLayout,
+    QLineEdit,
+    QPlainTextEdit,
+    QTextEdit,
+    QVBoxLayout,
+    QWidget,
+)
 from qfluentwidgets import (
     BodyLabel,
     CaptionLabel,
@@ -10,11 +20,33 @@ from qfluentwidgets import (
     FluentIcon as FIF,
 )
 
+from manga_translator.workflow_stages import WORKFLOW_SPECS
 from ui.widgets.file_workspace import FileWorkspace
 
 
+class _TranslationPage(QWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._paste_handler = None
+
+    def set_paste_handler(self, handler) -> None:
+        self._paste_handler = handler
+
+    def keyPressEvent(self, event):
+        focused = QApplication.focusWidget()
+        if (
+            self._paste_handler is not None
+            and event.matches(QKeySequence.StandardKey.Paste)
+            and not isinstance(focused, (QLineEdit, QTextEdit, QPlainTextEdit))
+            and self._paste_handler()
+        ):
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+
 def create_translation_page(self) -> QWidget:
-    page = QWidget()
+    page = _TranslationPage()
     page_layout = QVBoxLayout(page)
     page_layout.setContentsMargins(12, 10, 12, 8)
     page_layout.setSpacing(8)
@@ -59,6 +91,7 @@ def create_translation_page(self) -> QWidget:
         translate=self._t,
     )
     self.file_list = self.file_workspace
+    page.set_paste_handler(self.file_workspace.paste_paths_from_clipboard)
     input_layout.addWidget(self.file_workspace, 1)
     page_layout.addWidget(input_card, 1)
 
@@ -84,17 +117,9 @@ def create_translation_page(self) -> QWidget:
     self.workflow_mode_label = CaptionLabel(self._t("Translation Workflow Mode:"))
     task_layout.addWidget(self.workflow_mode_label, 2, 0)
     self.workflow_mode_combo = ComboBox()
-    self.workflow_mode_combo.addItems([
-        self._t("Normal Translation"),
-        self._t("Export Translation"),
-        self._t("Export Original Text"),
-        self._t("Translate JSON Only"),
-        self._t("Import Translation and Render"),
-        self._t("Colorize Only"),
-        self._t("Upscale Only"),
-        self._t("Inpaint Only"),
-        self._t("Replace Translation"),
-    ])
+    self.workflow_mode_combo.addItems(
+        [self._t(spec.label_key) for spec in WORKFLOW_SPECS]
+    )
     task_layout.addWidget(self.workflow_mode_combo, 2, 1, 1, 2)
     self.workflow_mode_hint_label = CaptionLabel(
         self._t("Choose translation workflow mode before starting the task.")

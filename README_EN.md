@@ -17,6 +17,7 @@
 [![Model](https://img.shields.io/badge/Model-MangaJaNai-orange)](https://github.com/the-database/MangaJaNai)
 [![Model](https://img.shields.io/badge/Model-YSG-orange)](https://github.com/lhj5426/YSG)
 [![Model](https://img.shields.io/badge/Model-MangaLens%20Bubble%20Segmentation-orange?logo=huggingface)](https://huggingface.co/huyvux3005/manga109-segmentation-bubble)
+[![Model](https://img.shields.io/badge/Model-Koharu%20Layout%20HighRes-orange?logo=huggingface)](https://huggingface.co/mayocream/koharu-layout-highres)
 [![OCR](https://img.shields.io/badge/OCR-PaddleOCR-blue)](https://github.com/PaddlePaddle/PaddleOCR)
 [![OCR](https://img.shields.io/badge/OCR-MangaOCR-blue)](https://github.com/kha-white/manga-ocr)
 [![OCR](https://img.shields.io/badge/OCR-PaddleOCR--VL--1.5-blue)](https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.5)
@@ -105,10 +106,11 @@ If this tool has helped you, you can **[support the author](#support-author)**! 
 - 📐 **Text editing** - Edit translations and adjust size, color, stroke, and spacing per box
 - 🖌️ **Mask editing** - Includes brush, eraser, and clone-stamp tools
 - 🔍 **Original comparison** - Compare the edited page side by side with the original
+- 📜 **Long-strip mode & high-visibility review** - One-click fit-width-top browsing with vertical wheel scrolling; “Detected” and “Show Boxes Only” modes render high-visibility boxes with an outer locator ring for tiny detections
 - 📏 **Multi-selection layout** - Align text boxes and distribute spacing
 - ⏪ **Undo / redo** - Maintains a complete operation history
-- ⌨️ **Keyboard shortcuts** - `A/D` navigate images, `V` toggles selected text boxes between horizontal and vertical, `1/2/3` switch the Mask/Paint/Clone Stamp tabs, `Q/W/E` choose the three tools on the current tab, `Ctrl+A` selects all regions, `Ctrl+S` saves project data, `Ctrl+Q` exports the image, and `Ctrl+Shift+R` shows/hides the floating rich-text editor
-- 🖱️ **Mouse-wheel shortcuts** - Resize text boxes and brushes with modifier keys
+- ⌨️ **Keyboard shortcuts** - `A/D` navigate images, `V` toggles selected text boxes between horizontal and vertical, `1/2/3` switch the Mask/Paint/Clone Stamp tabs, `Q/W/E` choose the three tools on the current tab, `Space + Left-click drag` pans the canvas, `Ctrl+A` selects all regions, `Ctrl+S` saves project data, `Ctrl+Q` exports the image, and `Ctrl+Shift+R` shows/hides the floating rich-text editor
+- 🖱️ **Mouse-wheel shortcuts** - `Ctrl+wheel` resizes selected text-box fonts, `Shift+wheel` adjusts brush/eraser size, and `Alt+wheel` scrolls vertically (or zooms in Long-Strip Mode)
 
 ### Batch and Automation
 
@@ -238,6 +240,7 @@ uv run --no-sync python -m manga_translator --help
 - [the-database/MangaJaNai](https://github.com/the-database/MangaJaNai) — MangaJaNai / IllustrationJaNai super-resolution models
 - [lhj5426/YSG](https://github.com/lhj5426/YSG) — model support
 - [huyvux3005/manga109-segmentation-bubble](https://huggingface.co/huyvux3005/manga109-segmentation-bubble) — MangaLens Bubble Segmentation model
+- [mayocream/koharu-layout-highres](https://huggingface.co/mayocream/koharu-layout-highres) — Koharu Layout HighRes manga layout and text instance segmentation model
 - [PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR) — OCR model support
 - [kha-white/manga-ocr](https://github.com/kha-white/manga-ocr) — MangaOCR model support
 - [PaddlePaddle/PaddleOCR-VL-1.5](https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.5) — official PaddleOCR-VL-1.5 model page
