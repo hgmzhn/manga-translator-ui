@@ -1094,7 +1094,7 @@ def test_translate_from_boxes_writes_back_detect_only_json_when_save_text_disabl
                 region.translation = "你好"
         return preprocessed_contexts
 
-    async def fake_batch_translate_texts(self, texts, config, ctx, **kwargs):
+    async def fake_batch_translate_texts(self, texts, config, ctx, batch_contexts=None, **kwargs):
         return ["你好" for _ in texts]
 
     async def fake_complete(self, ctx, config):
@@ -1543,3 +1543,564 @@ def test_bubble_filter_failure_guard_resume_skip_priming_and_border_clamp(tmp_pa
         )
         is False
     )
+
+
+def test_detect_only_partial_and_empty_regions_preserve_draft_status_and_block_auto_export(tmp_path):
+    from editor.controller_document_service import EditorControllerDocumentService
+    from editor.controller_export_service import EditorControllerExportService, ExportJob
+    from editor.document_state import ExportBase
+    from editor.render_text_value import all_regions_have_translation
+    from manga_translator.rendering.rich_text import legacy_line_breaks_to_document
+    from services.export_service import BackendRenderResult, ExportService
+    from services.file_list_data_service import is_detect_only_json
+
+    assert all_regions_have_translation([]) is False
+
+    img_path = tmp_path / "partial_draft.png"
+    img = Image.fromarray(np.full((120, 120, 3), 255, dtype=np.uint8))
+    img.save(img_path)
+    json_path = Path(get_json_path(str(img_path), create_dir=True))
+
+    box1 = {
+        "lines": [_make_rect_pts(10, 10, 50, 40).tolist()],
+        "center": [30.0, 25.0],
+        "angle": 0.0,
+        "text": "",
+        "translation": "",
+    }
+    box2 = {
+        "lines": [_make_rect_pts(60, 60, 110, 95).tolist()],
+        "center": [85.0, 77.5],
+        "angle": 0.0,
+        "text": "",
+        "translation": "",
+    }
+    json_path.write_text(
+        json.dumps({str(img_path): {"detect_only": True, "regions": [box1, box2]}}),
+        encoding="utf-8",
+    )
+
+    export_service = ExportService()
+
+    # 1. Empty regions list (0-box page) must NOT trip Python all([]) == True.
+    export_service.save_editor_project(str(img_path), [], mask=None, config={})
+    assert is_detect_only_json(str(json_path)) is True
+
+    # 2. Partial translation (1 of 2 boxes translated) must keep detect_only=True on disk.
+    box1_translated = dict(box1, text="A", translation="手动试翻")
+    export_service.save_editor_project(
+        str(img_path), [box1_translated, box2], mask=None, config={}
+    )
+    assert is_detect_only_json(str(json_path)) is True
+
+    # Document service must treat BOTH 0-box and partially translated detect_only drafts
+    # as untranslated drafts so switching images never auto-exports a half-finished page.
+    class _FakeModel:
+        def __init__(self, regions, detect_only=True):
+            self._regions = regions
+            self._detect_only = detect_only
+
+        def is_detect_only(self):
+            return self._detect_only
+
+        def set_detect_only(self, val):
+            self._detect_only = bool(val)
+
+        def get_refined_mask(self):
+            return None
+
+        def get_raw_mask(self):
+            return None
+
+        def get_regions(self):
+            return self._regions
+
+    fake_ctrl = SimpleNamespace(model=_FakeModel([], detect_only=True))
+    doc_svc = EditorControllerDocumentService.__new__(EditorControllerDocumentService)
+    doc_svc.controller = fake_ctrl
+    assert doc_svc._is_untranslated_detection_draft() is True
+
+    fake_ctrl.model = _FakeModel([box1_translated, box2], detect_only=True)
+    assert doc_svc._is_untranslated_detection_draft() is True
+
+    # 3. Once ALL boxes have translation (including rich-text-only), draft ends and auto-export is allowed.
+    box2_rich = dict(
+        box2,
+        text="",
+        translation="",
+        translation_rich=legacy_line_breaks_to_document("轰！").to_dict(),
+    )
+    fake_ctrl.model = _FakeModel([box1_translated, box2_rich], detect_only=True)
+    assert doc_svc._is_untranslated_detection_draft() is False
+
+    export_service.save_editor_project(
+        str(img_path), [box1_translated, box2_rich], mask=None, config={}
+    )
+    assert is_detect_only_json(str(json_path)) is False
+
+    # 4. Manual export (automatic=False) on a partially translated detect_only draft clears detect_only
+    # and skip_font_scaling while keeping LF line endings.
+    json_path.write_text(
+        json.dumps(
+            {
+                str(img_path): {
+                    "detect_only": True,
+                    "skip_font_scaling": False,
+                    "regions": [box1_translated, box2],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    out_path = tmp_path / "manual_out.png"
+    src_copy = img.copy()
+    job = ExportJob(
+        automatic=False,
+        source_path=str(img_path),
+        output_path=str(out_path),
+        export_base=ExportBase(
+            kind="source",
+            source_image=src_copy,
+            render_image=src_copy,
+            mask=None,
+            inpaint_key=None,
+        ),
+        regions=[box1_translated, box2],
+        config={},
+    )
+    try:
+        with patch.object(
+            ExportService,
+            "_execute_backend_render",
+            return_value=BackendRenderResult(image=img.copy(), generated_inpainted_image=None),
+        ):
+            res = export_service.execute_export_job(job)
+    finally:
+        job.release_resources()
+    assert res.error is None
+    assert res.detect_only_cleared is True
+    assert out_path.exists()
+    assert is_detect_only_json(str(json_path)) is False
+    raw_bytes = json_path.read_bytes()
+    assert b"\r\n" not in raw_bytes
+    cleared_entry = next(iter(json.loads(raw_bytes.decode("utf-8")).values()))
+    assert "detect_only" not in cleared_entry
+    assert "skip_font_scaling" not in cleared_entry
+
+
+@pytest.mark.parametrize("translator_kind", [Translator.openai, Translator.openai_hq])
+def test_translate_from_boxes_preserves_manual_translations_and_resumes_remaining_boxes(
+    tmp_path, translator_kind
+):
+    from manga_translator.rendering.rich_text import legacy_line_breaks_to_document
+    from services.file_list_data_service import is_detect_only_json
+
+    img_path = tmp_path / f"partial_resume_{translator_kind.value}.png"
+    out_dir = tmp_path / f"out_partial_{translator_kind.value}"
+    out_dir.mkdir()
+    Image.fromarray(np.full((240, 240, 3), 255, dtype=np.uint8)).save(img_path)
+
+    rich_doc = legacy_line_breaks_to_document("咚！[BR]轰！").to_dict()
+    rich_doc["blocks"][0]["inlines"][0]["style"] = {"color": "#FF0000"}
+    json_path = Path(get_json_path(str(img_path), create_dir=True))
+    json_path.write_text(
+        json.dumps(
+            {
+                str(img_path): {
+                    "detect_only": True,
+                    "original_width": 240,
+                    "original_height": 240,
+                    "regions": [
+                        # Box 0: manually translated numeric/identical text (must NOT be OCR'd, re-translated, or filtered)
+                        {
+                            "lines": [_make_rect_pts(10, 10, 90, 40).tolist()],
+                            "center": [50.0, 25.0],
+                            "angle": 0.0,
+                            "font_size": 22,
+                            "text": "100",
+                            "translation": "100",
+                        },
+                        # Box 1: untouched detection box (must run OCR + translation)
+                        {
+                            "lines": [_make_rect_pts(10, 60, 110, 95).tolist()],
+                            "center": [60.0, 77.5],
+                            "angle": 0.0,
+                            "font_size": 22,
+                            "text": "",
+                            "translation": "",
+                        },
+                        # Box 2: manually translated rich-text SFX with EMPTY source text (must NOT be OCR'd or dropped)
+                        {
+                            "lines": [_make_rect_pts(10, 120, 110, 160).tolist()],
+                            "center": [60.0, 140.0],
+                            "angle": 0.0,
+                            "font_size": 26,
+                            "text": "",
+                            "translation": "",
+                            "translation_rich": rich_doc,
+                        },
+                        # Box 3: OCR-only box with preset source text, empty translation (skip OCR, run translation)
+                        {
+                            "lines": [_make_rect_pts(10, 180, 110, 215).tolist()],
+                            "center": [60.0, 197.5],
+                            "angle": 0.0,
+                            "font_size": 22,
+                            "text": "WORLD",
+                            "translation": "",
+                        },
+                    ],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    ocr_seen_counts: list[int] = []
+    translated_inputs: list[list[str]] = []
+    hq_batch_orders: list[list[int]] = []
+
+    async def fake_run_ocr(self, config, ctx):
+        ocr_seen_counts.append(len(ctx.textlines))
+        for tl in ctx.textlines:
+            tl.text = "HELLO"
+            tl.prob = 0.95
+        return ctx.textlines
+
+    async def fake_run_text_color(self, config, ctx):
+        return ctx.textlines
+
+    async def fake_batch_translate_texts(self, texts, config, ctx, batch_contexts=None, **kwargs):
+        translated_inputs.append(list(texts))
+        hq_data = getattr(ctx, "high_quality_batch_data", None)
+        if hq_data:
+            hq_batch_orders.append(list(hq_data[0]["text_order"]))
+            assert len(hq_data[0]["text_regions"]) == len(texts)
+        return [f"ZH:{t}" for t in texts]
+
+    async def fake_complete(self, ctx, config):
+        ctx.mask = np.zeros((240, 240), dtype=np.uint8)
+        ctx.img_inpainted = np.full((240, 240, 3), 255, dtype=np.uint8)
+        ctx.result = Image.fromarray(ctx.img_inpainted)
+        return ctx
+
+    translator = MangaTranslator(
+        params={
+            "translate_from_boxes": True,
+            "save_text": False,
+            "use_gpu": False,
+        }
+    )
+    cfg = Config()
+    cfg.translator.translator = translator_kind
+    cfg.translator.target_lang = "CHS"
+    cfg.translator.remove_trailing_period = True
+    save_info = {
+        "output_folder": str(out_dir),
+        "format": None,
+        "overwrite": True,
+        "input_folders": set(),
+    }
+
+    with patch.object(MangaTranslator, "_run_ocr", fake_run_ocr), patch.object(
+        MangaTranslator, "_run_text_color", fake_run_text_color
+    ), patch.object(
+        MangaTranslator, "_batch_translate_texts", fake_batch_translate_texts
+    ), patch.object(
+        MangaTranslator, "_complete_translation_pipeline", fake_complete
+    ):
+        results = asyncio.run(
+            translator.translate_batch([(str(img_path), cfg)], batch_size=1, save_info=save_info)
+        )
+
+    assert len(results) == 1
+    assert getattr(results[0], "translation_error", None) is None
+    # Only Box 1 needed OCR!
+    assert ocr_seen_counts == [1]
+    # Only Box 1 ("HELLO") and Box 3 ("WORLD") needed translation!
+    assert len(translated_inputs) == 1
+    assert set(translated_inputs[0]) == {"HELLO", "WORLD"}
+    if translator_kind == Translator.openai_hq:
+        assert hq_batch_orders == [[1, 2]]
+
+    assert is_detect_only_json(str(json_path)) is False
+    updated = next(iter(json.loads(json_path.read_text(encoding="utf-8")).values()))
+    assert "detect_only" not in updated
+    regions = updated["regions"]
+    assert len(regions) == 4
+    translations = [r["translation"] for r in regions]
+    assert "100" in translations
+    assert "ZH:HELLO" in translations
+    assert "ZH:WORLD" in translations
+    rich_regions = [r for r in regions if r.get("translation_rich") is not None]
+    assert len(rich_regions) == 1
+    assert "咚！" in rich_regions[0]["translation"]
+    assert "轰！" in rich_regions[0]["translation"]
+
+
+@pytest.mark.parametrize("translator_kind", [Translator.openai, Translator.openai_hq])
+def test_translate_from_boxes_skips_translator_api_when_all_boxes_already_translated(
+    tmp_path, translator_kind
+):
+    from services.file_list_data_service import is_detect_only_json
+
+    img_path = tmp_path / f"all_preset_{translator_kind.value}.png"
+    out_dir = tmp_path / f"out_all_preset_{translator_kind.value}"
+    out_dir.mkdir()
+    Image.fromarray(np.full((120, 120, 3), 255, dtype=np.uint8)).save(img_path)
+
+    json_path = Path(get_json_path(str(img_path), create_dir=True))
+    json_path.write_text(
+        json.dumps(
+            {
+                str(img_path): {
+                    "detect_only": True,
+                    "original_width": 120,
+                    "original_height": 120,
+                    "regions": [
+                        {
+                            "lines": [_make_rect_pts(15, 20, 95, 60).tolist()],
+                            "center": [55.0, 40.0],
+                            "angle": 0.0,
+                            "font_size": 22,
+                            "text": "HELLO",
+                            "translation": "已经手翻好",
+                        }
+                    ],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    async def fake_complete(self, ctx, config):
+        ctx.mask = np.zeros((120, 120), dtype=np.uint8)
+        ctx.img_inpainted = np.full((120, 120, 3), 255, dtype=np.uint8)
+        ctx.result = Image.fromarray(ctx.img_inpainted)
+        return ctx
+
+    translator = MangaTranslator(
+        params={
+            "translate_from_boxes": True,
+            "save_text": False,
+            "use_gpu": False,
+        }
+    )
+    cfg = Config()
+    cfg.translator.translator = translator_kind
+    save_info = {
+        "output_folder": str(out_dir),
+        "format": None,
+        "overwrite": True,
+        "input_folders": set(),
+    }
+
+    with patch.object(
+        MangaTranslator, "_run_ocr", new_callable=AsyncMock
+    ) as mock_ocr, patch.object(
+        MangaTranslator, "_batch_translate_texts", new_callable=AsyncMock
+    ) as mock_trans, patch.object(
+        MangaTranslator, "_complete_translation_pipeline", fake_complete
+    ):
+        results = asyncio.run(
+            translator.translate_batch([(str(img_path), cfg)], batch_size=1, save_info=save_info)
+        )
+
+    assert len(results) == 1
+    mock_ocr.assert_not_awaited()
+    mock_trans.assert_not_awaited()
+    assert is_detect_only_json(str(json_path)) is False
+    updated = next(iter(json.loads(json_path.read_text(encoding="utf-8")).values()))
+    assert updated["regions"][0]["translation"] == "已经手翻好"
+    assert len(translator.all_page_translations) == 1
+    assert translator.all_page_translations[0][0]["translation"] == "已经手翻好"
+
+
+def test_translate_from_boxes_hq_mixed_batch_skips_fully_translated_page_without_index_shift(
+    tmp_path,
+):
+    img0 = tmp_path / "hq_mix_0.png"
+    img1 = tmp_path / "hq_mix_1.png"
+    out_dir = tmp_path / "out_hq_mix"
+    out_dir.mkdir()
+    for p in (img0, img1):
+        Image.fromarray(np.full((160, 160, 3), 255, dtype=np.uint8)).save(p)
+
+    # Page 0: fully pre-translated
+    Path(get_json_path(str(img0), create_dir=True)).write_text(
+        json.dumps(
+            {
+                str(img0): {
+                    "detect_only": True,
+                    "original_width": 160,
+                    "original_height": 160,
+                    "regions": [
+                        {
+                            "lines": [_make_rect_pts(15, 20, 100, 60).tolist()],
+                            "center": [57.5, 40.0],
+                            "angle": 0.0,
+                            "font_size": 20,
+                            "text": "P0_SRC",
+                            "translation": "P0_MANUAL",
+                        }
+                    ],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    # Page 1: box 0 pre-translated, box 1 untranslated
+    Path(get_json_path(str(img1), create_dir=True)).write_text(
+        json.dumps(
+            {
+                str(img1): {
+                    "detect_only": True,
+                    "original_width": 160,
+                    "original_height": 160,
+                    "regions": [
+                        {
+                            "lines": [_make_rect_pts(15, 15, 100, 55).tolist()],
+                            "center": [57.5, 35.0],
+                            "angle": 0.0,
+                            "font_size": 20,
+                            "text": "P1_KEEP",
+                            "translation": "P1_MANUAL",
+                        },
+                        {
+                            "lines": [_make_rect_pts(15, 90, 100, 130).tolist()],
+                            "center": [57.5, 110.0],
+                            "angle": 0.0,
+                            "font_size": 20,
+                            "text": "P1_TODO",
+                            "translation": "",
+                        },
+                    ],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    seen_hq_payload = {}
+
+    async def fake_batch_translate_texts(self, texts, config, ctx, batch_contexts=None, **kwargs):
+        seen_hq_payload["texts"] = list(texts)
+        seen_hq_payload["batch_len"] = len(ctx.high_quality_batch_data)
+        seen_hq_payload["text_order"] = list(ctx.high_quality_batch_data[0]["text_order"])
+        return ["P1_TRANSLATED"]
+
+    async def fake_complete(self, ctx, config):
+        ctx.mask = np.zeros((160, 160), dtype=np.uint8)
+        ctx.img_inpainted = np.full((160, 160, 3), 255, dtype=np.uint8)
+        ctx.result = Image.fromarray(ctx.img_inpainted)
+        return ctx
+
+    translator = MangaTranslator(
+        params={"translate_from_boxes": True, "save_text": False, "use_gpu": False}
+    )
+    cfg = Config()
+    cfg.translator.translator = Translator.openai_hq
+    save_info = {
+        "output_folder": str(out_dir),
+        "format": None,
+        "overwrite": True,
+        "input_folders": set(),
+    }
+
+    with patch.object(
+        MangaTranslator, "_batch_translate_texts", fake_batch_translate_texts
+    ), patch.object(
+        MangaTranslator, "_complete_translation_pipeline", fake_complete
+    ):
+        results = asyncio.run(
+            translator.translate_batch(
+                [(str(img0), cfg), (str(img1), cfg)], batch_size=2, save_info=save_info
+            )
+        )
+
+    assert len(results) == 2
+    assert seen_hq_payload == {
+        "texts": ["P1_TODO"],
+        "batch_len": 1,
+        "text_order": [1],
+    }
+    j0 = next(iter(json.loads(Path(get_json_path(str(img0), create_dir=False)).read_text(encoding="utf-8")).values()))
+    j1 = next(iter(json.loads(Path(get_json_path(str(img1), create_dir=False)).read_text(encoding="utf-8")).values()))
+    assert [r["translation"] for r in j0["regions"]] == ["P0_MANUAL"]
+    assert set(r["translation"] for r in j1["regions"]) == {"P1_MANUAL", "P1_TRANSLATED"}
+    assert len(translator.all_page_translations) == 2
+
+
+def test_preset_translation_skips_render_replacements_and_handles_malformed_rich_text():
+    from editor.render_text_value import region_has_translation
+    from manga_translator.rendering.rich_text import legacy_line_breaks_to_document
+    from manga_translator.rendering.text_replacement_layout import (
+        prepare_text_replacements_for_layout,
+        sync_translation_raw_from_layout,
+    )
+
+    # 1. Malformed or empty translation_rich must never raise and must fall back to plain translation.
+    malformed = {"format": "richtext.v1", "blocks": "corrupted"}
+    empty_rich = {"format": "richtext.v1", "blocks": []}
+    for bad_rich in (malformed, empty_rich):
+        r_with_plain = {"translation": "手翻保底", "translation_rich": bad_rich}
+        r_without_plain = {"translation": "", "translation_rich": bad_rich}
+        assert region_has_translation(r_with_plain) is True
+        assert region_has_translation(r_without_plain) is False
+        tr, raw, rich, ok = MangaTranslator._extract_saved_preset_translation(r_with_plain)
+        assert (tr, raw, rich, ok) == ("手翻保底", "手翻保底", None, True)
+        assert MangaTranslator._extract_saved_preset_translation(r_without_plain) == ("", "", None, False)
+
+    # 2. Render text replacement / rich-text rules must not double-apply on preset-translated regions,
+    #    while still running normally on newly translated regions.
+    preset_plain = TextBlock(
+        lines=[_make_rect_pts(10, 10, 100, 50)],
+        texts=["SRC"],
+        translation="已替换终稿",
+        translation_raw="原始译文",
+    )
+    preset_plain._preset_translation = True
+
+    styled_rich = legacy_line_breaks_to_document("手动样式").to_dict()
+    styled_rich["blocks"][0]["inlines"][0]["style"] = {"color": "#112233"}
+    preset_rich = TextBlock(
+        lines=[_make_rect_pts(10, 60, 100, 100)],
+        texts=[""],
+        translation="手动样式",
+        translation_rich=styled_rich,
+    )
+    preset_rich._preset_translation = True
+
+    fresh_region = TextBlock(
+        lines=[_make_rect_pts(10, 110, 100, 150)],
+        texts=["NEW"],
+        translation="新译文",
+    )
+
+    with patch(
+        "manga_translator.rendering.text_replacements.load_replacements",
+        return_value={"已替换终稿": "被二次替换", "新译文": "新译文_已替换"},
+    ), patch(
+        "manga_translator.rendering.text_replacements.apply_replacements",
+        side_effect=lambda txt, _d, rules: rules.get(txt, txt),
+    ), patch(
+        "manga_translator.rendering.rich_text_rules.apply_rich_text_rules_to_region",
+        side_effect=lambda reg: setattr(reg, "_rule_applied", True),
+    ):
+        cfg_render = Config()
+        prepare_text_replacements_for_layout(
+            [preset_plain, preset_rich, fresh_region],
+            cfg_render,
+            resolve_render_horizontal=lambda _r: True,
+        )
+        sync_translation_raw_from_layout([preset_plain, preset_rich, fresh_region], cfg_render)
+
+    assert preset_plain.translation == "已替换终稿"
+    assert preset_plain.translation_raw == "原始译文"
+    assert getattr(preset_plain, "_rule_applied", False) is False
+    assert preset_rich.translation_rich["blocks"][0]["inlines"][0]["style"] == {"color": "#112233"}
+    assert getattr(preset_rich, "_rule_applied", False) is False
+    assert fresh_region.translation == "新译文_已替换"
+    assert fresh_region.translation_raw == "新译文"
+    assert getattr(fresh_region, "_rule_applied", False) is True
+
+

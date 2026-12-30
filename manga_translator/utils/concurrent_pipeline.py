@@ -948,7 +948,12 @@ class ConcurrentPipeline:
                                 # 保存翻译结果和导出PSD
                                 self.translator._save_and_cleanup_context(ctx, save_info, config, "CONCURRENT")
                                 
-                                if (self.translator.save_text or self.translator.text_output_file) and ctx.text_regions is not None:
+                                if (
+                                    self.translator.save_text
+                                    or self.translator.text_output_file
+                                    or getattr(ctx, '_from_detect_only_json', False)
+                                    or getattr(self.translator, 'translate_from_boxes', False)
+                                ) and ctx.text_regions is not None:
                                     self.translator._save_text_to_file(ctx.image_name, ctx, config)
                             else:
                                 logger.warning("[Rendering] No save_info, skipping save")

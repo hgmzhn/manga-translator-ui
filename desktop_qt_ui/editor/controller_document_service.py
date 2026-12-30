@@ -17,6 +17,7 @@ from services import get_render_parameter_service
 
 from .document_load_worker import DocumentLoadWorker
 from .document_state import DocumentLoadFailure, DocumentSnapshot
+from .render_text_value import all_regions_have_translation
 
 if TYPE_CHECKING:
     from .editor_controller import EditorController
@@ -355,9 +356,9 @@ class EditorControllerDocumentService:
         self.do_load_image(image_path)
 
     def _is_untranslated_detection_draft(self) -> bool:
-        """判断当前文档是否处于“仅检测修框草稿”状态（无蒙版、无译文）。
+        """判断当前文档是否处于“仅检测修框草稿”状态（无蒙版、且尚未全部框有译文）。
 
-        该状态下切图只保存工程 JSON，不自动导出未翻译生肉图片。
+        该状态下切图只保存工程 JSON，不自动导出未翻完的图片。
         使用加载快照缓存的 detect_only 标记，避免切图主线程读磁盘 JSON。
         """
         try:
@@ -369,10 +370,7 @@ class EditorControllerDocumentService:
             if mask is not None and bool(mask.any()):
                 return False
             regions = self.model.get_regions() or []
-            if any(
-                isinstance(r, dict) and str(r.get("translation") or "").strip()
-                for r in regions
-            ):
+            if all_regions_have_translation(regions):
                 return False
             return True
         except Exception:

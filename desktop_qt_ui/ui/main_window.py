@@ -290,6 +290,9 @@ class MainWindow(FluentWindow):
         self.app_logic.config_loaded.connect(
             self.editor_view.property_panel.repopulate_options
         )
+        self.editor_logic.file_detect_only_cleared.connect(
+            self._on_editor_detect_only_cleared
+        )
 
         self.editor_view._apply_editor_style(self.current_applied_theme)
         self.editor_view.property_panel.repopulate_options()
@@ -746,6 +749,34 @@ class MainWindow(FluentWindow):
                 output_path=effective_output_path,
                 json_path=json_path,
                 detect_only=detect_only,
+            )
+
+    @pyqtSlot(str, object, object)
+    def _on_editor_detect_only_cleared(
+        self,
+        source_path: str,
+        output_path: str | None = None,
+        json_path: str | None = None,
+    ) -> None:
+        """编辑器保存全框译文或手动导出清掉 detect_only 后，同步主页与批量管理快照。"""
+        if not source_path:
+            return
+        self._file_catalog_snapshot = self._file_catalog_snapshot.with_file_translated(
+            source_path,
+            json_path=json_path,
+            output_path=output_path,
+            detect_only=False,
+        )
+        self.main_view.file_list.mark_file_translated(
+            source_path,
+            output_path=output_path,
+            json_path=json_path,
+            detect_only=False,
+            snapshot=self._file_catalog_snapshot,
+        )
+        if hasattr(self.main_view, "batch_edit_panel"):
+            self.main_view.batch_edit_panel.set_catalog_snapshot(
+                self._file_catalog_snapshot
             )
 
     @pyqtSlot(list)
