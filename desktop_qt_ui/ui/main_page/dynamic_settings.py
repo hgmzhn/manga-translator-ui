@@ -1019,6 +1019,7 @@ def _on_setting_changed(self, value, full_key, display_map=None):
     elif full_key == "render.display_font_filename":
         set_display_font_filename(bool(final_value))
     
+    self._settings_rendered_signature = None
     self.setting_changed.emit(full_key, final_value)
     if full_key in {
         "translator.translator",
@@ -1032,6 +1033,7 @@ def _on_setting_changed(self, value, full_key, display_map=None):
 
 def _on_upscale_ratio_changed(self, text, full_key):
     """处理 upscale_ratio 动态下拉框的变化"""
+    self._settings_rendered_signature = None
     config = self.config_service.get_config()
     
     if config.upscale.upscaler == "realcugan":
@@ -1104,6 +1106,7 @@ def _on_numeric_input_changed(self, text, full_key, value_type, widget=None):
     """统一处理数值类型输入框的变化（支持 int 和 float）"""
     int_range = _INT_RANGE_FIELDS.get(full_key)
     if not text or not text.strip():
+        self._settings_rendered_signature = None
         if int_range is not None:
             _min_val, _max_val, default_val = int_range
             self.setting_changed.emit(full_key, default_val)
@@ -1124,6 +1127,7 @@ def _on_numeric_input_changed(self, text, full_key, value_type, widget=None):
                     if target_widget is not None:
                         target_widget.setText(str(current_val if current_val is not None else default_val))
                     return
+            self._settings_rendered_signature = None
             self.setting_changed.emit(full_key, value)
         except ValueError:
             if int_range is not None:
@@ -1134,6 +1138,7 @@ def _on_numeric_input_changed(self, text, full_key, value_type, widget=None):
                     target_widget.setText(str(current_val if current_val is not None else default_val))
                 return
             # 无效输入 = 使用默认值
+            self._settings_rendered_signature = None
             self.setting_changed.emit(full_key, None)
 
 def _update_upscale_ratio_options(self, upscaler):

@@ -1,12 +1,27 @@
 import _bootstrap  # noqa: F401
+from PyQt6.QtWidgets import QApplication
+from ui.main_page import dynamic_settings
 from ui.main_page.env_management import (
     _build_api_rotation_reorder_updates,
     _reorder_api_rotation_slot,
     _resolve_api_slot_drop_target,
     flush_all_pending_env_vars,
+    on_api_feature_combo_changed,
 )
+from ui.qfluentwidgets_patches import install_qfluentwidgets_safety_patches
 
 SLOT_KEYS = ("OPENAI_API_KEY", "OPENAI_MODEL", "OPENAI_API_BASE")
+_APP: QApplication | None = None
+
+
+def _ensure_qapp() -> QApplication:
+    global _APP
+    app = QApplication.instance()
+    if app is None:
+        _APP = QApplication([])
+        app = _APP
+    install_qfluentwidgets_safety_patches()
+    return app
 
 
 def test_api_slot_reorder_moves_complete_credentials_as_one_unit() -> None:
@@ -176,3 +191,129 @@ def test_flush_all_pending_env_vars_saves_visible_values_before_refresh() -> Non
         {"OPENAI_API_KEY": "test-key", "OPENAI_MODEL": "gpt-test"}
     ]
     assert view.config_service.flush_count == 1
+
+
+def test_api_feature_combo_change_syncs_settings_widget_without_loop(monkeypatch) -> None:
+    _ensure_qapp()
+
+    emitted: list[tuple[str, str]] = []
+    settings_signals: list[str] = []
+    refresh_scheduled: list[bool] = []
+
+    class SignalStub:
+        def emit(self, key: str, value: str) -> None:
+            emitted.append((key, value))
+
+    ocr_settings_combo = dynamic_settings.QComboBox()
+    ocr_settings_combo.addItems(["hayai_ocr", "openai_ocr"])
+    ocr_settings_combo.setCurrentText("hayai_ocr")
+    ocr_settings_combo.currentTextChanged.connect(settings_signals.append)
+
+    translator_settings_combo = dynamic_settings.QComboBox()
+    translator_display_map = {"openai": "OpenAI 翻译", "gemini": "Gemini 翻译"}
+    translator_settings_combo.addItems(list(translator_display_map.values()))
+    translator_settings_combo.setCurrentText("OpenAI 翻译")
+    translator_settings_combo.currentTextChanged.connect(settings_signals.append)
+
+    api_ocr_combo = dynamic_settings.QComboBox()
+    api_ocr_combo._api_feature_setting_key = "ocr.ocr"
+    api_ocr_combo.addItem("hayai_ocr", userData="hayai_ocr")
+    api_ocr_combo.addItem("openai_ocr", userData="openai_ocr")
+    api_ocr_combo.setCurrentIndex(1)
+
+    api_translator_combo = dynamic_settings.QComboBox()
+    api_translator_combo._api_feature_setting_key = "translator.translator"
+    api_translator_combo.addItem("OpenAI 翻译", userData="openai")
+    api_translator_combo.addItem("Gemini 翻译", userData="gemini")
+    api_translator_combo.setCurrentIndex(1)
+
+    class View:
+        def __init__(self):
+            self.setting_changed = SignalStub()
+            self._settings_rendered_signature = "cached-signature"
+            self._settings_value_bindings = {
+                "ocr.ocr": (ocr_settings_combo, {}),
+                "translator.translator": (translator_settings_combo, translator_display_map),
+            }
+
+    from ui.main_page import env_management
+
+    monkeypatch.setattr(
+        env_management,
+        "_schedule_api_feature_refresh",
+        lambda _view: refresh_scheduled.append(True),
+    )
+
+    view = View()
+    on_api_feature_combo_changed(view, api_ocr_combo)
+    on_api_feature_combo_changed(view, api_translator_combo)
+
+    assert ocr_settings_combo.currentText() == "openai_ocr"
+    assert translator_settings_combo.currentText() == "Gemini 翻译"
+    assert settings_signals == []
+    assert emitted == [
+        ("ocr.ocr", "openai_ocr"),
+        ("translator.translator", "gemini"),
+    ]
+    assert view._settings_rendered_signature is None
+    assert refresh_scheduled == [True, True]
+
+
+def test_setting_change_invalidates_rendered_signature_so_reload_syncs_widget(monkeypatch) -> None:
+    _ensure_qapp()
+
+    emitted: list[tuple[str, object]] = []
+
+    class SignalStub:
+        def emit(self, key: str, value: object) -> None:
+            emitted.append((key, value))
+
+    class ControllerStub:
+        def get_options_for_key(self, key: str):
+            if key == "ocr":
+                return ["hayai_ocr", "openai_ocr"]
+            return []
+
+        def get_display_mapping(self, _key: str):
+            return None
+
+    ocr_combo = dynamic_settings.QComboBox()
+    ocr_combo.addItems(["hayai_ocr", "openai_ocr"])
+    ocr_combo.setCurrentText("hayai_ocr")
+
+    initial_config = {"ocr": {"ocr": "hayai_ocr"}, "render": {}}
+
+    class View:
+        def __init__(self):
+            self.controller = ControllerStub()
+            self.setting_changed = SignalStub()
+            self._settings_ui_ready = True
+            self._settings_value_bindings = {"ocr.ocr": (ocr_combo, {})}
+            self._settings_rendered_structure_signature = (
+                dynamic_settings._settings_structure_signature(self, initial_config)
+            )
+            self._settings_rendered_signature = None
+
+        def _refresh_api_feature_selectors(self):
+            pass
+
+        def _refresh_prompt_manager(self):
+            pass
+
+    monkeypatch.setattr(dynamic_settings, "_refresh_env_api_groups", lambda _view: None)
+    monkeypatch.setattr(dynamic_settings.QTimer, "singleShot", lambda _ms, fn: None)
+
+    view = View()
+    assert view._settings_rendered_structure_signature is not None
+    dynamic_settings.set_parameters(view, initial_config)
+    assert view._settings_rendered_signature is not None
+
+    # User changes OCR in settings widget; cached signature must be invalidated.
+    ocr_combo.setCurrentText("openai_ocr")
+    dynamic_settings._on_setting_changed(view, "openai_ocr", "ocr.ocr", None)
+    assert view._settings_rendered_signature is None
+    assert emitted == [("ocr.ocr", "openai_ocr")]
+
+    # Reloading initial_config must not early-return on stale signature; it syncs widget back.
+    dynamic_settings.set_parameters(view, initial_config)
+    assert ocr_combo.currentText() == "hayai_ocr"

@@ -940,6 +940,30 @@ def refresh_api_feature_selectors(self):
         _populate_api_feature_selector(self, label, combo, label_key, setting_key, options_key)
 
 
+def _sync_bound_setting_widget(self, setting_key: str, value: str) -> None:
+    """将 API 管理页修改的功能模型反向同步到设置页对应控件，避免双入口显示脱节。"""
+    bindings = getattr(self, "_settings_value_bindings", None)
+    if not isinstance(bindings, dict):
+        return
+    binding = bindings.get(setting_key)
+    if not binding:
+        return
+    widget, display_map = binding
+    if widget is None or not hasattr(widget, "setCurrentText"):
+        return
+    target = display_map.get(value, value) if display_map else value
+    try:
+        block_signals = getattr(widget, "blockSignals", None)
+        was_blocked = block_signals(True) if callable(block_signals) else None
+        try:
+            widget.setCurrentText(str(target or ""))
+        finally:
+            if callable(block_signals):
+                block_signals(bool(was_blocked))
+    except (AttributeError, RuntimeError):
+        pass
+
+
 def on_api_feature_combo_changed(self, combo):
     """Handle feature selector changes inside API Management tabs."""
     if combo is None:
@@ -948,7 +972,11 @@ def on_api_feature_combo_changed(self, combo):
     value = combo.currentData()
     if not setting_key or value is None:
         return
-    self.setting_changed.emit(str(setting_key), str(value))
+    setting_key_str = str(setting_key)
+    value_str = str(value)
+    self._settings_rendered_signature = None
+    _sync_bound_setting_widget(self, setting_key_str, value_str)
+    self.setting_changed.emit(setting_key_str, value_str)
     _schedule_api_feature_refresh(self)
 
 
