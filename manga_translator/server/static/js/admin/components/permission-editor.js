@@ -515,6 +515,7 @@ class PermissionEditor {
                 ${this.createFormRow(this.t('label_solid_fill_pure_bubbles', '纯色气泡直接填色'), this.createCheckbox('inpainter', 'solid_fill_pure_bubbles'), '纯色背景气泡跳过修复模型，直接用背景色填充', 'inpainter', 'solid_fill_pure_bubbles')}
                 ${this.createFormRow(this.t('label_per_block_inpainting', '逐块修复'), this.createCheckbox('inpainter', 'per_block_inpainting'), '使用优化蒙版逐块裁窗并补成正方形，不走长图切片流程', 'inpainter', 'per_block_inpainting')}
                 ${this.createFormRow(this.t('label_blur_radius', '模糊半径'), this.createInput('inpainter', 'blur_radius', 'number', '0', '200', '1'), '毛玻璃模糊半径大小（像素），0为自适应（范围 0~200）', 'inpainter', 'blur_radius')}
+                ${this.createFormRow(this.t('label_flux2_klein_steps', 'Flux2-Klein 迭代步数'), this.createInput('inpainter', 'flux2_klein_steps', 'number', '1', '100', '1'), '仅 flux2-klein 模型生效，扩散推理迭代步数（范围 1~100，默认 20，通常 1~4 步即可）', 'inpainter', 'flux2_klein_steps')}
             </div>
             <div class="form-section">
                 <h3>${this.t('label_upscaler', '放大设置')}</h3>

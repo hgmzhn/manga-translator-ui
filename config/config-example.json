@@ -86,7 +86,8 @@
     "force_use_torch_inpainting": false,
     "solid_fill_pure_bubbles": false,
     "per_block_inpainting": false,
-    "blur_radius": 0
+    "blur_radius": 0,
+    "flux2_klein_steps": 20
   },
   "render": {
     "renderer": "default",

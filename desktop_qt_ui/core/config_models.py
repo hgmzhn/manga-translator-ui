@@ -95,6 +95,7 @@ class InpainterSettings(BaseModel):
     solid_fill_pure_bubbles: bool = False
     per_block_inpainting: bool = False
     blur_radius: int = Field(default=0, ge=0, le=200)
+    flux2_klein_steps: int = Field(default=20, ge=1, le=100)
 
 
 class RenderSettings(BaseModel):

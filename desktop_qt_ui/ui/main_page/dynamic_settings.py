@@ -74,6 +74,12 @@ class QLineEdit(FluentLineEdit):
         super().focusOutEvent(event)
 
 
+_INT_RANGE_FIELDS: dict[str, tuple[int, int, int]] = {
+    "inpainter.blur_radius": (0, 200, 0),
+    "inpainter.flux2_klein_steps": (1, 100, 20),
+}
+
+
 API_GROUP_SPECS = {
     "translator_openai": ("OPENAI_API_KEY", "OPENAI_MODEL", "OPENAI_API_BASE"),
     "translator_gemini": ("GEMINI_API_KEY", "GEMINI_MODEL", "GEMINI_API_BASE"),
@@ -1073,42 +1079,60 @@ def _on_upscale_ratio_changed(self, text, full_key):
             except ValueError:
                 self.setting_changed.emit(full_key, None)
 
+def _resolve_numeric_widget(self, full_key, widget):
+    if widget is not None:
+        return widget
+    binding = getattr(self, "_settings_value_bindings", {}).get(full_key)
+    if binding:
+        return binding[0]
+    return None
+
+
+def _get_current_config_value(self, full_key, default_val):
+    config_service = getattr(self, "config_service", None)
+    if config_service is None:
+        return default_val
+    obj = config_service.get_config()
+    for part in full_key.split("."):
+        obj = getattr(obj, part, None)
+        if obj is None:
+            return default_val
+    return obj
+
+
 def _on_numeric_input_changed(self, text, full_key, value_type, widget=None):
     """统一处理数值类型输入框的变化（支持 int 和 float）"""
+    int_range = _INT_RANGE_FIELDS.get(full_key)
     if not text or not text.strip():
-        if full_key == "inpainter.blur_radius":
-            # 模糊半径空输入重置为默认值 0（自适应）
-            self.setting_changed.emit(full_key, 0)
-            target_widget = widget
-            if target_widget is None:
-                binding = getattr(self, "_settings_value_bindings", {}).get(full_key)
-                if binding:
-                    target_widget = binding[0]
+        if int_range is not None:
+            _min_val, _max_val, default_val = int_range
+            self.setting_changed.emit(full_key, default_val)
+            target_widget = _resolve_numeric_widget(self, full_key, widget)
             if target_widget is not None:
-                target_widget.setText("0")
+                target_widget.setText(str(default_val))
             return
         # 空值 = 使用默认值 (None)
         self.setting_changed.emit(full_key, None)
     else:
         try:
             value = value_type(text)
-            if full_key == "inpainter.blur_radius":
-                if value < 0 or value > 200:
-                    current_val = getattr(
-                        getattr(self.config_service.get_config(), "inpainter", None),
-                        "blur_radius",
-                        0,
-                    )
-                    target_widget = widget
-                    if target_widget is None:
-                        binding = getattr(self, "_settings_value_bindings", {}).get(full_key)
-                        if binding:
-                            target_widget = binding[0]
+            if int_range is not None:
+                min_val, max_val, default_val = int_range
+                if value < min_val or value > max_val:
+                    current_val = _get_current_config_value(self, full_key, default_val)
+                    target_widget = _resolve_numeric_widget(self, full_key, widget)
                     if target_widget is not None:
-                        target_widget.setText(str(current_val if current_val is not None else 0))
+                        target_widget.setText(str(current_val if current_val is not None else default_val))
                     return
             self.setting_changed.emit(full_key, value)
         except ValueError:
+            if int_range is not None:
+                _min_val, _max_val, default_val = int_range
+                current_val = _get_current_config_value(self, full_key, default_val)
+                target_widget = _resolve_numeric_widget(self, full_key, widget)
+                if target_widget is not None:
+                    target_widget.setText(str(current_val if current_val is not None else default_val))
+                return
             # 无效输入 = 使用默认值
             self.setting_changed.emit(full_key, None)
 
@@ -1380,9 +1404,11 @@ def _create_param_widgets(self, data, parent_layout, prefix=""):
         
         elif isinstance(value, (int, float)):
             widget = QLineEdit(str(value))
-            if full_key == "inpainter.blur_radius":
-                widget.setValidator(IntRangeValidator(0, 200, widget, default_val=0))
-                widget.setPlaceholderText("0~200")
+            int_range = _INT_RANGE_FIELDS.get(full_key)
+            if int_range is not None:
+                min_val, max_val, default_val = int_range
+                widget.setValidator(IntRangeValidator(min_val, max_val, widget, default_val=default_val))
+                widget.setPlaceholderText(f"{min_val}~{max_val}")
             widget.editingFinished.connect(lambda k=full_key, w=widget: self._on_numeric_input_changed(w.text(), k, float if isinstance(value, float) else int, w))
 
         elif value is None and key in _OPTIONAL_INPUT_KEYS:
