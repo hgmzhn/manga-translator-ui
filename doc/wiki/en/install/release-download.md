@@ -32,7 +32,7 @@ Open the latest version on [GitHub Releases](https://github.com/hgmzhn/manga-tra
 | `manga-translator-cpu-vX.Y.Z.7z.*` | Any Windows x64 computer; use it without a discrete GPU or when compatibility is uncertain | CPU PyTorch / ONNX Runtime |
 | `manga-translator-cuda13.0-vX.Y.Z.7z.*` | Required for RTX 50-series GPUs; other NVIDIA GPUs with CUDA 13.0 support may also use it | CUDA 13.0 / PyTorch cu130 |
 | `manga-translator-cuda12.6-vX.Y.Z.7z.*` | Required for GeForce 10-series GPUs; RTX 50-series GPUs cannot use it | CUDA 12.6 / PyTorch cu126 |
-| `manga-translator-rocm10.2-vX.Y.Z.7z.*` | AMD GPUs supported by Windows ROCm (RDNA 3 / 3.5 / 4) | Experimental AMD ROCm 10.2; Windows 11 + AMD Adrenalin 26.11.2+ driver is required |
+| `manga-translator-rocm10.2-vX.Y.Z.7z.*` | AMD GPUs supported by Windows ROCm (RDNA 3 / 3.5 / 4 discrete GPUs and 780M / 890M / 8060S APUs) | Experimental AMD ROCm 10.2; Windows 11 + AMD Adrenalin 26.11.2+ driver is required |
 
 The ROCm 10.2 package works only with supported AMD GPUs. Use the CPU package when uncertain, and never mix volumes from different runtimes.
 
@@ -67,7 +67,7 @@ Do not copy another variant's `packaging/python` over the current one. The three
 - **Extraction fails**: verify that every volume has the same version and hardware prefix, finished downloading, and is being extracted from `.001`.
 - **The launcher exits immediately**: install the x64 Visual C++ runtime, check whether antivirus quarantined scripts, DLLs, or Python files, then run `Win-Install-or-Update.bat` to inspect the environment.
 - **The NVIDIA build cannot use the GPU**: update the driver and confirm that it supports the CUDA version selected by the package; use the CPU package if the problem remains.
-- **The AMD build cannot load PyTorch**: confirm that the GPU is supported by Windows ROCm 10.2 (RDNA 3 / 3.5 / 4) and install Windows 11 + AMD Adrenalin 26.11.2+ driver; use the CPU package when unsupported.
+- **The AMD build cannot load PyTorch or picks the iGPU on a dual-AMD host**: confirm that the GPU is supported by Windows ROCm 10.2 (RDNA 3 / 3.5 / 4 discrete GPUs or 780M / 890M / 8060S APUs) and install Windows 11 + AMD Adrenalin 26.11.2+ driver. Dual-AMD hosts automatically prefer the supported discrete GPU at startup; to pin a card manually, set `HIP_VISIBLE_DEVICES` (e.g. `HIP_VISIBLE_DEVICES=1`) in `.env`. Use the CPU package when unsupported.
 
 ## Related pages
 

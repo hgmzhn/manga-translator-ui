@@ -24,10 +24,11 @@ lastUpdated: true
 | 磁盘 | 5 GB 可用空间 | 10 GB SSD |
 | Python（源码版） | 3.12（`>=3.12,<3.13`） | 3.12 |
 | NVIDIA GPU | GTX 1060 及以上、6 GB 显存；GeForce 10 系必须使用 CUDA 12.6，CUDA 13.0 仅支持 Turing（计算能力 7.5）及更新架构 | 显存更大更佳 |
-> GeForce 10 系必须使用 CUDA 12.6。RTX 50 系必须使用 CUDA 13.0；如当前驱动不支持，请先更新 NVIDIA 驱动。
-| AMD GPU | 仅 RX 7000/9000 系列（RDNA 3/4），ROCm 为实验性支持；RX 5000/6000 请使用 CPU 版 | — |
+| AMD GPU | RDNA 3 / 3.5 / 4（RX 7000/9000 独显及 Radeon 780M/760M/740M、890M/880M/860M/820M、Strix Halo 8060S 等 APU 核显），ROCm 10.2 为实验性支持；RX 5000/6000 默认推荐使用 CPU 版 | — |
 
-> Windows AMD 可选择实验性的 AMD 发布便携包或通过维护脚本安装；两者均要求受支持的显卡（RDNA 3 / 3.5 / 4）、ROCm 10.2 和 Windows 11 + AMD Adrenalin 26.11.2+ 驱动。ROCm 在 Windows 上仍属实验性路径。
+> GeForce 10 系必须使用 CUDA 12.6。RTX 50 系必须使用 CUDA 13.0；如当前驱动不支持，请先更新 NVIDIA 驱动。
+>
+> Windows AMD 可选择实验性的 AMD 发布便携包或通过维护脚本安装；两者均要求受支持的显卡（RDNA 3 / 3.5 / 4 独显或 780M/890M/8060S 等核显）、ROCm 10.2 和 Windows 11 + AMD Adrenalin 26.11.2+ 驱动。双 A 卡（如 Ryzen 7000/9000 自带核显 + A 卡独显）会自动优先独显；多卡如需手动指定，可在 `.env` 中配置 `HIP_VISIBLE_DEVICES`（A 卡）或 `CUDA_VISIBLE_DEVICES`（N 卡）。
 
 ## 安装前检查
 

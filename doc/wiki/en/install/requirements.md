@@ -24,10 +24,11 @@ The current source of dependency truth is `pyproject.toml` and `uv.lock`. `requi
 | Disk | 5 GB free space | 10 GB SSD |
 | Python (source) | 3.12 (`>=3.12,<3.13`) | 3.12 |
 | NVIDIA GPU | GTX 1060 or newer with 6 GB VRAM; GeForce 10-series GPUs must use CUDA 12.6, while CUDA 13.0 requires Turing (compute capability 7.5) or newer | More VRAM is better |
-> GeForce 10-series GPUs must use CUDA 12.6. RTX 50-series GPUs require CUDA 13.0. If the current driver does not support it, update the NVIDIA driver first.
-| AMD GPU | RX 7000/9000 series only (RDNA 3/4); ROCm is experimental. Use the CPU build on RX 5000/6000 | — |
+| AMD GPU | RDNA 3 / 3.5 / 4 (RX 7000/9000 discrete GPUs and Radeon 780M/760M/740M, 890M/880M/860M/820M, Strix Halo 8060S APUs); ROCm 10.2 is experimental. Use the CPU build by default on RX 5000/6000 | — |
 
-> Windows AMD users can choose the experimental AMD portable release or install through the maintenance script. Both require a supported GPU (RDNA 3 / 3.5 / 4), ROCm 10.2, and Windows 11 + AMD Adrenalin 26.11.2+ driver; this remains an experimental Windows path.
+> GeForce 10-series GPUs must use CUDA 12.6. RTX 50-series GPUs require CUDA 13.0. If the current driver does not support it, update the NVIDIA driver first.
+>
+> Windows AMD users can choose the experimental AMD portable release or install through the maintenance script. Both require a supported GPU (RDNA 3 / 3.5 / 4 discrete GPUs or 780M/890M/8060S APUs), ROCm 10.2, and Windows 11 + AMD Adrenalin 26.11.2+ driver. On dual-AMD hosts (e.g. a Ryzen 7000/9000 iGPU + discrete AMD GPU), startup automatically prefers the discrete GPU; to manually pin a card, set `HIP_VISIBLE_DEVICES` (AMD) or `CUDA_VISIBLE_DEVICES` (NVIDIA) in `.env`.
 
 ## Pre-install checks
 
