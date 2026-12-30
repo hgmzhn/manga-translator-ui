@@ -250,7 +250,6 @@ class EditorLogic(QObject):
             detect_only=bool(detect_only) if detect_only is not None else False,
         )
         self.file_item_translated.emit(resolved_source, output_path, json_path)
-        self.file_detect_only_cleared.emit(resolved_source, output_path, json_path)
         if getattr(self.controller, "document_service", None) is not None:
             self.controller.document_service.on_file_translated(resolved_source)
 
