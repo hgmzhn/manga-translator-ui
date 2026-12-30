@@ -1,0 +1,360 @@
+import asyncio
+import sys
+from pathlib import Path
+
+import numpy as np
+
+WORKSPACE_ROOT = Path(__file__).resolve().parents[1]
+if str(WORKSPACE_ROOT) not in sys.path:
+    sys.path.insert(0, str(WORKSPACE_ROOT))
+
+from manga_translator.config import Config, OcrConfig
+from manga_translator.detection import _apply_yolo_label_infection, merge_detection_boxes
+from manga_translator.ocr.common import CommonOCR
+from manga_translator.textline_merge import dispatch as merge_dispatch
+from manga_translator.utils import Quadrilateral
+
+
+class _DummyOCR(CommonOCR):
+    async def _recognize(self, *args, **kwargs):
+        return []
+
+
+def _quad(x1: float, y1: float, x2: float, y2: float, text: str = "", label: str = None, prob: float = 0.95) -> Quadrilateral:
+    pts = np.array([[x1, y1], [x2, y1], [x2, y2], [x1, y2]], dtype=np.int32)
+    q = Quadrilateral(pts, text, prob)
+    if label is not None:
+        q.det_label = label
+        q.yolo_label = label
+    return q
+
+
+def _cfg(full_wrap: bool) -> Config:
+    return Config(
+        ocr=OcrConfig(
+            merge_gamma=0.8,
+            merge_sigma=2.5,
+            merge_edge_ratio_threshold=0.0,
+            merge_special_require_full_wrap=full_wrap,
+        )
+    )
+
+
+def test_cross_orientation_yolo_infection_blocked_but_containment_allowed():
+    # Issue #362 Sample A: vertical qipao slashes across horizontal English lines.
+    main_lines = [
+        _quad(1867, 4399, 2010, 4447, "WE'RE"),
+        _quad(1814, 4442, 2061, 4491, "RETURNING"),
+        _quad(1811, 4491, 2085, 4532, "TO THE KEEP"),
+        _quad(1797, 4532, 2100, 4580, "WITH A GROUP"),
+        _quad(1802, 4575, 2092, 4624, "OF CIVILIANS."),
+    ]
+    yolo_boxes = [
+        _quad(1737, 4159, 2153, 4856, "other", label="other", prob=0.96),
+        _quad(1877, 4399, 2014, 4447, "changfangtiao", label="changfangtiao", prob=0.64),
+        _quad(1868, 4442, 2070, 4492, "changfangtiao", label="changfangtiao", prob=0.58),
+        _quad(1871, 4485, 2085, 4534, "changfangtiao", label="changfangtiao", prob=0.47),
+        _quad(1798, 4466, 1877, 4628, "qipao", label="qipao", prob=0.41),
+    ]
+    _apply_yolo_label_infection(main_lines, yolo_boxes, min_overlap_ratio=0.05)
+    assert getattr(main_lines[3], "det_label", None) != "qipao"
+    assert getattr(main_lines[0], "det_label", None) == "changfangtiao"
+
+    # Whole-bubble wide qipao that fully CONTAINS a short vertical Japanese column is still allowed.
+    jp_vertical = _quad(120, 100, 145, 145, "あ")
+    wide_qipao = _quad(100, 95, 220, 150, "qipao", label="qipao", prob=0.9)
+    _apply_yolo_label_infection([jp_vertical], [wide_qipao], min_overlap_ratio=0.05)
+    assert getattr(jp_vertical, "det_label", None) == "qipao"
+
+    # Degenerate zero-area boxes must not crash infection.
+    degen = _quad(10, 10, 10, 50, "")
+    _apply_yolo_label_infection([degen], [wide_qipao], min_overlap_ratio=0.05)
+
+
+def test_issue_362_sample_a_does_not_tear_preinfected_or_full_pipeline():
+    # Direct dispatch with pre-infected labels (matches Sample A fixture in Issue #362).
+    for full_wrap in (True, False):
+        lines = [
+            _quad(1867, 4399, 2010, 4447, "WE'RE", label="changfangtiao"),
+            _quad(1814, 4442, 2061, 4491, "RETURNING", label="changfangtiao"),
+            _quad(1811, 4491, 2085, 4532, "TO THE KEEP", label="changfangtiao"),
+            _quad(1797, 4532, 2100, 4580, "WITH A GROUP", label="qipao"),
+            _quad(1802, 4575, 2092, 4624, "OF CIVILIANS."),
+        ]
+        other = _quad(1737, 4159, 2153, 4856, "other", label="other", prob=0.96)
+        regions = asyncio.run(
+            merge_dispatch(
+                lines,
+                3508,
+                4961,
+                _cfg(full_wrap),
+                model_assisted_other_textlines=([other] if full_wrap else None),
+            )
+        )
+        assert len(regions) == 1
+        assert regions[0].texts == [
+            "WE'RE",
+            "RETURNING",
+            "TO THE KEEP",
+            "WITH A GROUP",
+            "OF CIVILIANS.",
+        ]
+
+    # Full merge_detection_boxes -> dispatch pipeline.
+    mains = [
+        _quad(1867, 4399, 2010, 4447, "WE'RE"),
+        _quad(1814, 4442, 2061, 4491, "RETURNING"),
+        _quad(1811, 4491, 2085, 4532, "TO THE KEEP"),
+        _quad(1797, 4532, 2100, 4580, "WITH A GROUP"),
+        _quad(1802, 4575, 2092, 4624, "OF CIVILIANS."),
+    ]
+    yolos = [
+        _quad(1737, 4159, 2153, 4856, "other", label="other", prob=0.96),
+        _quad(1877, 4399, 2014, 4447, "changfangtiao", label="changfangtiao", prob=0.64),
+        _quad(1868, 4442, 2070, 4492, "changfangtiao", label="changfangtiao", prob=0.58),
+        _quad(1871, 4485, 2085, 4534, "changfangtiao", label="changfangtiao", prob=0.47),
+        _quad(1798, 4466, 1877, 4628, "qipao", label="qipao", prob=0.41),
+    ]
+    merged = merge_detection_boxes(yolos, mains, overlap_threshold=0.1)
+    fwd = [q for q in merged if getattr(q, "det_label", None) != "other"]
+    aux = [q for q in merged if getattr(q, "det_label", None) == "other"]
+    regions = asyncio.run(merge_dispatch(fwd, 3508, 4961, _cfg(True), model_assisted_other_textlines=aux))
+    assert len(regions) == 1
+    assert len(regions[0].lines) == 5
+
+
+def test_issue_362_sample_b_13_line_bubble_stays_single_block():
+    coords = [
+        (1378, 906, 1495, 957, "qipao"),
+        (1283, 954, 1597, 1012, None),
+        (1283, 1002, 1611, 1050, None),
+        (1283, 1046, 1621, 1105, None),
+        (1310, 1098, 1577, 1146, None),
+        (1327, 1149, 1573, 1197, None),
+        (1310, 1197, 1594, 1245, None),
+        (1272, 1245, 1625, 1293, None),
+        (1317, 1289, 1553, 1348, None),
+        (1327, 1337, 1553, 1395, "qipao"),
+        (1341, 1389, 1549, 1436, None),
+        (1348, 1433, 1553, 1491, "qipao"),
+        (1276, 1481, 1611, 1539, "changfangtiao"),
+    ]
+    for full_wrap in (True, False):
+        lines = [_quad(x1, y1, x2, y2, f"L{i}", label=lbl) for i, (x1, y1, x2, y2, lbl) in enumerate(coords)]
+        other = _quad(1136, 770, 1734, 1656, "other", label="other", prob=0.95)
+        regions = asyncio.run(
+            merge_dispatch(
+                lines,
+                7007,
+                4961,
+                _cfg(full_wrap),
+                model_assisted_other_textlines=([other] if full_wrap else None),
+            )
+        )
+        assert len(regions) == 1
+        assert regions[0].texts == [f"L{i}" for i in range(13)]
+
+
+def test_issue_362_sample_c_double_bubble_splits_and_recovers_clipped_first_line():
+    # Top bubble: 5 lines (line 0 only 53.1% covered by `other` top y=2339).
+    # 136px blank gap between y=2560 and y=2696. Bottom bubble: 7 lines.
+    coords = [
+        (1138, 2315, 1368, 2364),
+        (1128, 2364, 1404, 2412),
+        (1114, 2412, 1417, 2461),
+        (1107, 2461, 1407, 2509),
+        (1179, 2509, 1310, 2560),
+        (1242, 2696, 1446, 2744),
+        (1254, 2744, 1438, 2792),
+        (1189, 2795, 1497, 2836),
+        (1174, 2846, 1533, 2887),
+        (1179, 2894, 1509, 2935),
+        (1177, 2940, 1528, 2989),
+        (1242, 2989, 1463, 3037),
+    ]
+    for full_wrap in (True, False):
+        lines = [_quad(x1, y1, x2, y2, f"L{i}", label="changfangtiao") for i, (x1, y1, x2, y2) in enumerate(coords)]
+        other = _quad(1044, 2339, 1594, 3182, "other", label="other", prob=0.95)
+        regions = asyncio.run(
+            merge_dispatch(
+                lines,
+                3508,
+                4961,
+                _cfg(full_wrap),
+                model_assisted_other_textlines=([other] if full_wrap else None),
+            )
+        )
+        regions_sorted = sorted(regions, key=lambda r: float(np.min(r.lines[0][:, 1])))
+        assert [len(r.lines) for r in regions_sorted] == [5, 7]
+        assert regions_sorted[0].texts == [f"L{i}" for i in range(5)]
+        assert regions_sorted[1].texts == [f"L{i}" for i in range(5, 12)]
+
+
+def test_moderate_gap_and_varied_line_heights_inside_other_stay_merged():
+    # Genuine loose single caption (gap = 80px = 1.43x line_h <= 2.0x) must NOT split.
+    loose_lines = [
+        _quad(100, 100, 380, 156, "SAINT PRISILIA", label="changfangtiao"),
+        _quad(140, 236, 340, 292, "FORTRESS", label="changfangtiao"),
+    ]
+    other1 = _quad(80, 80, 400, 320, "other", label="other")
+    regs1 = asyncio.run(merge_dispatch(loose_lines, 800, 800, _cfg(True), model_assisted_other_textlines=[other1]))
+    assert len(regs1) == 1
+    assert len(regs1[0].lines) == 2
+
+    # Different line heights (32 vs 52, gap 4px) inside one `other` must stay merged.
+    varied = [
+        _quad(100, 100, 300, 132, "SMALL", label="qipao"),
+        _quad(100, 136, 300, 188, "LARGE", label="qipao"),
+    ]
+    other2 = _quad(80, 80, 320, 210, "other", label="other")
+    regs2 = asyncio.run(merge_dispatch(varied, 800, 800, _cfg(True), model_assisted_other_textlines=[other2]))
+    assert len(regs2) == 1
+    assert len(regs2[0].lines) == 2
+
+
+def test_split_singleton_remains_available_for_geometric_merge():
+    # Bubble A (2 lines inside `other`) separated by huge gap from Bubble B (1 line inside `other` + 1 line outside `other`).
+    lines = [
+        _quad(100, 100, 300, 148, "A1", label="changfangtiao"),
+        _quad(100, 152, 300, 200, "A2", label="changfangtiao"),
+        _quad(100, 360, 300, 408, "B1", label="changfangtiao"),
+        _quad(100, 412, 300, 460, "B2", label="changfangtiao"),
+    ]
+    # `other` wraps A1, A2, B1 (gap 160px > 2*48) but excludes B2 completely.
+    other = _quad(80, 80, 320, 410, "other", label="other")
+    regs = asyncio.run(merge_dispatch(lines, 800, 800, _cfg(True), model_assisted_other_textlines=[other]))
+    regs_sorted = sorted(regs, key=lambda r: float(np.min(r.lines[0][:, 1])))
+    assert [r.texts for r in regs_sorted] == [["A1", "A2"], ["B1", "B2"]]
+
+
+def test_issue_362_sample_d_single_letter_line_merges_with_and_without_ocr_direction():
+    def _make_sample_d():
+        return [
+            _quad(828, 1366, 859, 1414, "I"),
+            _quad(704, 1424, 990, 1480, "THOUGHT"),
+            _quad(760, 1484, 937, 1555, "THEY"),
+            _quad(741, 1552, 976, 1615, "WOULD"),
+            _quad(741, 1610, 966, 1685, "NEVER"),
+            _quad(753, 1683, 976, 1746, "LEAVE."),
+        ]
+
+    # 1) Direct dispatch without OCR assigned_direction, both full_wrap modes.
+    for full_wrap in (True, False):
+        lines = _make_sample_d()
+        other = _quad(637, 1196, 1070, 1905, "other", label="other")
+        regs = asyncio.run(
+            merge_dispatch(
+                lines,
+                3508,
+                4961,
+                _cfg(full_wrap),
+                model_assisted_other_textlines=([other] if full_wrap else None),
+            )
+        )
+        assert len(regs) == 1
+        assert regs[0].direction == "h"
+        assert regs[0].texts == ["I", "THOUGHT", "THEY", "WOULD", "NEVER", "LEAVE."]
+
+    # 2) Through CommonOCR._generate_text_direction (pre-OCR empty text): "I" gets assigned_direction='h'.
+    lines_pre_ocr = [_quad(q.aabb.x, q.aabb.y, q.aabb.x + q.aabb.w, q.aabb.y + q.aabb.h, "") for q in _make_sample_d()]
+    ocr = _DummyOCR()
+    dir_map = {id(q): d for q, d in ocr._generate_text_direction(lines_pre_ocr)}
+    assert dir_map[id(lines_pre_ocr[0])] == "h"
+    for q in lines_pre_ocr:
+        q.assigned_direction = dir_map[id(q)]
+    for q, txt in zip(lines_pre_ocr, ["I", "THOUGHT", "THEY", "WOULD", "NEVER", "LEAVE."]):
+        q.text = txt
+    regs_ocr = asyncio.run(merge_dispatch(lines_pre_ocr, 3508, 4961, _cfg(False)))
+    assert len(regs_ocr) == 1
+    assert regs_ocr[0].direction == "h"
+
+    # 3) Even if an upstream OCR explicitly assigned 'v' to "I", merge still succeeds.
+    lines_forced_v = _make_sample_d()
+    lines_forced_v[0].assigned_direction = "v"
+    for q in lines_forced_v[1:]:
+        q.assigned_direction = "h"
+    regs_forced_v = asyncio.run(merge_dispatch(lines_forced_v, 3508, 4961, _cfg(False)))
+    assert len(regs_forced_v) == 1
+    assert regs_forced_v[0].direction == "h"
+
+    # 4) 2-line bubbles where single-char "I" has larger area ("I" 44x48 + "GO" 64x32),
+    # or stronger inverse aspect ratio ("I" 25x48 inv=1.92 + "THE" 80x48 ar=1.67):
+    # all merge and resolve direction to 'h' in top-to-bottom order.
+    for short_pair, expected_texts in (
+        ([_quad(110, 100, 154, 148, "I"), _quad(100, 156, 164, 188, "GO")], ["I", "GO"]),
+        ([_quad(135, 100, 166, 148, "I"), _quad(100, 156, 200, 204, "GO")], ["I", "GO"]),
+        ([_quad(128, 100, 153, 148, "I"), _quad(100, 156, 180, 204, "THE")], ["I", "THE"]),
+    ):
+        regs_pair = asyncio.run(merge_dispatch(short_pair, 500, 500, _cfg(False)))
+        assert len(regs_pair) == 1
+        assert regs_pair[0].direction == "h"
+        assert regs_pair[0].texts == expected_texts
+
+    # Pre-OCR direction voting on 2-line ["I", "THE"] must assign 'h' to both boxes.
+    two_line_pre_ocr = [_quad(128, 100, 153, 148, ""), _quad(100, 156, 180, 204, "")]
+    assert [d for _, d in ocr._generate_text_direction(two_line_pre_ocr)] == ["h", "h"]
+
+
+def test_negative_guards_preserve_japanese_vertical_and_reject_stray_symbols():
+    # 1) Disjoint vertical changfangtiao narration + qipao bubble inside one `other` stay separate.
+    jp_lines = [
+        _quad(100, 100, 130, 300, "ナレ1", label="changfangtiao"),
+        _quad(138, 100, 168, 300, "ナレ2", label="changfangtiao"),
+        _quad(230, 100, 260, 300, "セリフ1", label="qipao"),
+        _quad(268, 100, 298, 300, "セリフ2", label="qipao"),
+    ]
+    shared_other = _quad(80, 80, 320, 320, "other", label="other")
+    regs_jp = asyncio.run(
+        merge_dispatch(jp_lines, 600, 600, _cfg(True), model_assisted_other_textlines=[shared_other])
+    )
+    assert len(regs_jp) == 2
+
+    # 2) Non-alpha stray boxes ("7", "!"), multi-char vertical column, and onomatopoeia must NOT merge into horizontal line,
+    # even after CommonOCR._generate_text_direction assigns directions pre-OCR.
+    ocr = _DummyOCR()
+    for text_val, lbl, coords in [
+        ("7", None, (210, 145, 240, 192)),
+        ("!", None, (210, 145, 240, 192)),
+        ("I", "onomatopoeia", (210, 145, 240, 192)),
+        ("ああ", None, (210, 90, 240, 192)),
+    ]:
+        h_base = _quad(100, 200, 360, 250, "")
+        neg_box = _quad(*coords, "", label=lbl)
+        for q, d in ocr._generate_text_direction([neg_box, h_base]):
+            q.assigned_direction = d
+        neg_box.text = text_val
+        h_base.text = "HELLO WORLD"
+        regs_neg = asyncio.run(merge_dispatch([neg_box, h_base], 600, 600, _cfg(False)))
+        assert len(regs_neg) == 2, f"Expected separate blocks for {text_val!r} ({lbl})"
+
+    # 3) Sample D inside `other` with a labeled line (`qipao`) and large sibling font_size (71 vs "I" width 31):
+    # small-font filter must use line height (48) so "I" is NOT dropped from the bubble.
+    sample_d_labeled = [
+        _quad(828, 1366, 859, 1414, "I"),
+        _quad(704, 1424, 990, 1480, "THOUGHT", label="qipao"),
+        _quad(760, 1484, 937, 1555, "THEY"),
+        _quad(741, 1552, 976, 1615, "WOULD"),
+        _quad(741, 1610, 966, 1685, "NEVER"),
+        _quad(753, 1683, 976, 1746, "LEAVE."),
+    ]
+    sample_d_other = _quad(637, 1196, 1070, 1905, "other", label="other")
+    regs_d_lbl = asyncio.run(
+        merge_dispatch(sample_d_labeled, 3508, 4961, _cfg(True), model_assisted_other_textlines=[sample_d_other])
+    )
+    assert len(regs_d_lbl) == 1
+    assert regs_d_lbl[0].texts == ["I", "THOUGHT", "THEY", "WOULD", "NEVER", "LEAVE."]
+
+    # 4) Japanese vertical bubble with 1 tall column (30x200) + 2 slightly-wide single-char boxes (35x30)
+    # must preserve vertical direction ('v') via largest-box area instead of flipping to 'h'.
+    jp_mixed_v = [
+        _quad(200, 100, 230, 300, "縦長い台詞"),
+        _quad(160, 100, 195, 130, "あ"),
+        _quad(120, 100, 155, 130, "っ"),
+    ]
+    jp_mixed_other = _quad(100, 80, 250, 320, "other", label="other")
+    jp_mixed_v[0].det_label = "qipao"
+    regs_jp_v = asyncio.run(
+        merge_dispatch(jp_mixed_v, 500, 500, _cfg(True), model_assisted_other_textlines=[jp_mixed_other])
+    )
+    assert len(regs_jp_v) == 1
+    assert regs_jp_v[0].direction == "v"

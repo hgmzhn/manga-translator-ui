@@ -208,6 +208,33 @@ def _get_box_label(box: Quadrilateral) -> Optional[str]:
             return label
     return None
 
+def _box_aspect_ratio(box: Quadrilateral) -> Optional[float]:
+    try:
+        ratio = float(box.aspect_ratio)
+    except Exception:
+        return None
+    if not np.isfinite(ratio) or ratio <= 0.0:
+        return None
+    return ratio
+
+
+def _has_conflicting_orientation(
+    box_a: Quadrilateral,
+    box_b: Quadrilateral,
+    ratio_threshold: float = 1.5,
+) -> bool:
+    """两框均呈明显长条形且主轴正交（一横一竖）时返回 True。"""
+    ar_a = _box_aspect_ratio(box_a)
+    ar_b = _box_aspect_ratio(box_b)
+    if ar_a is None or ar_b is None:
+        return False
+    inv_threshold = 1.0 / ratio_threshold
+    return (
+        (ar_a >= ratio_threshold and ar_b <= inv_threshold)
+        or (ar_a <= inv_threshold and ar_b >= ratio_threshold)
+    )
+
+
 def _apply_yolo_label_infection(main_boxes: List[Quadrilateral], yolo_boxes: List[Quadrilateral], min_overlap_ratio: float = 0.05) -> None:
     """
     让每个 YOLO 框按照重叠率“感染”一个主检测器框标签（最多感染一个）。
@@ -232,6 +259,7 @@ def _apply_yolo_label_infection(main_boxes: List[Quadrilateral], yolo_boxes: Lis
         if yolo_area <= 0:
             continue
 
+        yolo_aabb = (float(yolo_min_x), float(yolo_max_x), float(yolo_min_y), float(yolo_max_y))
         best_idx = -1
         best_overlap = 0.0
         for idx, main_box in enumerate(main_boxes):
@@ -241,6 +269,12 @@ def _apply_yolo_label_infection(main_boxes: List[Quadrilateral], yolo_boxes: Lis
             main_max_y = np.max(main_box.pts[:, 1])
             main_area = (main_max_x - main_min_x) * (main_max_y - main_min_y)
             if main_area <= 0:
+                continue
+
+            # 避免明显正交交叉（如竖条 qipao 拦腰穿过横排英文行）造成跨方向误感染；
+            # 若 YOLO 框完整包含该主框（如整块宽气泡框包裹短竖列），仍允许正常感染。
+            main_aabb = (float(main_min_x), float(main_max_x), float(main_min_y), float(main_max_y))
+            if _has_conflicting_orientation(yolo_box, main_box) and not _aabb_contains(yolo_aabb, main_aabb, eps=2.0):
                 continue
 
             inter_min_x = max(yolo_min_x, main_min_x)
