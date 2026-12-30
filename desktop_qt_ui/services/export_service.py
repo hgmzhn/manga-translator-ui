@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
@@ -27,6 +28,7 @@ from PIL import Image
 
 from editor.document_state import ExportBase
 from editor.image_utils import image_like_to_pil, image_like_to_rgb_array
+from editor.render_text_value import all_regions_have_translation
 from utils.asyncio_cleanup import shutdown_event_loop
 from utils.json_encoder import CustomJSONEncoder
 
@@ -36,6 +38,7 @@ if TYPE_CHECKING:
 
 _WINDOWS_TRANSIENT_REPLACE_WINERRORS = frozenset({5, 32})
 _ATOMIC_REPLACE_RETRY_DELAYS = (0.02, 0.05, 0.1, 0.15, 0.2, 0.3)
+_JSON_WRITE_LOCK = threading.RLock()
 
 
 def _atomic_replace_file(
@@ -82,6 +85,7 @@ class BackendExportResult:
     generated_inpainted_image: Optional[np.ndarray] = None
     error: Optional[str] = None
     inpainted_persisted: bool = False
+    detect_only_cleared: bool = False
 
 
 class ExportService:
@@ -299,12 +303,18 @@ class ExportService:
                 job.config,
                 source_image=source_image,
             )
+            detect_only_cleared = False
+            if not job.automatic:
+                detect_only_cleared = self.clear_detect_only_flag_in_json(
+                    job.source_path
+                )
             self.logger.info(
                 f"Image exported successfully to: {job.output_path} (total {time.perf_counter() - export_started:.2f}s, backend rendering {render_elapsed:.2f}s, saving {time.perf_counter() - save_started:.2f}s)"
             )
             return BackendExportResult(
                 generated,
                 inpainted_persisted=inpainted_persisted,
+                detect_only_cleared=detect_only_cleared,
             )
         except Exception as error:
             message = f"Backend rendering export failed: {error}"
@@ -337,19 +347,20 @@ class ExportService:
             create_dir=True,
         )
         image_key = os.path.abspath(image_path)
-        self._save_regions_data_internal(
-            regions_data,
-            json_path,
-            image_key,
-            mask,
-            config,
-            # 编辑器 translation 已是替换后终稿；白框坐标仍相对源区域中心。
-            skip_text_replacements=True,
-            preserve_existing_preprocess_flags=True,
-            paint_overlay=paint_overlay,
-            stamp_overlay=stamp_overlay,
-            paste_overlays=paste_overlays,
-        )
+        with _JSON_WRITE_LOCK:
+            self._save_regions_data_internal(
+                regions_data,
+                json_path,
+                image_key,
+                mask,
+                config,
+                # 编辑器 translation 已是替换后终稿；白框坐标仍相对源区域中心。
+                skip_text_replacements=True,
+                preserve_existing_preprocess_flags=True,
+                paint_overlay=paint_overlay,
+                stamp_overlay=stamp_overlay,
+                paste_overlays=paste_overlays,
+            )
         return json_path
 
     def _save_regions_data(
@@ -365,15 +376,16 @@ class ExportService:
         image_key = os.path.splitext(
             os.path.basename(json_path.replace("_translations.json", ""))
         )[0]
-        self._save_regions_data_internal(
-            regions_data,
-            json_path,
-            image_key,
-            mask,
-            config,
-            skip_text_replacements=True,
-            paste_overlays=paste_overlays,
-        )
+        with _JSON_WRITE_LOCK:
+            self._save_regions_data_internal(
+                regions_data,
+                json_path,
+                image_key,
+                mask,
+                config,
+                skip_text_replacements=True,
+                paste_overlays=paste_overlays,
+            )
 
     def _read_existing_image_data(
         self, json_path: str, image_key: str
@@ -452,13 +464,88 @@ class ExportService:
 
         if existing_image_data.get("detect_only") and not target_data.get("mask_raw"):
             regions = target_data.get("regions") or []
-            has_any_translation = any(
-                isinstance(r, dict) and str(r.get("translation") or "").strip()
-                for r in regions
-            )
-            if not has_any_translation:
+            if not all_regions_have_translation(regions):
                 target_data["detect_only"] = True
                 target_data["skip_font_scaling"] = False
+
+    def clear_detect_only_flag_in_json(self, image_path: str) -> bool:
+        """手动导出成品图后清除工程 JSON 中的 detect_only 标记（若存在）。"""
+        if not image_path:
+            return False
+        with _JSON_WRITE_LOCK:
+            json_path = find_json_path(image_path)
+            if not json_path or not os.path.isfile(json_path):
+                return False
+            try:
+                with open(json_path, "r", encoding="utf-8") as handle:
+                    existing_data = json.load(handle)
+            except Exception as exc:
+                self.logger.debug(
+                    f"Failed to read JSON while clearing detect_only flag: {json_path}: {exc}"
+                )
+                return False
+
+            if not isinstance(existing_data, dict) or not existing_data:
+                return False
+
+            image_key = os.path.abspath(image_path)
+            entry = existing_data.get(image_key)
+            if entry is None:
+                normalized_key = os.path.normcase(image_key)
+                for key, value in existing_data.items():
+                    if not isinstance(key, str):
+                        continue
+                    try:
+                        if os.path.normcase(os.path.abspath(key)) == normalized_key:
+                            entry = value
+                            break
+                    except Exception:
+                        continue
+            if entry is None:
+                entry = next(iter(existing_data.values()))
+
+            if not isinstance(entry, dict) or not entry.get("detect_only"):
+                return False
+
+            entry.pop("detect_only", None)
+            entry.pop("skip_font_scaling", None)
+            tmp_path = None
+            try:
+                json_dir = os.path.dirname(os.path.abspath(json_path))
+                os.makedirs(json_dir, exist_ok=True)
+                with tempfile.NamedTemporaryFile(
+                    mode="w",
+                    encoding="utf-8",
+                    newline="\n",
+                    dir=json_dir,
+                    prefix=".tmp_export_",
+                    suffix=".json",
+                    delete=False,
+                ) as tmp_file:
+                    tmp_path = tmp_file.name
+                    json.dump(
+                        existing_data,
+                        tmp_file,
+                        ensure_ascii=False,
+                        indent=2,
+                        cls=CustomJSONEncoder,
+                    )
+                    tmp_file.flush()
+                    os.fsync(tmp_file.fileno())
+                _atomic_replace_file(tmp_path, json_path, logger=self.logger)
+                tmp_path = None
+                return True
+            except Exception as exc:
+                self.logger.warning(
+                    f"Failed to clear detect_only flag in {json_path}: {exc}"
+                )
+                return False
+            finally:
+                if tmp_path and os.path.exists(tmp_path):
+                    try:
+                        os.remove(tmp_path)
+                    except OSError:
+                        pass
 
     def _normalize_regions_for_backend(
         self,
@@ -685,10 +772,7 @@ class ExportService:
             preserve_existing_preprocess_flags
             and existing_image_data.get("detect_only")
             and not has_effective_mask
-            and not any(
-                isinstance(r, dict) and str(r.get("translation") or "").strip()
-                for r in (regions_data or [])
-            )
+            and not all_regions_have_translation(regions_data)
         )
         save_data = self._normalize_regions_for_backend(
             regions_data,

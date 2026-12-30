@@ -22,6 +22,7 @@ class EditorLogic(QObject):
     PREFETCH_RADIUS = 2
     file_snapshot_changed = pyqtSignal(object)
     file_item_translated = pyqtSignal(str, object, object)
+    file_detect_only_cleared = pyqtSignal(str, object, object)
     file_list_loading = pyqtSignal(str)
     file_list_error = pyqtSignal(str)
 
@@ -249,8 +250,36 @@ class EditorLogic(QObject):
             detect_only=bool(detect_only) if detect_only is not None else False,
         )
         self.file_item_translated.emit(resolved_source, output_path, json_path)
+        self.file_detect_only_cleared.emit(resolved_source, output_path, json_path)
         if getattr(self.controller, "document_service", None) is not None:
             self.controller.document_service.on_file_translated(resolved_source)
+
+    def mark_file_detect_only_cleared(
+        self,
+        source_path: str,
+        output_path: str | None = None,
+        json_path: str | None = None,
+    ) -> None:
+        """在编辑器本地保存或手动导出清掉 detect_only 后，同步文件列表状态但不重载当前文档。"""
+        if not source_path:
+            return
+        resolved_source = self._source_by_key.get(
+            canonical_path_key(source_path),
+            os.path.abspath(os.path.normpath(source_path)),
+        )
+        self._snapshot = self._snapshot.with_file_translated(
+            resolved_source,
+            json_path=json_path,
+            output_path=output_path,
+            detect_only=False,
+        )
+        self.file_model.mark_file_translated(
+            resolved_source,
+            json_path or output_path,
+            detect_only=False,
+        )
+        self.file_item_translated.emit(resolved_source, output_path, json_path)
+        self.file_detect_only_cleared.emit(resolved_source, output_path, json_path)
 
     # --- File Management Methods ---
 

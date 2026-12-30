@@ -20,6 +20,7 @@ from .region_geometry_state import (
     is_quad_like,
     normalize_region_geometry_data,
 )
+from .render_text_value import all_regions_have_translation
 
 if TYPE_CHECKING:
     from .editor_controller import EditorController
@@ -146,6 +147,7 @@ class ExportOutcome:
     error: Optional[str] = None
     generated_artifact: Optional[InpaintArtifact] = None
     inpainted_persisted: bool = False
+    detect_only_cleared: bool = False
 
 
 class EditorControllerExportService:
@@ -222,13 +224,21 @@ class EditorControllerExportService:
                 )
             else:
                 self._export_service.delete_inpainted_image(source_path)
-            has_any_translation = any(
-                isinstance(r, dict) and str(r.get("translation") or "").strip()
-                for r in regions
+            was_detect_only = bool(
+                getattr(self.model, "is_detect_only", lambda: False)()
             )
-            if (mask is not None and bool(np.any(mask))) or has_any_translation:
+            has_effective_mask = mask is not None and bool(np.any(mask))
+            if has_effective_mask or all_regions_have_translation(regions):
                 if hasattr(self.model, "set_detect_only"):
                     self.model.set_detect_only(False)
+                if was_detect_only:
+                    logic = getattr(
+                        getattr(self.controller, "view", None), "logic", None
+                    )
+                    if logic is not None and hasattr(
+                        logic, "mark_file_detect_only_cleared"
+                    ):
+                        logic.mark_file_detect_only_cleared(source_path)
             document_service = getattr(self.controller, "document_service", None)
             if document_service is not None and hasattr(
                 document_service, "invalidate_prefetched_document"
@@ -516,6 +526,7 @@ class EditorControllerExportService:
             )
 
         inpainted_persisted = bool(getattr(result, "inpainted_persisted", False))
+        detect_only_cleared = bool(getattr(result, "detect_only_cleared", False))
         if result.error is not None:
             return ExportOutcome(
                 automatic=job.automatic,
@@ -524,6 +535,7 @@ class EditorControllerExportService:
                 success=False,
                 error=result.error,
                 inpainted_persisted=inpainted_persisted,
+                detect_only_cleared=detect_only_cleared,
             )
         generated_artifact = None
         if result.generated_inpainted_image is not None:
@@ -539,4 +551,5 @@ class EditorControllerExportService:
             success=True,
             generated_artifact=generated_artifact,
             inpainted_persisted=inpainted_persisted,
+            detect_only_cleared=detect_only_cleared,
         )

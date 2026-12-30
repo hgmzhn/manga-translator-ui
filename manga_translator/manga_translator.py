@@ -96,7 +96,7 @@ from .ocr import prepare as prepare_ocr
 from .ocr import unload as unload_ocr
 from .ocr.common import should_ignore_bubble_region
 from .rendering import dispatch as dispatch_rendering
-from .rendering.rich_text import has_content, plain_text_of
+from .rendering.rich_text import has_content, is_rich_text_document, plain_text_of
 from .text_color import NATIVE_COLOR_OCR_ENGINES, normalize_text_color_mode
 from .text_color import dispatch as dispatch_text_color
 from .text_color import prepare as prepare_text_color
@@ -1155,7 +1155,7 @@ class MangaTranslator:
         pre_dict = load_dictionary(self.pre_dict)
         pre_replacements = []
         for region in ctx.text_regions:
-            if region.text is None:
+            if region.text is None or self._is_preset_translated_region(region):
                 continue
             original = region.text
             region.text = apply_dictionary(region.text, pre_dict)
@@ -3811,6 +3811,49 @@ class MangaTranslator:
             entries.sort(key=lambda pair: pair[0])
         return grouped
 
+    @staticmethod
+    def _extract_saved_preset_translation(raw_region: dict) -> Tuple[str, str, Any, bool]:
+        """从已保存的区域字典提取手动预设译文（兼容 translation 与 translation_rich）。"""
+        if not isinstance(raw_region, dict):
+            return "", "", None, False
+        raw_rich = raw_region.get("translation_rich")
+        preset_rich = None
+        if is_rich_text_document(raw_rich):
+            try:
+                if has_content(raw_rich):
+                    preset_rich = copy.deepcopy(raw_rich)
+            except (TypeError, ValueError) as exc:
+                logger.warning(
+                    f"[Translate from Boxes] Ignoring invalid translation_rich: {exc}"
+                )
+        plain_val = str(raw_region.get("translation") or "").replace("\\n", "\n")
+        if preset_rich is not None:
+            preset_translation = (
+                plain_val if plain_val.strip() else _translation_plain_text(preset_rich)
+            )
+        else:
+            preset_translation = plain_val.strip()
+        if not (preset_rich is not None or preset_translation):
+            return "", "", None, False
+        raw_val = str(raw_region.get("translation_raw") or "").replace("\\n", "\n")
+        preset_translation_raw = raw_val if raw_val.strip() else preset_translation
+        return preset_translation, preset_translation_raw, preset_rich, True
+
+    @staticmethod
+    def _is_preset_translated_region(region: Any) -> bool:
+        """判断 TextBlock 是否携带手动预设译文（续翻时跳过重翻与自动后处理过滤）。"""
+        if not getattr(region, '_preset_translation', False):
+            return False
+        if _translation_plain_text(getattr(region, 'translation', '')).strip():
+            return True
+        rich = getattr(region, 'translation_rich', None)
+        if is_rich_text_document(rich):
+            try:
+                return has_content(rich)
+            except (TypeError, ValueError):
+                return False
+        return False
+
     async def _run_translate_from_boxes_preprocess(self, config: Config, ctx: Context) -> Context:
         """Load reviewed boxes from JSON (skip detection), then run OCR, text color, and mask seeding."""
         logger.info("=== Translate from Existing Boxes Mode ===")
@@ -3910,16 +3953,26 @@ class MangaTranslator:
                 world_lines[..., 1] *= scale_y
 
             preset_text = str(raw_region.get("text") or "").replace("\\n", "\n").strip()
+            (
+                preset_translation,
+                preset_translation_raw,
+                preset_translation_rich,
+                has_preset_translation,
+            ) = self._extract_saved_preset_translation(raw_region)
             spec_idx = len(box_specs)
             spec = {
                 "raw": raw_region,
                 "world_lines": world_lines,
                 "is_custom_box": is_custom_box,
                 "preset_text": preset_text,
+                "preset_translation": preset_translation,
+                "preset_translation_raw": preset_translation_raw,
+                "preset_translation_rich": preset_translation_rich,
+                "has_preset_translation": has_preset_translation,
             }
             box_specs.append(spec)
 
-            if not preset_text:
+            if not preset_text and not has_preset_translation:
                 prob = float(raw_region.get("prob", 1.0) or 1.0)
                 raw_dir = raw_region.get("detected_direction") or raw_region.get("direction")
                 assigned_dir = None
@@ -4037,8 +4090,12 @@ class MangaTranslator:
             world_lines = spec["world_lines"]
             is_custom_box = spec["is_custom_box"]
             preset_text = spec["preset_text"]
+            preset_translation = spec["preset_translation"]
+            preset_translation_raw = spec["preset_translation_raw"]
+            preset_translation_rich = spec["preset_translation_rich"]
+            has_preset_translation = spec["has_preset_translation"]
 
-            if preset_text:
+            if preset_text or has_preset_translation:
                 texts = [preset_text]
                 fg_color = self._parse_saved_rgb(
                     raw.get("font_color") or raw.get("fg_colors") or raw.get("fg_color"),
@@ -4100,7 +4157,7 @@ class MangaTranslator:
                 bg_color = tuple(config.render.font_color_bg)
 
             saved_font = str(raw.get("font_family") or "").strip()
-            if saved_font == default_global_font and (
+            if saved_font == default_global_font and not has_preset_translation and (
                 from_detect_only or not str(raw.get("translation") or "").strip()
             ):
                 saved_font = ""
@@ -4130,6 +4187,9 @@ class MangaTranslator:
                 texts=texts,
                 font_size=font_size,
                 angle=saved_angle,
+                translation=preset_translation if has_preset_translation else "",
+                translation_raw=preset_translation_raw if has_preset_translation else "",
+                translation_rich=copy.deepcopy(preset_translation_rich) if preset_translation_rich is not None else None,
                 fg_color=fg_color,
                 bg_color=bg_color,
                 line_spacing=line_spacing,
@@ -4147,13 +4207,15 @@ class MangaTranslator:
                 det_label=raw.get("det_label"),
             )
             cleaned_text = (region.text or "").strip()
-            if not preset_text and cleaned_text:
+            if not preset_text and not has_preset_translation and cleaned_text:
                 cleaned_text = self._clean_unpaired_brackets(cleaned_text).strip()
             region.text = cleaned_text
             region.text_raw = cleaned_text
             region._is_custom_box = is_custom_box
+            if has_preset_translation:
+                region._preset_translation = True
 
-            if not region.text:
+            if not region.text and not has_preset_translation:
                 continue
 
             if region.is_block_box and len(world_lines) == 1:
@@ -4182,7 +4244,7 @@ class MangaTranslator:
                     if refined_fs is not None and refined_fs > 0:
                         region.font_size = int(refined_fs)
 
-            if not preset_text:
+            if not preset_text and not has_preset_translation:
                 if skip_langs:
                     try:
                         cleaned_txt = clean_text_for_langid(region.text)
@@ -5946,10 +6008,15 @@ class MangaTranslator:
                             except Exception as save_err:
                                 logger.error(f"Error saving standard batch result for {os.path.basename(ctx.image_name)}: {save_err}")
 
-                        # 只在save_text或text_output_file启用、或从 detect_only 草稿续翻完成时保存JSON（避免残留 detect_only: true）
+                        # 只在save_text或text_output_file启用、或从 detect_only/translate_from_boxes 续翻完成时保存JSON
                         if (
                             not getattr(ctx, 'skipped', False)
-                            and (self.save_text or self.text_output_file or getattr(ctx, '_from_detect_only_json', False))
+                            and (
+                                self.save_text
+                                or self.text_output_file
+                                or getattr(ctx, '_from_detect_only_json', False)
+                                or self.translate_from_boxes
+                            )
                             and hasattr(ctx, 'text_regions')
                             and ctx.text_regions is not None
                             and hasattr(ctx, 'image_name')
@@ -6417,23 +6484,34 @@ class MangaTranslator:
             batch = contexts_with_configs[i:i + batch_size]
             logger.info(f'Processing translation batch {i//batch_size + 1}/{(total_contexts + batch_size - 1)//batch_size}')
             
-            # 收集当前批次的所有文本
+            # 收集当前批次的所有待翻译文本（已有手动预设译文的框直接保留，跳过重翻）
             all_texts = []
-            batch_text_mapping = []  # 记录每个文本属于哪个context和region
+            batch_text_mapping = []  # 记录每个待翻译文本属于哪个 (ctx_idx, region_idx)
+            pending_regions_by_ctx: List[List[Any]] = []
             
             for ctx_idx, (ctx, config) in enumerate(batch):
-                if not ctx.text_regions:
-                    continue
-                    
-                region_start_idx = len(all_texts)
-                for region_idx, region in enumerate(ctx.text_regions):
-                    # 跳过 None 值，避免后续处理时出错
-                    if region.text is not None:
-                        all_texts.append(region.text)
-                        batch_text_mapping.append((ctx_idx, region_idx))
+                pending_regions = []
+                if ctx.text_regions:
+                    for region_idx, region in enumerate(ctx.text_regions):
+                        if self._is_preset_translated_region(region):
+                            if not getattr(region, 'target_lang', None):
+                                region.target_lang = config.translator.target_lang
+                            continue
+                        # 跳过 None 值，避免后续处理时出错
+                        if region.text is not None:
+                            all_texts.append(region.text)
+                            batch_text_mapping.append((ctx_idx, region_idx))
+                            pending_regions.append(region)
+                pending_regions_by_ctx.append(pending_regions)
                 
             if not all_texts:
-                # 当前批次没有需要翻译的文本
+                # 当前批次没有需要翻译的文本（如全部框均已手动预翻），仍记录上下文供后续页复用
+                for ctx, _ in batch:
+                    if ctx.text_regions:
+                        page_entries = self._build_page_context_entries(ctx)
+                        if page_entries:
+                            self.all_page_translations.append(page_entries)
+                self._prune_context_history()
                 results.extend(batch)
                 continue
                 
@@ -6444,15 +6522,15 @@ class MangaTranslator:
                 # 使用第一个配置进行翻译（假设批次内配置相同）
                 sample_config = batch[0][1] if batch else None
                 if sample_config:
-                    # ✅ 合并当前批次所有图片的text_regions（用于AI断句）
+                    # ✅ 合并当前批次所有图片的待翻译 text_regions（用于AI断句，与 all_texts 一一对应）
                     # 创建临时ctx，避免影响原始ctx
                     merged_ctx = Context()
                     merged_ctx.config = sample_config  # 复制配置
                     
                     all_regions = []
-                    for ctx, _ in batch:
-                        if ctx.text_regions:
-                            all_regions.extend(ctx.text_regions)
+                    for pending_regions in pending_regions_by_ctx:
+                        if pending_regions:
+                            all_regions.extend(pending_regions)
                     merged_ctx.text_regions = all_regions
                     
                     # 复制第一个ctx的其他必要属性
@@ -6473,21 +6551,21 @@ class MangaTranslator:
                     
                     # 准备batch_original_texts（用于并发模式的上下文）
                     batch_original_texts = []
-                    for ctx, _ in batch:
-                        if ctx.text_regions:
+                    for pending_regions in pending_regions_by_ctx:
+                        if pending_regions:
                             image_data = {
-                                'original_texts': [region.text for region in ctx.text_regions if region.text is not None]
+                                'original_texts': [region.text for region in pending_regions]
                             }
                             batch_original_texts.append(image_data)
                     
-                    # ✅ 为HQ翻译器准备high_quality_batch_data（包含图片和text_regions）
+                    # ✅ 为HQ翻译器准备high_quality_batch_data（仅包含待翻译的 text_regions）
                     # 这是HQ翻译器进入高质量批量模式的必要条件，也是AI断句检查能正常工作的前提
                     if sample_config.translator.translator in [Translator.openai_hq, Translator.gemini_hq]:
                         hq_batch_data = []
                         global_text_index = 1  # 全局文本编号从1开始（与提示词中的编号一致）
-                        for ctx, _ in batch:
-                            if ctx.text_regions:
-                                num_regions = len(ctx.text_regions)
+                        for (ctx, _), pending_regions in zip(batch, pending_regions_by_ctx):
+                            if pending_regions:
+                                num_regions = len(pending_regions)
                                 # 为当前图片生成全局连续的文本编号
                                 text_order = list(range(global_text_index, global_text_index + num_regions))
                                 global_text_index += num_regions
@@ -6517,8 +6595,8 @@ class MangaTranslator:
                                 
                                 img_data = {
                                     'image': ctx.input if hasattr(ctx, 'input') else None,
-                                    'text_regions': ctx.text_regions,
-                                    'original_texts': [region.text for region in ctx.text_regions if region.text is not None],
+                                    'text_regions': pending_regions,
+                                    'original_texts': [region.text for region in pending_regions],
                                     'text_order': text_order,
                                     'upscaled_size': upscaled_size
                                 }
@@ -6540,18 +6618,16 @@ class MangaTranslator:
                 else:
                     translated_texts = all_texts  # 无法翻译时保持原文
                     
-                # 将翻译结果分配回各个context
-                text_idx = 0
-                for ctx_idx, (ctx, config) in enumerate(batch):
-                    if not ctx.text_regions:  # 检查text_regions是否为None或空
-                        continue
-                    for region_idx, region in enumerate(ctx.text_regions):
-                        if text_idx < len(translated_texts):
+                # 将翻译结果按映射精确写回对应待翻译 region（不动已预翻框）
+                for text_idx, (ctx_idx, region_idx) in enumerate(batch_text_mapping):
+                    if text_idx < len(translated_texts):
+                        ctx, config = batch[ctx_idx]
+                        if ctx.text_regions and region_idx < len(ctx.text_regions):
+                            region = ctx.text_regions[region_idx]
                             region.translation = translated_texts[text_idx]
                             region.target_lang = config.translator.target_lang
                             region._alignment = config.render.alignment
                             region._direction = config.render.direction
-                            text_idx += 1
                         
                 # 应用后处理逻辑（括号修正、过滤等）
                 for ctx, config in batch:
@@ -6568,13 +6644,16 @@ class MangaTranslator:
                 # Prune history to prevent memory leak
                 self._prune_context_history()
                         
-                # 批次级别的目标语言检查
+                # 批次级别的目标语言检查（仅检查本次自动翻译的区域，不动手动预设译文）
                 if batch and batch[0][1].translator.enable_post_translation_check:
-                    # 收集批次内所有页面的filtered regions
+                    # 收集批次内所有页面的待检 regions
                     all_batch_regions = []
                     for ctx, config in batch:
                         if ctx.text_regions:
-                            all_batch_regions.extend(ctx.text_regions)
+                            all_batch_regions.extend(
+                                r for r in ctx.text_regions
+                                if not self._is_preset_translated_region(r)
+                            )
                     
                     # 进行批次级别的目标语言检查
                     batch_lang_check_result = True
@@ -6605,15 +6684,52 @@ class MangaTranslator:
                                 for ctx_idx, (ctx, config) in enumerate(batch):
                                     if ctx.text_regions:
                                         for region in ctx.text_regions:
+                                            if self._is_preset_translated_region(region):
+                                                continue
                                             if hasattr(region, 'text') and region.text:
                                                 all_original_texts.append(region.text)
                                                 region_mapping.append((ctx_idx, region))
                                 
                                 if all_original_texts:
                                     try:
+                                        # 构建与 region_mapping 严格对齐的重试上下文，避免预翻框导致下标错位
+                                        retry_ctx = Context()
+                                        retry_ctx.config = sample_config
+                                        retry_ctx.text_regions = [r for _, r in region_mapping]
+                                        if merged_ctx is not None:
+                                            for attr in (
+                                                'from_lang',
+                                                'ai_line_break_prompt',
+                                                'high_quality_prompt',
+                                                'custom_prompt',
+                                            ):
+                                                if hasattr(merged_ctx, attr):
+                                                    setattr(retry_ctx, attr, getattr(merged_ctx, attr))
+                                        if sample_config.translator.translator in [Translator.openai_hq, Translator.gemini_hq]:
+                                            retry_hq_data = []
+                                            retry_order_idx = 1
+                                            for r_ctx_idx, (r_ctx, _) in enumerate(batch):
+                                                r_regions = [r for ci, r in region_mapping if ci == r_ctx_idx]
+                                                if not r_regions:
+                                                    continue
+                                                r_order = list(range(retry_order_idx, retry_order_idx + len(r_regions)))
+                                                retry_order_idx += len(r_regions)
+                                                r_upscaled_size = None
+                                                if hasattr(r_ctx, 'img_rgb') and r_ctx.img_rgb is not None:
+                                                    r_upscaled_size = r_ctx.img_rgb.shape[:2]
+                                                retry_hq_data.append({
+                                                    'image': r_ctx.input if hasattr(r_ctx, 'input') else None,
+                                                    'text_regions': r_regions,
+                                                    'original_texts': [r.text for r in r_regions],
+                                                    'text_order': r_order,
+                                                    'upscaled_size': r_upscaled_size,
+                                                })
+                                            if retry_hq_data:
+                                                retry_ctx.high_quality_batch_data = retry_hq_data
+
                                         # 重新批量翻译
                                         logger.info(f"Retrying translation for {len(all_original_texts)} regions...")
-                                        new_translations = await self._batch_translate_texts(all_original_texts, sample_config, batch[0][0])
+                                        new_translations = await self._batch_translate_texts(all_original_texts, sample_config, retry_ctx)
                                         
                                         # 更新翻译结果到各个region
                                         for i, (ctx_idx, region) in enumerate(region_mapping):
@@ -6622,11 +6738,14 @@ class MangaTranslator:
                                                 region.translation = new_translations[i]
                                                 logger.debug(f"Region {i+1} translation updated: '{old_translation}' -> '{new_translations[i]}'")
                                         
-                                        # 重新收集所有regions并检查目标语言比例
+                                        # 重新收集所有非预翻 regions 并检查目标语言比例
                                         all_batch_regions = []
                                         for ctx, config in batch:
                                             if ctx.text_regions:
-                                                all_batch_regions.extend(ctx.text_regions)
+                                                all_batch_regions.extend(
+                                                    r for r in ctx.text_regions
+                                                    if not self._is_preset_translated_region(r)
+                                                )
                                         
                                         logger.info(f"Re-checking batch-level target language ratio after batch retry {batch_retry_count}...")
                                         batch_lang_check_result = await self._check_target_language_ratio(
@@ -6664,6 +6783,9 @@ class MangaTranslator:
                     if ctx.text_regions:
                         new_text_regions = []
                         for region in ctx.text_regions:
+                            if self._is_preset_translated_region(region):
+                                new_text_regions.append(region)
+                                continue
                             should_filter = False
                             filter_reason = ""
                             translation_text = _translation_plain_text(region.translation)
@@ -6863,6 +6985,8 @@ class MangaTranslator:
         # 统一渲染：不在翻译后阶段强制替换引号/括号，交由渲染层处理。
 
         for region in ctx.text_regions:
+            if self._is_preset_translated_region(region):
+                continue
             # translation property 恒返 str，无需 isinstance 防御
             if region.text and region.translation:
                 # 引号处理逻辑
@@ -6919,6 +7043,8 @@ class MangaTranslator:
                     _opencc_converter = opencc.OpenCC('t2s')
                     logger.info("Applying OpenCC: Traditional → Simplified (t2s)")
                 for region in ctx.text_regions:
+                    if self._is_preset_translated_region(region):
+                        continue
                     if region.translation:
                         original = region.translation
                         region.translation = _opencc_converter.convert(region.translation)
@@ -6931,6 +7057,8 @@ class MangaTranslator:
         post_dict = load_dictionary(self.post_dict)
         post_replacements = []  
         for region in ctx.text_regions:
+            if self._is_preset_translated_region(region):
+                continue
             original = region.translation
             region.translation = apply_dictionary(region.translation, post_dict)
             if original != region.translation:  
@@ -6952,6 +7080,8 @@ class MangaTranslator:
             
             # 单个region级别的幻觉检测
             for region in ctx.text_regions:
+                if self._is_preset_translated_region(region):
+                    continue
                 if _has_translation_text(region.translation):
                     # 只检查重复内容幻觉
                     if await self._check_repetition_hallucination(
@@ -6980,6 +7110,8 @@ class MangaTranslator:
                         break
 
         for region in ctx.text_regions:
+            if self._is_preset_translated_region(region):
+                continue
             if region.translation:
                 region.translation = remove_trailing_period_if_needed(
                     region.text,
@@ -7476,24 +7608,42 @@ class MangaTranslator:
                     ctx = self._build_stage_error_context(image, e, config, stage='preprocessing')
                     preprocessed_contexts.append((ctx, config))
 
-            # 阶段二：翻译当前批次
+            # 阶段二：翻译当前批次（仅收集无手动预设译文的区域，保持 HQ 编号与写回严格对齐）
             batch_data = []
+            text_mapping = []  # (ctx_idx in preprocessed_contexts, region_idx in ctx.text_regions)
+            all_pending_regions = []
             global_text_index = 1  # 全局文本编号从1开始（与提示词中的编号一致）
-            for ctx, config in preprocessed_contexts:
-                num_regions = len(ctx.text_regions) if ctx.text_regions else 0
-                # 为当前图片生成全局连续的文本编号
+            for ctx_idx, (ctx, config) in enumerate(preprocessed_contexts):
+                pending_pairs = []
+                for region_idx, region in enumerate(ctx.text_regions or []):
+                    if self._is_preset_translated_region(region):
+                        if not getattr(region, 'target_lang', None):
+                            region.target_lang = config.translator.target_lang
+                        continue
+                    if region.text is not None:
+                        pending_pairs.append((region_idx, region))
+
+                if not pending_pairs:
+                    continue
+
+                pending_regions = [region for _, region in pending_pairs]
+                num_regions = len(pending_regions)
+                # 为当前图片待翻框生成全局连续的文本编号
                 text_order = list(range(global_text_index, global_text_index + num_regions))
                 global_text_index += num_regions
-                
+                all_pending_regions.extend(pending_regions)
+                for region_idx, _ in pending_pairs:
+                    text_mapping.append((ctx_idx, region_idx))
+
                 # 获取超分后的尺寸（用于坐标转换）
                 upscaled_size = None
                 if hasattr(ctx, 'img_rgb') and ctx.img_rgb is not None:
                     upscaled_size = ctx.img_rgb.shape[:2]  # (height, width)
-                
+
                 image_data = {
                     'image': ctx.input,
-                    'text_regions': ctx.text_regions if ctx.text_regions else [],
-                    'original_texts': [region.text for region in ctx.text_regions if region.text is not None] if ctx.text_regions else [],
+                    'text_regions': pending_regions,
+                    'original_texts': [region.text for region in pending_regions],
                     'text_order': text_order,
                     'upscaled_size': upscaled_size
                 }
@@ -7515,21 +7665,16 @@ class MangaTranslator:
                         
                         enhanced_ctx.high_quality_batch_data = batch_data
 
-                        # ✅ 合并所有页面的text_regions到enhanced_ctx（用于AI断句）
-                        all_regions = []
-                        for ctx, _ in preprocessed_contexts:
-                            if ctx.text_regions:
-                                all_regions.extend(ctx.text_regions)
-                        enhanced_ctx.text_regions = all_regions
-                        logger.debug(f"[HQ Batch] Merged {len(all_regions)} text regions from {len(preprocessed_contexts)} pages")
+                        # ✅ 合并所有页面的待翻 text_regions 到 enhanced_ctx（用于AI断句，与 all_texts 一一对应）
+                        enhanced_ctx.text_regions = all_pending_regions
+                        logger.debug(f"[HQ Batch] Merged {len(all_pending_regions)} text regions from {len(batch_data)} images")
 
                         # Centralized prompt loading logic
                         enhanced_ctx = await self._load_and_prepare_prompts(sample_config, enhanced_ctx)
                         
                         all_texts = [text for data in batch_data for text in data['original_texts']]
-                        text_mapping = [(img_idx, region_idx) for img_idx, data in enumerate(batch_data) for region_idx, _ in enumerate(data['original_texts'])]
                         
-                        logger.info(f"Sending batch data with {len(preprocessed_contexts)} images, {len(all_texts)} text regions to high quality translator")
+                        logger.info(f"Sending batch data with {len(batch_data)} images, {len(all_texts)} text regions to high quality translator")
                         
                         # History already contains every completed non-empty page before this batch.
                         page_index = len(self.all_page_translations)
@@ -7544,9 +7689,9 @@ class MangaTranslator:
                             batch_original_texts=None
                         )
                         
-                        for text_idx, (img_idx, region_idx) in enumerate(text_mapping):
+                        for text_idx, (ctx_idx, region_idx) in enumerate(text_mapping):
                             if text_idx < len(translated_texts):
-                                ctx, config = preprocessed_contexts[img_idx]
+                                ctx, config = preprocessed_contexts[ctx_idx]
                                 if ctx.text_regions and region_idx < len(ctx.text_regions):
                                     region = ctx.text_regions[region_idx]
                                     region.translation = translated_texts[text_idx]
@@ -7582,6 +7727,17 @@ class MangaTranslator:
                     for ctx, config in preprocessed_contexts:
                         self._mark_context_failure(ctx, FileTranslationFailure("translation", e), stage='translation')
                         ctx.text_regions = []
+            else:
+                for ctx, _ in preprocessed_contexts:
+                    if ctx.text_regions:
+                        page_entries = self._build_page_context_entries(ctx)
+                        self.all_page_translations.append(page_entries)
+                        page_original_texts = {
+                            i: (r.text_raw if hasattr(r, "text_raw") else r.text)
+                            for i, r in enumerate(ctx.text_regions)
+                        }
+                        self._original_page_texts.append(page_original_texts)
+                        self._prune_context_history()
             # --- NEW: Handle Generate and Export for High-Quality Mode ---
             if self.generate_and_export:
                 logger.info("'Generate and Export' mode enabled. Skipping rendering.")
@@ -7637,10 +7793,15 @@ class MangaTranslator:
                             logger.error(traceback.format_exc())
                     # --- END SAVE LOGIC ---
 
-                    # 只在save_text或text_output_file启用、或从 detect_only 草稿续翻完成时保存JSON（避免残留 detect_only: true）
+                    # 只在save_text或text_output_file启用、或从 detect_only/translate_from_boxes 续翻完成时保存JSON
                     if (
                         not getattr(ctx, 'skipped', False)
-                        and (self.save_text or self.text_output_file or getattr(ctx, '_from_detect_only_json', False))
+                        and (
+                            self.save_text
+                            or self.text_output_file
+                            or getattr(ctx, '_from_detect_only_json', False)
+                            or self.translate_from_boxes
+                        )
                         and hasattr(ctx, 'text_regions')
                         and ctx.text_regions is not None
                         and hasattr(ctx, 'image_name')

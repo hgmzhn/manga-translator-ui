@@ -669,6 +669,7 @@
   "Convert Text Box to Perspective": "Déformation en perspective (glisser les 4 coins)",
   "Reset Text Box to Rectangle": "Réinitialiser la zone de texte en rectangle",
   "Perspective warp active: drag the 4 diamond corners freely; right-click to reset to rectangle": "Déformation active : glissez librement les 4 losanges d'angle ; clic droit pour réinitialiser en rectangle",
+  "Perspective warp is recommended after OCR/translation; distorting corners early may hurt OCR (right-click to reset to rectangle)": "La déformation de perspective est recommandée après l'OCR et la traduction ; déformer les coins avant peut nuire à l'OCR (clic droit pour réinitialiser en rectangle)",
   "Show Rich Text Editor Popup": "Afficher la fenêtre contextuelle d'éditeur de texte enrichi",
   "Pin Rich Text Editor Popup": "Épingler la fenêtre contextuelle d'éditeur de texte enrichi",
   "Auto Apply Rich Text Rules While Editing": "Appliquer auto. les règles de texte enrichi lors de l'édition",

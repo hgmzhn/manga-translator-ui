@@ -554,7 +554,11 @@ class EditorController(QObject):
 
         toast_manager = self.get_toast_manager()
         file_name = os.path.basename(outcome.source_path)
-        if outcome.inpainted_persisted or outcome.generated_artifact is not None:
+        if (
+            outcome.inpainted_persisted
+            or outcome.generated_artifact is not None
+            or outcome.detect_only_cleared
+        ):
             document_service = getattr(self, "document_service", None)
             if document_service is not None and hasattr(
                 document_service, "invalidate_prefetched_document"
@@ -564,6 +568,19 @@ class EditorController(QObject):
             if outcome.generated_artifact is not None:
                 if self.model.install_inpaint_artifact(outcome.generated_artifact):
                     self.inpaint_service.clear_inpaint_feedback()
+            if not outcome.automatic and outcome.detect_only_cleared:
+                if self._is_same_source_image(
+                    self.model.get_source_image_path(), outcome.source_path
+                ) and hasattr(self.model, "set_detect_only"):
+                    self.model.set_detect_only(False)
+                logic = getattr(self.view, "logic", None)
+                if logic is not None and hasattr(
+                    logic, "mark_file_detect_only_cleared"
+                ):
+                    logic.mark_file_detect_only_cleared(
+                        outcome.source_path,
+                        output_path=outcome.output_path,
+                    )
             if not outcome.automatic and toast_manager is not None:
                 toast_manager.show_success(
                     f"导出成功\n{outcome.output_path}",

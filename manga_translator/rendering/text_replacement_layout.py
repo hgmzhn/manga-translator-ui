@@ -99,7 +99,7 @@ def prepare_text_replacements_for_layout(
         return
 
     for region in text_regions:
-        if region is None:
+        if region is None or getattr(region, '_preset_translation', False):
             continue
         render_value = region.get_translation_for_rendering() if hasattr(region, 'get_translation_for_rendering') else region.translation
         if not render_value:
@@ -151,7 +151,7 @@ def sync_translation_raw_from_layout(
             except Exception:
                 pass
 
-        if not skip_text_replacements:
+        if not skip_text_replacements and not getattr(region, '_preset_translation', False):
             # 富文本规则读取的是替换及断句完成后的 translation。规则引擎会把
             # [BR]/【BR】/<br>/换行转换为 paragraph 边界，标记本身不会进入样式 run。
             from .rich_text_rules import apply_rich_text_rules_to_region

@@ -669,6 +669,7 @@
   "Convert Text Box to Perspective": "自由透视变形（拖动四角）",
   "Reset Text Box to Rectangle": "重置为矩形框",
   "Perspective warp active: drag the 4 diamond corners freely; right-click to reset to rectangle": "已进入透视变形：自由拖动四个菱形角点拉伸文字，右键可重置为矩形框",
+  "Perspective warp is recommended after OCR/translation; distorting corners early may hurt OCR (right-click to reset to rectangle)": "透视变形仅建议在识别/翻译完成后用于排版，提前拖动四角可能影响 OCR 识别（右键可重置为矩形框）",
   "Show Rich Text Editor Popup": "显示富文本编辑弹窗",
   "Pin Rich Text Editor Popup": "固定富文本编辑弹窗",
   "Auto Apply Rich Text Rules While Editing": "编辑时自动应用富文本规则",

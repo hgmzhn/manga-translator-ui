@@ -249,6 +249,23 @@ class ToastNotification(QObject):
         self._bar.closedSignal.connect(self._on_bar_closed)
         return self
 
+    def show_warning(self, message, duration=3000):
+        """Show a warning notification."""
+        self._clickable = False
+        self._extra_data = None
+        info_duration = duration if duration > 0 else -1
+        self._bar = InfoBar.warning(
+            title="",
+            content=str(message),
+            orient=Qt.Orientation.Horizontal,
+            isClosable=True,
+            duration=info_duration,
+            position=InfoBarPosition.BOTTOM,
+            parent=self.parent,
+        )
+        self._bar.closedSignal.connect(self._on_bar_closed)
+        return self
+
     def eventFilter(self, obj, event):
         # 在 release 而不是 press 处理点击：press 就 close 会让后续事件
         # 继续派发给正在销毁的 InfoBar。处理后 return True 终止派发。
@@ -385,6 +402,15 @@ class ToastManager:
         toast = ToastNotification(self.parent)
         toast.closed.connect(lambda t=toast: self._forget_toast(t))
         toast.show_info(message, duration)
+        self.active_toasts.append(toast)
+        return toast
+
+    def show_warning(self, message, duration=3000):
+        """Show a warning notification."""
+        self.active_toasts = [toast for toast in self.active_toasts if toast.is_active()]
+        toast = ToastNotification(self.parent)
+        toast.closed.connect(lambda t=toast: self._forget_toast(t))
+        toast.show_warning(message, duration)
         self.active_toasts.append(toast)
         return toast
 

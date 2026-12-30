@@ -26,6 +26,30 @@ def render_text_value_from_region(region_data: dict) -> Any:
     return region_data.get("translation", "") if isinstance(region_data, dict) else ""
 
 
+def region_has_translation(region_data: Any) -> bool:
+    """判断单个区域字典是否已有可渲染译文（兼容 translation 与 translation_rich）。
+
+    若 translation_rich 损坏或为空文档，安全回退检查纯文本 translation。
+    """
+    if not isinstance(region_data, dict):
+        return False
+    rich = region_data.get("translation_rich")
+    if is_rich_text_document(rich):
+        try:
+            if has_renderable_text(rich):
+                return True
+        except (TypeError, ValueError):
+            pass
+    return bool(has_renderable_text(region_data.get("translation", "")))
+
+
+def all_regions_have_translation(regions: Any) -> bool:
+    """仅当存在至少一个区域且全部区域均已有译文时返回 True（空列表返回 False）。"""
+    if not regions:
+        return False
+    return all(region_has_translation(region) for region in regions)
+
+
 def render_text_value_from_text_block(text_block) -> Any:
     """Return the canonical value shared by editor measurement and drawing."""
     if hasattr(text_block, "get_translation_for_rendering"):
