@@ -417,3 +417,18 @@ def test_partial_wrap_recovery_rejects_diagonal_subbubble_and_keeps_aligned_edge
     assert len(regs_jp) == 2
     sizes = sorted(len(r.lines) for r in regs_jp)
     assert sizes == [1, 3]
+
+
+def test_horizontal_override_ignores_tall_unrelated_vertical_boxes():
+    from manga_translator.textline_merge import _resolve_horizontal_override_direction
+
+    # Giant vertical block (550x725) far below a wide horizontal box (566x315) must NOT trigger
+    # the single-char horizontal override.
+    wide = _quad(501, 2356, 1067, 2671, "")
+    tall = _quad(493, 3052, 1043, 3777, "")
+    assert _resolve_horizontal_override_direction([wide, tall]) is None
+
+    # Legitimate short stacked pair "I"(44x48) + "GO"(64x32) still resolves to 'h'.
+    short_i = _quad(110, 100, 154, 148, "I")
+    word_go = _quad(100, 156, 164, 188, "GO")
+    assert _resolve_horizontal_override_direction([short_i, word_go]) == "h"

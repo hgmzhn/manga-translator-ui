@@ -457,9 +457,18 @@ def _resolve_horizontal_override_direction(txtlns: List[Quadrilateral]) -> Optio
         sw, sh, hw, hh = float(sb.w), float(sb.h), float(hb.w), float(hb.h)
         if sw <= 0 or sh <= 0 or hw <= 0 or hh <= 0:
             continue
-        if hw >= hh * 1.5 and sw <= sh * 1.15:
+        clean_text = "".join(ch for ch in (getattr(short_box, 'text', '') or '') if not ch.isspace())
+        if clean_text and (len(clean_text) > 2 or not any(ch.isalpha() for ch in clean_text)):
+            continue
+        if hw >= hh * 1.5 and 0.25 * sh <= sw <= sh * 1.15 and 0.55 * hh <= sh <= 1.65 * hh:
             x_ov = max(0.0, min(sb.x + sw, hb.x + hw) - max(sb.x, hb.x))
-            if x_ov >= 0.8 * sw:
+            y_ov = max(0.0, min(sb.y + sh, hb.y + hh) - max(sb.y, hb.y))
+            y_gap = max(sb.y - (hb.y + hh), hb.y - (sb.y + sh))
+            if (
+                x_ov >= 0.8 * sw
+                and y_ov <= 0.35 * min(sh, hh)
+                and y_gap <= 0.75 * max(sh, hh)
+            ):
                 return 'h'
     return None
 
