@@ -50,7 +50,7 @@ CI 不再把 PyInstaller `dist/` 作为发布包。`.github/workflows/build-and-
 1. 解压便携基础包，保留内置 `packaging/python`、`packaging/uv.exe` 和 `PortableGit`。
 2. 覆盖当前源码并写入版本文件。
 3. 用 `uv export --locked` 导出对应 dependency group，再用 `uv pip install --python packaging/python/python.exe --requirement requirements.txt` 安装到包内 Python。
-4. AMD 变体额外卸载普通 PyTorch，按 `packaging/launch.py` 相同顺序安装 Radeon ROCm SDK 7.2.1 和配套 PyTorch wheels。
+4. AMD 变体额外卸载普通 PyTorch，从 AMD 官方 `whl-next` 索引安装 Windows ROCm 10.2 PyTorch/Torchvision wheels（内置消费级 RDNA 3 / 3.5 / 4 的 `device-gfx*` 目标）。
 5. 下载并解压 `v1.7.9` Release 的 `models.7z` 到包内 `models/`。
 6. 导入 CPU/GPU 运行时，校验 AMD 的 ROCm wheel 元数据，然后分别为 CPU、默认 CUDA 13.0 GPU、CUDA 12.6 GPU 和 AMD 创建分卷归档；RTX 50 系列用户必须选择 NVIDIA GPU 分卷包。
 

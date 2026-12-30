@@ -50,7 +50,7 @@ Each CPU/GPU/AMD matrix job runs these steps in order:
 1. Extract the base package while retaining bundled `packaging/python`, `packaging/uv.exe`, and `PortableGit`.
 2. Overlay current source and write version files.
 3. Export the matching dependency group with `uv export --locked`, then install it with `uv pip install --python packaging/python/python.exe --requirement requirements.txt`.
-4. For AMD, remove normal PyTorch and install Radeon ROCm SDK 7.2.1 plus matching PyTorch wheels in the same order as `packaging/launch.py`.
+4. For AMD, remove normal PyTorch and install Windows ROCm 10.2 PyTorch/Torchvision wheels (bundling consumer RDNA 3 / 3.5 / 4 `device-gfx*` targets) from AMD's `whl-next` index.
 5. Download and extract `models.7z` from Release `v1.7.9` into `models/`.
 6. Import runtime modules for CPU/GPU, validate ROCm wheel metadata for AMD, then create split archives for CPU, default CUDA 13.0 GPU, CUDA 12.6 GPU, and AMD; RTX 50-series users must select one of the NVIDIA GPU archives.
 

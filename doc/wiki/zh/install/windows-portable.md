@@ -71,13 +71,13 @@ flowchart TD
 
 批处理只负责定位运行时、设置 `PYTHONUTF8=1`、补充 PATH 并调用 Python。便携 Python 的优先级高于 Conda：脚本寻找 `packaging\\python\\python.exe`；缺失时才查找目录旁或盘符根目录的 `Miniconda3`、`CONDA_EXE` 能找到的 Conda 根、命名环境 `manga-env`，最后兼容应用目录下的 `conda_env`。Conda 回退通过 PATH 前置模拟激活，但不会修改系统环境。
 
-`launch.py` 的安装流程从 `pyproject.toml` 读取依赖和 PyTorch 源；更新同时比较 `packaging/VERSION`、远程提交和依赖完整性。优先使用可找到的 uv 批量安装，找不到 uv 时按包使用 pip 回退，并在源失败时尝试其他配置的镜像。AMD Windows 路径会先检查显卡/驱动兼容性，再按脚本逻辑安装 Radeon SDK 与 PyTorch；不兼容时可能退回 CPU 或要求用户取消，不能把“检测到 AMD”当成成功启用 ROCm。
+`launch.py` 的安装流程从 `pyproject.toml` 读取依赖和 PyTorch 源；更新同时比较 `packaging/VERSION`、远程提交和依赖完整性。优先使用可找到的 uv 批量安装，找不到 uv 时按包使用 pip 回退，并在源失败时尝试其他配置的镜像。AMD Windows 路径会先检查显卡/驱动兼容性，再从 AMD 官方 ROCm 10.2 `whl-next` 索引按 GPU `gfx` 架构安装对应 `device-<gfx>` PyTorch/Torchvision wheels（自动拉取 ROCm 10.2 运行时）；不兼容时默认退回 CPU 或允许高级用户实验性强制安装，不能把“检测到 AMD”当成成功启用 ROCm。
 
 ## 环境与兼容性 {#dependencies}
 
 - **Python 版本**：当前启动器只接受 Python 3.12；`pyproject.toml` 约束为 `>=3.12,<3.13`。系统 Python 3.13 或其他版本不能作为便携运行时的替代品。
 - **依赖组互斥**：`cpu`、`cuda13.0`、`cuda12.6`、`rocm10.2`、`metal` 在 uv 配置中互斥。不要把 CPU、NVIDIA CUDA、AMD ROCm 组叠加到同一个环境；切换硬件后应使用维护菜单检查并按提示重装匹配依赖。
-- **Windows ROCm**：脚本单独处理 ROCm SDK 7.2.1/PyTorch 顺序，并提示驱动与支持列表限制。兼容性不能仅凭 AMD 显卡品牌判断。
+- **Windows ROCm**：脚本单独从 AMD 官方 `whl-next` 索引按检测到的 GPU `gfx` 架构安装 ROCm 10.2 PyTorch/Torchvision wheels，并提示 Windows 11 + AMD Adrenalin 26.11.2+ 驱动与支持列表限制（RDNA 3 / 3.5 / 4 独显及 780M / 890M / 8060S 等核显）。兼容性不能仅凭 AMD 显卡品牌判断。
 - **旧 Conda**：只有便携解释器不存在时才回退。不要同时把 `packaging\\python`、`conda_env` 和外部环境的包混作一个环境；错误的 PATH 可能导致 DLL、Torch 或 ONNX Runtime 冲突。
 - **GPU/CPU 资源**：GPU 依赖不等于模型已下载，也不保证显存足够；首次启动仍可能下载或初始化模型。CPU 方案可运行但通常更慢。安装失败时不要删除已成功包后反复切换方案。
 - **网络**：安装/更新需要 Git、包索引或镜像网络；API 网络是应用运行时的另一条链路，不能用“安装成功”证明翻译 API 可用。
