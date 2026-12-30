@@ -411,14 +411,49 @@ class EditorControllerDocumentService:
         except Exception:
             return False
 
-    def _ask_unsaved_action(self) -> str:
-        """弹未保存编辑对话框，返回 save/discard/cancel。"""
-        dialog_parent = (
-            self.view if self.view is not None else QApplication.activeWindow()
+    def confirm_close_unsaved_changes(self, dialog_parent=None) -> bool:
+        """在关闭应用窗口前处理编辑器未保存修改，返回 True 表示可继续关闭。"""
+        if self._is_shutdown:
+            return True
+        if not self.controller.model.get_source_image_path():
+            return True
+        self.controller.commit_pending_edits()
+        if not self.controller.export_service.has_unsaved_changes():
+            return True
+        if self._auto_save_on_switch_enabled():
+            if not self.controller.save_editor_state():
+                self.logger.warning("Auto-save before close rejected; window close aborted")
+                return False
+            return True
+        if self._suppress_unsaved_warning_enabled():
+            return True
+        action = self._ask_unsaved_action(
+            message="当前图片有未保存的编辑\n\n是否保存工程数据后再退出？",
+            dialog_parent=dialog_parent,
         )
+        if action == "cancel":
+            return False
+        if action == "save" and not self.controller.save_editor_state():
+            self.logger.warning("Save before close failed; window close aborted")
+            return False
+        return True
+
+    def _ask_unsaved_action(
+        self, message: str | None = None, dialog_parent=None
+    ) -> str:
+        """弹未保存编辑对话框，返回 save/discard/cancel。"""
+        if dialog_parent is None:
+            if self.view is not None:
+                dialog_parent = (
+                    self.view
+                    if self.view.isVisible()
+                    else (self.view.window() or self.view)
+                )
+            else:
+                dialog_parent = QApplication.activeWindow()
         dialog = Dialog(
             "未保存的编辑",
-            "当前图片有未保存的编辑\n\n保存工程数据后再切换图片。",
+            message or "当前图片有未保存的编辑\n\n保存工程数据后再切换图片。",
             dialog_parent,
         )
         dialog.setTitleBarVisible(True)
