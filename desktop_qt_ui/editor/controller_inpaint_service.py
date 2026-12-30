@@ -33,6 +33,9 @@ class _InpaintFailure:
 class EditorControllerInpaintService:
     """蒙版与 inpaint 流程；可变请求状态只存放在 EditorSession。"""
 
+    _CROP_PADDING = 50
+    _FULL_INPAINT_CROP_AREA_RATIO = 0.75
+
     def __init__(self, controller: "EditorController"):
         self.controller = controller
 
@@ -316,14 +319,49 @@ class EditorControllerInpaintService:
             rgb.setflags(write=False)
         return rgb
 
-    @staticmethod
-    async def _full_inpaint(request: InpaintRequest) -> Optional[InpaintArtifact]:
-        result = await EditorControllerInpaintService._dispatch_inpaint(
-            request, request.image.copy(), request.mask.copy()
+    @classmethod
+    def _padded_mask_bounds(
+        cls, mask: np.ndarray, *, padding: Optional[int] = None
+    ) -> Optional[tuple[int, int, int, int]]:
+        ys, xs = np.where(mask > 0)
+        if ys.size == 0:
+            return None
+        pad = cls._CROP_PADDING if padding is None else max(0, int(padding))
+        height, width = mask.shape
+        y_min = max(0, int(np.min(ys)) - pad)
+        y_max = min(height, int(np.max(ys)) + pad + 1)
+        x_min = max(0, int(np.min(xs)) - pad)
+        x_max = min(width, int(np.max(xs)) + pad + 1)
+        return y_min, y_max, x_min, x_max
+
+    @classmethod
+    async def _full_inpaint(cls, request: InpaintRequest) -> Optional[InpaintArtifact]:
+        current_mask = request.mask
+        if not cls._is_blur_inpainter(request.config.inpainter):
+            bounds = cls._padded_mask_bounds(current_mask)
+            if bounds is not None:
+                y_min, y_max, x_min, x_max = bounds
+                height, width = current_mask.shape
+                crop_area = (y_max - y_min) * (x_max - x_min)
+                if crop_area < int(height * width * cls._FULL_INPAINT_CROP_AREA_RATIO):
+                    full_result = request.image.copy()
+                    bbox_result = await cls._dispatch_inpaint(
+                        request,
+                        full_result[y_min:y_max, x_min:x_max].copy(),
+                        current_mask[y_min:y_max, x_min:x_max].copy(),
+                    )
+                    if bbox_result is None:
+                        return None
+                    full_result[y_min:y_max, x_min:x_max] = bbox_result
+                    full_result.setflags(write=False)
+                    return InpaintArtifact(request.key, current_mask, full_result)
+
+        result = await cls._dispatch_inpaint(
+            request, request.image.copy(), current_mask.copy()
         )
         if result is None:
             return None
-        return InpaintArtifact(request.key, request.mask, result)
+        return InpaintArtifact(request.key, current_mask, result)
 
     @staticmethod
     async def async_inpaint(request: InpaintRequest) -> Optional[InpaintArtifact]:
@@ -350,14 +388,9 @@ class EditorControllerInpaintService:
             unmasked_pixels = current_mask == 0
             full_result[unmasked_pixels] = request.image[unmasked_pixels]
 
-        if np.any(added_areas):
-            ys, xs = np.where(added_areas > 0)
-            padding = 50
-            height, width = current_mask.shape
-            y_min = max(0, int(np.min(ys)) - padding)
-            y_max = min(height, int(np.max(ys)) + padding + 1)
-            x_min = max(0, int(np.min(xs)) - padding)
-            x_max = min(width, int(np.max(xs)) + padding + 1)
+        bounds = EditorControllerInpaintService._padded_mask_bounds(added_areas)
+        if bounds is not None:
+            y_min, y_max, x_min, x_max = bounds
             bbox_result = await EditorControllerInpaintService._dispatch_inpaint(
                 request,
                 full_result[y_min:y_max, x_min:x_max].copy(),

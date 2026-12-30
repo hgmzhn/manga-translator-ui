@@ -364,5 +364,72 @@ def test_erasure_restores_base_pixels_from_immutable_request_snapshot():
     assert np.all(result.image[0, 1] == 211)
 
 
+def test_initial_inpaint_crops_small_mask_without_previous_artifact(monkeypatch):
+    key = InpaintKey(1, 1)
+    base = np.full((600, 800, 3), 23, dtype=np.uint8)
+    mask = np.zeros((600, 800), dtype=np.uint8)
+    mask[100:140, 200:260] = 255
+    request = InpaintRequest(
+        key=key,
+        image=base,
+        mask=mask,
+        delta=MaskDelta(added=mask, removed=np.zeros_like(mask), mask_revision=1),
+        previous_artifact=None,
+        config=InpaintConfigSnapshot("lama_large", "fp32", False, 2048, "cpu"),
+    )
+    dispatched_shapes = []
+
+    async def fake_dispatch(_req, image, patch_mask):
+        dispatched_shapes.append((image.shape, patch_mask.shape))
+        out = image.copy()
+        out[patch_mask > 0] = 199
+        return out
+
+    monkeypatch.setattr(
+        EditorControllerInpaintService, "_dispatch_inpaint", staticmethod(fake_dispatch)
+    )
+
+    result = asyncio.run(EditorControllerInpaintService.async_inpaint(request))
+
+    assert result is not None
+    # mask [100:140, 200:260] + 50px padding -> [50:190, 150:310] => (140, 160)
+    assert dispatched_shapes == [((140, 160, 3), (140, 160))]
+    assert not result.image.flags.writeable
+    assert np.all(result.image[100:140, 200:260] == 199)
+    assert np.all(result.image[0:40, 0:40] == 23)
+
+
+def test_initial_inpaint_uses_full_image_for_large_mask_or_blur(monkeypatch):
+    key = InpaintKey(1, 1)
+    base = np.full((400, 400, 3), 31, dtype=np.uint8)
+    small_mask = np.zeros((400, 400), dtype=np.uint8)
+    small_mask[180:200, 180:200] = 255
+    large_mask = np.zeros((400, 400), dtype=np.uint8)
+    large_mask[20:380, 20:380] = 255
+    dispatched_shapes = []
+
+    async def fake_dispatch(_req, image, patch_mask):
+        dispatched_shapes.append(image.shape)
+        return image.copy()
+
+    monkeypatch.setattr(
+        EditorControllerInpaintService, "_dispatch_inpaint", staticmethod(fake_dispatch)
+    )
+
+    for inpainter, mask in (("lama_large", large_mask), ("blur", small_mask)):
+        request = InpaintRequest(
+            key=key,
+            image=base,
+            mask=mask,
+            delta=MaskDelta(added=mask, removed=np.zeros_like(mask), mask_revision=1),
+            previous_artifact=None,
+            config=InpaintConfigSnapshot(inpainter, "fp32", False, 2048, "cpu"),
+        )
+        result = asyncio.run(EditorControllerInpaintService.async_inpaint(request))
+        assert result is not None
+
+    assert dispatched_shapes == [(400, 400, 3), (400, 400, 3)]
+
+
 def _make_editor_model():
     return EditorModel()
