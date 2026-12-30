@@ -210,7 +210,7 @@ def _build_text_block_from_txtlns(
         total_logprobs += np.log(txtln.prob) * txtln.area
     total_logprobs /= total_area
 
-    font_size = int(min([txtln.font_size for txtln in unique_txtlns]))
+    font_size = int(min([_effective_payload_font_size(txtln, unique_txtlns) for txtln in unique_txtlns]))
     angle = np.rad2deg(np.mean([txtln.angle for txtln in unique_txtlns])) - 90
     original_angles_deg = [np.rad2deg(txtln.angle) for txtln in unique_txtlns]
     has_near_90_degree = any(abs(orig_angle - 90.0) <= 1.0 for orig_angle in original_angles_deg)
@@ -405,13 +405,25 @@ def _group_by_full_wrap(candidates: List[Quadrilateral], wrap_eps: float = 1.0) 
     G.add_edges_from(edge_set)
     return list(nx.algorithms.components.connected_components(G))
 
-def _resolve_group_majority_direction(txtlns: List[Quadrilateral]) -> str:
+def _resolve_group_majority_direction(
+    txtlns: List[Quadrilateral],
+    min_height_ratio: float = 0.65,
+    max_height_ratio: float = 1.35,
+    max_y_gap_ratio: float = 0.65,
+) -> str:
     if not txtlns:
         return 'h'
     dirs = []
     for box in txtlns:
         if box.direction == 'v' and len(txtlns) >= 2 and any(
-            other is not box and is_single_char_stacked_with_horizontal(box, other)
+            other is not box
+            and is_single_char_stacked_with_horizontal(
+                box,
+                other,
+                min_height_ratio=min_height_ratio,
+                max_height_ratio=max_height_ratio,
+                max_y_gap_ratio=max_y_gap_ratio,
+            )
             for other in txtlns
         ):
             dirs.append('h')
@@ -443,34 +455,25 @@ def _resolve_horizontal_override_direction(txtlns: List[Quadrilateral]) -> Optio
     """
     if len(txtlns) < 2 or len({box.direction for box in txtlns}) <= 1:
         return None
-    if _resolve_group_majority_direction(txtlns) != 'h':
-        return None
-    if any(
-        is_single_char_stacked_with_horizontal(a, b)
+    has_stacked_single_char = any(
+        is_single_char_stacked_with_horizontal(
+            a,
+            b,
+            min_height_ratio=0.55,
+            max_height_ratio=1.65,
+            max_y_gap_ratio=0.75,
+        )
         for a, b in itertools.combinations(txtlns, 2)
-    ):
-        return 'h'
-    for short_box, horiz_box in itertools.permutations(txtlns, 2):
-        if short_box.direction != 'v' or horiz_box.direction != 'h':
-            continue
-        sb, hb = short_box.aabb, horiz_box.aabb
-        sw, sh, hw, hh = float(sb.w), float(sb.h), float(hb.w), float(hb.h)
-        if sw <= 0 or sh <= 0 or hw <= 0 or hh <= 0:
-            continue
-        clean_text = "".join(ch for ch in (getattr(short_box, 'text', '') or '') if not ch.isspace())
-        if clean_text and (len(clean_text) > 2 or not any(ch.isalpha() for ch in clean_text)):
-            continue
-        if hw >= hh * 1.5 and 0.25 * sh <= sw <= sh * 1.15 and 0.55 * hh <= sh <= 1.65 * hh:
-            x_ov = max(0.0, min(sb.x + sw, hb.x + hw) - max(sb.x, hb.x))
-            y_ov = max(0.0, min(sb.y + sh, hb.y + hh) - max(sb.y, hb.y))
-            y_gap = max(sb.y - (hb.y + hh), hb.y - (sb.y + sh))
-            if (
-                x_ov >= 0.8 * sw
-                and y_ov <= 0.35 * min(sh, hh)
-                and y_gap <= 0.75 * max(sh, hh)
-            ):
-                return 'h'
-    return None
+    )
+    if not has_stacked_single_char:
+        return None
+    majority_dir = _resolve_group_majority_direction(
+        txtlns,
+        min_height_ratio=0.55,
+        max_height_ratio=1.65,
+        max_y_gap_ratio=0.75,
+    )
+    return 'h' if majority_dir == 'h' else None
 
 
 def _sort_group_textlines(txtlns: List[Quadrilateral]) -> List[Quadrilateral]:
@@ -577,23 +580,24 @@ def _split_special_group_by_large_gaps(
 
     n = len(ordered)
     prefix_max_end = [0.0] * n
+    prefix_max_end_size = [0.0] * n
     cur_max = -float('inf')
+    cur_size = 0.0
     for idx in range(n):
-        cur_max = max(cur_max, intervals[idx][1])
+        if intervals[idx][1] > cur_max:
+            cur_max = intervals[idx][1]
+            cur_size = line_sizes[idx]
+        elif intervals[idx][1] == cur_max:
+            cur_size = max(cur_size, line_sizes[idx])
         prefix_max_end[idx] = cur_max
-
-    suffix_min_start = [0.0] * n
-    cur_min = float('inf')
-    for idx in range(n - 1, -1, -1):
-        cur_min = min(cur_min, intervals[idx][0])
-        suffix_min_start[idx] = cur_min
+        prefix_max_end_size[idx] = cur_size
 
     median_size = float(np.median(line_sizes)) if line_sizes else 0.0
     subgroups: List[List[Quadrilateral]] = []
     start = 0
     for idx in range(n - 1):
-        blank_gap = suffix_min_start[idx + 1] - prefix_max_end[idx]
-        ref_size = max(line_sizes[idx], line_sizes[idx + 1], median_size)
+        blank_gap = intervals[idx + 1][0] - prefix_max_end[idx]
+        ref_size = max(prefix_max_end_size[idx], line_sizes[idx + 1], median_size)
         if ref_size > 0.0 and blank_gap > gap_ratio_threshold * ref_size:
             subgroups.append(_sort_group_textlines(ordered[start:idx + 1]))
             start = idx + 1
@@ -922,6 +926,7 @@ async def dispatch(
     id_to_idx = {id(txtln): i for i, txtln in enumerate(main_textlines)}
     consumed_indices = set()
     skipped_other_ids: Set[int] = set()
+    deferred_singleton_ids: Set[int] = set()
 
     def _run_special_stage(target_labels: Set[str]) -> None:
         candidate_indices = []
@@ -999,14 +1004,16 @@ async def dispatch(
             ]
 
             # 若 other 顶/底边略裁切首尾行（覆盖率未达 90% 但 >= 30%），且该行与组内行副轴投影对齐、
-            # 紧贴可合并、且不被其他 other 框更紧地覆盖，则一并收回
+            # 紧贴可合并、且不被其他有效 other 框更紧地覆盖，则一并收回
+            newly_recovered_cidxs: Set[int] = set()
             if group_others and payload_txtlns:
-                group_dir = _resolve_group_majority_direction(payload_txtlns)
                 recovered = True
                 while recovered:
                     recovered = False
+                    group_dir = _resolve_group_majority_direction(payload_txtlns)
+                    active_others = [o for o in all_other_candidates if id(o) not in skipped_other_ids]
                     for ci, cand in enumerate(candidates):
-                        if ci in grouped_non_other_cidxs:
+                        if ci in grouped_non_other_cidxs or ci in newly_recovered_cidxs:
                             continue
                         if _get_det_label(cand) in WRAP_ONLY_LABELS:
                             continue
@@ -1017,13 +1024,17 @@ async def dispatch(
                         if group_best_cover < MODEL_ASSISTED_PARTIAL_WRAP_MIN_COVER:
                             continue
                         overall_best_cover = max(
-                            _wrapped_cover_ratio(cand, other_box, eps=1.0)
-                            for other_box in all_other_candidates
+                            (_wrapped_cover_ratio(cand, other_box, eps=1.0) for other_box in active_others),
+                            default=group_best_cover,
                         )
                         if overall_best_cover > group_best_cover + 1e-6:
                             continue
                         if any(
-                            _has_partial_wrap_cross_axis_overlap(cand, member, group_dir)
+                            _has_partial_wrap_cross_axis_overlap(
+                                cand,
+                                member,
+                                'h' if is_single_char_stacked_with_horizontal(cand, member) else group_dir,
+                            )
                             and quadrilateral_can_merge_region(
                                 cand,
                                 member,
@@ -1032,15 +1043,18 @@ async def dispatch(
                                 char_gap_tolerance=1,
                                 char_gap_tolerance2=3,
                             )
-                            and cand.polygon.distance(member.polygon) <= 0.6 * min(cand.font_size, member.font_size)
+                            and cand.polygon.distance(member.polygon)
+                            <= 0.6 * min(
+                                _effective_payload_font_size(cand, [cand, member]),
+                                _effective_payload_font_size(member, [cand, member]),
+                            )
                             for member in payload_txtlns
                         ):
                             payload_txtlns.append(cand)
-                            grouped_non_other_cidxs.add(ci)
+                            newly_recovered_cidxs.add(ci)
                             recovered = True
 
             payload_txtlns = _sort_group_textlines(payload_txtlns)
-            payload_txtlns = _filter_model_assisted_small_font_payload(payload_txtlns)
             if not payload_txtlns:
                 # 仅有包裹辅助框时，不产出文本块；但会在 consumed 中移除，避免后续误合并
                 for txtln in group_txtlns:
@@ -1056,7 +1070,10 @@ async def dispatch(
                     skipped_other_ids.add(id(other_box))
                 continue
 
-            # 若单个 other 把存在大空白断层的双连气泡粘在了一起，按断层拆回独立子组
+            grouped_non_other_cidxs.update(newly_recovered_cidxs)
+
+            # 若单个 other 把存在大空白断层的双连气泡粘在了一起，按断层拆回独立子组；
+            # 小字号过滤放在拆分之后按独立子组执行，避免上气泡大字号误伤下气泡正常字号。
             sub_payloads = (
                 _split_special_group_by_large_gaps(payload_txtlns)
                 if group_others and len(payload_txtlns) >= 2
@@ -1066,10 +1083,14 @@ async def dispatch(
             emitted_any = False
 
             for sub_payload in sub_payloads:
+                sub_payload = _filter_model_assisted_small_font_payload(sub_payload)
                 if not sub_payload:
                     continue
-                # 拆分后产生的孤立单行不提前消费，留给后续几何合并保留合并机会
+                # 拆分后产生的孤立单行不提前消费，留给后续几何合并保留合并机会（并防止后续特殊阶段抢先单发）
                 if was_split and len(sub_payload) < 2:
+                    deferred_singleton_ids.add(id(sub_payload[0]))
+                    continue
+                if len(sub_payload) == 1 and id(sub_payload[0]) in deferred_singleton_ids:
                     continue
 
                 fg_r = round(np.mean([box.fg_r for box in sub_payload]))

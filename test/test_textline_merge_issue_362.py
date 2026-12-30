@@ -432,3 +432,122 @@ def test_horizontal_override_ignores_tall_unrelated_vertical_boxes():
     short_i = _quad(110, 100, 154, 148, "I")
     word_go = _quad(100, 156, 164, 188, "GO")
     assert _resolve_horizontal_override_direction([short_i, word_go]) == "h"
+
+    # Tie-break pair where single-char "I"(32x52, inv=1.625) has larger inverse aspect ratio and area
+    # than "GO"(50x32, ar=1.5625) still resolves to 'h' without deadlock.
+    tall_i = _quad(109, 100, 141, 152, "I")
+    narrow_go = _quad(100, 160, 150, 192, "GO")
+    assert _resolve_horizontal_override_direction([tall_i, narrow_go]) == "h"
+
+
+def test_audit_hardening_detect_only_placeholder_font_size_and_stage2_singleton():
+    # 1) detect_only/inpaint_only placeholder "TEXT" and YOLO label text must not disable
+    # single-char merging, font_size preservation, or pre-OCR direction voting.
+    for placeholder_text, is_yolo, lbl in [
+        ("TEXT", False, None),
+        ("qipao", True, "qipao"),
+    ]:
+        lines = [
+            _quad(828, 1366, 859, 1414, placeholder_text, label=lbl),
+            _quad(704, 1424, 990, 1480, placeholder_text, label=lbl),
+            _quad(760, 1484, 937, 1555, placeholder_text),
+            _quad(741, 1552, 976, 1615, placeholder_text),
+            _quad(741, 1610, 966, 1685, placeholder_text),
+            _quad(753, 1683, 976, 1746, placeholder_text),
+        ]
+        if is_yolo:
+            lines[0].is_yolo_box = True
+            lines[0].yolo_label = lbl
+        ocr = _DummyOCR()
+        dirs = {id(q): d for q, d in ocr._generate_text_direction(lines)}
+        assert dirs[id(lines[0])] == "h"
+        for full_wrap in (True, False):
+            other = _quad(637, 1196, 1070, 1905, "other", label="other")
+            regs = asyncio.run(
+                merge_dispatch(
+                    lines,
+                    3508,
+                    4961,
+                    _cfg(full_wrap),
+                    model_assisted_other_textlines=([other] if full_wrap else None),
+                )
+            )
+            assert len(regs) == 1
+            assert regs[0].direction == "h"
+            assert len(regs[0].lines) == 6
+            # Effective font_size must use line height (48), not narrow width (31).
+            assert regs[0].font_size == 48
+
+    # 2) Stage 1 split singleton (unlabeled B1) must NOT be prematurely emitted alone by Stage 2
+    # when an unrelated qipao exists on the page and `other` is passed via model_assisted_other_textlines.
+    lines_s2 = [
+        _quad(100, 100, 300, 148, "A1", label="changfangtiao"),
+        _quad(100, 152, 300, 200, "A2", label="changfangtiao"),
+        _quad(100, 360, 300, 408, "B1"),
+        _quad(100, 412, 300, 460, "B2"),
+        _quad(600, 100, 760, 148, "OTHER_BUBBLE", label="qipao"),
+    ]
+    other_s2 = _quad(80, 80, 320, 410, "other", label="other")
+    regs_s2 = asyncio.run(
+        merge_dispatch(lines_s2, 900, 800, _cfg(True), model_assisted_other_textlines=[other_s2])
+    )
+    texts_sorted = sorted([r.texts for r in regs_s2])
+    assert texts_sorted == [["A1", "A2"], ["B1", "B2"], ["OTHER_BUBBLE"]]
+
+    # 3) Per-subgroup small-font filtering: shouted upper bubble (fs=90) + large gap + quieter lower bubble
+    # (fs=48, 42, 48, 42) inside one `other` must NOT drop the 42px lines and tear the lower bubble.
+    shout_and_quiet = [
+        _quad(100, 100, 420, 190, "SHOUT1", label="changfangtiao"),
+        _quad(100, 196, 420, 286, "SHOUT2", label="changfangtiao"),
+        _quad(120, 500, 400, 548, "Q1", label="changfangtiao"),
+        _quad(120, 552, 400, 594, "Q2", label="changfangtiao"),
+        _quad(120, 598, 400, 646, "Q3", label="changfangtiao"),
+        _quad(120, 650, 400, 692, "Q4", label="changfangtiao"),
+    ]
+    shared_other = _quad(80, 80, 440, 720, "other", label="other")
+    regs_sq = asyncio.run(
+        merge_dispatch(shout_and_quiet, 800, 900, _cfg(True), model_assisted_other_textlines=[shared_other])
+    )
+    regs_sq_sorted = sorted(regs_sq, key=lambda r: float(np.min(r.lines[0][:, 1])))
+    assert [r.texts for r in regs_sq_sorted] == [["SHOUT1", "SHOUT2"], ["Q1", "Q2", "Q3", "Q4"]]
+
+    # 4) Pre-OCR direction promotion must not let wider non-alpha ("7" 38x47) or short 2-char vertical
+    # ("ああ" 30x60) bypass post-OCR rejection via fallthrough or FORCE MERGE.
+    ocr = _DummyOCR()
+    for neg_text, coords in [("7", (211, 145, 249, 192)), ("!", (211, 145, 249, 192)), ("ああ", (215, 134, 245, 194))]:
+        h_base = _quad(100, 200, 360, 250, "")
+        neg_box = _quad(*coords, "")
+        for q, d in ocr._generate_text_direction([neg_box, h_base]):
+            q.assigned_direction = d
+        neg_box.text = neg_text
+        h_base.text = "HELLO WORLD"
+        regs_neg = asyncio.run(merge_dispatch([neg_box, h_base], 600, 600, _cfg(False)))
+        assert len(regs_neg) == 2, f"Expected separate blocks for {neg_text!r} {coords}"
+
+
+def test_audit_hardening_infection_45deg_continuity_and_unclip_overshoot():
+    def _rot_rect(cx, cy, w, h, deg, label=None):
+        rad = np.deg2rad(deg)
+        c, s = np.cos(rad), np.sin(rad)
+        hw, hh = w / 2.0, h / 2.0
+        local = np.array([[-hw, -hh], [hw, -hh], [hw, hh], [-hw, hh]], dtype=np.float64)
+        rot = np.array([[c, -s], [s, c]], dtype=np.float64)
+        pts = np.round(local @ rot.T + np.array([cx, cy])).astype(np.int32)
+        q = Quadrilateral(pts, label or "", 0.95)
+        if label is not None:
+            q.det_label = label
+            q.yolo_label = label
+        return q
+
+    # 1) Tilted textline at 44° and matching YOLO OBB at 46° (2° apart) must still infect cleanly.
+    main_44 = _rot_rect(300, 300, 140, 32, 44.0)
+    yolo_46 = _rot_rect(300, 300, 144, 34, 46.0, label="changfangtiao")
+    _apply_yolo_label_infection([main_44], [yolo_46])
+    assert main_44.det_label == "changfangtiao"
+
+    # 2) Wide Japanese whole-bubble qipao wrapping a vertical column with 5px unclip overshoot
+    # (~94% of main_box covered by yolo_box) must still allow infection.
+    jp_col = _quad(200, 95, 232, 265, "縦書き")
+    wide_qipao = _quad(100, 100, 420, 260, "qipao", label="qipao")
+    _apply_yolo_label_infection([jp_col], [wide_qipao])
+    assert jp_col.det_label == "qipao"

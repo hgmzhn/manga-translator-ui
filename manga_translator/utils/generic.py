@@ -1159,7 +1159,28 @@ def distance_point_lineseg(p: np.ndarray, p1: np.ndarray, p2: np.ndarray):
     dy = y - yy
     return np.sqrt(dx * dx + dy * dy)
 
-def _is_single_char_box_for_horizontal(short_box: Quadrilateral, horiz_box: Quadrilateral) -> bool:
+def _extract_effective_ocr_text(box: Quadrilateral) -> str:
+    """提取框上的有效 OCR 文本；忽略 detect_only/inpaint_only 占位符 'TEXT' 及未 OCR 的 YOLO 标签文本。"""
+    raw_text = getattr(box, 'text', None)
+    if not isinstance(raw_text, str):
+        return ''
+    clean = ''.join(ch for ch in raw_text.strip() if not ch.isspace())
+    if not clean or clean == 'TEXT':
+        return ''
+    if getattr(box, 'is_yolo_box', False):
+        lbl = getattr(box, 'det_label', None) or getattr(box, 'yolo_label', None)
+        if isinstance(lbl, str) and clean.lower() == lbl.strip().lower():
+            return ''
+    return clean
+
+
+def _is_single_char_box_for_horizontal(
+    short_box: Quadrilateral,
+    horiz_box: Quadrilateral,
+    min_height_ratio: float = 0.65,
+    max_height_ratio: float = 1.35,
+    max_y_gap_ratio: float = 0.65,
+) -> bool:
     """判断 short_box 是否为紧贴横排行 horiz_box 上/下方的单字符行（如英文独占一行的 'I'/'A'）。"""
     for box in (short_box, horiz_box):
         lbl = getattr(box, 'det_label', None) or getattr(box, 'yolo_label', None)
@@ -1185,17 +1206,15 @@ def _is_single_char_box_for_horizontal(short_box: Quadrilateral, horiz_box: Quad
     if not (0.25 * sh <= sw <= 1.15 * sh):
         return False
     height_ratio = sh / hh
-    if not (0.65 <= height_ratio <= 1.35):
+    if not (min_height_ratio <= height_ratio <= max_height_ratio):
         return False
 
-    # 若已有 OCR 文本，限定为单字母词（可带 1 个紧邻标点，如 "I"、"A"、"I,"），避免误吸纯数字/标点或长竖列
-    raw_text = getattr(short_box, 'text', None)
-    if isinstance(raw_text, str):
-        clean_text = ''.join(ch for ch in raw_text.strip() if not ch.isspace())
-        if clean_text:
-            alpha_count = sum(1 for ch in clean_text if ch.isalpha())
-            if alpha_count != 1 or len(clean_text) > 2:
-                return False
+    # 若已有真实 OCR 文本，限定为单字母词（可带 1 个紧邻标点，如 "I"、"A"、"I,"），避免误吸纯数字/标点或长竖列
+    clean_text = _extract_effective_ocr_text(short_box)
+    if clean_text:
+        alpha_count = sum(1 for ch in clean_text if ch.isalpha())
+        if alpha_count != 1 or len(clean_text) > 2:
+            return False
 
     # 水平投影需基本落在横排行宽度范围内
     sx1, sy1, sx2, sy2 = float(sb.x), float(sb.y), float(sb.x + sb.w), float(sb.y + sb.h)
@@ -1204,21 +1223,39 @@ def _is_single_char_box_for_horizontal(short_box: Quadrilateral, horiz_box: Quad
     if x_overlap < 0.8 * sw:
         return False
 
-    # 垂直方向需紧邻堆叠（无大幅重叠且行距不超过 0.65 倍行高）
+    # 垂直方向需紧邻堆叠（无大幅重叠且行距不超过 max_y_gap_ratio 倍行高）
     y_overlap = max(0.0, min(sy2, hy2) - max(sy1, hy1))
     y_gap = max(0.0, max(sy1, hy1) - min(sy2, hy2))
     if y_overlap > 0.35 * min(sh, hh):
         return False
-    if y_gap > 0.65 * max(sh, hh):
+    if y_gap > max_y_gap_ratio * max(sh, hh):
         return False
 
     return True
 
 
-def is_single_char_stacked_with_horizontal(a: Quadrilateral, b: Quadrilateral) -> bool:
+def is_single_char_stacked_with_horizontal(
+    a: Quadrilateral,
+    b: Quadrilateral,
+    min_height_ratio: float = 0.65,
+    max_height_ratio: float = 1.35,
+    max_y_gap_ratio: float = 0.65,
+) -> bool:
     return (
-        _is_single_char_box_for_horizontal(a, b)
-        or _is_single_char_box_for_horizontal(b, a)
+        _is_single_char_box_for_horizontal(
+            a,
+            b,
+            min_height_ratio=min_height_ratio,
+            max_height_ratio=max_height_ratio,
+            max_y_gap_ratio=max_y_gap_ratio,
+        )
+        or _is_single_char_box_for_horizontal(
+            b,
+            a,
+            min_height_ratio=min_height_ratio,
+            max_height_ratio=max_height_ratio,
+            max_y_gap_ratio=max_y_gap_ratio,
+        )
     )
 
 
@@ -1235,6 +1272,27 @@ def quadrilateral_can_merge_region(a: Quadrilateral, b: Quadrilateral, ratio = 1
 
     if is_single_char_stacked_with_horizontal(a, b):
         return True
+
+    # 若竖形框在 OCR 前被赋予 assigned_direction='h'，但 OCR 后的真实文本表明它并非合法单字行
+    # （纯数字/标点、拟声词或窄竖框多字列），阻止其借 pre-OCR 方向绕过拦截。
+    for short_box, horiz_box in ((a, b), (b, a)):
+        if short_box.direction != 'v' or horiz_box.direction != 'h':
+            continue
+        if short_box.assigned_direction != 'h':
+            continue
+        lbl = getattr(short_box, 'det_label', None) or getattr(short_box, 'yolo_label', None)
+        if isinstance(lbl, str) and lbl.strip().lower() == 'onomatopoeia':
+            return False
+        clean_text = _extract_effective_ocr_text(short_box)
+        if not clean_text:
+            continue
+        alpha_count = sum(1 for ch in clean_text if ch.isalpha())
+        if alpha_count == 0:
+            return False
+        sb = short_box.aabb
+        if sb.h > 0 and (float(sb.w) / float(sb.h)) < (1.0 / 1.3):
+            if alpha_count != 1 or len(clean_text) > 2:
+                return False
 
     # Relaxed constraint: Allow larger gap for vertical text merging (often ellipses are far)
     if dist > discard_connection_gap * char_size * 1.5:
@@ -1262,34 +1320,17 @@ def quadrilateral_can_merge_region(a: Quadrilateral, b: Quadrilateral, ratio = 1
                     return True
                     
         elif direction == 'h': # 横排文本，检查水平重叠（X轴）和垂直距离（Y轴）
-            # 若一方本形为窄竖框但在 OCR 前被赋予 assigned_direction='h'，
-            # 而 OCR 文本为纯非字母（如数字 "7"/标点 "!"）或拟声词，则不经强制合并绕过拦截。
-            narrow_non_word = False
-            for box in (a, b):
-                if box.direction != 'v':
-                    continue
-                lbl = getattr(box, 'det_label', None) or getattr(box, 'yolo_label', None)
-                if isinstance(lbl, str) and lbl.strip().lower() == 'onomatopoeia':
-                    narrow_non_word = True
-                    break
-                raw_text = getattr(box, 'text', None)
-                if isinstance(raw_text, str):
-                    clean_text = ''.join(ch for ch in raw_text.strip() if not ch.isspace())
-                    if clean_text and not any(ch.isalpha() for ch in clean_text):
-                        narrow_non_word = True
-                        break
-            if not narrow_non_word:
-                # 水平投影重叠率
-                x_overlap = max(0, min(x1 + w1, x2 + w2) - max(x1, x2))
-                min_w = min(w1, w2)
-                x_overlap_ratio = x_overlap / min_w if min_w > 0 else 0
+            # 水平投影重叠率
+            x_overlap = max(0, min(x1 + w1, x2 + w2) - max(x1, x2))
+            min_w = min(w1, w2)
+            x_overlap_ratio = x_overlap / min_w if min_w > 0 else 0
 
-                # 垂直距离
-                y_dist = max(0, max(y1, y2) - min(y1 + h1, y2 + h2))
+            # 垂直距离
+            y_dist = max(0, max(y1, y2) - min(y1 + h1, y2 + h2))
 
-                if x_overlap_ratio > 0.8 and y_dist < char_size * 1.5:
-                    if max(a.font_size, b.font_size) / char_size < 2.5:
-                        return True
+            if x_overlap_ratio > 0.8 and y_dist < char_size * 1.5:
+                if max(a.font_size, b.font_size) / char_size < 2.5:
+                    return True
 
     if max(a.font_size, b.font_size) / char_size > font_size_ratio_tol:
         return False
