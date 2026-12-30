@@ -150,14 +150,48 @@ def test_mask_regions_keeps_existing_mask_pixels():
     assert model._mask[50, 40] == 255
 
 
-def test_mask_regions_is_idempotent():
+def test_mask_regions_retriggers_repair_without_adding_undo_command_when_already_masked():
     model = _FakeModel([_region()], mask=None, rgb_shape=SHAPE)
-    service = _service(model)
+    controller = _RecordingController(model)
+    service = EditorControllerInpaintService(controller)
 
     assert service.mask_regions([0], whole_box=True) is True
     first = model._mask.copy()
-    assert service.mask_regions([0], whole_box=True) is False
+    assert len(controller.commands) == 1
+
+    # 再次作用于已被覆盖的区域：不新增撤销记录、蒙版像素不变，但携带 repair 触发重修
+    assert service.mask_regions([0], whole_box=True) is True
+    assert len(controller.commands) == 1
     assert np.array_equal(model._mask, first)
+    assert model.repairs[-1] is not None
+    assert model.repairs[-1][50, 40] == 255
+
+
+def test_mask_regions_emits_delta_on_already_translated_editor_model():
+    from editor.document_state import DocumentSnapshot
+    from editor.editor_model import EditorModel
+
+    model = EditorModel()
+    existing_mask = np.zeros(SHAPE, dtype=np.uint8)
+    existing_mask[25:75, 15:65] = 255
+    model.apply_document_snapshot(
+        DocumentSnapshot(
+            source_path="page.png",
+            image=np.zeros((SHAPE[0], SHAPE[1], 3), dtype=np.uint8),
+            regions=[_region()],
+            raw_mask=existing_mask,
+        )
+    )
+    deltas = []
+    model.effective_mask_delta_changed.connect(lambda _mask, delta: deltas.append(delta))
+    controller = _RecordingController(model)
+    service = EditorControllerInpaintService(controller)
+
+    assert service.mask_regions([0], whole_box=False) is True
+    assert controller.commands == []
+    assert len(deltas) == 1
+    assert deltas[0].added[50, 40] == 255
+    assert not np.any(deltas[0].removed)
 
 
 def test_mask_regions_ignores_invalid_indices():

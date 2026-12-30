@@ -522,7 +522,10 @@ class EditorControllerInpaintService:
 
         new_mask = np.maximum(current_mask, region_mask)
         if np.array_equal(current_mask, new_mask):
-            return False
+            # 选中区域已被现有蒙版覆盖：不新增无变化的撤销记录，直接像画笔工具一样
+            # 触发该区域重修，避免已翻译图上右键「抹字」静默无反应。
+            self.model.set_refined_mask(new_mask, repair=region_mask)
+            return True
 
         # 不传 repair_mask：replace_masks 会把它扩展到整个相连蒙版块，
         # 一次小改动就会连带重修大片旧区域。普通 delta 已经覆盖新增像素。
