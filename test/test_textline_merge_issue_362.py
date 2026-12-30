@@ -551,3 +551,25 @@ def test_audit_hardening_infection_45deg_continuity_and_unclip_overshoot():
     wide_qipao = _quad(100, 100, 420, 260, "qipao", label="qipao")
     _apply_yolo_label_infection([jp_col], [wide_qipao])
     assert jp_col.det_label == "qipao"
+
+
+def test_partial_wrap_recovery_does_not_steal_line_closer_to_adjacent_box():
+    # Real adjacent narration boxes where the lower box's `other` overshoots upward and overlaps
+    # the upper box's bottom line by ~59%, while that line touches its own upper neighbor at 0px
+    # (vs 20px away from the lower box). Partial-wrap recovery must NOT steal it.
+    lines = [
+        _quad(119, 512, 335, 553, "May is the last", label="changfangtiao"),
+        _quad(96, 551, 360, 592, "descendant of the", label="changfangtiao"),
+        _quad(65, 591, 388, 633, "famous demon-slayer", label="changfangtiao"),
+        _quad(252, 653, 431, 691, "To avoid the", label="changfangtiao"),
+        _quad(212, 693, 471, 729, "commotion of the", label="changfangtiao"),
+        _quad(197, 730, 486, 769, "politics, she and her", label="changfangtiao"),
+    ]
+    lower_other = _quad(143, 600, 549, 910, "other", label="other")
+    regs = asyncio.run(
+        merge_dispatch(lines, 1000, 1000, _cfg(True), model_assisted_other_textlines=[lower_other])
+    )
+    regs_sorted = sorted(regs, key=lambda r: float(np.min(r.lines[0][:, 1])))
+    assert [len(r.lines) for r in regs_sorted] == [3, 3]
+    assert regs_sorted[0].texts == ["May is the last", "descendant of the", "famous demon-slayer"]
+    assert regs_sorted[1].texts == ["To avoid the", "commotion of the", "politics, she and her"]

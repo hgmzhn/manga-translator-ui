@@ -1004,7 +1004,7 @@ async def dispatch(
             ]
 
             # 若 other 顶/底边略裁切首尾行（覆盖率未达 90% 但 >= 30%），且该行与组内行副轴投影对齐、
-            # 紧贴可合并、且不被其他有效 other 框更紧地覆盖，则一并收回
+            # 紧贴可合并、不被其他有效 other 框更紧地覆盖、且在组外不存在明显更近的归属行，则一并收回
             newly_recovered_cidxs: Set[int] = set()
             if group_others and payload_txtlns:
                 recovered = True
@@ -1012,6 +1012,7 @@ async def dispatch(
                     recovered = False
                     group_dir = _resolve_group_majority_direction(payload_txtlns)
                     active_others = [o for o in all_other_candidates if id(o) not in skipped_other_ids]
+                    payload_ids = {id(m) for m in payload_txtlns}
                     for ci, cand in enumerate(candidates):
                         if ci in grouped_non_other_cidxs or ci in newly_recovered_cidxs:
                             continue
@@ -1029,8 +1030,10 @@ async def dispatch(
                         )
                         if overall_best_cover > group_best_cover + 1e-6:
                             continue
-                        if any(
-                            _has_partial_wrap_cross_axis_overlap(
+                        matching_members = [
+                            member
+                            for member in payload_txtlns
+                            if _has_partial_wrap_cross_axis_overlap(
                                 cand,
                                 member,
                                 'h' if is_single_char_stacked_with_horizontal(cand, member) else group_dir,
@@ -1048,11 +1051,46 @@ async def dispatch(
                                 _effective_payload_font_size(cand, [cand, member]),
                                 _effective_payload_font_size(member, [cand, member]),
                             )
-                            for member in payload_txtlns
-                        ):
-                            payload_txtlns.append(cand)
-                            newly_recovered_cidxs.add(ci)
-                            recovered = True
+                        ]
+                        if not matching_members:
+                            continue
+                        best_group_poly, best_group_quad = min(
+                            (cand.polygon.distance(member.polygon), cand.distance(member))
+                            for member in matching_members
+                        )
+                        has_closer_outside_owner = False
+                        for other_line in main_textlines:
+                            if other_line is cand or id(other_line) in payload_ids:
+                                continue
+                            if _get_det_label(other_line) in WRAP_ONLY_LABELS:
+                                continue
+                            out_poly = cand.polygon.distance(other_line.polygon)
+                            if out_poly > best_group_poly + 2.0:
+                                continue
+                            if not _has_partial_wrap_cross_axis_overlap(
+                                cand,
+                                other_line,
+                                'h' if is_single_char_stacked_with_horizontal(cand, other_line) else group_dir,
+                            ):
+                                continue
+                            if not quadrilateral_can_merge_region(
+                                cand,
+                                other_line,
+                                aspect_ratio_tol=1.3,
+                                font_size_ratio_tol=2,
+                                char_gap_tolerance=1,
+                                char_gap_tolerance2=3,
+                            ):
+                                continue
+                            if out_poly < best_group_poly - 2.0 or cand.distance(other_line) < best_group_quad * 0.75:
+                                has_closer_outside_owner = True
+                                break
+                        if has_closer_outside_owner:
+                            continue
+                        payload_txtlns.append(cand)
+                        payload_ids.add(id(cand))
+                        newly_recovered_cidxs.add(ci)
+                        recovered = True
 
             payload_txtlns = _sort_group_textlines(payload_txtlns)
             if not payload_txtlns:
