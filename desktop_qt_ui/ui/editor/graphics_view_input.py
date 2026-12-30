@@ -17,6 +17,7 @@ from qfluentwidgets import Action, RoundMenu
 
 from editor.image_utils import image_like_to_rgb_array
 from editor.mask_region import local_rect_from_quad, normalize_mask_for_shape
+from editor.render_text_value import region_has_translation
 from services import get_config_service
 
 from .graphics_items import RegionTextItem
@@ -1301,19 +1302,104 @@ class GraphicsViewInputMixin:
         self._populate_context_menu(menu, selected_regions)
         menu.exec(event.globalPos())
 
+    @staticmethod
+    def _region_has_text_or_translation(region_data) -> bool:
+        """判断文本框是否已有原文或可渲染译文（区分仅检测/空白框与已识别/已翻译框）。"""
+        if not isinstance(region_data, dict):
+            return False
+        text = region_data.get("text")
+        if isinstance(text, str) and text.strip():
+            return True
+        texts = region_data.get("texts")
+        if isinstance(texts, (list, tuple)):
+            for part in texts:
+                if isinstance(part, str) and part.strip():
+                    return True
+        return region_has_translation(region_data)
+
+    def _get_item_region_data(self, item):
+        region_index = getattr(item, "region_index", None)
+        model = getattr(self, "model", None)
+        if model is not None and isinstance(region_index, int):
+            get_region = getattr(model, "get_region_by_index", None)
+            if callable(get_region):
+                region_data = get_region(region_index)
+                if isinstance(region_data, dict):
+                    return region_data
+        return getattr(item, "region_data", None)
+
     def _convert_selected_to_perspective(self):
+        commit_edits = getattr(self.controller, "commit_pending_edits", None)
+        if callable(commit_edits):
+            commit_edits()
+        candidates = []
+        for item in getattr(self, "_region_items", ()):
+            if item is None:
+                continue
+            try:
+                if (
+                    item.scene() is not None
+                    and item.isSelected()
+                    and not item.is_perspective()
+                    and getattr(getattr(item, "geo", None), "white_frame_local", None)
+                    is not None
+                ):
+                    candidates.append(
+                        (
+                            getattr(item, "region_index", None),
+                            item,
+                            self._get_item_region_data(item),
+                        )
+                    )
+            except RuntimeError:
+                continue
+
         if not self.convert_selected_to_perspective():
             return
+
+        has_unrecognized_box = False
+        current_items = getattr(self, "_region_items", ())
+        for region_index, orig_item, orig_data in candidates:
+            live_item = orig_item
+            if (
+                isinstance(region_index, int)
+                and 0 <= region_index < len(current_items)
+                and current_items[region_index] is not None
+            ):
+                live_item = current_items[region_index]
+            try:
+                if live_item.scene() is not None and live_item.is_perspective():
+                    region_data = self._get_item_region_data(live_item)
+                    if region_data is None:
+                        region_data = orig_data
+                    if not self._region_has_text_or_translation(region_data):
+                        has_unrecognized_box = True
+                        break
+            except RuntimeError:
+                continue
+
         translate = getattr(self.editor_view, "_t", lambda key, **kwargs: key)
         get_toast = getattr(self.controller, "get_toast_manager", None)
         toast_manager = get_toast() if callable(get_toast) else None
         if toast_manager is not None:
-            toast_manager.show_info(
-                translate(
-                    "Perspective warp active: drag the 4 diamond corners freely; right-click to reset to rectangle"
-                ),
-                2800,
-            )
+            if has_unrecognized_box:
+                show_warn = (
+                    getattr(toast_manager, "show_warning", None)
+                    or toast_manager.show_info
+                )
+                show_warn(
+                    translate(
+                        "Perspective warp is recommended after OCR/translation; distorting corners early may hurt OCR (right-click to reset to rectangle)"
+                    ),
+                    4500,
+                )
+            else:
+                toast_manager.show_info(
+                    translate(
+                        "Perspective warp active: drag the 4 diamond corners freely; right-click to reset to rectangle"
+                    ),
+                    2800,
+                )
 
     def _reset_selected_to_rect(self):
         self.reset_selected_to_rect()
