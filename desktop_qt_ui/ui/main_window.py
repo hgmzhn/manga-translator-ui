@@ -1034,6 +1034,15 @@ class MainWindow(FluentWindow):
 
     def closeEvent(self, event):
         """处理窗口关闭事件"""
+        if self.editor_controller is not None:
+            document_service = getattr(self.editor_controller, "document_service", None)
+            if document_service is not None and hasattr(
+                document_service, "confirm_close_unsaved_changes"
+            ):
+                if not document_service.confirm_close_unsaved_changes(dialog_parent=self):
+                    event.ignore()
+                    return
+
         if hasattr(self, "main_view") and hasattr(self.main_view, "update_checker"):
             self.main_view.update_checker.stop()
         unfinished_exports = 0

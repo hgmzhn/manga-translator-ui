@@ -269,3 +269,125 @@ def test_pending_auto_export_clears_when_manual_export_or_toggle_off(monkeypatch
     assert controller.export_calls == 2
     assert prompts == []
     service.shutdown()
+
+
+def test_confirm_close_unsaved_changes_auto_saves_prompts_and_guards_cancel(monkeypatch):
+    class _CloseController:
+        def __init__(self, *, auto_save=True, suppress=False, save_ok=True, source_path="page1.png"):
+            self.unsaved = True
+            self.auto_save = auto_save
+            self.suppress = suppress
+            self.save_ok = save_ok
+            self.committed = 0
+            self.save_calls = 0
+            self.model = SimpleNamespace(get_source_image_path=lambda: source_path)
+            self.export_service = SimpleNamespace(has_unsaved_changes=lambda: self.unsaved)
+            self.config_service = SimpleNamespace(
+                get_config=lambda: SimpleNamespace(
+                    app=SimpleNamespace(
+                        editor_auto_save_on_switch=self.auto_save,
+                        editor_auto_export_on_switch=False,
+                        editor_suppress_unsaved_warning=self.suppress,
+                    )
+                )
+            )
+            self.logger = SimpleNamespace(warning=lambda *args, **kwargs: None)
+
+        def commit_pending_edits(self):
+            self.committed += 1
+
+        def save_editor_state(self):
+            self.save_calls += 1
+            if self.save_ok:
+                self.unsaved = False
+            return self.save_ok
+
+    # 1. Auto-save enabled -> saves automatically and allows close without prompting
+    c1 = _CloseController(auto_save=True)
+    s1 = EditorControllerDocumentService(c1)
+    prompts1 = []
+    monkeypatch.setattr(s1, "_ask_unsaved_action", lambda **kw: prompts1.append(kw) or "cancel")
+    assert s1.confirm_close_unsaved_changes() is True
+    assert c1.committed == 1
+    assert c1.save_calls == 1
+    assert prompts1 == []
+    s1.shutdown()
+
+    # 2. Auto-save enabled but save fails -> blocks close to prevent data loss
+    c2 = _CloseController(auto_save=True, save_ok=False)
+    s2 = EditorControllerDocumentService(c2)
+    assert s2.confirm_close_unsaved_changes() is False
+    assert c2.save_calls == 1
+    s2.shutdown()
+
+    # 3. Auto-save disabled -> prompts; cancel blocks, save saves, discard allows without saving
+    c3 = _CloseController(auto_save=False)
+    s3 = EditorControllerDocumentService(c3)
+    seen_messages = []
+    monkeypatch.setattr(
+        s3,
+        "_ask_unsaved_action",
+        lambda message=None, dialog_parent=None: seen_messages.append(message) or "cancel",
+    )
+    assert s3.confirm_close_unsaved_changes() is False
+    assert c3.save_calls == 0
+    assert seen_messages and "退出" in seen_messages[0]
+
+    monkeypatch.setattr(
+        s3, "_ask_unsaved_action", lambda message=None, dialog_parent=None: "save"
+    )
+    assert s3.confirm_close_unsaved_changes() is True
+    assert c3.save_calls == 1
+
+    c3.unsaved = True
+    monkeypatch.setattr(
+        s3, "_ask_unsaved_action", lambda message=None, dialog_parent=None: "discard"
+    )
+    assert s3.confirm_close_unsaved_changes() is True
+    assert c3.save_calls == 1
+    s3.shutdown()
+
+    # 4. Suppress warning enabled with auto-save off -> closes without prompt
+    c4 = _CloseController(auto_save=False, suppress=True)
+    s4 = EditorControllerDocumentService(c4)
+    prompts4 = []
+    monkeypatch.setattr(s4, "_ask_unsaved_action", lambda **kw: prompts4.append(kw) or "cancel")
+    assert s4.confirm_close_unsaved_changes() is True
+    assert prompts4 == []
+    s4.shutdown()
+
+    # 5. No active source image -> allows close cleanly even if dirty flag is set
+    c5 = _CloseController(auto_save=True, source_path="")
+    s5 = EditorControllerDocumentService(c5)
+    assert s5.confirm_close_unsaved_changes() is True
+    assert c5.save_calls == 0
+    s5.shutdown()
+
+
+def test_main_window_close_event_ignores_when_editor_unsaved_check_blocks():
+    from ui.main_window import MainWindow
+
+    ignored = []
+    stopped = []
+
+    class _FakeEvent:
+        def ignore(self):
+            ignored.append(True)
+
+        def accept(self):
+            ignored.append(False)
+
+    fake_window = SimpleNamespace(
+        editor_controller=SimpleNamespace(
+            document_service=SimpleNamespace(
+                confirm_close_unsaved_changes=lambda dialog_parent=None: False
+            ),
+            export_service=SimpleNamespace(unfinished_count=lambda: 0),
+        ),
+        main_view=SimpleNamespace(
+            update_checker=SimpleNamespace(stop=lambda: stopped.append(True))
+        ),
+    )
+    MainWindow.closeEvent(fake_window, _FakeEvent())
+    assert ignored == [True]
+    assert stopped == []
