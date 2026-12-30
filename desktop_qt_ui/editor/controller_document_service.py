@@ -94,6 +94,12 @@ class EditorControllerDocumentService:
                 pass
             self.controller._loading_toast = None
 
+        inpaint_service = getattr(self.controller, "inpaint_service", None)
+        if inpaint_service is not None and hasattr(
+            inpaint_service, "clear_inpaint_feedback"
+        ):
+            inpaint_service.clear_inpaint_feedback()
+
         # Invalidate the load identity before touching presentation state so a
         # completion racing with this switch can never be installed.
         self._cancel_pending_load()

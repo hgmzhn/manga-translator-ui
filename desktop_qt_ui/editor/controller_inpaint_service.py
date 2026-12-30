@@ -28,6 +28,12 @@ if TYPE_CHECKING:
 @dataclass(frozen=True, slots=True)
 class _InpaintFailure:
     key: InpaintKey
+    error: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class _InpaintCancelled:
+    key: InpaintKey
 
 
 class EditorControllerInpaintService:
@@ -35,9 +41,13 @@ class EditorControllerInpaintService:
 
     _CROP_PADDING = 50
     _FULL_INPAINT_CROP_AREA_RATIO = 0.75
+    _PROGRESS_TOAST_DELAY_MS = 400
 
     def __init__(self, controller: "EditorController"):
         self.controller = controller
+        self._inpaint_toast: Any = None
+        self._inpaint_toast_key: Optional[InpaintKey] = None
+        self._inpaint_toast_timer: Any = None
 
     @property
     def logger(self):
@@ -180,13 +190,109 @@ class EditorControllerInpaintService:
             config=self._snapshot_inpaint_config(),
         )
 
+    def _get_toast_manager(self):
+        getter = getattr(self.controller, "get_toast_manager", None)
+        return getter() if callable(getter) else None
+
+    def clear_inpaint_feedback(self) -> None:
+        """取消延迟进度提示并关闭当前“正在修复...”提示。"""
+        self._inpaint_toast_key = None
+        timer = self._inpaint_toast_timer
+        if timer is not None:
+            try:
+                timer.stop()
+            except Exception:
+                pass
+        toast = self._inpaint_toast
+        self._inpaint_toast = None
+        if toast is not None:
+            try:
+                toast.close()
+            except Exception:
+                pass
+
+    def _schedule_inpaint_progress_toast(self, key: InpaintKey) -> None:
+        toast_manager = self._get_toast_manager()
+        if toast_manager is None:
+            self.clear_inpaint_feedback()
+            return
+
+        self._inpaint_toast_key = key
+        toast = self._inpaint_toast
+        if toast is not None:
+            try:
+                if getattr(toast, "isVisible", lambda: True)():
+                    if self._inpaint_toast_timer is not None:
+                        self._inpaint_toast_timer.stop()
+                    return
+            except Exception:
+                pass
+            self._inpaint_toast = None
+
+        from PyQt6.QtCore import QCoreApplication, QObject, QTimer
+
+        if QCoreApplication.instance() is None:
+            return
+        timer = self._inpaint_toast_timer
+        if timer is None:
+            parent = self.controller if isinstance(self.controller, QObject) else None
+            timer = QTimer(parent)
+            timer.setSingleShot(True)
+            timer.timeout.connect(self._show_inpaint_progress_toast_if_active)
+            self._inpaint_toast_timer = timer
+        timer.start(self._PROGRESS_TOAST_DELAY_MS)
+
+    def _show_inpaint_progress_toast_if_active(self) -> None:
+        key = self._inpaint_toast_key
+        if key is None or self.model.get_inpaint_key() != key:
+            self.clear_inpaint_feedback()
+            return
+        if self.model.get_ready_inpaint_artifact() is not None:
+            self.clear_inpaint_feedback()
+            return
+        if self._inpaint_toast is not None:
+            return
+        toast_manager = self._get_toast_manager()
+        if toast_manager is None:
+            self.clear_inpaint_feedback()
+            return
+        self._inpaint_toast = toast_manager.show_info("正在修复...", duration=0)
+
+    def _show_inpaint_error_toast(self, error: str) -> None:
+        toast_manager = self._get_toast_manager()
+        if toast_manager is None:
+            return
+        lines = [line.strip() for line in str(error or "").splitlines() if line.strip()]
+        detail = lines[0] if lines else ""
+        if len(detail) > 120:
+            detail = detail[:117] + "..."
+        message = f"修复失败：{detail}" if detail else "修复失败"
+        toast_manager.show_error(message, 5000)
+
+    def _safe_emit_inpaint_result(self, payload: object) -> None:
+        try:
+            self.controller._inpaint_result_ready.emit(payload)
+        except RuntimeError:
+            pass
+
     def apply_inpaint_result(self, result: object) -> None:
+        if isinstance(result, _InpaintCancelled):
+            if result.key == self._inpaint_toast_key:
+                self.clear_inpaint_feedback()
+            return
         if isinstance(result, _InpaintFailure):
-            self.model.fail_inpaint(result.key)
+            failed_active = self.model.fail_inpaint(result.key)
+            if failed_active or result.key == self._inpaint_toast_key:
+                self.clear_inpaint_feedback()
+            if failed_active:
+                self._show_inpaint_error_toast(result.error)
             return
         if not isinstance(result, InpaintArtifact):
             return
-        if not self.model.install_inpaint_artifact(result):
+        installed = self.model.install_inpaint_artifact(result)
+        if installed or result.key == self._inpaint_toast_key:
+            self.clear_inpaint_feedback()
+        if not installed:
             self.logger.debug(
                 "Ignoring stale inpaint result (key %s, current %s)",
                 result.key,
@@ -196,10 +302,13 @@ class EditorControllerInpaintService:
     def _start_inpaint_request(self, mask, delta: MaskDelta) -> None:
         request = self.build_inpaint_request(mask, delta)
         if request is None:
+            self.clear_inpaint_feedback()
             return
         future = self.async_service.submit_task(self.async_inpaint(request))
         if not self.model.begin_inpaint(request.key, future):
+            self.clear_inpaint_feedback()
             return
+        self._schedule_inpaint_progress_toast(request.key)
         future.add_done_callback(
             lambda completed, key=request.key: self._emit_inpaint_result(completed, key)
         )
@@ -208,15 +317,16 @@ class EditorControllerInpaintService:
         try:
             result = future.result()
         except concurrent.futures.CancelledError:
+            self._safe_emit_inpaint_result(_InpaintCancelled(key))
             return
         except Exception as e:
             self.logger.error(f"Inpainting failed: {e}", exc_info=True)
-            self.controller._inpaint_result_ready.emit(_InpaintFailure(key))
+            self._safe_emit_inpaint_result(_InpaintFailure(key, str(e)))
             return
         if result is None:
-            self.controller._inpaint_result_ready.emit(_InpaintFailure(key))
+            self._safe_emit_inpaint_result(_InpaintFailure(key))
         else:
-            self.controller._inpaint_result_ready.emit(result)
+            self._safe_emit_inpaint_result(result)
 
     def ensure_current_mask_inpaint(self) -> None:
         """Start one full repair for a loaded non-empty mask without an artifact."""
@@ -252,6 +362,7 @@ class EditorControllerInpaintService:
         ):
             return
         if current_mask is None or not np.any(current_mask):
+            self.clear_inpaint_feedback()
             return
 
         # Undo to the retained mask can reuse its immutable artifact directly.
@@ -266,6 +377,7 @@ class EditorControllerInpaintService:
             if self.model.install_inpaint_artifact(
                 InpaintArtifact(key, current_mask, committed.image)
             ):
+                self.clear_inpaint_feedback()
                 return
         self._start_inpaint_request(current_mask, delta)
 

@@ -431,5 +431,145 @@ def test_initial_inpaint_uses_full_image_for_large_mask_or_blur(monkeypatch):
     assert dispatched_shapes == [(400, 400, 3), (400, 400, 3)]
 
 
+def test_inpaint_progress_toast_stays_hidden_for_fast_completion():
+    from PyQt6.QtWidgets import QApplication
+
+    _app = QApplication.instance() or QApplication([])
+
+    class _FakeToast:
+        def __init__(self, text):
+            self.text = text
+            self.closed = False
+
+        def isVisible(self):
+            return not self.closed
+
+        def close(self):
+            self.closed = True
+
+    class _FakeToastManager:
+        def __init__(self):
+            self.infos = []
+            self.errors = []
+
+        def show_info(self, text, duration=0):
+            toast = _FakeToast(text)
+            self.infos.append((toast, duration))
+            return toast
+
+        def show_error(self, text, duration=0):
+            self.errors.append((text, duration))
+
+    key = InpaintKey(2, 5)
+    mask = np.full((4, 5), 255, dtype=np.uint8)
+    model = _KeyedModel(key, mask)
+    toasts = _FakeToastManager()
+    controller = _InpaintController(model)
+    controller.get_toast_manager = lambda: toasts
+    controller.async_service = SimpleNamespace(
+        submit_task=lambda coro: (coro.close(), concurrent.futures.Future())[1]
+    )
+    service = EditorControllerInpaintService(controller)
+    service._snapshot_inpaint_config = lambda: InpaintConfigSnapshot(
+        "none", "fp32", False, 64, "cpu"
+    )
+
+    delta = MaskDelta(added=mask, removed=np.zeros_like(mask), mask_revision=key.mask_revision)
+    service._start_inpaint_request(mask, delta)
+    assert service._inpaint_toast_timer is not None
+    assert service._inpaint_toast_timer.isActive()
+    assert toasts.infos == []
+
+    # 400ms 内完成：直接取消定时器，不闪烁提示
+    service.apply_inpaint_result(
+        InpaintArtifact(key, mask, np.full((4, 5, 3), 99, dtype=np.uint8))
+    )
+    assert not service._inpaint_toast_timer.isActive()
+    assert toasts.infos == []
+    assert toasts.errors == []
+
+
+def test_inpaint_delayed_progress_and_error_toasts_ignore_stale_results():
+    from PyQt6.QtWidgets import QApplication
+    from editor.controller_inpaint_service import _InpaintFailure
+
+    _app = QApplication.instance() or QApplication([])
+
+    class _FakeToast:
+        def __init__(self, text):
+            self.text = text
+            self.closed = False
+
+        def isVisible(self):
+            return not self.closed
+
+        def close(self):
+            self.closed = True
+
+    class _FakeToastManager:
+        def __init__(self):
+            self.infos = []
+            self.errors = []
+
+        def show_info(self, text, duration=0):
+            toast = _FakeToast(text)
+            self.infos.append((toast, duration))
+            return toast
+
+        def show_error(self, text, duration=0):
+            self.errors.append((text, duration))
+
+    key = InpaintKey(3, 1)
+    mask = np.full((4, 5), 255, dtype=np.uint8)
+    model = _KeyedModel(key, mask)
+    toasts = _FakeToastManager()
+    controller = _InpaintController(model)
+    controller.get_toast_manager = lambda: toasts
+    controller.async_service = SimpleNamespace(
+        submit_task=lambda coro: (coro.close(), concurrent.futures.Future())[1]
+    )
+    service = EditorControllerInpaintService(controller)
+    service._snapshot_inpaint_config = lambda: InpaintConfigSnapshot(
+        "none", "fp32", False, 64, "cpu"
+    )
+
+    delta = MaskDelta(added=mask, removed=np.zeros_like(mask), mask_revision=key.mask_revision)
+    service._start_inpaint_request(mask, delta)
+    # 模拟超过 400ms 定时器触发
+    service._show_inpaint_progress_toast_if_active()
+    assert len(toasts.infos) == 1
+    active_toast, duration = toasts.infos[0]
+    assert active_toast.text == "正在修复..."
+    assert duration == 0
+    assert not active_toast.closed
+
+    # 旧请求的失败结果不能关掉当前 toast，也不能误报错误
+    stale_key = InpaintKey(3, 0)
+    service.apply_inpaint_result(_InpaintFailure(stale_key, "stale error"))
+    assert not active_toast.closed
+    assert toasts.errors == []
+
+    # 当前请求失败：关掉进度 toast 并弹出错误提示
+    service.apply_inpaint_result(_InpaintFailure(key, "CUDA OOM"))
+    assert active_toast.closed
+    assert toasts.errors == [("修复失败：CUDA OOM", 5000)]
+
+    # 任务被外部取消时（例如导出完成装入成品），关闭当前进度 toast 且不误报错误
+    from editor.controller_inpaint_service import _InpaintCancelled
+
+    key2 = InpaintKey(3, 2)
+    model.key = key2
+    delta2 = MaskDelta(added=mask, removed=np.zeros_like(mask), mask_revision=key2.mask_revision)
+    service._start_inpaint_request(mask, delta2)
+    service._show_inpaint_progress_toast_if_active()
+    second_toast, _ = toasts.infos[-1]
+    assert not second_toast.closed
+    service.apply_inpaint_result(_InpaintCancelled(InpaintKey(3, 1)))
+    assert not second_toast.closed
+    service.apply_inpaint_result(_InpaintCancelled(key2))
+    assert second_toast.closed
+    assert len(toasts.errors) == 1
+
+
 def _make_editor_model():
     return EditorModel()

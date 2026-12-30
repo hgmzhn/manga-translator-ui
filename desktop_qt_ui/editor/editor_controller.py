@@ -291,6 +291,10 @@ class EditorController(QObject):
     def shutdown(self) -> None:
         """Stop cancellable editor work, then drain the durable export queue."""
         try:
+            self.inpaint_service.clear_inpaint_feedback()
+        except Exception as e:
+            self.logger.warning(f"Editor inpaint feedback cleanup failed: {e}")
+        try:
             self.document_service.shutdown()
         except Exception as e:
             self.logger.warning(f"Editor document service shutdown failed: {e}")
@@ -558,7 +562,8 @@ class EditorController(QObject):
                 document_service.invalidate_prefetched_document(outcome.source_path)
         if outcome.success:
             if outcome.generated_artifact is not None:
-                self.model.install_inpaint_artifact(outcome.generated_artifact)
+                if self.model.install_inpaint_artifact(outcome.generated_artifact):
+                    self.inpaint_service.clear_inpaint_feedback()
             if not outcome.automatic and toast_manager is not None:
                 toast_manager.show_success(
                     f"导出成功\n{outcome.output_path}",
