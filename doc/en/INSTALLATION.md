@@ -35,11 +35,12 @@ This document provides detailed installation steps, system requirements, first-r
     - Recommended VRAM: 6 GB or more
     - Typical supported class: GTX 1060 and above
     - GeForce 10-series GPUs require CUDA 12.6; RTX 50-series GPUs require CUDA 13.0. Update the NVIDIA driver if needed
-  - **AMD GPU**: ROCm support is experimental
-    - Supported cards: **RX 7000 / 9000 only**
-    - ⚠️ RX 5000 / 6000 should use the CPU build
+  - **AMD GPU**: ROCm 10.2 support is experimental
+    - Supported GPUs: **RDNA 4 (RX 9000 / AI PRO R9000 series)**, **RDNA 3 (RX 7000 / PRO W7000 and Radeon 780M / 760M / 740M iGPUs)**, and **RDNA 3.5 APUs (Strix Halo 8060S, Radeon 890M / 880M / 860M / 820M, etc.)**
+    - ⚠️ Earlier architectures such as RX 5000 / 6000 are recommended to use the CPU build by default (the installer allows an experimental force-install option for advanced users)
     - ⚠️ Windows AMD can use the experimental AMD portable release or the maintenance installer; a supported GPU (RDNA 3 / 3.5 / 4) and Windows 11 + AMD Adrenalin 26.11.2+ driver are required
-    - ⚠️ ROCm support on Windows is limited. Linux usually works better
+    - ℹ️ On dual-AMD hosts (such as a Ryzen 7000/9000 iGPU paired with a discrete AMD GPU), startup automatically prefers the supported discrete GPU; to pin a specific card manually, set `HIP_VISIBLE_DEVICES` (AMD) or `CUDA_VISIBLE_DEVICES` (NVIDIA) in `.env`
+    - ⚠️ ROCm on Windows remains experimental; Linux generally has broader ecosystem maturity
 - **Storage**: SSD with 10 GB or more free space
 
 ---
@@ -73,7 +74,7 @@ Double-click `Win-Install-or-Update.bat` and choose **[1] Install** in the maint
 3. **GPU detection**: automatically detects NVIDIA / AMD / integrated graphics; with multiple GPUs you get a list to pick from
 4. **Choose a PyTorch build**:
    - **NVIDIA**: selected automatically from the GPU model, compute capability, and driver; GeForce 10-series GPUs are forced to CUDA 12.6, while Turing (compute capability 7.5) or newer uses CUDA 13.0 when supported by the driver
-   - **AMD**: ROCm, experimental, **RX 7000 / 9000 series only**
+   - **AMD**: ROCm 10.2, experimental, supports RDNA 3 / 3.5 / 4 discrete GPUs and Radeon 780M / 890M / 8060S APUs
    - **Other / integrated graphics**: CPU build
 5. **Fast batch dependency install with uv**:
    - PyTorch comes from the official source or a domestic mirror
@@ -127,7 +128,7 @@ Go to [GitHub Releases](https://github.com/hgmzhn/manga-translator-ui/releases).
 - `manga-translator-cpu-vX.Y.Z.7z.001`: best compatibility; no dedicated GPU required.
 - `manga-translator-cuda13.0-vX.Y.Z.7z.001`: required for RTX 50-series GPUs; other NVIDIA GPUs with CUDA 13.0 support may also use it.
 - `manga-translator-cuda12.6-vX.Y.Z.7z.001`: required for GeForce 10-series GPUs; RTX 50-series GPUs cannot use it.
-- `manga-translator-rocm10.2-vX.Y.Z.7z.001`: experimental AMD ROCm 10.2; requires a supported AMD GPU (RDNA 3 / 3.5 / 4) and Windows 11 + AMD Adrenalin 26.11.2+ driver.
+- `manga-translator-rocm10.2-vX.Y.Z.7z.001`: experimental AMD ROCm 10.2; requires a supported AMD GPU (RDNA 3 / 3.5 / 4 discrete GPUs or Radeon 780M / 890M / 8060S APUs) and Windows 11 + AMD Adrenalin 26.11.2+ driver.
 
 > CUDA 13.0 no longer supports NVIDIA architectures before Turing. GeForce 10-series GPUs such as the GTX 1060/1070/1080 must use the CUDA 12.6 package and must not download the CUDA 13.0 package.
 

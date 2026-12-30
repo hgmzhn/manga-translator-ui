@@ -343,6 +343,8 @@ def test_detect_amd_gfx_version_and_windows_rocm_specs():
         ("AMD Radeon RX 7700S", "gfx1102", True),
         ("AMD Radeon RX 9070 XT", "gfx1201", True),
         ("AMD Radeon RX 9060 XT", "gfx1200", True),
+        ("AMD Radeon RX 9050", "gfx1200", True),
+        ("AMD Radeon AI PRO R9600", "gfx1200", True),
         ("AMD Radeon RX 6800 XT", "gfx1030", False),
     ]
     for gpu_name, expected_gfx, expected_support in cases:
@@ -421,6 +423,23 @@ def test_find_redundant_rocm_device_packages_keeps_single_and_dual_amd_gpus_with
     assert "amd-torch-device-gfx1201" not in redundant_hybrid
     assert "amd-torch-device-gfx12-0" not in redundant_hybrid
     assert "amd-torch-device-gfx1103" in redundant_hybrid
+
+    # Experimental RDNA 2 single-chip install + unmapped family tag (e.g. gfx103x / gfx10-3):
+    # must NOT be mistaken for multi-chip install and must never delete unknown family packages.
+    rdna2_single = [
+        "amd-torch-device-gfx1030",
+        "rocm-sdk-device-gfx1030",
+        "rocm-sdk-device-gfx103x",
+        "rocm-sdk-device-gfx10-3",
+    ]
+    assert not launch.has_multiple_rocm_device_packages(rdna2_single)
+    redundant_rdna2 = launch.find_redundant_rocm_device_packages(
+        installed + rdna2_single, ["gfx1030"]
+    )
+    assert "amd-torch-device-gfx1030" not in redundant_rdna2
+    assert "rocm-sdk-device-gfx103x" not in redundant_rdna2
+    assert "rocm-sdk-device-gfx10-3" not in redundant_rdna2
+    assert "amd-torch-device-gfx1103" in redundant_rdna2
 
 
 def test_detect_local_rocm_gfx_archs_clears_visibility_filters(monkeypatch):

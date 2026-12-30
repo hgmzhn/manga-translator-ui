@@ -32,7 +32,7 @@ lastUpdated: true
 | `manga-translator-cpu-vX.Y.Z.7z.*` | 所有 Windows x64 电脑；无独显或不确定兼容性时选它 | CPU PyTorch / ONNX Runtime |
 | `manga-translator-cuda13.0-vX.Y.Z.7z.*` | RTX 50 系必须选择；其他支持 CUDA 13.0 的 NVIDIA 显卡也可使用 | CUDA 13.0 / PyTorch cu130 |
 | `manga-translator-cuda12.6-vX.Y.Z.7z.*` | GeForce 10 系必须选择；RTX 50 系不能使用 | CUDA 12.6 / PyTorch cu126 |
-| `manga-translator-rocm10.2-vX.Y.Z.7z.*` | 受 Windows ROCm 支持的 AMD 显卡（RDNA 3 / 3.5 / 4） | 实验性 AMD ROCm 10.2；要求 Windows 11 + AMD Adrenalin 26.11.2+ 驱动 |
+| `manga-translator-rocm10.2-vX.Y.Z.7z.*` | 受 Windows ROCm 支持的 AMD 显卡（RDNA 3 / 3.5 / 4 独显及 780M / 890M / 8060S 等 APU 核显） | 实验性 AMD ROCm 10.2；要求 Windows 11 + AMD Adrenalin 26.11.2+ 驱动 |
 
 ROCm 10.2 包只适用于其支持范围内的 AMD 显卡。无法确认兼容性时先使用 CPU 包；不要把不同运行时的分卷混在一起。
 
@@ -67,7 +67,7 @@ ROCm 10.2 包只适用于其支持范围内的 AMD 显卡。无法确认兼容�
 - **无法解压**：确认同一版本、同一硬件前缀的所有分卷都已下载完成，并从 `.001` 开始解压。
 - **双击后闪退**：先安装 x64 Visual C++ 运行库，确认杀毒软件没有隔离脚本、DLL 或 Python 文件，再运行 `Win-Install-or-Update.bat` 检查环境。
 - **NVIDIA 版无法加载 GPU**：更新显卡驱动并确认其支持所选包的 CUDA 版本；仍失败时改用 CPU 包。
-- **AMD 版无法加载 PyTorch**：确认显卡在 Windows ROCm 10.2（RDNA 3 / 3.5 / 4）支持范围内并安装 Windows 11 + AMD Adrenalin 26.11.2+ 驱动；不兼容时改用 CPU 包。
+- **AMD 版无法加载 PyTorch 或双 A 卡选错核显**：确认显卡在 Windows ROCm 10.2（RDNA 3 / 3.5 / 4 独显或 780M / 890M / 8060S 等核显）支持范围内并安装 Windows 11 + AMD Adrenalin 26.11.2+ 驱动；双 A 卡启动时会自动优先选择受支持的独显，如需手动指定可在 `.env` 中设置 `HIP_VISIBLE_DEVICES`（例如 `HIP_VISIBLE_DEVICES=1`）；不兼容时改用 CPU 包。
 
 ## 关联页面
 

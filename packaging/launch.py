@@ -1248,6 +1248,12 @@ def list_installed_rocm_device_packages():
     return sorted(pkgs)
 
 
+def is_rocm_single_chip_tag(tag):
+    """判断 ROCm 设备包后缀是否为单芯片十六进制架构（排除 gfx110x/gfx12-0/gfx103x 等家族共享包）。"""
+    import re
+    return bool(re.fullmatch(r"gfx[0-9a-f]+", (tag or "").strip().lower()))
+
+
 def has_multiple_rocm_device_packages(installed_packages=None):
     """判断是否安装了多套 AMD ROCm 单芯片架构包（常见于离线多架构便携包）。"""
     pkgs = (
@@ -1261,7 +1267,7 @@ def has_multiple_rocm_device_packages(installed_packages=None):
         for prefix in ROCM_DEVICE_PACKAGE_PREFIXES:
             if norm.startswith(prefix):
                 tag = norm[len(prefix):]
-                if tag and tag not in ROCM_FAMILY_TAGS:
+                if tag and is_rocm_single_chip_tag(tag) and tag not in ROCM_FAMILY_TAGS:
                     chip_tags.add(tag)
                 break
     return len(chip_tags) > 1
@@ -1273,7 +1279,8 @@ def find_redundant_rocm_device_packages(installed_packages, local_gfx_archs):
     安全守则：
     - local_gfx_archs 为空时绝不删除任何包；
     - 本机架构必须至少命中 1 个已安装的单芯片包，防止未知/未入包核显导致全删；
-    - 始终保留本机全部可见 GPU 的单芯片包及其依赖的家族共享包（gfx110x/115x/12-0）。
+    - 始终保留本机全部可见 GPU 的单芯片包及其依赖的家族共享包（gfx110x/115x/12-0），
+      且绝不删除未在已知家族映射表中的未知家族共享包（如实验性 gfx103x/gfx10-3）。
     """
     normalized_local = []
     for raw in local_gfx_archs or ():
@@ -1301,7 +1308,7 @@ def find_redundant_rocm_device_packages(installed_packages, local_gfx_archs):
         tag = norm[len(matched_prefix):]
         if tag in normalized_local:
             matched_local_chip = True
-        if tag not in keep_tags:
+        if tag not in keep_tags and (is_rocm_single_chip_tag(tag) or tag in ROCM_FAMILY_TAGS):
             candidates.append(norm)
 
     if not matched_local_chip:
@@ -1427,8 +1434,8 @@ def detect_amd_gfx_version(gpu_name):
             'has_torch': True
         },
         'gfx1200': {
-            'keywords': ['9060 XT', 'RX 9060'],
-            'name': 'RDNA 4 (RX 9060 系列)',
+            'keywords': ['9060 XT', 'RX 9060', 'RX 9050', 'R9600'],
+            'name': 'RDNA 4 (RX 9060 / RX 9050 / AI PRO R9600)',
             'has_torch': True
         },
 

@@ -33,11 +33,12 @@
     - 建议显存：6 GB 或更多
     - 支持的 NVIDIA 显卡：GTX 1060 及以上
     - GeForce 10 系必须使用 CUDA 12.6；RTX 50 系必须使用 CUDA 13.0，如不支持请更新 NVIDIA 驱动
-  - **AMD 显卡**：支持 ROCm（实验性）
-    - 支持的显卡：**仅 RX 7000/9000 系列（RDNA 3/4）**
-    - ⚠️ RX 5000/6000 系列请使用 CPU 版本
+  - **AMD 显卡**：支持 ROCm 10.2（实验性）
+    - 支持的显卡：**RDNA 4（RX 9000 / AI PRO R9000 系列）**、**RDNA 3（RX 7000 / PRO W7000 及 Radeon 780M / 760M / 740M 核显）**、**RDNA 3.5 APU（Strix Halo 8060S、Radeon 890M / 880M / 860M / 820M 等核显）**
+    - ⚠️ RX 5000/6000 等更早架构默认推荐使用 CPU 版本（安装器允许高级用户实验性强制安装）
     - ⚠️ Windows AMD 可使用实验性 AMD 发布便携包或维护脚本；要求受支持显卡（RDNA 3 / 3.5 / 4）和 Windows 11 + AMD Adrenalin 26.11.2+ 驱动
-    - ⚠️ Windows 上 ROCm 支持有限，Linux 下体验更好
+    - ℹ️ 双 A 卡（如 Ryzen 7000/9000 自带核显 + A 卡独显）启动时会自动优先选择受支持的独显；如需手动指定多卡中的某一张，可在 `.env` 中设置 `HIP_VISIBLE_DEVICES`（A 卡）或 `CUDA_VISIBLE_DEVICES`（N 卡）
+    - ⚠️ Windows 上 ROCm 仍属实验性路径，Linux 下生态更成熟
 - **存储空间**：10 GB SSD
 
 ---
@@ -71,7 +72,7 @@
 3. **检测显卡**：自动识别 NVIDIA / AMD / 集显；多显卡时列出让用户选择
 4. **选择 PyTorch 版本**：
    - **NVIDIA**：按显卡型号、计算能力和驱动自动选择；GeForce 10 系强制 CUDA 12.6，Turing（计算能力 7.5）及更新架构在驱动支持时使用 CUDA 13.0
-   - **AMD**：ROCm（实验性，**仅 RX 7000/9000 系列**）
+   - **AMD**：ROCm 10.2（实验性，支持 RDNA 3 / 3.5 / 4 独显与 780M / 890M / 8060S 等核显）
    - **其他/集显**：CPU 版本
 5. **uv 高速批量安装依赖**：
    - PyTorch 走官方源或国内镜像
@@ -125,7 +126,7 @@
 - `manga-translator-cpu-vX.Y.Z.7z.001`：兼容性最好，不需要独立显卡。
 - `manga-translator-cuda13.0-vX.Y.Z.7z.001`：RTX 50 系必须选择此版本；其他支持 CUDA 13.0 的 NVIDIA 显卡也可使用。
 - `manga-translator-cuda12.6-vX.Y.Z.7z.001`：GeForce 10 系必须选择此版本；RTX 50 系不能使用。
-- `manga-translator-rocm10.2-vX.Y.Z.7z.001`：实验性 AMD ROCm 10.2 版本，需要受支持的 AMD 显卡（RDNA 3 / 3.5 / 4）和 Windows 11 + AMD Adrenalin 26.11.2+ 驱动。
+- `manga-translator-rocm10.2-vX.Y.Z.7z.001`：实验性 AMD ROCm 10.2 版本，需要受支持的 AMD 显卡（RDNA 3 / 3.5 / 4 独显及 780M / 890M / 8060S 等核显）和 Windows 11 + AMD Adrenalin 26.11.2+ 驱动。
 
 > CUDA 13.0 已不支持 Turing 之前的 NVIDIA 架构。GTX 1060/1070/1080 等 GeForce 10 系列不要下载 CUDA 13.0 包，必须使用 CUDA 12.6 包。
 
