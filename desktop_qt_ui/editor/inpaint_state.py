@@ -39,6 +39,7 @@ class InpaintConfigSnapshot:
     inpainting_size: int
     device: str
     blur_radius: int = 0
+    flux2_klein_steps: int = 20
 
 
 @dataclass(frozen=True, slots=True)

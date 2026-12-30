@@ -400,6 +400,8 @@ class InpainterConfig(BaseModel):
     """Inpaint each isolated refined-mask component in a 2x crop instead of feeding the whole page to the model"""
     blur_radius: int = Field(default=0, ge=0, le=200)
     """Blur radius for frosted glass blur (0 for auto adaptive, max 200)."""
+    flux2_klein_steps: int = Field(default=20, ge=1, le=100)
+    """Number of denoising inference steps for Flux2-Klein inpainter (1-100, default 20)."""
 
 class ColorizerConfig(BaseModel):
     colorization_size: int = 576

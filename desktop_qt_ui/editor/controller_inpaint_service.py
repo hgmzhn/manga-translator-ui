@@ -91,6 +91,10 @@ class EditorControllerInpaintService:
             inpainter_str = str(inpainter_val.value)
         else:
             inpainter_str = str(inpainter_val)
+        raw_flux_steps = getattr(inpainter, "flux2_klein_steps", 20)
+        flux2_klein_steps = max(
+            1, min(100, int(20 if raw_flux_steps is None else raw_flux_steps))
+        )
         return InpaintConfigSnapshot(
             inpainter=inpainter_str,
             inpainting_precision=str(inpainter.inpainting_precision),
@@ -98,6 +102,7 @@ class EditorControllerInpaintService:
             inpainting_size=int(inpainter.inpainting_size),
             device=device,
             blur_radius=int(getattr(inpainter, "blur_radius", 0) or 0),
+            flux2_klein_steps=flux2_klein_steps,
         )
 
     def build_inpaint_request(self, mask, delta: MaskDelta) -> Optional[InpaintRequest]:
@@ -404,6 +409,10 @@ class EditorControllerInpaintService:
             request.config.force_use_torch_inpainting
         )
         inpainter_config.blur_radius = getattr(request.config, "blur_radius", 0) or 0
+        raw_flux_steps = getattr(request.config, "flux2_klein_steps", 20)
+        inpainter_config.flux2_klein_steps = max(
+            1, min(100, int(20 if raw_flux_steps is None else raw_flux_steps))
+        )
         raw_inpainter = request.config.inpainter
         if hasattr(raw_inpainter, "value"):
             raw_value = str(raw_inpainter.value)

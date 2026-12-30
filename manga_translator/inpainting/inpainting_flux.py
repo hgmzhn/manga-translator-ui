@@ -150,6 +150,8 @@ class Flux2KleinInpainter(OfflineInpainter):
             return original.copy()
 
         max_resolution = max(16, int(inpainting_size or 1024))
+        raw_steps = getattr(config, "flux2_klein_steps", 20) if config is not None else 20
+        num_inference_steps = max(1, min(100, int(20 if raw_steps is None else raw_steps)))
         resized_image, resized_mask = self._resize_inputs(original, mask_binary, max_resolution)
         result = self.pipeline(
             image=resized_image,
@@ -157,7 +159,7 @@ class Flux2KleinInpainter(OfflineInpainter):
             prompt_embeds=self.prompt_embeds,
             height=resized_image.shape[0],
             width=resized_image.shape[1],
-            num_inference_steps=20,
+            num_inference_steps=num_inference_steps,
             guidance_scale=1.0,
             return_dict=False,
             output_type="numpy",
