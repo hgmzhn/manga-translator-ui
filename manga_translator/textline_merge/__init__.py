@@ -19,6 +19,7 @@ GROUP_STRIP_LABELS = {'changfangtiao'}
 WRAP_ONLY_LABELS = {'other'}
 MODEL_ASSISTED_MIN_FONT_SIZE_RATIO = 0.5
 MODEL_ASSISTED_PARTIAL_WRAP_MIN_COVER = 0.3
+MODEL_ASSISTED_PARTIAL_WRAP_MIN_AXIS_OVERLAP = 0.3
 MODEL_ASSISTED_LARGE_GAP_RATIO = 1.8
 
 _SMALL_KANA_CHARS = frozenset('ぁぃぅぇぉっゃゅょゎァィゥェォッャュョヮヵヶ')
@@ -500,6 +501,32 @@ def _aabb_overlap_over_box(box: Quadrilateral, region_bounds: Tuple[float, float
     return (iw * ih) / box_area
 
 
+def _has_partial_wrap_cross_axis_overlap(
+    cand: Quadrilateral,
+    member: Quadrilateral,
+    group_dir: str,
+    min_ratio: float = MODEL_ASSISTED_PARTIAL_WRAP_MIN_AXIS_OVERLAP,
+) -> bool:
+    """边缘部分包裹恢复要求与邻行沿堆叠副轴有足够投影重叠（横排看 X、竖排看 Y），
+    避免把对角相接的独立子气泡误吸入主气泡。
+    """
+    cx1, cy1, cx2, cy2 = _aabb_bounds(cand)
+    mx1, my1, mx2, my2 = _aabb_bounds(member)
+    if group_dir == 'h':
+        min_w = min(cx2 - cx1, mx2 - mx1)
+        if min_w <= 0.0:
+            return False
+        x_ov = max(0.0, min(cx2, mx2) - max(cx1, mx1))
+        return (x_ov / min_w) >= min_ratio
+    if group_dir == 'v':
+        min_h = min(cy2 - cy1, my2 - my1)
+        if min_h <= 0.0:
+            return False
+        y_ov = max(0.0, min(cy2, my2) - max(cy1, my1))
+        return (y_ov / min_h) >= min_ratio
+    return False
+
+
 def _group_overlaps_excluded_wrapped_lines(
     payload_txtlns: List[Quadrilateral],
     group_others: List[Quadrilateral],
@@ -962,9 +989,10 @@ async def dispatch(
                 if _get_det_label(txtln) not in WRAP_ONLY_LABELS
             ]
 
-            # 若 other 顶/底边略裁切首尾行（覆盖率未达 90% 但 >= 30%），且该行与组内行紧贴可合并、
-            # 且不被其他 other 框更紧地覆盖，则一并收回
+            # 若 other 顶/底边略裁切首尾行（覆盖率未达 90% 但 >= 30%），且该行与组内行副轴投影对齐、
+            # 紧贴可合并、且不被其他 other 框更紧地覆盖，则一并收回
             if group_others and payload_txtlns:
+                group_dir = _resolve_group_majority_direction(payload_txtlns)
                 recovered = True
                 while recovered:
                     recovered = False
@@ -986,7 +1014,8 @@ async def dispatch(
                         if overall_best_cover > group_best_cover + 1e-6:
                             continue
                         if any(
-                            quadrilateral_can_merge_region(
+                            _has_partial_wrap_cross_axis_overlap(cand, member, group_dir)
+                            and quadrilateral_can_merge_region(
                                 cand,
                                 member,
                                 aspect_ratio_tol=1.3,

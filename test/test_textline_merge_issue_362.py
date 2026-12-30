@@ -384,3 +384,36 @@ def test_negative_guards_preserve_japanese_vertical_and_reject_stray_symbols():
     )
     assert len(regs_jp_v) == 1
     assert regs_jp_v[0].direction == "v"
+
+
+def test_partial_wrap_recovery_rejects_diagonal_subbubble_and_keeps_aligned_edge_lines():
+    # Real 020_dldp20.png peanut-lobe bubble: "YOU!" sits diagonally below-right of "MOE..."
+    # with only ~4% X-overlap and ~42% coverage by `other` — must NOT be pulled into main bubble.
+    lines_020 = [
+        _quad(184, 181, 455, 263, "EENY...", label="changfangtiao"),
+        _quad(193, 258, 501, 333, "MEENY...", label="changfangtiao"),
+        _quad(227, 331, 460, 409, "MOE...", label="changfangtiao"),
+        _quad(452, 450, 641, 537, "YOU!"),
+    ]
+    other_020 = _quad(126, 35, 531, 559, "other", label="other")
+    regs_020 = asyncio.run(
+        merge_dispatch(lines_020, 3508, 4961, _cfg(True), model_assisted_other_textlines=[other_020])
+    )
+    regs_020_sorted = sorted(regs_020, key=lambda r: float(np.min(r.lines[0][:, 1])))
+    assert [r.texts for r in regs_020_sorted] == [["EENY...", "MEENY...", "MOE..."], ["YOU!"]]
+
+    # Clipped vertical column with 100% Y-overlap inside a vertical bubble's `other` is still recovered,
+    # while a diagonally-offset vertical sub-bubble (0% Y-overlap) stays separate.
+    jp_cols = [
+        _quad(260, 100, 300, 300, "右列", label="qipao"),
+        _quad(210, 100, 250, 300, "中列", label="qipao"),
+        _quad(160, 100, 200, 300, "左端裁切列"),
+        _quad(165, 315, 205, 440, "対角小吹き出し"),
+    ]
+    jp_other = _quad(180, 80, 320, 450, "other", label="other")
+    regs_jp = asyncio.run(
+        merge_dispatch(jp_cols, 600, 600, _cfg(True), model_assisted_other_textlines=[jp_other])
+    )
+    assert len(regs_jp) == 2
+    sizes = sorted(len(r.lines) for r in regs_jp)
+    assert sizes == [1, 3]
