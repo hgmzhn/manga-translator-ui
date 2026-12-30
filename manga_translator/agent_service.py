@@ -114,6 +114,8 @@ from manga_translator.workflow_stages import (
 logger = logging.getLogger("manga_translator.agent_service")
 
 MCP_PREVIEWS_SUBDIR = "mcp_previews"
+_OVERLAY_PREVIEW_MAX_SIDE = 1600
+_OVERLAY_JPEG_QUALITY = 85
 _OUTSIDE_BUBBLE_FONT_OVERLAP_THRESHOLD = 0.30
 _WINDOWS_TRANSIENT_REPLACE_WINERRORS = frozenset({5, 32})
 _ATOMIC_REPLACE_RETRY_DELAYS = (0.02, 0.05, 0.1, 0.15, 0.2, 0.3)
@@ -1020,6 +1022,79 @@ def _parse_font_size(value: Any, *, field_name: str = "font_size") -> int:
     return rounded
 
 
+def _estimate_new_region_font_size(
+    w: float,
+    h: float,
+    *,
+    direction: str,
+    translation: str = "",
+) -> int:
+    """Estimate a sensible initial font size for an added box without exploding on large blocks."""
+    short_side = max(1.0, min(float(w), float(h)))
+    long_side = max(short_side, max(float(w), float(h)))
+    effective_dir = direction if direction in ("h", "v") else ("v" if float(h) > float(w) * 1.1 else "h")
+    cross_side = max(1.0, float(h) if effective_dir == "h" else float(w))
+    along_side = max(1.0, float(w) if effective_dir == "h" else float(h))
+
+    normalized = re.sub(
+        r"\r\n|\r|\[BR\]|【BR】|<br\s*/?>",
+        "\n",
+        str(translation or ""),
+        flags=re.IGNORECASE,
+    )
+    lines = [ln.strip() for ln in normalized.split("\n") if ln.strip()]
+
+    if len(lines) >= 2:
+        per_line = (cross_side / float(len(lines))) * 0.72
+        max_chars = max((len(ln) for ln in lines), default=1)
+        by_length = (along_side * 0.95) / float(max(max_chars, 1))
+        est = min(per_line, by_length)
+    else:
+        aspect = long_side / short_side
+        if aspect >= 2.2:
+            # Slender single-line strip (titles, headings, single-column dialogue).
+            est = short_side * 0.72
+        else:
+            # Square-ish / multi-line block: interpolate conservatively and cap empty blocks
+            # so a full-page afterword/colophon box never gets a giant single-line font size.
+            t = max(0.0, min(1.0, (aspect - 1.0) / 1.2))
+            est = short_side * (0.25 + t * (0.55 - 0.25))
+            if not lines:
+                est = min(est, 96.0)
+        if lines:
+            max_chars = max(len(lines[0]), 1)
+            est = min(est, (along_side * 0.95) / float(max_chars))
+
+    return max(16, min(200, int(round(est))))
+
+
+def _parse_region_id_list(
+    raw: Any,
+    *,
+    field_name: str,
+    region_count: int,
+) -> List[int]:
+    if raw is None:
+        return []
+    if not isinstance(raw, (list, tuple)):
+        raise ValueError(f"{field_name} must be a list of non-negative integer region_ids")
+    seen: set[int] = set()
+    parsed: list[int] = []
+    for item in raw:
+        if isinstance(item, bool) or not isinstance(item, int):
+            raise ValueError(
+                f"{field_name} entries must be integer region_ids, got {type(item).__name__}: {item!r}"
+            )
+        if item < 0 or item >= region_count:
+            raise ValueError(
+                f"{field_name} contains out-of-range region_id {item} (region_count={region_count})"
+            )
+        if item not in seen:
+            seen.add(item)
+            parsed.append(item)
+    return parsed
+
+
 def _parse_color_rgb(value: Any, *, field_name: str = "color") -> List[int]:
     """Parse ``#RRGGBB`` or ``[r, g, b]`` into ``[r, g, b]`` ints in ``0..255``."""
     if isinstance(value, str):
@@ -1651,6 +1726,7 @@ def _draw_numbered_overlay(
     output_path: str,
     *,
     coord_size: Optional[Tuple[int, int]] = None,
+    max_side: Optional[int] = _OVERLAY_PREVIEW_MAX_SIDE,
 ) -> Dict[str, Any]:
     """Render high-contrast numbered ``#0, #1, ...`` bounding boxes onto ``base_image_path``."""
     with open_pil_image(base_image_path, eager=True) as pil_img:
@@ -1658,13 +1734,19 @@ def _draw_numbered_overlay(
         canvas_rgb, _ = load_image(pil_img)
         canvas_rgb = np.array(canvas_rgb, dtype=np.uint8, copy=True)
 
-    h, w = canvas_rgb.shape[:2]
-    scale_x = 1.0
-    scale_y = 1.0
+    orig_h, orig_w = canvas_rgb.shape[:2]
+    h, w = orig_h, orig_w
+    if max_side is not None and int(max_side) > 0 and max(orig_w, orig_h) > int(max_side):
+        resize_ratio = float(max_side) / float(max(orig_w, orig_h))
+        w = max(1, int(round(orig_w * resize_ratio)))
+        h = max(1, int(round(orig_h * resize_ratio)))
+        canvas_rgb = cv2.resize(canvas_rgb, (w, h), interpolation=cv2.INTER_AREA)
+
+    ref_w, ref_h = orig_w, orig_h
     if coord_size is not None and coord_size[0] > 0 and coord_size[1] > 0:
-        if (int(coord_size[0]), int(coord_size[1])) != (w, h):
-            scale_x = float(w) / float(coord_size[0])
-            scale_y = float(h) / float(coord_size[1])
+        ref_w, ref_h = int(coord_size[0]), int(coord_size[1])
+    scale_x = float(w) / float(ref_w) if ref_w > 0 else 1.0
+    scale_y = float(h) / float(ref_h) if ref_h > 0 else 1.0
     canvas_bgr = cv2.cvtColor(canvas_rgb, cv2.COLOR_RGB2BGR)
 
     scale = max(0.85, min(w, h) / 1100.0)
@@ -1772,8 +1854,12 @@ def _draw_numbered_overlay(
         suffix=".tmp",
     )
     os.close(fd)
+    out_ext = os.path.splitext(output_path)[1].lower()
     try:
-        out_pil.save(temp_path, format="PNG")
+        if out_ext in (".jpg", ".jpeg"):
+            out_pil.save(temp_path, format="JPEG", quality=_OVERLAY_JPEG_QUALITY, optimize=True)
+        else:
+            out_pil.save(temp_path, format="PNG")
         _atomic_replace_file(temp_path, output_path)
     except BaseException:
         try:
@@ -2287,6 +2373,7 @@ def _build_inpaint_world_blocks(
                 target_lang=str(raw_region.get("target_lang") or default_target_lang),
             )
             block._is_custom_box = bool(is_custom_box)
+            block._agent_region_idx = orig_idx
             blocks.append(block)
         except Exception as exc:
             logger.warning("Failed to resolve world box for inpainting: %s", exc)
@@ -3344,7 +3431,10 @@ AGENT_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                     "type": "array",
                     "items": {"type": "string"},
                     "minItems": 1,
-                    "description": "List of absolute paths to manga page images to detect.",
+                    "description": (
+                        "List of absolute paths to manga page images to detect. "
+                        "For large or high-resolution chapters, batch 8-12 pages per call to avoid client timeouts."
+                    ),
                 },
                 "output_dir": {
                     "type": "string",
@@ -3361,7 +3451,7 @@ AGENT_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 },
                 "draw_overlay": {
                     "type": "boolean",
-                    "description": "Generate numbered (#0, #1, ...) overlay preview PNGs after detection (default true).",
+                    "description": "Generate numbered (#0, #1, ...) overlay preview JPEGs after detection (default true).",
                     "default": True,
                 },
                 "use_gpu": {
@@ -3406,7 +3496,10 @@ AGENT_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                     "type": "array",
                     "items": {"type": "string"},
                     "minItems": 1,
-                    "description": "List of absolute paths to manga page images that already have _translations.json boxes.",
+                    "description": (
+                        "List of absolute paths to manga page images that already have _translations.json boxes. "
+                        "For large or high-resolution chapters, batch 8-12 pages per call to avoid client timeouts."
+                    ),
                 },
                 "output_dir": {
                     "type": "string",
@@ -3423,7 +3516,7 @@ AGENT_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 },
                 "draw_overlay": {
                     "type": "boolean",
-                    "description": "Generate numbered (#0, #1, ...) overlay preview PNGs (on rendered outputs, or on source images when skip_translation=true; default false).",
+                    "description": "Generate numbered (#0, #1, ...) overlay preview JPEGs (on rendered outputs, or on source images when skip_translation=true; default false).",
                     "default": False,
                 },
                 "use_gpu": {
@@ -3506,6 +3599,15 @@ AGENT_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                     "type": "boolean",
                     "description": "Unload cached GPU/CPU AI models immediately after completion to reclaim VRAM (default false).",
                     "default": False,
+                },
+                "force_mask_region_ids": {
+                    "type": "array",
+                    "items": {"type": "integer", "minimum": 0},
+                    "description": (
+                        "Optional 0-based region_ids whose full box polygons should be forcibly included in the "
+                        "inpainting mask (bypassing stale stroke seeds and limit_mask_dilation_to_bubble_mask clipping). "
+                        "Use when an expanded or manually added box still leaves faint stroke remnants."
+                    ),
                 },
             },
             "required": ["image_path"],
@@ -4216,9 +4318,15 @@ class AgentPageService:
             if isinstance(configured, str) and configured.strip():
                 candidate_dir = os.path.abspath(configured.strip())
                 if self._is_path_allowed(candidate_dir) and os.path.isdir(candidate_dir):
-                    book_subdir = os.path.join(candidate_dir, os.path.basename(os.path.dirname(source_path)))
-                    if self._is_path_allowed(book_subdir) and os.path.isdir(book_subdir):
-                        candidate_dir = book_subdir
+                    book_name = os.path.basename(os.path.normpath(os.path.dirname(source_path)))
+                    if (
+                        book_name
+                        and os.path.basename(os.path.normpath(candidate_dir)).casefold()
+                        != book_name.casefold()
+                    ):
+                        book_subdir = os.path.join(candidate_dir, book_name)
+                        if self._is_path_allowed(book_subdir):
+                            candidate_dir = book_subdir
                     target_dir = candidate_dir
         if not target_dir:
             target_dir = os.path.join(get_work_dir(source_path), "result")
@@ -4686,7 +4794,7 @@ class AgentPageService:
         if draw_overlay_flag:
             overlay_base_used = view_base_used
             target_overlay_path = os.path.join(
-                preview_dir, f"{stem}_{overlay_base_used}_overlay.png"
+                preview_dir, f"{stem}_{overlay_base_used}_overlay.jpg"
             )
             self._assert_path_allowed(target_overlay_path, label="overlay_path")
             overlay_meta = _draw_numbered_overlay(
@@ -4901,10 +5009,16 @@ class AgentPageService:
             else "auto"
         )
 
+        raw_translation = str(spec.get("translation", "") or "")
         if spec.get("font_size") is not None:
             font_size = _parse_font_size(spec["font_size"], field_name="add.font_size")
         else:
-            font_size = max(16, min(48, int(round(min(w, h) * 0.45))))
+            font_size = _estimate_new_region_font_size(
+                w,
+                h,
+                direction=direction,
+                translation=raw_translation,
+            )
 
         fg_in = spec.get("fg_color", spec.get("font_color", spec.get("fg_colors")))
         fg_rgb = (
@@ -4942,7 +5056,6 @@ class AgentPageService:
 
         source_text = str(spec.get("source_text", spec.get("text", "")) or "")
         helpers = _get_desktop_helpers()
-        raw_translation = str(spec.get("translation", "") or "")
         storage_translation = helpers.plain_text_to_storage_text(
             helpers.storage_text_to_editor_text(raw_translation)
         )
@@ -6007,7 +6120,7 @@ class AgentPageService:
             if draw_overlay_flag:
                 stem = os.path.splitext(os.path.basename(source_path))[0]
                 preview_dir = os.path.join(get_work_dir(source_path), MCP_PREVIEWS_SUBDIR)
-                overlay_target = os.path.join(preview_dir, f"{stem}_rendered_overlay.png")
+                overlay_target = os.path.join(preview_dir, f"{stem}_rendered_overlay.jpg")
                 self._assert_path_allowed(overlay_target, label="overlay_path")
                 indexed = [
                     (idx, item)
@@ -6313,9 +6426,15 @@ class AgentPageService:
             if isinstance(configured, str) and configured.strip() and os.path.isdir(configured.strip()):
                 candidate_dir = os.path.abspath(configured.strip())
                 if len(source_dir_keys) == 1:
-                    book_subdir = os.path.join(candidate_dir, os.path.basename(os.path.dirname(source_paths[0])))
-                    if os.path.isdir(book_subdir):
-                        candidate_dir = book_subdir
+                    book_name = os.path.basename(os.path.normpath(os.path.dirname(source_paths[0])))
+                    if (
+                        book_name
+                        and os.path.basename(os.path.normpath(candidate_dir)).casefold()
+                        != book_name.casefold()
+                    ):
+                        book_subdir = os.path.join(candidate_dir, book_name)
+                        if self._is_path_allowed(book_subdir):
+                            candidate_dir = book_subdir
                 if self._is_path_allowed(candidate_dir) and _real_path_key(candidate_dir) not in source_dir_keys:
                     resolved_dir = candidate_dir
 
@@ -6421,7 +6540,7 @@ class AgentPageService:
         )
         stem = os.path.splitext(os.path.basename(source_path))[0]
         preview_dir = os.path.join(get_work_dir(source_path), MCP_PREVIEWS_SUBDIR)
-        target_overlay = os.path.join(preview_dir, f"{stem}_{overlay_suffix}_overlay.png")
+        target_overlay = os.path.join(preview_dir, f"{stem}_{overlay_suffix}_overlay.jpg")
         self._assert_path_allowed(target_overlay, label="overlay_path")
         meta = _draw_numbered_overlay(
             base_image_path, indexed, target_overlay, coord_size=coord_size
@@ -6990,6 +7109,7 @@ class AgentPageService:
         draw_overlay: bool = False,
         include_image_data: bool = False,
         unload_after: bool = False,
+        force_mask_region_ids: Optional[Sequence[int]] = None,
     ) -> Dict[str, Any]:
         started = time.perf_counter()
         backup_flag = _parse_bool_arg(backup, field_name="backup", default=True)
@@ -7056,6 +7176,12 @@ class AgentPageService:
                     display_source_path = valid_work_image or source_path
 
                     raw_regions = page_data.get("regions") or []
+                    forced_region_ids = _parse_region_id_list(
+                        force_mask_region_ids,
+                        field_name="force_mask_region_ids",
+                        region_count=len(raw_regions),
+                    )
+                    forced_id_set = set(forced_region_ids)
                     # Resolve world-space rotated / custom-white-frame polygons for accurate mask & inpainting.
                     inpaint_blocks, skipped_regions = _build_inpaint_world_blocks(raw_regions, cfg)
 
@@ -7186,13 +7312,34 @@ class AgentPageService:
                                 except Exception as bubble_exc:
                                     logger.warning("Bubble cache priming failed during re_inpaint_page: %s", bubble_exc)
 
+                            forced_blocks = [
+                                b
+                                for b in inpaint_blocks
+                                if getattr(b, "_agent_region_idx", None) in forced_id_set
+                            ]
+                            forced_poly_mask: Optional[np.ndarray] = None
+                            if forced_blocks:
+                                forced_poly_mask = np.zeros((img_h, img_w), dtype=np.uint8)
+                                for fb in forced_blocks:
+                                    np.maximum(
+                                        forced_poly_mask,
+                                        _block_world_polygon_mask(fb, (img_h, img_w)),
+                                        out=forced_poly_mask,
+                                    )
+
                             if already_refined_only and old_mask is not None:
                                 # Existing mask_raw is already refined/dilated (detect_mask_raw absent):
                                 # preserve clipped pixels for already-covered boxes (prevents double dilation
                                 # and prevents complete_mask from dropping rotated boxes), and refine only
-                                # newly added / moved / expanded boxes.
+                                # newly added / moved / expanded / force-masked boxes.
                                 preserved_mask = _clip_mask_to_text_blocks(old_mask, inpaint_blocks, pad_px=0)
                                 _, uncovered_blocks = _partition_refined_mask_blocks(preserved_mask, inpaint_blocks)
+                                if forced_blocks:
+                                    uncovered_ids = {id(b) for b in uncovered_blocks}
+                                    for fb in forced_blocks:
+                                        if id(fb) not in uncovered_ids:
+                                            uncovered_blocks.append(fb)
+                                            uncovered_ids.add(id(fb))
                                 if uncovered_blocks:
                                     uncovered_existing = _clip_mask_to_text_blocks(
                                         old_mask, uncovered_blocks, pad_px=0
@@ -7200,6 +7347,8 @@ class AgentPageService:
                                     uncovered_seed = ensure_mask_raw_covers_regions(
                                         uncovered_existing, (img_h, img_w), uncovered_blocks
                                     )
+                                    if forced_poly_mask is not None and np.any(forced_poly_mask):
+                                        uncovered_seed = np.maximum(uncovered_seed, forced_poly_mask)
                                     ctx.text_regions = uncovered_blocks
                                     ctx.mask_raw = uncovered_seed
                                     new_refined = await translator._run_mask_refinement(cfg, ctx)
@@ -7230,6 +7379,8 @@ class AgentPageService:
                                 seed_mask = ensure_mask_raw_covers_regions(
                                     base_seed_mask, (img_h, img_w), inpaint_blocks
                                 )
+                                if forced_poly_mask is not None and np.any(forced_poly_mask):
+                                    seed_mask = np.maximum(seed_mask, forced_poly_mask)
                                 ctx.mask_raw = seed_mask
                                 refined_mask = await translator._run_mask_refinement(cfg, ctx)
                                 if refined_mask is None or not np.any(refined_mask):
@@ -7248,6 +7399,11 @@ class AgentPageService:
                                     bubble_mask=ctx.bubble_mask,
                                     limit_to_bubble=limit_to_bubble,
                                 )
+
+                            # Guarantee force_mask_region_ids keep full box polygon coverage even when
+                            # limit_mask_dilation_to_bubble_mask clipped out-of-bubble handwriting/edges.
+                            if forced_poly_mask is not None and np.any(forced_poly_mask):
+                                refined_mask = np.maximum(refined_mask, forced_poly_mask)
 
                             refined_mask = np.where(np.asarray(refined_mask) > 0, 255, 0).astype(np.uint8)
                             ctx.mask = refined_mask
@@ -7349,6 +7505,8 @@ class AgentPageService:
             result["overlay_path"] = rerender_res["overlay_path"]
         if "_mcp_image_paths" in rerender_res:
             result["_mcp_image_paths"] = rerender_res["_mcp_image_paths"]
+        if forced_region_ids:
+            result["forced_mask_region_ids"] = forced_region_ids
         if unloaded is not None:
             result["unloaded_models"] = unloaded["unloaded"]
         return result
@@ -7364,6 +7522,7 @@ class AgentPageService:
         draw_overlay: bool = False,
         include_image_data: bool = False,
         unload_after: bool = False,
+        force_mask_region_ids: Optional[Sequence[int]] = None,
     ) -> Dict[str, Any]:
         return self._run_async_coro(
             lambda: self.re_inpaint_page_async(
@@ -7376,6 +7535,7 @@ class AgentPageService:
                 draw_overlay=draw_overlay,
                 include_image_data=include_image_data,
                 unload_after=unload_after,
+                force_mask_region_ids=force_mask_region_ids,
             )
         )
 

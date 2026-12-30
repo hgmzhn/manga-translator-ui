@@ -2642,7 +2642,7 @@ def test_run_translate_from_boxes_skip_translation(tmp_path: Path, monkeypatch):
     # P1-2: skip_translation passes save_info=None, never writes blank images into out_dir, and reports output_path=None
     assert res["pages"][0]["output_path"] is None
     assert not out_dir.exists()
-    assert res["pages"][0]["overlay_path"].endswith("_source_overlay.png")
+    assert res["pages"][0]["overlay_path"].endswith("_source_overlay.jpg")
     assert Path(res["pages"][0]["overlay_path"]).is_file()
 
     params, items, passed_save_info = captured[0]
@@ -4495,3 +4495,201 @@ raise SystemExit(mcp_server.main(sys.argv[1:]))
         if proc.poll() is None:
             proc.kill()
             proc.wait(timeout=5)
+
+
+def test_mcp_polish_overlay_jpeg_add_fontsize_book_subdir_and_force_mask(tmp_path: Path, monkeypatch):
+    """Verify 4 production MCP polish items:
+    1) Overlay previews downscale to <=1600px JPEG (avoiding high-res blank-page PNG bombs);
+    2) edit_regions(action='add') scales initial font_size cleanly for 4K titles without exploding on huge blocks;
+    3) Default output_dir auto-appends <last_output_path>/<book_name> without duplicating <book_name>/<book_name>;
+    4) re_inpaint_page(force_mask_region_ids=...) covers full polygons even when limit_mask_dilation_to_bubble_mask=True,
+       and SERVER_INSTRUCTIONS documents batching, risky handwriting, blank-line spacers, and force_mask_region_ids.
+    """
+    import manga_translator.manga_translator as mt_mod
+    from manga_translator.mcp_server import SERVER_INSTRUCTIONS
+    from manga_translator.utils.box_workflow import encode_single_channel_mask_b64
+
+    # --- Item 1: 4K pure-white page overlay is downscaled <=1600px JPEG ---
+    book_dir = tmp_path / "MyMangaVol1"
+    blank_4k = _make_png(book_dir / "01.png", size=(3200, 4400), color=(255, 255, 255))
+    _write_page_json(blank_4k, [_make_region(text="テスト", translation="测试", x1=200, y1=200, x2=600, y2=400)])
+
+    service = AgentPageService(allowed_roots=[str(tmp_path)])
+    insp = service.inspect_page(str(blank_4k), draw_overlay=True, overlay_on="source")
+    ov_path = Path(insp["overlay_path"])
+    assert ov_path.suffix.lower() == ".jpg"
+    assert ov_path.is_file()
+    with Image.open(ov_path) as ov_img:
+        assert ov_img.format == "JPEG"
+        assert max(ov_img.size) == 1600
+        assert ov_img.size == (1164, 1600)
+
+    # --- Item 2: edit_regions(action="add") smart initial font_size ---
+    small_page = _make_png(book_dir / "02.png", size=(4000, 4000), color=(240, 240, 240))
+    _write_page_json(small_page, [])
+    service.edit_regions(
+        str(small_page),
+        operations=[
+            # Slender 4K single-line title -> > 48px
+            {"action": "add", "bbox": [100, 100, 550, 240], "translation": "后记"},
+            # Huge empty square-ish full-page box -> safely capped (<= 96, never 1000+)
+            {"action": "add", "bbox": [100, 300, 3700, 2700]},
+            # Huge 10-line afterword box -> sensible per-line size (not 48, not 1000)
+            {
+                "action": "add",
+                "bbox": [100, 2800, 2500, 3900],
+                "direction": "h",
+                "translation": "\n".join([f"这是一段较长的后记正文第{i}行内容说明" for i in range(10)]),
+            },
+            # Explicit font_size still respected verbatim
+            {"action": "add", "bbox": [10, 10, 100, 60], "font_size": 33},
+        ],
+    )
+    after_add = service.inspect_page(str(small_page), draw_overlay=False)["regions"]
+    assert 80 <= after_add[0]["font_size"] <= 120
+    assert 48 <= after_add[1]["font_size"] <= 96
+    assert 50 <= after_add[2]["font_size"] <= 120
+    assert after_add[3]["font_size"] == 33
+
+    # --- Item 3: Default output_dir auto-appends <last_output_path>/<book_name> (and avoids Book/Book) ---
+    out_root = tmp_path / "manga_outputs"
+    out_root.mkdir(parents=True, exist_ok=True)
+    cfg_root = tmp_path / "cfg_root.json"
+    cfg_root.write_text(
+        json.dumps(
+            {
+                "app": {"last_output_path": str(out_root)},
+                "cli": {"save_to_source_dir": False, "format": "png"},
+                "render": {"renderer": "none"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    p3 = _make_png(book_dir / "03.png", size=(240, 320), color=(240, 240, 240))
+    _make_png(Path(get_inpainted_path(str(p3), create_dir=True)), size=(240, 320), color=(255, 255, 255))
+    _write_page_json(p3, [_make_region(text="a", translation="甲")])
+
+    # Subdir does not exist yet: rerender_page & _build_batch_save_info must target out_root/MyMangaVol1 and auto-create it
+    raw_cfg = service._load_raw_config_dict(str(cfg_root))
+    save_info = service._build_batch_save_info([str(p3)], raw_cfg, output_dir=None, overwrite=True)
+    assert Path(save_info["output_folder"]) == out_root / "MyMangaVol1"
+
+    rr = service.rerender_page(str(p3), config_path=str(cfg_root), draw_overlay=True)
+    assert Path(rr["output_path"]) == out_root / "MyMangaVol1" / "03.png"
+    assert Path(rr["output_path"]).is_file()
+    assert rr["overlay_path"].endswith("_rendered_overlay.jpg")
+
+    # Anti-duplication: when last_output_path ALREADY ends with MyMangaVol1, do not create MyMangaVol1/MyMangaVol1
+    existing_book_out = out_root / "MyMangaVol1"
+    cfg_same_name = tmp_path / "cfg_same.json"
+    cfg_same_name.write_text(
+        json.dumps(
+            {
+                "app": {"last_output_path": str(existing_book_out)},
+                "cli": {"save_to_source_dir": False, "format": "png"},
+                "render": {"renderer": "none"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    raw_same = service._load_raw_config_dict(str(cfg_same_name))
+    save_info_same = service._build_batch_save_info([str(p3)], raw_same, output_dir=None, overwrite=True)
+    assert Path(save_info_same["output_folder"]) == existing_book_out
+    resolved_same = service._resolve_rerender_output_path(
+        str(p3), page_data={}, raw_config=raw_same, output_dir=None, output_path=None
+    )
+    assert Path(resolved_same) == existing_book_out / "03.png"
+
+    # --- Item 4: re_inpaint_page(force_mask_region_ids=...) bypasses stale seeds & bubble clipping ---
+    p4 = _make_png(book_dir / "04.png", size=(240, 320), color=(230, 230, 230))
+    _make_png(Path(get_inpainted_path(str(p4), create_dir=True)), size=(240, 320), color=(230, 230, 230))
+    # Tiny stale detect_mask_raw (only 25px inside region 0) + empty bubble_mask (out-of-bubble handwriting)
+    tiny_seed = np.zeros((320, 240), dtype=np.uint8)
+    tiny_seed[40:45, 40:45] = 255
+    empty_bubble = np.zeros((320, 240), dtype=np.uint8)
+    _write_page_json(
+        p4,
+        [
+            _make_region(text="手写残影", translation="手写", x1=30, y1=30, x2=110, y2=110),
+            _make_region(text="普通框", translation="普通", x1=140, y1=180, x2=210, y2=250),
+        ],
+        extra_page_fields={
+            "detect_mask_raw": encode_single_channel_mask_b64(tiny_seed),
+            "detect_bubble_mask": encode_single_channel_mask_b64(empty_bubble),
+        },
+    )
+    cfg_bubble_limit = tmp_path / "cfg_bubble.json"
+    cfg_bubble_limit.write_text(
+        json.dumps(
+            {
+                "ocr": {"limit_mask_dilation_to_bubble_mask": True},
+                "render": {"renderer": "none"},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    captured_masks: list[np.ndarray] = []
+
+    class FakeClipMaskTranslator:
+        def __init__(self, params=None):
+            self.params = params or {}
+
+        async def _run_mask_refinement(self, cfg, ctx):
+            # Simulate limit_mask_dilation_to_bubble_mask clipping out-of-bubble regions to tiny pixels
+            clipped = np.zeros_like(ctx.mask_raw)
+            clipped[40:45, 40:45] = 255
+            clipped[200:210, 160:170] = 255
+            return clipped
+
+        async def _run_inpainting(self, cfg, ctx):
+            captured_masks.append(ctx.mask.copy())
+            return np.full_like(ctx.img_rgb, 245)
+
+    monkeypatch.setattr(mt_mod, "MangaTranslator", FakeClipMaskTranslator)
+
+    # Invalid force_mask_region_ids fail fast
+    with pytest.raises(ValueError, match="out-of-range"):
+        service.re_inpaint_page(str(p4), output_dir=str(out_root), config_path=str(cfg_bubble_limit), force_mask_region_ids=[5])
+    with pytest.raises(ValueError, match="integer region_ids"):
+        service.re_inpaint_page(str(p4), output_dir=str(out_root), config_path=str(cfg_bubble_limit), force_mask_region_ids=[True])
+
+    re_res = service.re_inpaint_page(
+        str(p4),
+        output_dir=str(out_root),
+        config_path=str(cfg_bubble_limit),
+        use_gpu=False,
+        force_mask_region_ids=[0],
+    )
+    assert re_res["forced_mask_region_ids"] == [0]
+    assert len(captured_masks) == 1
+    mask_used = captured_masks[0]
+    # Region 0 [30..110, 30..110] must be 100% covered (including corners outside the 5x5 stale seed & outside bubble)
+    assert int(np.count_nonzero(mask_used[30:110, 30:110] > 0)) == 80 * 80
+    # Region 1 was NOT forced -> keeps its small refined mask (not forced to full 70x70 box)
+    assert int(np.count_nonzero(mask_used[180:250, 140:210] > 0)) == 100
+
+    # Also verify already_refined_only branch (no detect_mask_raw) respects force_mask_region_ids
+    json_p4 = Path(get_json_path(str(p4), create_dir=False))
+    doc_p4 = json.loads(json_p4.read_text(encoding="utf-8"))
+    k4 = next(iter(doc_p4.keys()))
+    doc_p4[k4].pop("detect_mask_raw", None)
+    doc_p4[k4]["mask_raw"] = encode_single_channel_mask_b64(tiny_seed)
+    doc_p4[k4]["mask_is_refined"] = True
+    json_p4.write_text(json.dumps(doc_p4, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    re_res2 = service.re_inpaint_page(
+        str(p4),
+        output_dir=str(out_root),
+        config_path=str(cfg_bubble_limit),
+        use_gpu=False,
+        force_mask_region_ids=[0],
+    )
+    assert re_res2["forced_mask_region_ids"] == [0]
+    assert int(np.count_nonzero(captured_masks[-1][30:110, 30:110] > 0)) == 80 * 80
+
+    # SERVER_INSTRUCTIONS includes all updated practical guidelines
+    assert "8-12 pages" in SERVER_INSTRUCTIONS
+    assert "dashed bubble borders" in SERVER_INSTRUCTIONS
+    assert "\\n\\u3000\\n" in SERVER_INSTRUCTIONS
+    assert "force_mask_region_ids" in SERVER_INSTRUCTIONS
