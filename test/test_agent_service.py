@@ -641,6 +641,7 @@ def test_mcp_server_protocol_handlers_and_openai_tool_schema(tmp_path: Path):
         "re_inpaint_page",
         "unload_models",
         "manage_glossary",
+        "list_fonts",
     ]
 
     # tools/call with include_image_data=True attaches ImageContent
@@ -3219,7 +3220,7 @@ def test_mcp_tool_schemas_health_annotations_and_budget():
     # 1. Every tool schema is fully inlined (no $ref), has object properties (LM Studio compat),
     #    carries standard MCP ToolAnnotations, and stays within a compact token budget.
     serialized_total = 0
-    read_only_tools = {"list_pages", "get_book_texts", "inspect_page"}
+    read_only_tools = {"list_pages", "get_book_texts", "inspect_page", "list_fonts"}
 
     for tool in AGENT_TOOL_DEFINITIONS:
         name = tool["name"]
@@ -4743,3 +4744,95 @@ def test_mcp_polish_overlay_jpeg_add_fontsize_book_subdir_and_force_mask(tmp_pat
     assert "dashed bubble borders" in SERVER_INSTRUCTIONS
     assert "\\n\\u3000\\n" in SERVER_INSTRUCTIONS
     assert "force_mask_region_ids" in SERVER_INSTRUCTIONS
+
+
+def test_list_fonts_project_only_mapping_and_opt_in_guard(tmp_path: Path, monkeypatch):
+    import manga_translator.agent_service as agent_mod
+    from manga_translator.mcp_server import SERVER_INSTRUCTIONS
+
+    book_dir = tmp_path / "manga"
+    book_dir.mkdir()
+    cfg_path = tmp_path / "cfg.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "render": {
+                    "font_family": "Source Han Sans SC::Bold",
+                    "outside_bubble_font_family": "toolboxHuaFeng-JF::Bold",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    service = AgentPageService(allowed_roots=[str(tmp_path)])
+
+    # 1. Real project fonts/ directory: maps filename -> Qt family, excludes OS system fonts, no host paths
+    real_res = service.call_tool("list_fonts", {"config_path": str(cfg_path)})
+    assert real_res["configured_fonts"] == {
+        "font_family": "Source Han Sans SC::Bold",
+        "outside_bubble_font_family": "toolboxHuaFeng-JF::Bold",
+    }
+    assert real_res["count"] == len(real_res["fonts"])
+    assert real_res["total_fonts"] == real_res["count"]
+    assert real_res["count"] > 0
+    by_file = {item["file"]: item for item in real_res["fonts"]}
+    assert "anime_ace.ttf" in by_file
+    assert by_file["anime_ace.ttf"]["font_family"].startswith("Anime Ace")
+    for item in real_res["fonts"]:
+        assert "/" not in item["file"] and "\\" not in item["file"]
+        assert "path" not in item
+        assert item["font_family"]
+
+    # Optional query filters by filename or Qt font_family (multi-token, case-insensitive)
+    q_res = service.call_tool("list_fonts", {"query": "anime v05", "config_path": str(cfg_path)})
+    assert q_res["query"] == "anime v05"
+    assert q_res["total_fonts"] == real_res["total_fonts"]
+    assert q_res["count"] == 1
+    assert q_res["fonts"][0]["file"] == "anime_ace.ttf"
+
+    # 2. Isolated custom fonts/ dir: skips non-font files, subdirectories, and corrupt fonts cleanly
+    custom_fonts = tmp_path / "custom_fonts"
+    custom_fonts.mkdir()
+    (custom_fonts / "notes.txt").write_text("ignore me", encoding="utf-8")
+    (custom_fonts / "nested_dir").mkdir()
+    (custom_fonts / "corrupt.ttf").write_bytes(b"not-a-valid-font")
+    real_anime_ace = Path(agent_mod._get_project_fonts_dir()) / "anime_ace.ttf"
+    if real_anime_ace.is_file():
+        (custom_fonts / "自定义测试黑体.ttf").write_bytes(real_anime_ace.read_bytes())
+
+    monkeypatch.setattr(agent_mod, "_get_project_fonts_dir", lambda: str(custom_fonts))
+    iso_res = service.list_fonts(config_path=str(cfg_path))
+    assert iso_res["count"] == (1 if real_anime_ace.is_file() else 0)
+    if real_anime_ace.is_file():
+        assert iso_res["fonts"] == [
+            {
+                "file": "自定义测试黑体.ttf",
+                "font_family": by_file["anime_ace.ttf"]["font_family"],
+            }
+        ]
+        zh_q = service.list_fonts(query="黑体", config_path=str(cfg_path))
+        assert zh_q["count"] == 1
+        assert zh_q["fonts"][0]["file"] == "自定义测试黑体.ttf"
+        miss_q = service.list_fonts(query="不存在的字体", config_path=str(cfg_path))
+        assert miss_q["count"] == 0
+        assert miss_q["total_fonts"] == 1
+
+    # 3. Missing fonts/ dir returns empty cleanly
+    monkeypatch.setattr(agent_mod, "_get_project_fonts_dir", lambda: str(tmp_path / "no_such_fonts"))
+    empty_res = service.list_fonts(config_path=str(cfg_path))
+    assert empty_res == {
+        "configured_fonts": {
+            "font_family": "Source Han Sans SC::Bold",
+            "outside_bubble_font_family": "toolboxHuaFeng-JF::Bold",
+        },
+        "total_fonts": 0,
+        "count": 0,
+        "fonts": [],
+    }
+
+    # 4. Guardrail wording forbids proactive calling during normal translation/QA
+    list_fonts_def = next(t for t in AGENT_TOOL_DEFINITIONS if t["name"] == "list_fonts")
+    assert "DO NOT call proactively" in list_fonts_def["description"]
+    assert "do NOT call proactively" in SERVER_INSTRUCTIONS
+

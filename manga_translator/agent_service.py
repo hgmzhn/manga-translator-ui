@@ -37,7 +37,7 @@ import threading
 import time
 import unicodedata
 import weakref
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -256,8 +256,15 @@ _WINDOWS_RESERVED_DEVICE_STEMS = frozenset(
 )
 
 
+_PROJECT_FONT_EXTENSIONS = frozenset({".ttf", ".otf", ".ttc", ".otc"})
+
+
 def _get_glossary_dict_dir() -> str:
     return os.path.abspath(os.path.join(get_application_dir(), "dict"))
+
+
+def _get_project_fonts_dir() -> str:
+    return os.path.abspath(os.path.join(get_application_dir(), "fonts"))
 
 
 def _resolve_glossary_file_path(
@@ -3763,6 +3770,43 @@ AGENT_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             "required": ["action"],
         },
     },
+    {
+        "name": "list_fonts",
+        "description": (
+            "Search or list font files installed in the project's fonts/ directory (excluding OS system fonts), "
+            "mapping each filename to its exact Qt 'font_family' value usable in edit_regions, along with "
+            "the user's configured_fonts (main + outside-bubble). "
+            "PREFER passing 'query' first (e.g. '黑体' or 'Bold') whenever the user mentions a font or style "
+            "keyword so only matching entries are returned; omit 'query' only when the user asks to browse all "
+            "project fonts. DO NOT call proactively during normal translation or QA—stick to configured_fonts "
+            "by default, and ONLY call list_fonts when the user explicitly asks to browse available fonts or "
+            "switch specific text to another project font."
+        ),
+        "annotations": {
+            "title": "List Project Fonts",
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": (
+                        "Optional case-insensitive filter matched against filename and Qt font_family "
+                        "(space-separated keywords all must match)."
+                    ),
+                },
+                "config_path": {
+                    "type": "string",
+                    "description": "Optional Manga Translator UI config JSON path used to report configured_fonts.",
+                },
+            },
+            "required": [],
+        },
+    },
 ]
 
 
@@ -3829,6 +3873,7 @@ class AgentPageService:
             "re_inpaint_page": self.re_inpaint_page,
             "unload_models": self.unload_models,
             "manage_glossary": self.manage_glossary,
+            "list_fonts": self.list_fonts,
         }
 
     @staticmethod
@@ -8035,6 +8080,99 @@ class AgentPageService:
             "total_terms": total_terms,
             "backup_path": backup_path,
         }
+
+    # ─── Tool 11: list_fonts ───
+
+    def list_fonts(
+        self,
+        query: Optional[str] = None,
+        config_path: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """List or filter project ``fonts/`` files (excluding OS system fonts) and their Qt ``font_family`` values."""
+        raw_config = self._load_raw_config_dict(config_path)
+        configured_fonts = _extract_configured_fonts(raw_config)
+        fonts_dir = _get_project_fonts_dir()
+        query_text = str(query or "").strip()
+        query_tokens = [tok.casefold() for tok in query_text.split() if tok]
+
+        candidate_files: List[Tuple[str, str]] = []
+        if os.path.isdir(fonts_dir):
+            for entry_name in sorted(os.listdir(fonts_dir), key=_natural_sort_key):
+                if os.path.splitext(entry_name)[1].lower() not in _PROJECT_FONT_EXTENSIONS:
+                    continue
+                full_path = os.path.abspath(os.path.join(fonts_dir, entry_name))
+                if os.path.islink(full_path) or not os.path.isfile(full_path):
+                    continue
+                candidate_files.append((entry_name, full_path))
+
+        all_fonts: List[Dict[str, Any]] = []
+        if candidate_files:
+            os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+            from manga_translator.rendering.text_render._fonts import (
+                FONT_STYLE_SEPARATOR,
+                _ensure_qt_runtime,
+                _font_descriptor,
+                register_font_file,
+            )
+
+            lock_ctx = nullcontext() if _IN_RENDER_LOCK.get() else self._render_lock
+            with lock_ctx:
+                _ensure_qt_runtime()
+                for entry_name, full_path in candidate_files:
+                    fams: List[str] = []
+                    try:
+                        fams = list(register_font_file(full_path))
+                    except Exception as exc:
+                        logger.warning("Failed to register project font %s: %s", entry_name, exc)
+                    descriptor = None
+                    try:
+                        descriptor = _font_descriptor(full_path)
+                    except Exception as exc:
+                        logger.warning("Failed to inspect project font %s: %s", entry_name, exc)
+
+                    if descriptor is not None and descriptor.family:
+                        qt_value = (
+                            f"{descriptor.family}{FONT_STYLE_SEPARATOR}{descriptor.style}"
+                            if descriptor.style
+                            else descriptor.family
+                        )
+                    elif fams:
+                        qt_value = fams[0]
+                    else:
+                        continue
+
+                    item: Dict[str, Any] = {
+                        "file": entry_name,
+                        "font_family": qt_value,
+                    }
+                    if len(fams) > 1:
+                        item["families"] = fams
+                    all_fonts.append(item)
+
+        if query_tokens:
+            fonts_out = []
+            for item in all_fonts:
+                haystack = " ".join(
+                    [
+                        item["file"],
+                        item["font_family"],
+                        " ".join(item.get("families") or ()),
+                    ]
+                ).casefold()
+                if all(tok in haystack for tok in query_tokens):
+                    fonts_out.append(item)
+        else:
+            fonts_out = all_fonts
+
+        result: Dict[str, Any] = {
+            "configured_fonts": configured_fonts,
+            "total_fonts": len(all_fonts),
+            "count": len(fonts_out),
+            "fonts": fonts_out,
+        }
+        if query_text:
+            result["query"] = query_text
+        return result
 
 
 __all__ = [
