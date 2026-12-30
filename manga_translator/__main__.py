@@ -21,6 +21,14 @@ warnings.filterwarnings('ignore', category=DeprecationWarning, module='ctranslat
 # expandable_segments 可以减少显存碎片，避免 OOM 错误
 os.environ.setdefault('PYTORCH_ALLOC_CONF', 'expandable_segments:True')
 
+# 在导入 PyTorch 前预加载 .env 中的 GPU/ROCm 环境变量，并在双 A 卡环境自动优先选择独显
+try:
+    from manga_translator.rocm_device import configure_rocm_environment
+
+    configure_rocm_environment()
+except Exception:
+    pass
+
 # 在 PyQt6 之前加载 PyTorch，避免 PyQt6 的 Qt DLL 路径干扰 c10.dll 的加载
 # 渲染模块 (text_render.py) 依赖 PyQt6，会触发 DLL 冲突
 # 参考: https://github.com/pytorch/pytorch/issues/166628

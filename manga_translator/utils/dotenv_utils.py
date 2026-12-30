@@ -10,8 +10,10 @@ import tempfile
 from pathlib import Path
 from typing import Dict, Mapping, Optional, Union
 
-from dotenv import dotenv_values, load_dotenv
+from dotenv import dotenv_values
 from dotenv.parser import parse_stream
+
+from ..rocm_device import load_guarded_dotenv
 
 PathLike = Union[str, os.PathLike[str]]
 
@@ -112,9 +114,7 @@ def load_app_dotenv(
 ) -> bool:
     """Load the app .env from the configured path, falling back to discovery."""
     selected_path = dotenv_path or os.environ.get(APP_DOTENV_PATH_ENV)
-    if selected_path:
-        return load_dotenv(selected_path, override=override, encoding="utf-8")
-    return load_dotenv(override=override, encoding="utf-8")
+    return load_guarded_dotenv(selected_path, override=override)
 
 
 def write_dotenv_file(path: PathLike, env_vars: Mapping[str, object]) -> None:

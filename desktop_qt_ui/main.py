@@ -18,15 +18,6 @@ warnings.filterwarnings('ignore', module='xformers')
 # expandable_segments 可以减少显存碎片，避免 OOM 错误
 os.environ.setdefault('PYTORCH_ALLOC_CONF', 'expandable_segments:True')
 
-# AMD ROCm:
-# - 启用 AOTriton 实验性 SDPA（Flash/MemEfficient Attention），避免 RF-DETR 等模型回退 O(N^2) Math SDPA 导致 OOM；
-# - MIOPEN_FIND_MODE=FAST：缓存/调优表命中时直接复用最优核，未命中新尺寸时跳过多核穷举测速以大幅缩短冷编译等待；
-# - MIOPEN_LOG_LEVEL=3：抑制缺少预调优库时的无害 Warning 刷屏。
-# 仅对 ROCm 后端生效，且均支持通过环境变量覆盖。
-os.environ.setdefault('TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL', '1')
-os.environ.setdefault('MIOPEN_FIND_MODE', 'FAST')
-os.environ.setdefault('MIOPEN_LOG_LEVEL', '3')
-
 # 允许桌面端加载解码后超过 Qt 默认 256 MiB 限制的长图。
 os.environ.setdefault('QT_IMAGEIO_MAXALLOC', '1024')
 
@@ -141,6 +132,15 @@ if getattr(sys, 'frozen', False) and hasattr(sys, '_MEIPASS'):
         onnx_capi_dir = os.path.join(sys._MEIPASS, 'onnxruntime', 'capi')
         if os.path.exists(onnx_capi_dir):
             os.add_dll_directory(onnx_capi_dir)
+
+# 在导入 PyTorch 前预加载 .env 中的 GPU/ROCm 环境变量，
+# 并在双 A 卡（核显+独显）环境下自动优先选择独显（同时设置 ROCm AOTriton/MIOpen 默认值）
+try:
+    from manga_translator.rocm_device import configure_rocm_environment
+
+    configure_rocm_environment()
+except Exception:
+    pass
 
 # 在 PyQt6 之前加载 PyTorch，避免 PyQt6 的 Qt DLL 路径干扰 c10.dll 的加载
 # 参考: https://github.com/pytorch/pytorch/issues/166628

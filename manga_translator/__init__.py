@@ -1,16 +1,13 @@
-import os
+from .rocm_device import configure_rocm_environment, load_guarded_dotenv
+
+# AMD ROCm: 在导入 torch 前预加载 .env GPU/ROCm 变量，并在双 A 卡（核显+独显）环境自动优先选择独显，
+# 同时默认启用 AOTriton SDPA、MIOPEN_FIND_MODE=FAST 与静默 MIOpen 无害 Warning（可通过环境变量或 .env 覆盖）
+configure_rocm_environment()
+load_guarded_dotenv(override=False)
 
 import colorama
 
-from .utils.dotenv_utils import load_app_dotenv
-
 colorama.init(autoreset=True)
-load_app_dotenv(override=False)
-
-# AMD ROCm: 在导入 torch 前默认启用 AOTriton SDPA、MIOPEN_FIND_MODE=FAST 与静默 MIOpen 无害 Warning（可通过环境变量或 .env 覆盖）
-os.environ.setdefault('TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL', '1')
-os.environ.setdefault('MIOPEN_FIND_MODE', 'FAST')
-os.environ.setdefault('MIOPEN_LOG_LEVEL', '3')
 
 # 延迟导入，避免在 --help 时加载大型库
 def __getattr__(name):
