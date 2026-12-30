@@ -34,15 +34,16 @@ The right-panel file list is covered by [Layout and File List](./layout-and-file
 2. Click “Export Image” or press `Ctrl+Q` to flush pending drafts and queue a final-image render. Exporting does not write project data or clear the unsaved state.
 3. “Auto Save on Image Switch” and “Auto Export on Image Switch” are independent switch actions. If both are enabled, both run when switching from a dirty page.
 
-### Unsaved changes and page switching {#unsaved-changes-and-switching}
+### Unsaved changes on page switching and window close {#unsaved-changes-and-switching}
 
-When both automatic switch actions are disabled, “Do Not Warn About Unsaved Changes” determines whether the confirmation dialog is shown. If enabled, switching discards unsaved project changes without prompting; if disabled, the dialog offers save, discard, or cancel.
+- **On page switch**: When both automatic switch actions are disabled, “Do Not Warn About Unsaved Changes” determines whether the confirmation dialog is shown. If enabled, switching discards unsaved project changes without prompting; if disabled, the dialog offers save, discard, or cancel.
+- **On closing the main window**: Unsaved editor changes are also protected before exit. If “Auto Save on Image Switch” is enabled, project data is auto-saved before closing (aborting the close if saving is rejected); otherwise, unless “Do Not Warn About Unsaved Changes” is enabled, the same three-button confirmation dialog is shown before exiting.
 
 | Button | Behavior |
 | --- | --- |
-| Save | Writes project data, marks the state clean, and continues switching |
-| Don’t Save | Discards the unsaved edits and loads the target page directly |
-| Cancel | Aborts the switch and stays on the current page |
+| Save | Writes project data, marks the state clean, and continues switching or closing (aborts if saving fails) |
+| Don’t Save | Discards the unsaved edits and loads the target page or exits directly |
+| Cancel | Aborts the switch or window close and stays on the current page |
 
 ## Import: files and project data {#import-files-and-project-data}
 

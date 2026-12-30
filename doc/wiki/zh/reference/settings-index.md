@@ -34,11 +34,11 @@ lastUpdated: true
 | `OCR` | OCR | 文字识别 | 17 | [OCR、过滤与文本行合并](../desktop/settings/ocr-filter-and-merge.md) |
 | `Detection` | Detection | 检测 | 13 | [检测](../desktop/settings/detection.md) |
 | `Translation` | Translation | 翻译 | 11 | [翻译设置](../desktop/settings/translation.md) |
-| `Inpainting` | Inpainting | 修复 | 10 | [蒙版与图像修复](../desktop/settings/mask-and-inpainting.md) |
-| `Typesetting` | Typesetting | 排版 | 28 | [排版与渲染](../desktop/settings/typesetting-and-rendering.md) |
+| `Inpainting` | Inpainting | 修复 | 12 | [蒙版与图像修复](../desktop/settings/mask-and-inpainting.md) |
+| `Typesetting` | Typesetting | 排版 | 32 | [排版与渲染](../desktop/settings/typesetting-and-rendering.md) |
 | `Mode Specific` | Mode Specific | 模式相关 | 12 | [模式专用工作流与模板对齐](../desktop/settings/mode-specific.md)、[超分与上色](../desktop/settings/upscale-and-colorization.md) |
 
-七个页签合计 108 个可见参数行。
+七个页签合计 114 个可见参数行。
 
 ## 参数索引 {#parameter-index}
 
@@ -132,7 +132,7 @@ lastUpdated: true
 
 ### 修复 {#tab-inpainting}
 
-本页签 11 个参数的说明见[蒙版与图像修复](../desktop/settings/mask-and-inpainting.md)。其中 `inpainter.inpainter`、`inpainter.solid_fill_pure_bubbles`、`inpainter.per_block_inpainting` 在该页没有独立显式锚点，跳转到页面本身。
+本页签 12 个参数的说明见[蒙版与图像修复](../desktop/settings/mask-and-inpainting.md)。其中 `inpainter.inpainter`、`inpainter.solid_fill_pure_bubbles`、`inpainter.per_block_inpainting` 在该页没有独立显式锚点，跳转到页面本身。
 
 | 存储值 | English 实际值 | 简体中文实际值 | 跳转 |
 | --- | --- | --- | --- |
@@ -143,6 +143,7 @@ lastUpdated: true
 | `inpainter.solid_fill_pure_bubbles` | Solid Fill Pure Bubbles | 纯色气泡直接填色 | [页面](../desktop/settings/mask-and-inpainting.md) |
 | `inpainter.per_block_inpainting` | Per-Block Inpainting | 逐块修复 | [页面](../desktop/settings/mask-and-inpainting.md) |
 | `inpainter.blur_radius` | Blur Radius | 模糊半径 | [#blur-radius](../desktop/settings/mask-and-inpainting.md#blur-radius) |
+| `inpainter.flux2_klein_steps` | Flux2-Klein Steps | Flux2-Klein 迭代步数 | [#flux2-klein-steps](../desktop/settings/mask-and-inpainting.md#flux2-klein-steps) |
 | `inpainter.inpainting_size` | Inpainting Size | 修复大小 | [#size-and-precision](../desktop/settings/mask-and-inpainting.md#size-and-precision) |
 | `inpainter.inpainting_precision` | Inpainting Precision | 修复精度 | [#size-and-precision](../desktop/settings/mask-and-inpainting.md#size-and-precision) |
 | `kernel_size` | Kernel Size | 卷积核大小 | [#dilation-and-kernel](../desktop/settings/mask-and-inpainting.md#dilation-and-kernel) |
@@ -150,7 +151,7 @@ lastUpdated: true
 
 ### 排版 {#tab-typesetting}
 
-本页签 29 个参数的说明见[排版与渲染](../desktop/settings/typesetting-and-rendering.md)。该页参数小节没有独立显式锚点，全部跳转到页面本身。
+本页签 32 个参数的说明见[排版与渲染](../desktop/settings/typesetting-and-rendering.md)。该页参数小节没有独立显式锚点，全部跳转到页面本身。
 
 | 存储值 | English 实际值 | 简体中文实际值 | 跳转 |
 | --- | --- | --- | --- |

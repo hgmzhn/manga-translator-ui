@@ -299,7 +299,12 @@
 - **修复模型 (inpainter)**：图像修复算法
   - **lama_large**：大型 LaMa 修复模型（推荐，效果最好）
   - **lama_mpe**：LaMa MPE 修复模型（速度快）
+  - **flux2-klein**：FLUX.2 Klein 4B 图像修复模型（质量高，但显存占用更高、速度较慢）
   - **default**：AOT 修复器（默认）
+
+- **Flux2-Klein 迭代步数 (flux2_klein_steps)**：Flux2-Klein 图像修复的扩散迭代步数
+  - 仅在修复模型选择 `flux2-klein` 时生效
+  - 取值范围 `1~100`，默认 `20`；通常 `1~4` 步即可获得不错的效果并显著加快修复速度
 
 - **修复大小 (inpainting_size)**：修复处理时的图像尺寸（越大效果越好但越慢）
 

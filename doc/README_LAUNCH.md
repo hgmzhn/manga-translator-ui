@@ -101,7 +101,7 @@
 
 ### 4.4 AMD（Linux ROCm 10.2 / Windows ROCm 10.2）
 
-- `detect_amd_gfx_version()` 按显卡名称映射 gfx 架构。支持 PyTorch 的有：MI300/MI350 系列、RX 7900 XTX / 7800 XT / 7700S（gfx110X-dgpu）、Strix Halo iGPU（gfx1151）、RX 9060/9070 系列（gfx120X-all）；RX 5000/6000、Vega 明确不支持；
+- `detect_amd_gfx_version()` 按显卡名称映射 gfx 架构。支持 PyTorch 的有：RDNA 4（RX 9070 / 9060 / 9050 系列、AI PRO R9700 / R9600，`gfx1201`/`gfx1200`）、RDNA 3.5 APU（Strix Halo 8060S / 8050S / 8040S、Radeon 890M / 880M / 860M / 840M / 820M，`gfx1150`–`gfx1153`）、RDNA 3（RX 7000 / PRO W7000 及 Radeon 780M / 760M / 740M 核显，`gfx1100`–`gfx1103`），以及 Linux 下的 CDNA 3/4（MI300 / MI350）；RX 5000/6000 等更早架构默认不推荐（允许实验性强制安装）；
 - 不支持或无法识别时提供选择：CPU（默认）/ 强制安装 AMD（实验性）/ 退出；
 - Linux AMD 使用 `pyproject.toml` 中的 PyTorch ROCm 10.2 索引，并由 uv 安装 `torch`、`torchvision`、`triton-rocm` 与 `rocm` SDK；
 - Windows AMD 由 `packaging/launch.py` 从 AMD 官方 ROCm 10.2 `whl-next` 索引按检测到的 GPU `gfx` 架构安装对应 `device-<gfx>` Torch/Torchvision wheels（自动拉取 `rocm` 运行时），前置要求 Windows 11 + AMD Adrenalin 26.11.2+ 驱动；
@@ -122,13 +122,14 @@ arm64 Mac 自动选择 `metal` 方案（MPS 加速），无需交互。
 | 选项 | 功能 |
 |------|------|
 | [1] 安装 | 选择下载线路（GitHub/Gitee）→ 强制同步代码 → 重启加载新代码 → 检测显卡并交互选择 CPU/GPU/AMD/Metal → 安装依赖 → 清理缓存 |
-| [2] 更新 | `check_all_updates()` 检查代码（版本号 + commit 双比对）与依赖完整性 → 同步代码和依赖；即使代码、声明依赖均已是最新，仍会清理缺失依赖检查无法发现的残留 `torchaudio`（ROCm 方案除外） → 清理缓存 |
+| [2] 更新 | `check_all_updates()` 检查代码（版本号 + commit 双比对）与依赖完整性 → 同步代码和依赖；即使代码、声明依赖均已是最新，仍会清理缺失依赖检查无法发现的残留 `torchaudio` → 清理缓存 |
 | [3] 切换分支 | 在 `main`（稳定）/ `beta`（测试）间切换，`git checkout -f -B <branch> origin/<branch>` 强制同步，本地修改被覆盖 |
 | [4] 切换版本 | fetch tags 后列出最近 20 个 tag（也可手输 tag 名），`checkout -f <tag>` 进入游离状态；游离状态下更新比对回落到 main |
 | [5] 切换镜像源 | GitHub 官方 / Gitee 镜像（国内推荐）/ 手动输入仓库地址，`git remote set-url origin` |
 | [6] 重新检查版本 | 显示本地/远程 `packaging/VERSION` 与落后提交数 |
 | [7] 切换语言 | 中英互切并持久化到 maintenance_config.json |
 | [8] 退出 | — |
+| [9] 清理非本机 AMD ROCm 架构包 | 仅在 Windows 且检测到多套单芯片 ROCm 架构包时显示（常见于离线多架构便携包）；保留本机全部可见 AMD GPU 的单芯片包与家族共享包并卸载其余架构包以释放磁盘空间（也可通过 `--prune-rocm-archs` 直接触发） |
 
 容错机制：
 

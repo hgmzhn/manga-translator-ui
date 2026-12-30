@@ -34,11 +34,11 @@ The settings page groups parameters by the left-side tabs; tab titles come from 
 | `OCR` | OCR | 文字识别 | 17 | [OCR, Filtering, and Text-Line Merging](../desktop/settings/ocr-filter-and-merge.md) |
 | `Detection` | Detection | 检测 | 13 | [Detection](../desktop/settings/detection.md) |
 | `Translation` | Translation | 翻译 | 11 | [Translation settings](../desktop/settings/translation.md) |
-| `Inpainting` | Inpainting | 修复 | 10 | [Mask And Inpainting](../desktop/settings/mask-and-inpainting.md) |
-| `Typesetting` | Typesetting | 排版 | 28 | [Typesetting and Rendering](../desktop/settings/typesetting-and-rendering.md) |
+| `Inpainting` | Inpainting | 修复 | 12 | [Mask And Inpainting](../desktop/settings/mask-and-inpainting.md) |
+| `Typesetting` | Typesetting | 排版 | 32 | [Typesetting and Rendering](../desktop/settings/typesetting-and-rendering.md) |
 | `Mode Specific` | Mode Specific | 模式相关 | 12 | [Mode-Specific Workflows and Template Alignment](../desktop/settings/mode-specific.md), [Upscale and Colorization](../desktop/settings/upscale-and-colorization.md) |
 
-The seven tabs total 108 visible parameter rows.
+The seven tabs total 114 visible parameter rows.
 
 ## Parameter index {#parameter-index}
 
@@ -132,7 +132,7 @@ The 11 parameters of this tab are explained in [Translation settings](../desktop
 
 ### Inpainting {#tab-inpainting}
 
-The 11 parameters of this tab are explained in [Mask And Inpainting](../desktop/settings/mask-and-inpainting.md). `inpainter.inpainter`, `inpainter.solid_fill_pure_bubbles`, and `inpainter.per_block_inpainting` have no dedicated explicit anchor on that page and link to the page itself.
+The 12 parameters of this tab are explained in [Mask And Inpainting](../desktop/settings/mask-and-inpainting.md). `inpainter.inpainter`, `inpainter.solid_fill_pure_bubbles`, and `inpainter.per_block_inpainting` have no dedicated explicit anchor on that page and link to the page itself.
 
 | Stored value | English actual value | Simplified Chinese actual value | Jump to |
 | --- | --- | --- | --- |
@@ -143,6 +143,7 @@ The 11 parameters of this tab are explained in [Mask And Inpainting](../desktop/
 | `inpainter.solid_fill_pure_bubbles` | Solid Fill Pure Bubbles | 纯色气泡直接填色 | [Page](../desktop/settings/mask-and-inpainting.md) |
 | `inpainter.per_block_inpainting` | Per-Block Inpainting | 逐块修复 | [Page](../desktop/settings/mask-and-inpainting.md) |
 | `inpainter.blur_radius` | Blur Radius | 模糊半径 | [#blur-radius](../desktop/settings/mask-and-inpainting.md#blur-radius) |
+| `inpainter.flux2_klein_steps` | Flux2-Klein Steps | Flux2-Klein 迭代步数 | [#flux2-klein-steps](../desktop/settings/mask-and-inpainting.md#flux2-klein-steps) |
 | `inpainter.inpainting_size` | Inpainting Size | 修复大小 | [#size-and-precision](../desktop/settings/mask-and-inpainting.md#size-and-precision) |
 | `inpainter.inpainting_precision` | Inpainting Precision | 修复精度 | [#size-and-precision](../desktop/settings/mask-and-inpainting.md#size-and-precision) |
 | `kernel_size` | Kernel Size | 卷积核大小 | [#dilation-and-kernel](../desktop/settings/mask-and-inpainting.md#dilation-and-kernel) |
@@ -150,7 +151,7 @@ The 11 parameters of this tab are explained in [Mask And Inpainting](../desktop/
 
 ### Typesetting {#tab-typesetting}
 
-The 29 parameters of this tab are explained in [Typesetting and Rendering](../desktop/settings/typesetting-and-rendering.md). The parameter sections of that page have no dedicated explicit anchors, so all rows link to the page itself.
+The 32 parameters of this tab are explained in [Typesetting and Rendering](../desktop/settings/typesetting-and-rendering.md). The parameter sections of that page have no dedicated explicit anchors, so all rows link to the page itself.
 
 | Stored value | English actual value | Simplified Chinese actual value | Jump to |
 | --- | --- | --- | --- |
