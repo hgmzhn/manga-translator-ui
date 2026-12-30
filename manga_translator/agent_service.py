@@ -1995,6 +1995,26 @@ def _apply_skip_translation_overrides(raw_config: Dict[str, Any]) -> Dict[str, A
     return patched
 
 
+def _extract_configured_fonts(raw_config: Dict[str, Any]) -> Dict[str, str]:
+    """Extract configured main and outside-bubble Qt font family names (ignoring filesystem paths)."""
+    render_cfg = raw_config.get("render") if isinstance(raw_config.get("render"), dict) else {}
+    out: Dict[str, str] = {}
+    for key in ("font_family", "outside_bubble_font_family"):
+        raw_val = str(render_cfg.get(key) or "").strip()
+        if not raw_val:
+            out[key] = ""
+            continue
+        looks_like_path = (
+            "/" in raw_val
+            or "\\" in raw_val
+            or ".." in raw_val
+            or os.path.isabs(raw_val)
+            or (len(raw_val) >= 2 and raw_val[1] == ":" and raw_val[0].isalpha())
+        )
+        out[key] = "" if looks_like_path else raw_val
+    return out
+
+
 def _build_skip_translation_render_hints(raw_config: Dict[str, Any]) -> Dict[str, Any]:
     """Summarize user's native layout/wrapping config so external agents match native MTU typesetting."""
     render_cfg = raw_config.get("render") if isinstance(raw_config.get("render"), dict) else {}
@@ -2007,9 +2027,12 @@ def _build_skip_translation_render_hints(raw_config: Dict[str, Any]) -> Dict[str
     remove_linebreak_punctuation = bool(render_cfg.get("remove_linebreak_punctuation", False))
     target_lang = str(translator_cfg.get("target_lang") or "CHS")
     active_glossary = _resolve_active_glossary_name(raw_config)
+    configured_fonts = _extract_configured_fonts(raw_config)
     return {
         "target_lang": target_lang,
         "active_glossary": active_glossary,
+        "font_family": configured_fonts["font_family"],
+        "outside_bubble_font_family": configured_fonts["outside_bubble_font_family"],
         "disable_auto_wrap": disable_auto_wrap,
         "layout_mode": layout_mode,
         "page_font_consistency": page_font_consistency,
@@ -7063,6 +7086,7 @@ class AgentPageService:
             "skipped": skipped,
             "failed": failed,
             "elapsed_ms": int(round((time.perf_counter() - started) * 1000)),
+            "configured_fonts": _extract_configured_fonts(raw_config),
             "pages": pages_out,
         }
         if skip_translation_flag:

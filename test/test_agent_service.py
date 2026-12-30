@@ -1242,12 +1242,38 @@ def test_phase2_run_detect_and_run_translate_from_boxes(tmp_path: Path, monkeypa
     )
     assert tr_res["total"] == 2
     assert tr_res["succeeded"] == 2
+    assert set(tr_res["configured_fonts"].keys()) == {"font_family", "outside_bubble_font_family"}
     assert captured_calls[1][0]["translate_from_boxes"] is True
     assert captured_calls[1][0]["detect_only"] is False
     for page_entry in tr_res["pages"]:
         assert page_entry["status"] == "translated"
         assert page_entry["output_path"] and os.path.isfile(page_entry["output_path"])
         assert page_entry["overlay_path"] and os.path.isfile(page_entry["overlay_path"])
+
+    # Traditional (skip_translation=False) path also exposes configured font names verbatim
+    font_cfg_path = tmp_path / "font_cfg.json"
+    font_cfg_path.write_text(
+        json.dumps(
+            {
+                "render": {
+                    "font_family": "Source Han Sans SC::Bold",
+                    "outside_bubble_font_family": "toolboxHuaFeng-JF::Bold",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    tr_res_fonts = service.run_translate_from_boxes(
+        [str(p1)],
+        output_dir=str(out_dir),
+        config_path=str(font_cfg_path),
+        use_gpu=False,
+    )
+    assert tr_res_fonts["configured_fonts"] == {
+        "font_family": "Source Han Sans SC::Bold",
+        "outside_bubble_font_family": "toolboxHuaFeng-JF::Bold",
+    }
+    assert "render_hints" not in tr_res_fonts
 
 
 def test_phase2_re_inpaint_page_restores_deleted_box_and_handles_empty_regions(tmp_path: Path, monkeypatch):
@@ -2496,6 +2522,8 @@ def test_run_translate_from_boxes_skip_translation(tmp_path: Path, monkeypatch):
         },
         "render": {
             "renderer": "openai_renderer",
+            "font_family": "Source Han Sans SC::Bold",
+            "outside_bubble_font_family": "toolboxHuaFeng-JF::Bold",
             "semantic_linebreak": True,
             "disable_auto_wrap": True,
             "layout_mode": "balloon_fill",
@@ -2610,8 +2638,14 @@ def test_run_translate_from_boxes_skip_translation(tmp_path: Path, monkeypatch):
         },
     )
     assert res["skip_translation"] is True
+    assert res["configured_fonts"] == {
+        "font_family": "Source Han Sans SC::Bold",
+        "outside_bubble_font_family": "toolboxHuaFeng-JF::Bold",
+    }
     hints = res["render_hints"]
     assert hints["target_lang"] == "CHS"
+    assert hints["font_family"] == "Source Han Sans SC::Bold"
+    assert hints["outside_bubble_font_family"] == "toolboxHuaFeng-JF::Bold"
     assert hints["disable_auto_wrap"] is True
     assert hints["layout_mode"] == "balloon_fill"
     assert hints["page_font_consistency"] is True
@@ -2627,6 +2661,8 @@ def test_run_translate_from_boxes_skip_translation(tmp_path: Path, monkeypatch):
 
     assert "apply_text_replacements=true" in SERVER_INSTRUCTIONS
     assert "estimated_line_count" in SERVER_INSTRUCTIONS
+    assert "configured_fonts.outside_bubble_font_family" in SERVER_INSTRUCTIONS
+    assert "configured_fonts.font_family" in SERVER_INSTRUCTIONS
 
     # estimated_line_count is exposed in both get_book_texts and inspect_page
     book_texts = service.get_book_texts(str(book_dir), output_dir=str(out_dir))
@@ -2869,13 +2905,27 @@ def test_manage_glossary_list_read_create_merge_and_security(tmp_path: Path, mon
             terms=[{"original": "テスト", "translation": "测试", "category": "Item"}],
         )
 
-    # render_hints helper exposes active_glossary
-    from manga_translator.agent_service import _build_skip_translation_render_hints
+    # render_hints helper exposes active_glossary and strips path-like font values
+    from manga_translator.agent_service import (
+        _build_skip_translation_render_hints,
+        _extract_configured_fonts,
+    )
 
     hints = _build_skip_translation_render_hints(
-        {"translator": {"high_quality_prompt_path": "dict/ace8.yaml", "target_lang": "CHS"}}
+        {
+            "translator": {"high_quality_prompt_path": "dict/ace8.yaml", "target_lang": "CHS"},
+            "render": {
+                "font_family": "Source Han Sans SC::Bold",
+                "outside_bubble_font_family": "C:/Windows/Fonts/secret.ttf",
+            },
+        }
     )
     assert hints["active_glossary"] == "ace8.yaml"
+    assert hints["font_family"] == "Source Han Sans SC::Bold"
+    assert hints["outside_bubble_font_family"] == ""
+    assert _extract_configured_fonts(
+        {"render": {"font_family": "../evil.otf", "outside_bubble_font_family": "  HuaFeng::Regular  "}}
+    ) == {"font_family": "", "outside_bubble_font_family": "HuaFeng::Regular"}
 
 
 def test_rerender_page_persists_auto_scale_and_replacements_to_json(tmp_path: Path, monkeypatch):
