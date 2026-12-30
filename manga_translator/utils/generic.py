@@ -1034,14 +1034,15 @@ class Quadrilateral(object):
         # 如果没有assigned_direction,使用direction作为回退
         dir_a = self.assigned_direction if self.assigned_direction is not None else self.direction
         dir_b = other.assigned_direction if other.assigned_direction is not None else other.direction
+        treat_as_horizontal = (dir_a == 'h' and dir_b == 'h') or is_single_char_stacked_with_horizontal(self, other)
 
         pattern = ''
-        if dir_a == 'h' and dir_b == 'h':
+        if treat_as_horizontal:
             pattern = 'h_left'
         else:
             pattern = 'v_top'
         fs = max(self.font_size, other.font_size)
-        if dir_a == 'h' and dir_b == 'h':
+        if treat_as_horizontal:
             poly1 = MultiPoint([tuple(self.pts[0]), tuple(self.pts[3]), tuple(other.pts[0]), tuple(other.pts[3])]).convex_hull
             poly2 = MultiPoint([tuple(self.pts[2]), tuple(self.pts[1]), tuple(other.pts[2]), tuple(other.pts[1])]).convex_hull
             poly3 = MultiPoint([
@@ -1158,6 +1159,106 @@ def distance_point_lineseg(p: np.ndarray, p1: np.ndarray, p2: np.ndarray):
     dy = y - yy
     return np.sqrt(dx * dx + dy * dy)
 
+def _extract_effective_ocr_text(box: Quadrilateral) -> str:
+    """提取框上的有效 OCR 文本；忽略 detect_only/inpaint_only 占位符 'TEXT' 及未 OCR 的 YOLO 标签文本。"""
+    raw_text = getattr(box, 'text', None)
+    if not isinstance(raw_text, str):
+        return ''
+    clean = ''.join(ch for ch in raw_text.strip() if not ch.isspace())
+    if not clean or clean == 'TEXT':
+        return ''
+    if getattr(box, 'is_yolo_box', False):
+        lbl = getattr(box, 'det_label', None) or getattr(box, 'yolo_label', None)
+        if isinstance(lbl, str) and clean.lower() == lbl.strip().lower():
+            return ''
+    return clean
+
+
+def _is_single_char_box_for_horizontal(
+    short_box: Quadrilateral,
+    horiz_box: Quadrilateral,
+    min_height_ratio: float = 0.65,
+    max_height_ratio: float = 1.35,
+    max_y_gap_ratio: float = 0.65,
+) -> bool:
+    """判断 short_box 是否为紧贴横排行 horiz_box 上/下方的单字符行（如英文独占一行的 'I'/'A'）。"""
+    for box in (short_box, horiz_box):
+        lbl = getattr(box, 'det_label', None) or getattr(box, 'yolo_label', None)
+        if isinstance(lbl, str) and lbl.strip().lower() == 'onomatopoeia':
+            return False
+
+    if not (short_box.is_approximate_axis_aligned and horiz_box.is_approximate_axis_aligned):
+        return False
+
+    sb = short_box.aabb
+    hb = horiz_box.aabb
+    sw, sh = float(sb.w), float(sb.h)
+    hw, hh = float(hb.w), float(hb.h)
+    if sw <= 0 or sh <= 0 or hw <= 0 or hh <= 0:
+        return False
+
+    # horiz_box 必须是明显的横排多字行
+    h_dir = horiz_box.assigned_direction or horiz_box.direction
+    if h_dir != 'h' or hw < hh * 1.5:
+        return False
+
+    # short_box 尺寸需接近单个字符，且行高与 horiz_box 高度匹配（排除多字竖列与杂散小标点）
+    if not (0.25 * sh <= sw <= 1.15 * sh):
+        return False
+    height_ratio = sh / hh
+    if not (min_height_ratio <= height_ratio <= max_height_ratio):
+        return False
+
+    # 若已有真实 OCR 文本，限定为单字母词（可带 1 个紧邻标点，如 "I"、"A"、"I,"），避免误吸纯数字/标点或长竖列
+    clean_text = _extract_effective_ocr_text(short_box)
+    if clean_text:
+        alpha_count = sum(1 for ch in clean_text if ch.isalpha())
+        if alpha_count != 1 or len(clean_text) > 2:
+            return False
+
+    # 水平投影需基本落在横排行宽度范围内
+    sx1, sy1, sx2, sy2 = float(sb.x), float(sb.y), float(sb.x + sb.w), float(sb.y + sb.h)
+    hx1, hy1, hx2, hy2 = float(hb.x), float(hb.y), float(hb.x + hb.w), float(hb.y + hb.h)
+    x_overlap = max(0.0, min(sx2, hx2) - max(sx1, hx1))
+    if x_overlap < 0.8 * sw:
+        return False
+
+    # 垂直方向需紧邻堆叠（无大幅重叠且行距不超过 max_y_gap_ratio 倍行高）
+    y_overlap = max(0.0, min(sy2, hy2) - max(sy1, hy1))
+    y_gap = max(0.0, max(sy1, hy1) - min(sy2, hy2))
+    if y_overlap > 0.35 * min(sh, hh):
+        return False
+    if y_gap > max_y_gap_ratio * max(sh, hh):
+        return False
+
+    return True
+
+
+def is_single_char_stacked_with_horizontal(
+    a: Quadrilateral,
+    b: Quadrilateral,
+    min_height_ratio: float = 0.65,
+    max_height_ratio: float = 1.35,
+    max_y_gap_ratio: float = 0.65,
+) -> bool:
+    return (
+        _is_single_char_box_for_horizontal(
+            a,
+            b,
+            min_height_ratio=min_height_ratio,
+            max_height_ratio=max_height_ratio,
+            max_y_gap_ratio=max_y_gap_ratio,
+        )
+        or _is_single_char_box_for_horizontal(
+            b,
+            a,
+            min_height_ratio=min_height_ratio,
+            max_height_ratio=max_height_ratio,
+            max_y_gap_ratio=max_y_gap_ratio,
+        )
+    )
+
+
 def quadrilateral_can_merge_region(a: Quadrilateral, b: Quadrilateral, ratio = 1.9, discard_connection_gap = 2, char_gap_tolerance = 0.6, char_gap_tolerance2 = 1.5, font_size_ratio_tol = 2.0, aspect_ratio_tol = 3.0, debug = False) -> bool:
     b1 = a.aabb
     b2 = b.aabb
@@ -1168,6 +1269,30 @@ def quadrilateral_can_merge_region(a: Quadrilateral, b: Quadrilateral, ratio = 1
     p1 = Polygon(a.pts)
     p2 = Polygon(b.pts)
     dist = p1.distance(p2)
+
+    if is_single_char_stacked_with_horizontal(a, b):
+        return True
+
+    # 若竖形框在 OCR 前被赋予 assigned_direction='h'，但 OCR 后的真实文本表明它并非合法单字行
+    # （纯数字/标点、拟声词或窄竖框多字列），阻止其借 pre-OCR 方向绕过拦截。
+    for short_box, horiz_box in ((a, b), (b, a)):
+        if short_box.direction != 'v' or horiz_box.direction != 'h':
+            continue
+        if short_box.assigned_direction != 'h':
+            continue
+        lbl = getattr(short_box, 'det_label', None) or getattr(short_box, 'yolo_label', None)
+        if isinstance(lbl, str) and lbl.strip().lower() == 'onomatopoeia':
+            return False
+        clean_text = _extract_effective_ocr_text(short_box)
+        if not clean_text:
+            continue
+        alpha_count = sum(1 for ch in clean_text if ch.isalpha())
+        if alpha_count == 0:
+            return False
+        sb = short_box.aabb
+        if sb.h > 0 and (float(sb.w) / float(sb.h)) < (1.0 / 1.3):
+            if alpha_count != 1 or len(clean_text) > 2:
+                return False
 
     # Relaxed constraint: Allow larger gap for vertical text merging (often ellipses are far)
     if dist > discard_connection_gap * char_size * 1.5:
@@ -1199,10 +1324,10 @@ def quadrilateral_can_merge_region(a: Quadrilateral, b: Quadrilateral, ratio = 1
             x_overlap = max(0, min(x1 + w1, x2 + w2) - max(x1, x2))
             min_w = min(w1, w2)
             x_overlap_ratio = x_overlap / min_w if min_w > 0 else 0
-            
+
             # 垂直距离
             y_dist = max(0, max(y1, y2) - min(y1 + h1, y2 + h2))
-            
+
             if x_overlap_ratio > 0.8 and y_dist < char_size * 1.5:
                 if max(a.font_size, b.font_size) / char_size < 2.5:
                     return True

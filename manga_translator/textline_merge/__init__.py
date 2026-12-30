@@ -9,6 +9,7 @@ import numpy as np
 from shapely.geometry import Polygon
 
 from ..utils import Quadrilateral, TextBlock, quadrilateral_can_merge_region
+from ..utils.generic import is_single_char_stacked_with_horizontal
 from ..utils.log import get_logger
 
 logger = get_logger('textline_merge')
@@ -17,6 +18,9 @@ GROUP_BUBBLE_LABELS = {'balloon', 'qipao', 'other'}
 GROUP_STRIP_LABELS = {'changfangtiao'}
 WRAP_ONLY_LABELS = {'other'}
 MODEL_ASSISTED_MIN_FONT_SIZE_RATIO = 0.5
+MODEL_ASSISTED_PARTIAL_WRAP_MIN_COVER = 0.3
+MODEL_ASSISTED_PARTIAL_WRAP_MIN_AXIS_OVERLAP = 0.3
+MODEL_ASSISTED_LARGE_GAP_RATIO = 1.8
 
 _SMALL_KANA_CHARS = frozenset('ぁぃぅぇぉっゃゅょゎァィゥェォッャュョヮヵヶ')
 _CJK_PUNCT_EXTRA = frozenset('…―—～〜・ー')
@@ -179,7 +183,13 @@ def _resolve_block_det_label(txtlns: List[Quadrilateral]) -> Optional[str]:
     return None
 
 
-def _build_text_block_from_txtlns(txtlns: List[Quadrilateral], fg_color: Tuple[int, int, int], bg_color: Tuple[int, int, int], config) -> Optional[TextBlock]:
+def _build_text_block_from_txtlns(
+    txtlns: List[Quadrilateral],
+    fg_color: Tuple[int, int, int],
+    bg_color: Tuple[int, int, int],
+    config,
+    detected_direction: Optional[str] = None,
+) -> Optional[TextBlock]:
     unique_txtlns = []
     seen_coords = set()
     for txtln in txtlns:
@@ -200,7 +210,7 @@ def _build_text_block_from_txtlns(txtlns: List[Quadrilateral], fg_color: Tuple[i
         total_logprobs += np.log(txtln.prob) * txtln.area
     total_logprobs /= total_area
 
-    font_size = int(min([txtln.font_size for txtln in unique_txtlns]))
+    font_size = int(min([_effective_payload_font_size(txtln, unique_txtlns) for txtln in unique_txtlns]))
     angle = np.rad2deg(np.mean([txtln.angle for txtln in unique_txtlns])) - 90
     original_angles_deg = [np.rad2deg(txtln.angle) for txtln in unique_txtlns]
     has_near_90_degree = any(abs(orig_angle - 90.0) <= 1.0 for orig_angle in original_angles_deg)
@@ -237,13 +247,24 @@ def _build_text_block_from_txtlns(txtlns: List[Quadrilateral], fg_color: Tuple[i
         letter_spacing=letter_spacing,
         default_stroke_width=stroke_width,
         det_label=det_label,
+        detected_direction=detected_direction,
     )
+
+def _effective_payload_font_size(txtln: Quadrilateral, txtlns: List[Quadrilateral]) -> float:
+    base_fs = float(txtln.font_size)
+    if txtln.direction == 'v' and len(txtlns) >= 2 and any(
+        other is not txtln and is_single_char_stacked_with_horizontal(txtln, other)
+        for other in txtlns
+    ):
+        return max(base_fs, float(txtln.aabb.h))
+    return base_fs
+
 
 def _filter_model_assisted_small_font_payload(txtlns: List[Quadrilateral]) -> List[Quadrilateral]:
     if len(txtlns) <= 1:
         return txtlns
 
-    font_sizes = [float(txtln.font_size) for txtln in txtlns]
+    font_sizes = [_effective_payload_font_size(txtln, txtlns) for txtln in txtlns]
     max_font_size = max(font_sizes, default=0.0)
     if max_font_size <= 0:
         return txtlns
@@ -384,6 +405,77 @@ def _group_by_full_wrap(candidates: List[Quadrilateral], wrap_eps: float = 1.0) 
     G.add_edges_from(edge_set)
     return list(nx.algorithms.components.connected_components(G))
 
+def _resolve_group_majority_direction(
+    txtlns: List[Quadrilateral],
+    min_height_ratio: float = 0.65,
+    max_height_ratio: float = 1.35,
+    max_y_gap_ratio: float = 0.65,
+) -> str:
+    if not txtlns:
+        return 'h'
+    dirs = []
+    for box in txtlns:
+        if box.direction == 'v' and len(txtlns) >= 2 and any(
+            other is not box
+            and is_single_char_stacked_with_horizontal(
+                box,
+                other,
+                min_height_ratio=min_height_ratio,
+                max_height_ratio=max_height_ratio,
+                max_y_gap_ratio=max_y_gap_ratio,
+            )
+            for other in txtlns
+        ):
+            dirs.append('h')
+        else:
+            dirs.append(box.direction)
+    majority_dir_top_2 = Counter(dirs).most_common(2)
+    if len(majority_dir_top_2) == 1:
+        return majority_dir_top_2[0][0]
+    if majority_dir_top_2[0][1] == majority_dir_top_2[1][1]:
+        max_aspect_ratio = -100.0
+        majority_dir = majority_dir_top_2[0][0]
+        for box in txtlns:
+            ar = box.aspect_ratio
+            if np.isfinite(ar) and ar > max_aspect_ratio:
+                max_aspect_ratio = ar
+                majority_dir = box.direction
+            inv = 1.0 / ar if ar > 0 else float('inf')
+            if np.isfinite(inv) and inv > max_aspect_ratio:
+                max_aspect_ratio = inv
+                majority_dir = box.direction
+        return majority_dir
+    return majority_dir_top_2[0][0]
+
+
+def _resolve_horizontal_override_direction(txtlns: List[Quadrilateral]) -> Optional[str]:
+    """仅当横排多字行合并了紧贴上/下方的单字符竖形框时显式返回 'h'，
+    避免如 "I"(44x48)+"GO"(64x32) 因单字框面积更大被 TextBlock.direction 误判为 'v'，
+    同时不干扰日漫竖排混合短框的原有最大面积方向判定。
+    """
+    if len(txtlns) < 2 or len({box.direction for box in txtlns}) <= 1:
+        return None
+    has_stacked_single_char = any(
+        is_single_char_stacked_with_horizontal(
+            a,
+            b,
+            min_height_ratio=0.55,
+            max_height_ratio=1.65,
+            max_y_gap_ratio=0.75,
+        )
+        for a, b in itertools.combinations(txtlns, 2)
+    )
+    if not has_stacked_single_char:
+        return None
+    majority_dir = _resolve_group_majority_direction(
+        txtlns,
+        min_height_ratio=0.55,
+        max_height_ratio=1.65,
+        max_y_gap_ratio=0.75,
+    )
+    return 'h' if majority_dir == 'h' else None
+
+
 def _sort_group_textlines(txtlns: List[Quadrilateral]) -> List[Quadrilateral]:
     """
     对特殊预合并分组内文本线做稳定排序，避免 set 导致的随机顺序。
@@ -392,28 +484,125 @@ def _sort_group_textlines(txtlns: List[Quadrilateral]) -> List[Quadrilateral]:
     if len(txtlns) <= 1:
         return txtlns
 
-    dirs = [box.direction for box in txtlns]
-    majority_dir_top_2 = Counter(dirs).most_common(2)
-    if len(majority_dir_top_2) == 1:
-        majority_dir = majority_dir_top_2[0][0]
-    elif majority_dir_top_2[0][1] == majority_dir_top_2[1][1]:
-        max_aspect_ratio = -100
-        majority_dir = majority_dir_top_2[0][0]
-        for box in txtlns:
-            if box.aspect_ratio > max_aspect_ratio:
-                max_aspect_ratio = box.aspect_ratio
-                majority_dir = box.direction
-            inv = 1.0 / box.aspect_ratio if box.aspect_ratio != 0 else float('inf')
-            if inv > max_aspect_ratio:
-                max_aspect_ratio = inv
-                majority_dir = box.direction
-    else:
-        majority_dir = majority_dir_top_2[0][0]
+    majority_dir = _resolve_group_majority_direction(txtlns)
     if majority_dir == 'h':
         return sorted(txtlns, key=lambda x: x.centroid[1])
     if majority_dir == 'v':
         return sorted(txtlns, key=lambda x: -x.centroid[0])
     return sorted(txtlns, key=lambda x: (x.centroid[1], x.centroid[0]))
+
+
+def _union_aabb(txtlns: List[Quadrilateral]) -> Tuple[float, float, float, float]:
+    bounds = [_aabb_bounds(t) for t in txtlns]
+    return (
+        min(b[0] for b in bounds),
+        min(b[1] for b in bounds),
+        max(b[2] for b in bounds),
+        max(b[3] for b in bounds),
+    )
+
+
+def _aabb_overlap_over_box(box: Quadrilateral, region_bounds: Tuple[float, float, float, float]) -> float:
+    bx1, by1, bx2, by2 = _aabb_bounds(box)
+    box_area = max(0.0, bx2 - bx1) * max(0.0, by2 - by1)
+    if box_area <= 0.0:
+        return 0.0
+    rx1, ry1, rx2, ry2 = region_bounds
+    iw = max(0.0, min(bx2, rx2) - max(bx1, rx1))
+    ih = max(0.0, min(by2, ry2) - max(by1, ry1))
+    return (iw * ih) / box_area
+
+
+def _has_partial_wrap_cross_axis_overlap(
+    cand: Quadrilateral,
+    member: Quadrilateral,
+    group_dir: str,
+    min_ratio: float = MODEL_ASSISTED_PARTIAL_WRAP_MIN_AXIS_OVERLAP,
+) -> bool:
+    """边缘部分包裹恢复要求与邻行沿堆叠副轴有足够投影重叠（横排看 X、竖排看 Y），
+    避免把对角相接的独立子气泡误吸入主气泡。
+    """
+    cx1, cy1, cx2, cy2 = _aabb_bounds(cand)
+    mx1, my1, mx2, my2 = _aabb_bounds(member)
+    if group_dir == 'h':
+        min_w = min(cx2 - cx1, mx2 - mx1)
+        if min_w <= 0.0:
+            return False
+        x_ov = max(0.0, min(cx2, mx2) - max(cx1, mx1))
+        return (x_ov / min_w) >= min_ratio
+    if group_dir == 'v':
+        min_h = min(cy2 - cy1, my2 - my1)
+        if min_h <= 0.0:
+            return False
+        y_ov = max(0.0, min(cy2, my2) - max(cy1, my1))
+        return (y_ov / min_h) >= min_ratio
+    return False
+
+
+def _group_overlaps_excluded_wrapped_lines(
+    payload_txtlns: List[Quadrilateral],
+    group_others: List[Quadrilateral],
+    excluded_txtlns: List[Quadrilateral],
+    wrap_eps: float = 1.0,
+) -> bool:
+    """检查当前阶段生成的 payload 是否在物理空间上包住/交错穿过了同一 other 内被排除的文本行。"""
+    if not payload_txtlns or not group_others or not excluded_txtlns:
+        return False
+    payload_bounds = _union_aabb(payload_txtlns)
+    for other_box in group_others:
+        for excluded in excluded_txtlns:
+            if not _is_special_wrap_related(excluded, other_box, 'other', wrap_eps):
+                continue
+            if _aabb_overlap_over_box(excluded, payload_bounds) > 0.2:
+                return True
+    return False
+
+
+def _split_special_group_by_large_gaps(
+    payload_txtlns: List[Quadrilateral],
+    gap_ratio_threshold: float = MODEL_ASSISTED_LARGE_GAP_RATIO,
+) -> List[List[Quadrilateral]]:
+    """当单个 other 误把双连气泡包在一起时，在沿堆叠轴的明显大空白断层处拆回独立子组。"""
+    if len(payload_txtlns) <= 1:
+        return [payload_txtlns]
+
+    majority_dir = _resolve_group_majority_direction(payload_txtlns)
+    if majority_dir == 'h':
+        ordered = sorted(payload_txtlns, key=lambda t: (_aabb_bounds(t)[1], _aabb_bounds(t)[3]))
+        intervals = [(_aabb_bounds(t)[1], _aabb_bounds(t)[3]) for t in ordered]
+        line_sizes = [max(float(t.font_size), iv[1] - iv[0]) for t, iv in zip(ordered, intervals)]
+    elif majority_dir == 'v':
+        ordered = sorted(payload_txtlns, key=lambda t: (_aabb_bounds(t)[0], _aabb_bounds(t)[2]))
+        intervals = [(_aabb_bounds(t)[0], _aabb_bounds(t)[2]) for t in ordered]
+        line_sizes = [max(float(t.font_size), iv[1] - iv[0]) for t, iv in zip(ordered, intervals)]
+    else:
+        return [payload_txtlns]
+
+    n = len(ordered)
+    prefix_max_end = [0.0] * n
+    prefix_max_end_size = [0.0] * n
+    cur_max = -float('inf')
+    cur_size = 0.0
+    for idx in range(n):
+        if intervals[idx][1] > cur_max:
+            cur_max = intervals[idx][1]
+            cur_size = line_sizes[idx]
+        elif intervals[idx][1] == cur_max:
+            cur_size = max(cur_size, line_sizes[idx])
+        prefix_max_end[idx] = cur_max
+        prefix_max_end_size[idx] = cur_size
+
+    median_size = float(np.median(line_sizes)) if line_sizes else 0.0
+    subgroups: List[List[Quadrilateral]] = []
+    start = 0
+    for idx in range(n - 1):
+        blank_gap = intervals[idx + 1][0] - prefix_max_end[idx]
+        ref_size = max(prefix_max_end_size[idx], line_sizes[idx + 1], median_size)
+        if ref_size > 0.0 and blank_gap > gap_ratio_threshold * ref_size:
+            subgroups.append(_sort_group_textlines(ordered[start:idx + 1]))
+            start = idx + 1
+    subgroups.append(_sort_group_textlines(ordered[start:]))
+    return subgroups
 
 def split_text_region(
         bboxes: List[Quadrilateral],
@@ -629,21 +818,7 @@ def merge_bboxes_text_region(
         bg_b = round(np.mean([box.bg_b for box in txtlns]))
 
         # majority vote for direction
-        dirs = [box.direction for box in txtlns]
-        majority_dir_top_2 = Counter(dirs).most_common(2)
-        if len(majority_dir_top_2) == 1 :
-            majority_dir = majority_dir_top_2[0][0]
-        elif majority_dir_top_2[0][1] == majority_dir_top_2[1][1] : # if top 2 have the same counts
-            max_aspect_ratio = -100
-            for box in txtlns :
-                if box.aspect_ratio > max_aspect_ratio :
-                    max_aspect_ratio = box.aspect_ratio
-                    majority_dir = box.direction
-                if 1.0 / box.aspect_ratio > max_aspect_ratio :
-                    max_aspect_ratio = 1.0 / box.aspect_ratio
-                    majority_dir = box.direction
-        else :
-            majority_dir = majority_dir_top_2[0][0]
+        majority_dir = _resolve_group_majority_direction(list(txtlns))
 
         # sort textlines
         if majority_dir == 'h':
@@ -750,15 +925,20 @@ async def dispatch(
     # 先做标签预合并（已合并的框不再参与后续原始合并）
     id_to_idx = {id(txtln): i for i, txtln in enumerate(main_textlines)}
     consumed_indices = set()
+    skipped_other_ids: Set[int] = set()
+    deferred_singleton_ids: Set[int] = set()
 
     def _run_special_stage(target_labels: Set[str]) -> None:
         candidate_indices = []
+        excluded_main_txtlns = []
         has_target_label = False
 
         for i, txtln in enumerate(main_textlines):
             if i in consumed_indices:
                 continue
             det_label = _get_det_label(txtln)
+            if det_label == 'other' and id(txtln) in skipped_other_ids:
+                continue
             if det_label in target_labels:
                 has_target_label = True
                 candidate_indices.append(i)
@@ -768,6 +948,8 @@ async def dispatch(
             elif det_label is None:
                 # 无标签与目标标签同级参与
                 candidate_indices.append(i)
+            else:
+                excluded_main_txtlns.append(txtln)
 
         if not has_target_label or not candidate_indices:
             return
@@ -775,8 +957,28 @@ async def dispatch(
         candidates = [main_textlines[i] for i in candidate_indices]
         # other 仅作为辅助包裹关系输入，不进入主输入序列
         if auxiliary_other_textlines:
-            candidates.extend(auxiliary_other_textlines)
+            candidates.extend(
+                other_box
+                for other_box in auxiliary_other_textlines
+                if id(other_box) not in skipped_other_ids
+            )
         candidate_groups = _group_by_full_wrap(candidates, wrap_eps=1.0)
+
+        # 记录所有包裹辅助框与已在有效分组中被占用的非 other 候选索引，供边缘部分包裹恢复避让
+        all_other_candidates = [c for c in candidates if _get_det_label(c) in WRAP_ONLY_LABELS]
+        grouped_non_other_cidxs: Set[int] = set()
+        for ns in candidate_groups:
+            if len(ns) >= 2:
+                ns_labels = {
+                    lbl for lbl in (_get_det_label(candidates[ci]) for ci in ns)
+                    if lbl is not None
+                }
+                if not (ns_labels & target_labels):
+                    continue
+                for ci in ns:
+                    if _get_det_label(candidates[ci]) not in WRAP_ONLY_LABELS:
+                        grouped_non_other_cidxs.add(ci)
+
         for node_set in candidate_groups:
             # 特殊预合并严格要求完全包裹关系，单框不算“合并”
             if len(node_set) < 2:
@@ -784,6 +986,7 @@ async def dispatch(
 
             group_txtlns = [candidates[i] for i in node_set]
             group_txtlns = _sort_group_textlines(group_txtlns)
+            group_others = [t for t in group_txtlns if _get_det_label(t) in WRAP_ONLY_LABELS]
             labels_in_region = set()
             for txtln in group_txtlns:
                 lbl = _get_det_label(txtln)
@@ -795,14 +998,101 @@ async def dispatch(
                 continue
 
             # other 仅用于包裹关系辅助，不参与实际文本块几何合并
-            payload_txtlns = []
-            for txtln in group_txtlns:
-                lbl = _get_det_label(txtln)
-                if lbl in WRAP_ONLY_LABELS:
-                    continue
-                payload_txtlns.append(txtln)
+            payload_txtlns = [
+                txtln for txtln in group_txtlns
+                if _get_det_label(txtln) not in WRAP_ONLY_LABELS
+            ]
+
+            # 若 other 顶/底边略裁切首尾行（覆盖率未达 90% 但 >= 30%），且该行与组内行副轴投影对齐、
+            # 紧贴可合并、不被其他有效 other 框更紧地覆盖、且在组外不存在明显更近的归属行，则一并收回
+            newly_recovered_cidxs: Set[int] = set()
+            if group_others and payload_txtlns:
+                recovered = True
+                while recovered:
+                    recovered = False
+                    group_dir = _resolve_group_majority_direction(payload_txtlns)
+                    active_others = [o for o in all_other_candidates if id(o) not in skipped_other_ids]
+                    payload_ids = {id(m) for m in payload_txtlns}
+                    for ci, cand in enumerate(candidates):
+                        if ci in grouped_non_other_cidxs or ci in newly_recovered_cidxs:
+                            continue
+                        if _get_det_label(cand) in WRAP_ONLY_LABELS:
+                            continue
+                        group_best_cover = max(
+                            _wrapped_cover_ratio(cand, other_box, eps=1.0)
+                            for other_box in group_others
+                        )
+                        if group_best_cover < MODEL_ASSISTED_PARTIAL_WRAP_MIN_COVER:
+                            continue
+                        overall_best_cover = max(
+                            (_wrapped_cover_ratio(cand, other_box, eps=1.0) for other_box in active_others),
+                            default=group_best_cover,
+                        )
+                        if overall_best_cover > group_best_cover + 1e-6:
+                            continue
+                        matching_members = [
+                            member
+                            for member in payload_txtlns
+                            if _has_partial_wrap_cross_axis_overlap(
+                                cand,
+                                member,
+                                'h' if is_single_char_stacked_with_horizontal(cand, member) else group_dir,
+                            )
+                            and quadrilateral_can_merge_region(
+                                cand,
+                                member,
+                                aspect_ratio_tol=1.3,
+                                font_size_ratio_tol=2,
+                                char_gap_tolerance=1,
+                                char_gap_tolerance2=3,
+                            )
+                            and cand.polygon.distance(member.polygon)
+                            <= 0.6 * min(
+                                _effective_payload_font_size(cand, [cand, member]),
+                                _effective_payload_font_size(member, [cand, member]),
+                            )
+                        ]
+                        if not matching_members:
+                            continue
+                        best_group_poly, best_group_quad = min(
+                            (cand.polygon.distance(member.polygon), cand.distance(member))
+                            for member in matching_members
+                        )
+                        has_closer_outside_owner = False
+                        for other_line in main_textlines:
+                            if other_line is cand or id(other_line) in payload_ids:
+                                continue
+                            if _get_det_label(other_line) in WRAP_ONLY_LABELS:
+                                continue
+                            out_poly = cand.polygon.distance(other_line.polygon)
+                            if out_poly > best_group_poly + 2.0:
+                                continue
+                            if not _has_partial_wrap_cross_axis_overlap(
+                                cand,
+                                other_line,
+                                'h' if is_single_char_stacked_with_horizontal(cand, other_line) else group_dir,
+                            ):
+                                continue
+                            if not quadrilateral_can_merge_region(
+                                cand,
+                                other_line,
+                                aspect_ratio_tol=1.3,
+                                font_size_ratio_tol=2,
+                                char_gap_tolerance=1,
+                                char_gap_tolerance2=3,
+                            ):
+                                continue
+                            if out_poly < best_group_poly - 2.0 or cand.distance(other_line) < best_group_quad * 0.75:
+                                has_closer_outside_owner = True
+                                break
+                        if has_closer_outside_owner:
+                            continue
+                        payload_txtlns.append(cand)
+                        payload_ids.add(id(cand))
+                        newly_recovered_cidxs.add(ci)
+                        recovered = True
+
             payload_txtlns = _sort_group_textlines(payload_txtlns)
-            payload_txtlns = _filter_model_assisted_small_font_payload(payload_txtlns)
             if not payload_txtlns:
                 # 仅有包裹辅助框时，不产出文本块；但会在 consumed 中移除，避免后续误合并
                 for txtln in group_txtlns:
@@ -811,27 +1101,64 @@ async def dispatch(
                         consumed_indices.add(idx)
                 continue
 
-            fg_r = round(np.mean([box.fg_r for box in payload_txtlns]))
-            fg_g = round(np.mean([box.fg_g for box in payload_txtlns]))
-            fg_b = round(np.mean([box.fg_b for box in payload_txtlns]))
-            bg_r = round(np.mean([box.bg_r for box in payload_txtlns]))
-            bg_g = round(np.mean([box.bg_g for box in payload_txtlns]))
-            bg_b = round(np.mean([box.bg_b for box in payload_txtlns]))
+            # 防撕裂：若本阶段分组包住/交错穿过了同一 other 内被排除的文本行，放弃该 other 桥接，
+            # 交回后续常规几何合并统一处理，避免生成重叠或隔行交错文本框。
+            if _group_overlaps_excluded_wrapped_lines(payload_txtlns, group_others, excluded_main_txtlns, wrap_eps=1.0):
+                for other_box in group_others:
+                    skipped_other_ids.add(id(other_box))
+                continue
 
-            region = _build_text_block_from_txtlns(
-                payload_txtlns,
-                (fg_r, fg_g, fg_b),
-                (bg_r, bg_g, bg_b),
-                config
+            grouped_non_other_cidxs.update(newly_recovered_cidxs)
+
+            # 若单个 other 把存在大空白断层的双连气泡粘在了一起，按断层拆回独立子组；
+            # 小字号过滤放在拆分之后按独立子组执行，避免上气泡大字号误伤下气泡正常字号。
+            sub_payloads = (
+                _split_special_group_by_large_gaps(payload_txtlns)
+                if group_others and len(payload_txtlns) >= 2
+                else [payload_txtlns]
             )
-            if region is not None:
-                text_regions.append(region)
-                payload_ids = {id(txtln) for txtln in payload_txtlns}
-                for txtln in group_txtlns:
-                    idx = id_to_idx.get(id(txtln))
-                    if idx is not None and (
-                        id(txtln) in payload_ids or _get_det_label(txtln) in WRAP_ONLY_LABELS
-                    ):
+            was_split = len(sub_payloads) > 1
+            emitted_any = False
+
+            for sub_payload in sub_payloads:
+                sub_payload = _filter_model_assisted_small_font_payload(sub_payload)
+                if not sub_payload:
+                    continue
+                # 拆分后产生的孤立单行不提前消费，留给后续几何合并保留合并机会（并防止后续特殊阶段抢先单发）
+                if was_split and len(sub_payload) < 2:
+                    deferred_singleton_ids.add(id(sub_payload[0]))
+                    continue
+                if len(sub_payload) == 1 and id(sub_payload[0]) in deferred_singleton_ids:
+                    continue
+
+                fg_r = round(np.mean([box.fg_r for box in sub_payload]))
+                fg_g = round(np.mean([box.fg_g for box in sub_payload]))
+                fg_b = round(np.mean([box.fg_b for box in sub_payload]))
+                bg_r = round(np.mean([box.bg_r for box in sub_payload]))
+                bg_g = round(np.mean([box.bg_g for box in sub_payload]))
+                bg_b = round(np.mean([box.bg_b for box in sub_payload]))
+
+                resolved_dir = _resolve_horizontal_override_direction(sub_payload)
+
+                region = _build_text_block_from_txtlns(
+                    sub_payload,
+                    (fg_r, fg_g, fg_b),
+                    (bg_r, bg_g, bg_b),
+                    config,
+                    detected_direction=resolved_dir,
+                )
+                if region is not None:
+                    text_regions.append(region)
+                    emitted_any = True
+                    for txtln in sub_payload:
+                        idx = id_to_idx.get(id(txtln))
+                        if idx is not None:
+                            consumed_indices.add(idx)
+
+            if emitted_any:
+                for other_box in group_others:
+                    idx = id_to_idx.get(id(other_box))
+                    if idx is not None:
                         consumed_indices.add(idx)
 
     if enable_model_assisted_merge:
@@ -889,7 +1216,15 @@ async def dispatch(
             gamma=merge_gamma,
             sigma=merge_sigma,
         ):
-            region = _build_text_block_from_txtlns(list(txtlns), fg_color, bg_color, config)
+            txtlns_list = list(txtlns)
+            resolved_dir = _resolve_horizontal_override_direction(txtlns_list)
+            region = _build_text_block_from_txtlns(
+                txtlns_list,
+                fg_color,
+                bg_color,
+                config,
+                detected_direction=resolved_dir,
+            )
             if region is not None:
                 text_regions.append(region)
 

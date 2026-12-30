@@ -99,6 +99,7 @@ class CommonOCR(InfererModule):
                         yield blk, line_idx
             else:
                 from ..utils import quadrilateral_can_merge_region
+                from ..utils.generic import is_single_char_stacked_with_horizontal
 
                 G = nx.Graph()
                 for i, box in enumerate(bboxes):
@@ -108,8 +109,21 @@ class CommonOCR(InfererModule):
                         G.add_edge(u, v)
                 for node_set in nx.algorithms.components.connected_components(G):
                     nodes = list(node_set)
-                    # majority vote for direction
-                    dirs = [box.direction for box in [bboxes[i] for i in nodes]]
+                    node_boxes = [bboxes[i] for i in nodes]
+                    # majority vote for direction (single-char lines stacked on horizontal lines vote 'h')
+                    dirs = [
+                        'h'
+                        if (
+                            box.direction == 'v'
+                            and len(node_boxes) >= 2
+                            and any(
+                                other is not box and is_single_char_stacked_with_horizontal(box, other)
+                                for other in node_boxes
+                            )
+                        )
+                        else box.direction
+                        for box in node_boxes
+                    ]
                     majority_dir = Counter(dirs).most_common(1)[0][0]
                     # sort
                     if majority_dir == 'h':

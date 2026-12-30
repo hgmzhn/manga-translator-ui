@@ -1,3 +1,4 @@
+import math
 from typing import List, Optional, Tuple
 
 import cv2
@@ -208,6 +209,42 @@ def _get_box_label(box: Quadrilateral) -> Optional[str]:
             return label
     return None
 
+def _box_long_axis_angle(
+    box: Quadrilateral,
+    ratio_threshold: float = 1.5,
+) -> Optional[float]:
+    """返回明显长条形框主轴在 [0, pi) 内的方向角（旋转连续，无 45° 跳变）；近方形或退化框返回 None。"""
+    pts = np.asarray(box.pts, dtype=np.float64).reshape(-1, 2)
+    if pts.shape[0] < 4 or not np.all(np.isfinite(pts)):
+        return None
+    e1 = 0.5 * ((pts[1] - pts[0]) + (pts[2] - pts[3]))
+    e2 = 0.5 * ((pts[3] - pts[0]) + (pts[2] - pts[1]))
+    l1 = float(np.linalg.norm(e1))
+    l2 = float(np.linalg.norm(e2))
+    short_len = min(l1, l2)
+    long_len = max(l1, l2)
+    if short_len <= 0.0 or (long_len / short_len) < ratio_threshold:
+        return None
+    long_vec = e1 if l1 >= l2 else e2
+    return float(math.atan2(long_vec[1], long_vec[0]) % math.pi)
+
+
+def _has_conflicting_orientation(
+    box_a: Quadrilateral,
+    box_b: Quadrilateral,
+    ratio_threshold: float = 1.5,
+    min_angle_deg: float = 60.0,
+) -> bool:
+    """两框均呈明显长条形且主轴夹角 >= min_angle_deg（近正交）时返回 True。"""
+    ang_a = _box_long_axis_angle(box_a, ratio_threshold=ratio_threshold)
+    ang_b = _box_long_axis_angle(box_b, ratio_threshold=ratio_threshold)
+    if ang_a is None or ang_b is None:
+        return False
+    diff = abs(ang_a - ang_b)
+    acute = min(diff, math.pi - diff)
+    return acute >= math.radians(min_angle_deg)
+
+
 def _apply_yolo_label_infection(main_boxes: List[Quadrilateral], yolo_boxes: List[Quadrilateral], min_overlap_ratio: float = 0.05) -> None:
     """
     让每个 YOLO 框按照重叠率“感染”一个主检测器框标签（最多感染一个）。
@@ -232,6 +269,7 @@ def _apply_yolo_label_infection(main_boxes: List[Quadrilateral], yolo_boxes: Lis
         if yolo_area <= 0:
             continue
 
+        yolo_aabb = (float(yolo_min_x), float(yolo_max_x), float(yolo_min_y), float(yolo_max_y))
         best_idx = -1
         best_overlap = 0.0
         for idx, main_box in enumerate(main_boxes):
@@ -253,6 +291,17 @@ def _apply_yolo_label_infection(main_boxes: List[Quadrilateral], yolo_boxes: Lis
                 continue
 
             inter_area = inter_w * inter_h
+            # 避免明显正交交叉（如竖条 qipao 拦腰穿过横排英文行）造成跨方向误感染；
+            # 若 YOLO 框包含该主框（含 unclip 轻微外扩，覆盖主框 >= 85%），仍允许正常感染。
+            main_aabb = (float(main_min_x), float(main_max_x), float(main_min_y), float(main_max_y))
+            main_cover = inter_area / main_area
+            if (
+                _has_conflicting_orientation(yolo_box, main_box)
+                and not _aabb_contains(yolo_aabb, main_aabb, eps=2.0)
+                and main_cover < 0.85
+            ):
+                continue
+
             overlap_ratio = inter_area / min(yolo_area, main_area)
             if overlap_ratio > best_overlap:
                 best_overlap = overlap_ratio
