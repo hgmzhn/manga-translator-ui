@@ -189,9 +189,35 @@ def test_issue_362_sample_c_double_bubble_splits_and_recovers_clipped_first_line
         assert regions_sorted[0].texts == [f"L{i}" for i in range(5)]
         assert regions_sorted[1].texts == [f"L{i}" for i in range(5, 12)]
 
+    # Higher unclip_ratio (e.g. 2.5) expands line heights (56..63) and shrinks the blank gap (123px, 1.95x max);
+    # the double bubble must still split cleanly into [5, 7] while recovering the clipped top line.
+    coords_unclip25 = [
+        (1133, 2310, 1373, 2366),
+        (1126, 2359, 1407, 2415),
+        (1109, 2410, 1421, 2465),
+        (1097, 2451, 1414, 2519),
+        (1177, 2507, 1315, 2565),
+        (1235, 2688, 1453, 2751),
+        (1247, 2737, 1446, 2800),
+        (1182, 2790, 1504, 2846),
+        (1167, 2839, 1540, 2894),
+        (1172, 2887, 1516, 2943),
+        (1172, 2938, 1533, 2994),
+        (1235, 2981, 1467, 3044),
+    ]
+    lines_u25 = [_quad(x1, y1, x2, y2, f"L{i}", label="changfangtiao") for i, (x1, y1, x2, y2) in enumerate(coords_unclip25)]
+    other_u25 = _quad(1044, 2339, 1594, 3182, "other", label="other", prob=0.95)
+    regs_u25 = asyncio.run(
+        merge_dispatch(lines_u25, 3508, 4961, _cfg(True), model_assisted_other_textlines=[other_u25])
+    )
+    regs_u25_sorted = sorted(regs_u25, key=lambda r: float(np.min(r.lines[0][:, 1])))
+    assert [len(r.lines) for r in regs_u25_sorted] == [5, 7]
+    assert regs_u25_sorted[0].texts == [f"L{i}" for i in range(5)]
+    assert regs_u25_sorted[1].texts == [f"L{i}" for i in range(5, 12)]
+
 
 def test_moderate_gap_and_varied_line_heights_inside_other_stay_merged():
-    # Genuine loose single caption (gap = 80px = 1.43x line_h <= 2.0x) must NOT split.
+    # Genuine loose single caption (gap = 80px = 1.43x line_h <= 1.8x) must NOT split.
     loose_lines = [
         _quad(100, 100, 380, 156, "SAINT PRISILIA", label="changfangtiao"),
         _quad(140, 236, 340, 292, "FORTRESS", label="changfangtiao"),
@@ -201,12 +227,12 @@ def test_moderate_gap_and_varied_line_heights_inside_other_stay_merged():
     assert len(regs1) == 1
     assert len(regs1[0].lines) == 2
 
-    # Different line heights (32 vs 52, gap 4px) inside one `other` must stay merged.
+    # Different line heights (32 vs 52, gap 90px -> 90/52 = 1.73 <= 1.8) inside one `other` must stay merged.
     varied = [
         _quad(100, 100, 300, 132, "SMALL", label="qipao"),
-        _quad(100, 136, 300, 188, "LARGE", label="qipao"),
+        _quad(100, 222, 300, 274, "LARGE", label="qipao"),
     ]
-    other2 = _quad(80, 80, 320, 210, "other", label="other")
+    other2 = _quad(80, 80, 320, 296, "other", label="other")
     regs2 = asyncio.run(merge_dispatch(varied, 800, 800, _cfg(True), model_assisted_other_textlines=[other2]))
     assert len(regs2) == 1
     assert len(regs2[0].lines) == 2
