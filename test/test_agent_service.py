@@ -4368,3 +4368,130 @@ def test_mcp_notifications_cancelled_mid_flight_queued_and_busy_ping(tmp_path: P
     )
     monkeypatch.setattr(service, "call_tool", orig_call_tool)
     assert resp_unhandled is None
+
+
+def test_mcp_server_isolated_stdin_prevents_windows_dll_loader_deadlock(tmp_path: Path):
+    """Keeping MCP stdin open while a tool lazy-imports scipy must not deadlock on Windows fd 0."""
+    import importlib.util
+    import threading
+
+    book_dir = tmp_path / "manga"
+    _make_png(book_dir / "01.png", size=(64, 64), color=(240, 240, 240))
+
+    bootstrap = r"""
+import ctypes, importlib.util, os, sys, time
+try:
+    import torch  # noqa: F401
+except ImportError:
+    pass
+from manga_translator import mcp_server
+from manga_translator.agent_service import AgentPageService
+
+assert "scipy.linalg.blas" not in sys.modules
+orig_list_pages = AgentPageService.list_pages
+
+def _list_pages_with_scipy_probe(self, *args, **kwargs):
+    time.sleep(0.15)  # Give mcp-stdin-reader time to block on the open stdin pipe
+    scipy_loaded = False
+    if importlib.util.find_spec("scipy.linalg.blas") is not None:
+        import scipy.linalg.blas  # noqa: F401
+        scipy_loaded = True
+    stdin_is_pipe = False
+    if os.name == "nt":
+        k32 = ctypes.windll.kernel32
+        stdin_is_pipe = (k32.GetFileType(k32.GetStdHandle(-10)) == 3)
+    res = orig_list_pages(self, *args, **kwargs)
+    res["_probe"] = {"scipy_loaded": scipy_loaded, "stdin_is_pipe": stdin_is_pipe}
+    return res
+
+AgentPageService.list_pages = _list_pages_with_scipy_probe
+raise SystemExit(mcp_server.main(sys.argv[1:]))
+"""
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(ROOT)
+
+    proc = subprocess.Popen(
+        [sys.executable, "-u", "-c", bootstrap, "--allowed-roots", str(tmp_path)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        cwd=str(ROOT),
+        env=env,
+    )
+    assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+
+    stderr_chunks: list[bytes] = []
+
+    def _drain_stderr() -> None:
+        while True:
+            chunk = proc.stderr.read(4096)
+            if not chunk:
+                break
+            stderr_chunks.append(chunk)
+
+    threading.Thread(target=_drain_stderr, daemon=True).start()
+
+    def _send(obj: dict) -> None:
+        proc.stdin.write((json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8"))
+        proc.stdin.flush()
+
+    def _read_response(timeout_sec: float = 20.0) -> dict:
+        out: list[bytes] = []
+
+        def _reader() -> None:
+            out.append(proc.stdout.readline())
+
+        th = threading.Thread(target=_reader, daemon=True)
+        th.start()
+        th.join(timeout=timeout_sec)
+        if th.is_alive():
+            proc.kill()
+            raise AssertionError("MCP server deadlocked while stdin remained open")
+        assert out and out[0], (
+            f"Unexpected EOF; stderr={b''.join(stderr_chunks).decode('utf-8', 'replace')}"
+        )
+        return json.loads(out[0].decode("utf-8"))
+
+    try:
+        _send(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {},
+                    "clientInfo": {"name": "pytest-open-stdin", "version": "1"},
+                },
+            }
+        )
+        init_resp = _read_response(timeout_sec=20.0)
+        assert init_resp["id"] == 1
+
+        _send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        _send(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "list_pages",
+                    "arguments": {"folder": str(book_dir)},
+                },
+            }
+        )
+        call_resp = _read_response(timeout_sec=20.0)
+        assert call_resp["id"] == 2
+        assert call_resp["result"]["isError"] is False
+        payload = json.loads(call_resp["result"]["content"][0]["text"])
+        assert payload["page_count"] == 1
+        assert payload["_probe"]["stdin_is_pipe"] is False
+        if importlib.util.find_spec("scipy.linalg.blas") is not None:
+            assert payload["_probe"]["scipy_loaded"] is True
+
+        proc.stdin.close()
+        assert proc.wait(timeout=10) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)

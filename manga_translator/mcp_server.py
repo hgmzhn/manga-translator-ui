@@ -201,6 +201,7 @@ class MangaTranslatorMcpServer:
         self._cancel_lock = threading.Lock()
         self._active_cancels: Dict[Tuple[type, Any], List[threading.Event]] = {}
         self._busy_in_tool = threading.Event()
+        self._last_reader_exited = True
 
     def _register_cancel_event(
         self,
@@ -648,6 +649,7 @@ class MangaTranslatorMcpServer:
                 saw_eof.set()
                 msg_queue.put(("eof", None, None, None))
 
+        self._last_reader_exited = False
         reader = threading.Thread(target=_reader_loop, name="mcp-stdin-reader", daemon=True)
         reader.start()
 
@@ -704,6 +706,7 @@ class MangaTranslatorMcpServer:
                 self._unregister_cancel_event(q_key, q_ev)
             if saw_eof.is_set():
                 reader.join(timeout=2.0)
+            self._last_reader_exited = not reader.is_alive()
 
     def _write_frame(self, out_stream: BinaryIO, payload: Dict[str, Any]) -> None:
         encoded = (
@@ -829,6 +832,39 @@ def _configure_stderr_logging(level_name: str) -> None:
     logging.getLogger("manga_translator").setLevel(level)
 
 
+def _isolate_protocol_stdin() -> BinaryIO:
+    """Duplicate fd 0 for clean MCP protocol input and redirect fd 0 to ``os.devnull``.
+
+    On Windows, ``serve_streams()`` keeps a daemon reader thread blocked in synchronous
+    ``ReadFile`` on the MCP stdin pipe. If that pipe remains on fd 0 / ``STD_INPUT_HANDLE``,
+    its kernel file-object lock deadlocks native DLL constructors (such as ``scipy`` /
+    ``libgfortran`` / OpenBLAS ``DllMain``) that probe stdin under the Windows loader lock.
+    Isolating protocol input onto a duplicated fd and pointing fd 0 to ``os.devnull``
+    prevents both that deadlock and accidental stdin reads by libraries or child processes.
+    """
+    try:
+        raw_stdin = sys.__stdin__ if sys.__stdin__ is not None else sys.stdin
+        if raw_stdin is None:
+            raise OSError("stdin is unavailable")
+        stdin_fd = raw_stdin.fileno()
+        protocol_fd = os.dup(stdin_fd)
+        try:
+            devnull_fd = os.open(os.devnull, os.O_RDONLY)
+            try:
+                os.dup2(devnull_fd, stdin_fd)
+            finally:
+                os.close(devnull_fd)
+        except Exception:
+            try:
+                os.close(protocol_fd)
+            except OSError:
+                pass
+            raise
+        return os.fdopen(protocol_fd, "rb")
+    except Exception:
+        return getattr(sys.stdin, "buffer", sys.stdin)  # type: ignore[return-value]
+
+
 def _isolate_protocol_stdout() -> BinaryIO:
     """Duplicate fd 1 for clean MCP protocol output and redirect fd 1 + sys.stdout to stderr."""
     # Deinit colorama if manga_translator.__init__ wrapped sys.stdout before main() ran.
@@ -910,7 +946,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             sys.stdout.flush()
         return 0
 
-    # Isolate stdout and match desktop_qt_ui/main.py runtime env defaults BEFORE importing agent_service / torch / Qt.
+    # Isolate stdio and match desktop_qt_ui/main.py runtime env defaults BEFORE importing agent_service / torch / Qt.
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     os.environ.setdefault("QT_IMAGEIO_MAXALLOC", "1024")
     os.environ.setdefault("TQDM_DISABLE", "1")
@@ -918,6 +954,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     os.environ.setdefault("TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL", "1")
     os.environ.setdefault("MIOPEN_FIND_MODE", "FAST")
     os.environ.setdefault("MIOPEN_LOG_LEVEL", "3")
+    raw_stdin_fallback = getattr(sys.stdin, "buffer", sys.stdin)
+    protocol_in = _isolate_protocol_stdin()
     protocol_out = _isolate_protocol_stdout()
     _configure_stderr_logging(args.log_level)
 
@@ -936,10 +974,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     server = MangaTranslatorMcpServer(service)
     try:
-        return server.serve_streams(sys.stdin.buffer, protocol_out)
+        return server.serve_streams(protocol_in, protocol_out)
     except KeyboardInterrupt:
         return 0
     finally:
+        # Only close protocol_in if the daemon stdin reader exited; closing an active
+        # blocking ReadFile fd on Windows would stall process shutdown.
+        if (
+            server._last_reader_exited
+            and protocol_in is not None
+            and protocol_in is not raw_stdin_fallback
+        ):
+            try:
+                protocol_in.close()
+            except Exception:
+                pass
         try:
             protocol_out.close()
         except Exception:
