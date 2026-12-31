@@ -1938,6 +1938,19 @@ class CommonTranslator(InfererModule):
             custom_prompt_str=custom_prompt_str,
         )
 
+    @staticmethod
+    def _format_image_id_summary(ids: List[int]) -> str:
+        """将单张图片包含的文本 ID 列表压缩为紧凑摘要，避免重复输出全文。"""
+        count = len(ids)
+        if count == 0:
+            return "none (0 regions)"
+        if count == 1:
+            return f"ID {ids[0]} (1 region)"
+        if all(isinstance(x, int) for x in ids) and ids == list(range(ids[0], ids[0] + count)):
+            return f"IDs {ids[0]}-{ids[-1]} ({count} regions)"
+        joined = ", ".join(str(x) for x in ids)
+        return f"IDs {joined} ({count} regions)"
+
     def _build_unified_user_prompt(self, batch_data: List[Dict], ctx=None, prev_context: str = "", retry_attempt: int = 0, retry_reason: str = "", is_image_mode: bool = True) -> str:
         """
         统一的用户提示词构建方法（支持多模态和纯文本）
@@ -1961,34 +1974,14 @@ class CommonTranslator(InfererModule):
         if ctx and hasattr(ctx, 'config') and ctx.config and hasattr(ctx.config, 'render'):
             enable_ai_break = getattr(ctx.config.render, 'disable_auto_wrap', False)
 
-        prompt = ""
-
-        # 添加重试提示到最前面（如果是重试）
-        if retry_attempt > 0:
-            prompt += self._get_retry_hint(retry_attempt, retry_reason) + "\n"
-
-        if is_image_mode:
-            prompt += "Please translate the following manga text regions. I'm providing multiple images with their text regions in reading order:\n\n"
-            # 添加图片信息
-            for i, data in enumerate(batch_data):
-                prompt += f"=== Image {i+1} ===\n"
-                prompt += f"Text regions ({len(data['original_texts'])} regions):\n"
-                text_order = data.get('text_order', [])
-                for j, text in enumerate(data['original_texts']):
-                    if text is not None:
-                        display_id = text_order[j] if j < len(text_order) else (j + 1)
-                        prompt += f"  {display_id}. {text}\n"
-                prompt += "\n"
-        else:
-            prompt += "Please translate the following manga text regions:\n\n"
-
-        prompt += "All texts to translate (JSON Array):\n"
         input_data = []
+        image_id_groups: List[List[int]] = []
         text_index = 1
         for img_idx, data in enumerate(batch_data):
             # 获取 text_regions 用于 AI 断句
             text_regions = data.get('text_regions', [])
             text_order = data.get('text_order', [])
+            current_img_ids: List[int] = []
             
             for region_idx, text in enumerate(data['original_texts']):
                 # 跳过 None 值
@@ -2020,8 +2013,29 @@ class CommonTranslator(InfererModule):
                     item["original_region_count"] = region_count
                 
                 input_data.append(item)
+                current_img_ids.append(item_id)
                 text_index += 1
 
+            image_id_groups.append(current_img_ids)
+
+        prompt = ""
+
+        # 添加重试提示到最前面（如果是重试）
+        if retry_attempt > 0:
+            prompt += self._get_retry_hint(retry_attempt, retry_reason) + "\n"
+
+        if is_image_mode:
+            if len(batch_data) == 1:
+                prompt += 'Please translate the following manga text regions. The attached image has numbered colored boxes matching each JSON "id":\n'
+            else:
+                prompt += 'Please translate the following manga text regions. The attached images have numbered colored boxes matching each JSON "id" in reading order:\n'
+            for i, ids in enumerate(image_id_groups):
+                prompt += f"- Image {i+1}: {self._format_image_id_summary(ids)}\n"
+            prompt += "\n"
+        else:
+            prompt += "Please translate the following manga text regions:\n\n"
+
+        prompt += "All texts to translate (JSON Array):\n"
         prompt += json.dumps(input_data, ensure_ascii=False, indent=2)
         prompt += "\n\nCRITICAL: Provide translations in the exact same order as the input array. Follow the OUTPUT FORMAT specified in the System Prompt."
 

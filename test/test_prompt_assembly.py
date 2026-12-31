@@ -76,3 +76,41 @@ def test_system_prompt_order_and_retry_cache_stability():
         retry_reason="count mismatch",
     )
     assert "count mismatch" in user_retry
+
+
+def test_hq_user_prompt_deduplicates_source_texts_and_maps_image_ids():
+    translator = _DummyTranslator()
+    batch_data = [
+        {
+            "original_texts": ["うるさい！", "黙れ！"],
+            "text_order": [1, 2],
+        },
+        {
+            "original_texts": ["待って！", None, "助けて"],
+            "text_order": [3, 4, 5],
+        },
+    ]
+
+    prompt = translator._build_user_prompt_for_hq(batch_data)
+
+    # Each source text appears once (in the JSON array only), never duplicated above it.
+    assert prompt.count("うるさい！") == 1
+    assert prompt.count("黙れ！") == 1
+    assert prompt.count("待って！") == 1
+    assert prompt.count("助けて") == 1
+
+    # Compact per-image ID mapping handles contiguous and gapped IDs cleanly.
+    assert "- Image 1: IDs 1-2 (2 regions)" in prompt
+    assert "- Image 2: IDs 3, 5 (2 regions)" in prompt
+    assert 'numbered colored boxes matching each JSON "id"' in prompt
+
+
+def test_hq_user_prompt_single_image_uses_singular_header():
+    translator = _DummyTranslator()
+    prompt = translator._build_user_prompt_for_hq(
+        [{"original_texts": ["こんにちは"], "text_order": [1]}]
+    )
+    assert "The attached image has numbered colored boxes" in prompt
+    assert "- Image 1: ID 1 (1 region)" in prompt
+    assert prompt.count("こんにちは") == 1
+
