@@ -66,6 +66,10 @@ This switch applies only when Layout Mode is Smart Bubble (`balloon_fill`). Defa
 
 The font-size search still checks its final render box against the complete bubble mask; the inscribed rectangle is only the no-break line-layout budget. Keep the switch off when bubble masks are unreliable.
 
+#### Page Font Size Consistency
+
+When enabled, unifies dialogue font sizes around a page-level bubble baseline to prevent short translations from blowing up or oval bubbles from over-shrinking, while preserving oversized titles and small notes, aligning conjoined bubbles, and avoiding overlaps. Default: off (`false`).
+
 #### Font Color
 
 Enter a color in the “Font Color” field: leave it empty for automatic (uses the detected region color), use `RRGGBB` for a foreground color, or `RRGGBB:RRGGBB` for foreground and background. Default: empty (automatic).
