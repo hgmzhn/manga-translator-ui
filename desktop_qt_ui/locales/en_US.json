@@ -1582,7 +1582,7 @@
   "MCP Integration Hint": "MCP runs on demand over stdio with no background daemon needed; paste the JSON into your client config, or copy the AI setup prompt and send it to your AI agent.",
   "MCP Config Copied": "Copied MCP configuration JSON to clipboard.",
   "MCP AI Prompt Copied": "Copied AI setup prompt and MCP config to clipboard. Paste it directly to your AI agent.",
-  "MCP AI Install Prompt Template": "Please merge the following Manga Translator UI MCP server configuration into this client's MCP config file (keep my existing MCP servers intact; convert automatically if this client uses TOML or a different top-level key such as 'servers').\nAfter saving, tell me how to refresh/restart so it takes effect and how to verify all 10 tools are loaded:\n\n```json\n{config_json}\n```",
+  "MCP AI Install Prompt Template": "Please merge the following Manga Translator UI MCP server configuration into this client's MCP config file (keep my existing MCP servers intact; convert automatically if this client uses TOML or a different top-level key such as 'servers').\nAfter saving, tell me how to refresh/restart so it takes effect and how to verify all {tool_count} tools are loaded:\n\n```json\n{config_json}\n```",
   "Select Allowed Manga Root Folder": "Select Allowed Manga Root Folder",
   "MCP Config Preview Title": "MCP Client Configuration Preview",
   "MCP Config Preview Hint": "Paste this mcpServers JSON snippet into your Antigravity, Claude Code, Cursor, or Codex MCP configuration.",

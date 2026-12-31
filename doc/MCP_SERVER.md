@@ -1,6 +1,6 @@
 # Manga Translator UI — MCP / Agent 工具层使用指南
 
-本分支（`feat/mcp-agent`）为 Manga Translator UI 提供了**无头页面与 AI 管线服务层**（`manga_translator/agent_service.py`）、**零额外依赖的标准 MCP stdio 服务**（`manga_translator/mcp_server.py`），以及桌面端「关于」页的 **MCP / Agent 集成** 配置卡片，让外部多模态 Agent（Antigravity、Claude Code、Codex、Cursor 等）可以直接完成检测、审框、精修、重修底图、翻译与秒级重渲闭环，并与桌面编辑器 100% 兼容。
+Manga Translator UI 内置了**无头页面与 AI 管线服务层**（`manga_translator/agent_service.py`）、**零额外依赖的标准 MCP stdio 服务**（`manga_translator/mcp_server.py`），以及桌面端「关于」页的 **MCP / Agent 集成** 配置卡片，让外部多模态 Agent（Antigravity、Claude Code、Codex、Cursor 等）可以直接完成检测、审框、精修、重修底图、翻译与秒级重渲闭环，并与桌面编辑器 100% 兼容。
 
 ## 特性概览
 

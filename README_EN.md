@@ -118,6 +118,7 @@ If this tool has helped you, you can **[support the author](#support-author)**! 
 - 🧰 **Batch management** - Matches regions by condition, bulk-edits properties or text, applies rich-text styles, previews matches, and supports backup restoration ([Guide](https://hgmzhn.github.io/manga-translator-ui/en/desktop/batch-management/schemes-crud))
 - 📥 **PSD export** - Exports original, repaired, and text layers for further editing
 - 🔄 **JSON / TXT import and export** - Imports, exports, and writes text back
+- 🤖 **MCP / Agent integration** - Built-in zero-dependency MCP stdio server (11 tools) letting external multimodal agents (Antigravity, Claude Code, Cursor, Codex, etc.) detect, review boxes, translate, edit, re-inpaint, and re-render projects ([Guide](doc/MCP_SERVER.md) ｜ [Wiki](https://hgmzhn.github.io/manga-translator-ui/en/cli/mcp-server))
 - ⌨️ **Command-line mode** - Supports batch jobs and automation scripts
 - 🌐 **Web UI** - Includes account and quota management
 - 🐳 **Docker deployment** - Supports containerized operation

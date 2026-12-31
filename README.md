@@ -118,6 +118,7 @@
 - 🧰 **批量管理** - 按条件匹配区域，批量修改属性、替换文字或应用富文本样式；执行前预览命中结果，支持写回前备份与恢复
 - 📥 **PSD 导出** - 导出原图、修复图和文本分层，便于继续编辑
 - 🔄 **JSON / TXT 导入导出** - 导入、导出文本并支持写回
+- 🤖 **MCP / Agent 集成** - 内置零额外依赖的标准 MCP stdio 服务（11 个工具），让 Antigravity、Claude Code、Cursor、Codex 等外部多模态 Agent 直接完成检测、审框、翻译、精修、重修底图与离屏重渲（[使用指南](doc/MCP_SERVER.md) ｜ [Wiki](https://hgmzhn.github.io/manga-translator-ui/zh/cli/mcp-server)）
 - ⌨️ **命令行模式** - 适合批量处理和自动化脚本
 - 🌐 **Web UI** - 提供账号与配额管理
 - 🐳 **Docker 部署** - 支持容器化运行

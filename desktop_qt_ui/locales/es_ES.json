@@ -1582,7 +1582,7 @@
   "MCP Integration Hint": "MCP se ejecuta bajo demanda por stdio sin servidor residente; pega el JSON en la configuración de tu cliente o envía el prompt de instalación IA a tu agente.",
   "MCP Config Copied": "Configuración JSON de MCP copiada al portapapeles.",
   "MCP AI Prompt Copied": "Prompt de instalación IA y configuración MCP copiados al portapapeles.",
-  "MCP AI Install Prompt Template": "Por favor, combina la siguiente configuración del servidor MCP de Manga Translator UI en el archivo de configuración MCP de este cliente (conserva mis otros servidores MCP existentes; conviértelo automáticamente si este cliente usa TOML o una clave raíz diferente como 'servers').\nDespués de guardar, indícame cómo recargar o reiniciar para que surta efecto y cómo verificar que las 10 herramientas estén cargadas:\n\n```json\n{config_json}\n```",
+  "MCP AI Install Prompt Template": "Por favor, combina la siguiente configuración del servidor MCP de Manga Translator UI en el archivo de configuración MCP de este cliente (conserva mis otros servidores MCP existentes; conviértelo automáticamente si este cliente usa TOML o una clave raíz diferente como 'servers').\nDespués de guardar, indícame cómo recargar o reiniciar para que surta efecto y cómo verificar que las {tool_count} herramientas estén cargadas:\n\n```json\n{config_json}\n```",
   "Select Allowed Manga Root Folder": "Seleccionar carpeta raíz permitida para MCP",
   "MCP Config Preview Title": "Vista previa de configuración MCP",
   "MCP Config Preview Hint": "Pega este bloque mcpServers en la configuración MCP de Antigravity, Claude Code, Cursor o Codex.",

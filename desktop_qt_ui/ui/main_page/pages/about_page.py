@@ -15,7 +15,10 @@ from desktop_qt_ui.core.git_update_helpers import (
     set_origin_url,
     update_branch,
 )
-from manga_translator.mcp_server import build_client_config_snippet
+from manga_translator.mcp_server import (
+    build_client_config_snippet,
+    get_mcp_tool_count,
+)
 from manga_translator.runtime_paths import get_application_dir
 from manga_translator.utils.system_proxy import set_system_proxy_enabled
 from PyQt6.QtCore import Qt, QUrl
@@ -242,7 +245,11 @@ def _on_about_copy_mcp_ai_prompt(self) -> str:
         else ""
     )
     config_json = _build_about_mcp_config_json(allowed_root)
-    prompt_text = self._t("MCP AI Install Prompt Template", config_json=config_json)
+    prompt_text = self._t(
+        "MCP AI Install Prompt Template",
+        config_json=config_json,
+        tool_count=get_mcp_tool_count(),
+    )
     if config_json not in prompt_text:
         prompt_text = f"{prompt_text}\n\n```json\n{config_json}\n```"
     clipboard = QApplication.clipboard()

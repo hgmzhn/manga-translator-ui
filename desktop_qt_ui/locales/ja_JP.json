@@ -1582,7 +1582,7 @@
   "MCP Integration Hint": "MCP は stdio でオンデマンド起動するため常駐不要です。JSON をクライアント設定に貼り付けるか、AI セットアップ用プロンプトをそのまま AI に送信してください。",
   "MCP Config Copied": "MCP 設定 JSON をクリップボードにコピーしました。",
   "MCP AI Prompt Copied": "AI セットアップ用プロンプトと MCP 設定をクリップボードにコピーしました。そのまま AI に貼り付けてください。",
-  "MCP AI Install Prompt Template": "以下の Manga Translator UI の MCP サーバー設定を、このクライアントの MCP 設定ファイルにマージして追加してください（既存の他の MCP サーバーは上書きせず保持し、TOML や servers など異なる形式の場合は自動で変換してください）。\n保存後、反映するための再読み込み・再起動方法と、10 個のツールが読み込まれたか確認する手順を教えてください：\n\n```json\n{config_json}\n```",
+  "MCP AI Install Prompt Template": "以下の Manga Translator UI の MCP サーバー設定を、このクライアントの MCP 設定ファイルにマージして追加してください（既存の他の MCP サーバーは上書きせず保持し、TOML や servers など異なる形式の場合は自動で変換してください）。\n保存後、反映するための再読み込み・再起動方法と、{tool_count} 個のツールが読み込まれたか確認する手順を教えてください：\n\n```json\n{config_json}\n```",
   "Select Allowed Manga Root Folder": "MCP に許可する漫画ルートフォルダを選択",
   "MCP Config Preview Title": "MCP クライアント設定プレビュー",
   "MCP Config Preview Hint": "以下の mcpServers JSON を Antigravity・Claude Code・Cursor・Codex の MCP 設定ファイルに貼り付けてください。",

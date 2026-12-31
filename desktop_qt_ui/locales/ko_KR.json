@@ -1582,7 +1582,7 @@
   "MCP Integration Hint": "MCP는 stdio 온디맨드 방식으로 실행되어 상시 서버가 필요 없습니다. JSON을 클라이언트 설정에 붙여넣거나 AI 설치 프롬프트를 AI에 그대로 보내세요.",
   "MCP Config Copied": "MCP 설정 JSON을 클립보드에 복사했습니다.",
   "MCP AI Prompt Copied": "AI 설치 프롬프트와 MCP 설정을 클립보드에 복사했습니다. AI에 바로 붙여넣으세요.",
-  "MCP AI Install Prompt Template": "아래 Manga Translator UI MCP 서버 설정을 현재 클라이언트의 MCP 설정 파일에 병합해 설치해 주세요(기존 MCP 서버는 덮어쓰지 말고 유지하며, TOML이나 servers 등 다른 형식이면 자동으로 변환해 주세요).\n저장 후 적용을 위한 새로고침/재시작 방법과 10개 도구가 정상 로드되었는지 확인하는 방법을 알려주세요:\n\n```json\n{config_json}\n```",
+  "MCP AI Install Prompt Template": "아래 Manga Translator UI MCP 서버 설정을 현재 클라이언트의 MCP 설정 파일에 병합해 설치해 주세요(기존 MCP 서버는 덮어쓰지 말고 유지하며, TOML이나 servers 등 다른 형식이면 자동으로 변환해 주세요).\n저장 후 적용을 위한 새로고침/재시작 방법과 {tool_count}개 도구가 정상 로드되었는지 확인하는 방법을 알려주세요:\n\n```json\n{config_json}\n```",
   "Select Allowed Manga Root Folder": "MCP 접근을 허용할 만화 루트 폴더 선택",
   "MCP Config Preview Title": "MCP 클라이언트 설정 미리보기",
   "MCP Config Preview Hint": "아래 mcpServers JSON을 Antigravity, Claude Code, Cursor 또는 Codex의 MCP 설정 파일에 붙여넣으세요.",

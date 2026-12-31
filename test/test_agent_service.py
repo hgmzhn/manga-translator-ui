@@ -3495,7 +3495,10 @@ def test_mcp_instructions_confirmation_two_way_review_and_ai_setup_prompt_locale
         assert '"manga-translator-ui"' in prompt
         assert "TORCH_ROCM" not in prompt
 
-    # All desktop locale files define the new AI setup prompt keys with valid {config_json} placeholder
+    # All desktop locale files define the new AI setup prompt keys with valid {config_json} and {tool_count} placeholders
+    from manga_translator.mcp_server import get_mcp_tool_count
+
+    tool_count = get_mcp_tool_count()
     locales_dir = ROOT / "desktop_qt_ui" / "locales"
     required_keys = {
         "Copy AI Setup Prompt",
@@ -3505,8 +3508,12 @@ def test_mcp_instructions_confirmation_two_way_review_and_ai_setup_prompt_locale
     for path in sorted(locales_dir.glob("*.json")):
         data = json.loads(path.read_text(encoding="utf-8"))
         assert required_keys.issubset(data.keys()), f"Missing keys in {path.name}"
-        rendered = data["MCP AI Install Prompt Template"].format(config_json='{"ok": true}')
+        rendered = data["MCP AI Install Prompt Template"].format(
+            config_json='{"ok": true}',
+            tool_count=tool_count,
+        )
         assert '{"ok": true}' in rendered, f"Placeholder missing in {path.name}"
+        assert str(tool_count) in rendered, f"Tool count missing in {path.name}"
 
 
 def test_edit_regions_add_is_block_box_and_style_edits_invalidate_stale_render_box(tmp_path: Path):
@@ -4835,4 +4842,35 @@ def test_list_fonts_project_only_mapping_and_opt_in_guard(tmp_path: Path, monkey
     list_fonts_def = next(t for t in AGENT_TOOL_DEFINITIONS if t["name"] == "list_fonts")
     assert "DO NOT call proactively" in list_fonts_def["description"]
     assert "do NOT call proactively" in SERVER_INSTRUCTIONS
+
+
+def test_mcp_tool_count_and_install_prompt_stay_in_sync():
+    """MCP_TOOL_COUNT, CLI AI install prompt, and all 7 locale templates stay synced with AGENT_TOOL_DEFINITIONS."""
+    from manga_translator.agent_service import AGENT_TOOL_DEFINITIONS
+    from manga_translator.mcp_server import (
+        MCP_TOOL_COUNT,
+        build_ai_install_prompt,
+        get_mcp_tool_count,
+    )
+
+    expected = len(AGENT_TOOL_DEFINITIONS)
+    assert MCP_TOOL_COUNT == expected
+    assert get_mcp_tool_count() == expected
+
+    zh_prompt = build_ai_install_prompt(language="zh")
+    en_prompt = build_ai_install_prompt(language="en")
+    assert f"{expected} 个工具" in zh_prompt
+    assert f"all {expected} tools" in en_prompt
+
+    locales_dir = Path(__file__).resolve().parents[1] / "desktop_qt_ui" / "locales"
+    locale_files = sorted(locales_dir.glob("*.json"))
+    assert len(locale_files) == 7
+    for locale_path in locale_files:
+        data = json.loads(locale_path.read_text(encoding="utf-8"))
+        tpl = data["MCP AI Install Prompt Template"]
+        assert "{tool_count}" in tpl, f"Missing {{tool_count}} placeholder in {locale_path.name}"
+        assert "{config_json}" in tpl, f"Missing {{config_json}} placeholder in {locale_path.name}"
+        rendered = tpl.format(config_json='{"mcpServers": {}}', tool_count=expected)
+        assert str(expected) in rendered
+
 

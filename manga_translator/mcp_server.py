@@ -33,6 +33,15 @@ SUPPORTED_PROTOCOL_VERSIONS: tuple[str, ...] = (
 )
 
 SERVER_NAME = "manga-translator-ui"
+MCP_TOOL_COUNT = 11
+
+
+def get_mcp_tool_count() -> int:
+    """Return the exposed MCP tool count without eagerly importing heavy AI modules."""
+    mod = sys.modules.get("manga_translator.agent_service")
+    defs = getattr(mod, "AGENT_TOOL_DEFINITIONS", None) if mod is not None else None
+    return len(defs) if defs is not None else MCP_TOOL_COUNT
+
 SERVER_INSTRUCTIONS = (
     "Manga Translator UI headless tools for inspecting, proofreading, editing, detecting, "
     "inpainting, translating, and re-rendering local manga projects. "
@@ -814,19 +823,20 @@ def build_ai_install_prompt(
         cwd=cwd,
     )
     config_json = json.dumps(snippet, ensure_ascii=False, indent=2)
+    tool_count = get_mcp_tool_count()
     lang = str(language or "zh").strip().lower()
     if lang.startswith("zh"):
         return (
             "请帮我把下面的 Manga Translator UI MCP 服务器配置合并安装到当前客户端的 MCP 配置文件中"
             "（保留我已有的其他 MCP 服务器，不要覆盖；如果当前客户端使用 TOML 或其他顶层键名格式如 servers，请自动转换）。\n"
-            "配置完成后，请告诉我如何刷新或重启以使之生效，以及如何确认它的 10 个工具已成功加载：\n\n"
+            f"配置完成后，请告诉我如何刷新或重启以使之生效，以及如何确认它的 {tool_count} 个工具已成功加载：\n\n"
             f"```json\n{config_json}\n```"
         )
     return (
         "Please merge the following Manga Translator UI MCP server configuration into this client's "
         "MCP config file (keep my existing MCP servers intact; convert automatically if this client "
         "uses TOML or a different top-level key such as 'servers').\n"
-        "After saving, tell me how to refresh/restart so it takes effect and how to verify all 10 tools are loaded:\n\n"
+        f"After saving, tell me how to refresh/restart so it takes effect and how to verify all {tool_count} tools are loaded:\n\n"
         f"```json\n{config_json}\n```"
     )
 
