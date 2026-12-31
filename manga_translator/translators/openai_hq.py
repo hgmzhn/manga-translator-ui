@@ -45,9 +45,9 @@ def encode_image_for_openai(image, max_size=1024):
         new_w, new_h = int(w * scale), int(h * scale)
         image = image.resize((new_w, new_h), Image.LANCZOS)
 
-    # 编码为高质量 JPEG base64（与 gemini_hq 对齐，4:4:4 保留彩框和编号锐度）
+    # 编码为base64（使用PNG格式确保质量和兼容性）
     buf = BytesIO()
-    image.save(buf, format="JPEG", quality=90, subsampling=0)
+    image.save(buf, format="PNG")
     return base64.b64encode(buf.getvalue()).decode('utf-8')
 
 
@@ -316,7 +316,7 @@ class OpenAIHighQualityTranslator(CommonTranslator):
             base64_img = encode_image_for_openai(image)
             image_contents.append({
                 "type": "image_url",
-                "image_url": {"url": f"data:image/jpeg;base64,{base64_img}"}
+                "image_url": {"url": f"data:image/png;base64,{base64_img}"}
             })
         
         # 初始化重试信息
