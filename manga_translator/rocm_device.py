@@ -17,6 +17,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 from typing import Collection, Optional, Sequence, Union
 
 
@@ -26,11 +27,17 @@ GPU_VISIBLE_DEVICES_ENV_VARS = (
     "CUDA_VISIBLE_DEVICES",
 )
 
+MIOPEN_CACHE_ENV_VARS = (
+    "MIOPEN_USER_DB_PATH",
+    "MIOPEN_CUSTOM_CACHE_DIR",
+)
+
 EARLY_ROCM_ENV_VARS = (
     *GPU_VISIBLE_DEVICES_ENV_VARS,
     "TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL",
     "MIOPEN_FIND_MODE",
     "MIOPEN_LOG_LEVEL",
+    *MIOPEN_CACHE_ENV_VARS,
 )
 
 DEFAULT_ROCM_RUNTIME_ENV = {
@@ -124,15 +131,112 @@ def normalize_rocm_gfx_arch(raw_arch: Optional[str]) -> Optional[str]:
     return base if re.fullmatch(r"gfx[0-9a-z]+", base) else None
 
 
+def _get_default_app_dir() -> str:
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+
+
 def _get_default_dotenv_path() -> Optional[str]:
     configured = os.environ.get("MANGA_TRANSLATOR_ENV_PATH", "").strip()
     if configured:
         return configured
-    if getattr(sys, "frozen", False):
-        app_dir = os.path.dirname(os.path.abspath(sys.executable))
-    else:
-        app_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-    return os.path.join(app_dir, ".env")
+    return os.path.join(_get_default_app_dir(), ".env")
+
+
+def _is_pure_ascii_path(path: Optional[str]) -> bool:
+    return bool(path) and path.isascii()
+
+
+def _windows_profile_has_non_ascii() -> bool:
+    checked = [
+        val.strip()
+        for key in ("USERPROFILE", "LOCALAPPDATA", "APPDATA", "HOME")
+        if (val := os.environ.get(key)) and val.strip()
+    ]
+    if not checked:
+        try:
+            home = os.path.expanduser("~")
+            if home:
+                checked.append(home)
+        except Exception:
+            pass
+    return any(not _is_pure_ascii_path(p) for p in checked)
+
+
+def configure_windows_miopen_ascii_cache(
+    *,
+    app_dir: Optional[str] = None,
+) -> Optional[dict[str, str]]:
+    """Redirect MIOpen FindDB/kernel cache to a pure-ASCII folder on non-ASCII Windows profiles.
+
+    On Windows, MIOpen's default user cache under ``%USERPROFILE%`` silently fails to
+    open/write SQLite DBs when the username contains non-ASCII characters (e.g. Chinese),
+    forcing full kernel recompilation on every launch. Respects explicit user overrides.
+    """
+    if sys.platform != "win32":
+        return None
+
+    need_user_db = not (os.environ.get("MIOPEN_USER_DB_PATH") or "").strip()
+    need_custom_cache = not (os.environ.get("MIOPEN_CUSTOM_CACHE_DIR") or "").strip()
+    if not need_user_db and not need_custom_cache:
+        return None
+
+    if not _windows_profile_has_non_ascii():
+        return None
+
+    candidates: list[str] = []
+    resolved_app_dir = app_dir or _get_default_app_dir()
+    if resolved_app_dir:
+        candidates.append(os.path.join(resolved_app_dir, "logs", "miopen_cache"))
+    for env_key, subpath in (
+        ("PUBLIC", ("manga-translator-ui", "miopen_cache")),
+        ("ProgramData", ("manga-translator-ui", "miopen_cache")),
+    ):
+        root = (os.environ.get(env_key) or "").strip()
+        if root:
+            candidates.append(os.path.join(root, *subpath))
+    sys_drive = (os.environ.get("SystemDrive") or "").strip().rstrip("\\/")
+    if sys_drive:
+        candidates.append(os.path.join(sys_drive + os.sep, "miopen_cache"))
+
+    for raw_base in candidates:
+        abs_base = os.path.abspath(raw_base)
+        if not _is_pure_ascii_path(abs_base):
+            continue
+        db_dir = os.path.join(abs_base, "db")
+        cache_dir = os.path.join(abs_base, "cache")
+        try:
+            probe_dirs: list[str] = []
+            if need_user_db:
+                os.makedirs(db_dir, exist_ok=True)
+                probe_dirs.append(db_dir)
+            if need_custom_cache:
+                os.makedirs(cache_dir, exist_ok=True)
+                probe_dirs.append(cache_dir)
+            for probe_dir in probe_dirs:
+                with tempfile.NamedTemporaryFile(
+                    dir=probe_dir, prefix=".miopen_probe_", delete=True
+                ):
+                    pass
+        except OSError:
+            continue
+
+        applied: dict[str, str] = {}
+        if need_user_db:
+            os.environ["MIOPEN_USER_DB_PATH"] = db_dir
+            applied["MIOPEN_USER_DB_PATH"] = db_dir
+        if need_custom_cache:
+            os.environ["MIOPEN_CUSTOM_CACHE_DIR"] = cache_dir
+            applied["MIOPEN_CUSTOM_CACHE_DIR"] = cache_dir
+        if applied and sys.stderr is not None:
+            print(
+                f"[INFO] Non-ASCII Windows profile detected; redirected MIOpen cache to {abs_base}",
+                file=sys.stderr,
+            )
+        return applied
+
+    return None
 
 
 def preload_early_gpu_env_from_dotenv(env_path: Optional[str] = None) -> dict[str, str]:
@@ -559,11 +663,13 @@ def configure_rocm_environment(
     for key, default_val in DEFAULT_ROCM_RUNTIME_ENV.items():
         os.environ.setdefault(key, default_val)
 
-    # Respect explicit user override from shell, Win-Start.bat, or .env.
-    if any(var in os.environ for var in GPU_VISIBLE_DEVICES_ENV_VARS):
+    if not is_rocm_environment():
         return None
 
-    if not is_rocm_environment():
+    configure_windows_miopen_ascii_cache()
+
+    # Respect explicit user override from shell, Win-Start.bat, or .env.
+    if any(var in os.environ for var in GPU_VISIBLE_DEVICES_ENV_VARS):
         return None
 
     amd_gpu_count = count_system_amd_gpus()

@@ -472,3 +472,112 @@ def test_dotenv_hip_visible_devices_loaded_before_torch_import(tmp_path):
         check=True,
     )
     assert "hip_at_torch_import=1" in result.stdout
+
+
+def test_windows_miopen_ascii_cache_noop_on_ascii_profile_or_non_windows(monkeypatch, tmp_path):
+    _clear_rocm_env(monkeypatch)
+    monkeypatch.setattr(rocm_device.sys, "platform", "win32")
+    for var in ("USERPROFILE", "LOCALAPPDATA", "APPDATA", "HOME"):
+        monkeypatch.setenv(var, r"C:\Users\alice")
+
+    assert rocm_device.configure_windows_miopen_ascii_cache(app_dir=str(tmp_path)) is None
+    assert "MIOPEN_USER_DB_PATH" not in os.environ
+    assert "MIOPEN_CUSTOM_CACHE_DIR" not in os.environ
+
+    # Non-Windows never redirects even with non-ASCII HOME
+    monkeypatch.setattr(rocm_device.sys, "platform", "linux")
+    monkeypatch.setenv("HOME", "/home/张三")
+    assert rocm_device.configure_windows_miopen_ascii_cache(app_dir=str(tmp_path)) is None
+
+
+def test_windows_miopen_ascii_cache_redirects_to_ascii_app_dir_and_falls_back_to_public(
+    monkeypatch, tmp_path, capsys
+):
+    _clear_rocm_env(monkeypatch)
+    monkeypatch.setattr(rocm_device.sys, "platform", "win32")
+    monkeypatch.setenv("USERPROFILE", r"C:\Users\张三")
+    monkeypatch.setenv("LOCALAPPDATA", r"C:\Users\张三\AppData\Local")
+    monkeypatch.setenv("APPDATA", r"C:\Users\张三\AppData\Roaming")
+    monkeypatch.delenv("HOME", raising=False)
+    monkeypatch.delenv("PUBLIC", raising=False)
+    monkeypatch.delenv("ProgramData", raising=False)
+    monkeypatch.delenv("SystemDrive", raising=False)
+
+    ascii_app = tmp_path / "mtu_app"
+    ascii_app.mkdir()
+    public_dir = tmp_path / "public_root"
+    public_dir.mkdir()
+    monkeypatch.setenv("PUBLIC", str(public_dir))
+
+    # 1) Pure-ASCII app_dir takes priority when tmp_path itself is ASCII
+    if str(ascii_app).isascii():
+        applied = rocm_device.configure_windows_miopen_ascii_cache(app_dir=str(ascii_app))
+        assert applied is not None
+        expected_base = os.path.abspath(str(ascii_app / "logs" / "miopen_cache"))
+        assert os.environ["MIOPEN_USER_DB_PATH"] == os.path.join(expected_base, "db")
+        assert os.environ["MIOPEN_CUSTOM_CACHE_DIR"] == os.path.join(expected_base, "cache")
+        assert os.path.isdir(os.environ["MIOPEN_USER_DB_PATH"])
+        assert os.path.isdir(os.environ["MIOPEN_CUSTOM_CACHE_DIR"])
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert "redirected MIOpen cache" in captured.err
+
+    # 2) Non-ASCII app_dir skips to pure-ASCII PUBLIC fallback
+    _clear_rocm_env(monkeypatch)
+    cn_app = tmp_path / "漫画翻译"
+    cn_app.mkdir()
+    if str(public_dir).isascii():
+        applied = rocm_device.configure_windows_miopen_ascii_cache(app_dir=str(cn_app))
+        assert applied is not None
+        expected_pub = os.path.abspath(str(public_dir / "manga-translator-ui" / "miopen_cache"))
+        assert os.environ["MIOPEN_USER_DB_PATH"] == os.path.join(expected_pub, "db")
+        assert os.environ["MIOPEN_CUSTOM_CACHE_DIR"] == os.path.join(expected_pub, "cache")
+
+
+def test_configure_rocm_environment_redirects_miopen_cache_only_on_rocm_and_respects_override(
+    monkeypatch, tmp_path
+):
+    _clear_rocm_env(monkeypatch)
+    monkeypatch.setattr(rocm_device.sys, "platform", "win32")
+    monkeypatch.setenv("USERPROFILE", r"C:\Users\张三")
+    monkeypatch.setenv("LOCALAPPDATA", r"C:\Users\张三\AppData\Local")
+    monkeypatch.setenv("APPDATA", r"C:\Users\张三\AppData\Roaming")
+    monkeypatch.delenv("HOME", raising=False)
+    monkeypatch.delenv("PUBLIC", raising=False)
+    monkeypatch.delenv("ProgramData", raising=False)
+    monkeypatch.delenv("SystemDrive", raising=False)
+
+    empty_env = tmp_path / ".env"
+    empty_env.write_text("", encoding="utf-8")
+    ascii_app = tmp_path / "app_ascii"
+    ascii_app.mkdir()
+    monkeypatch.setattr(rocm_device, "_get_default_app_dir", lambda: str(ascii_app))
+
+    # Non-ROCm must NOT redirect or create directories
+    monkeypatch.setattr(rocm_device, "is_rocm_environment", lambda: False)
+    rocm_device.configure_rocm_environment(force=True, env_path=str(empty_env))
+    assert "MIOPEN_USER_DB_PATH" not in os.environ
+    assert not (ascii_app / "logs" / "miopen_cache").exists()
+
+    # ROCm redirects even when user explicitly set HIP_VISIBLE_DEVICES in .env
+    _clear_rocm_env(monkeypatch)
+    hip_env = tmp_path / ".env.hip"
+    hip_env.write_text("HIP_VISIBLE_DEVICES=1\n", encoding="utf-8")
+    monkeypatch.setattr(rocm_device, "is_rocm_environment", lambda: True)
+    monkeypatch.setattr(rocm_device, "count_system_amd_gpus", lambda: 1)
+    rocm_device.configure_rocm_environment(force=True, env_path=str(hip_env))
+    if str(ascii_app).isascii():
+        assert os.environ["HIP_VISIBLE_DEVICES"] == "1"
+        assert os.environ["MIOPEN_USER_DB_PATH"].endswith(os.path.join("miopen_cache", "db"))
+        assert os.environ["MIOPEN_CUSTOM_CACHE_DIR"].endswith(os.path.join("miopen_cache", "cache"))
+
+    # Explicit user MIOPEN_USER_DB_PATH in .env is never overwritten
+    _clear_rocm_env(monkeypatch)
+    custom_env = tmp_path / ".env.custom"
+    custom_db = str(tmp_path / "my_db")
+    custom_env.write_text(f"MIOPEN_USER_DB_PATH={custom_db}\n", encoding="utf-8")
+    rocm_device.configure_rocm_environment(force=True, env_path=str(custom_env))
+    assert os.environ["MIOPEN_USER_DB_PATH"] == custom_db
+    if str(ascii_app).isascii():
+        assert os.environ["MIOPEN_CUSTOM_CACHE_DIR"].endswith(os.path.join("miopen_cache", "cache"))
+
