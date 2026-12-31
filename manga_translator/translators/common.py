@@ -1430,29 +1430,65 @@ class MTPEAdapter():
         return new_translations
 
 
-def _flatten_prompt_data(data, indent: int = 0) -> str:
+def _flatten_prompt_data(data, indent: int = 0, include_overwrite: bool = True) -> str:
     """Recursively flattens a dictionary or list into a formatted string.
-    
-    Used to convert custom prompt JSON/YAML data into a readable text block
-    for inclusion in system prompts.
+
+    Skips empty strings, None, empty containers, and redundant glossary
+    ``overwrite`` flags to avoid injecting template noise into system prompts.
     """
     prompt_parts = []
     prefix = "  " * indent
 
     if isinstance(data, dict):
+        has_non_overwrite_content = False
+        deferred_overwrite = None
         for key, value in data.items():
-            if isinstance(value, (dict, list)):
-                prompt_parts.append(f"{prefix}- {key}:")
-                prompt_parts.append(_flatten_prompt_data(value, indent + 1))
+            if key == "overwrite" and isinstance(value, bool):
+                if include_overwrite and value is True:
+                    deferred_overwrite = f"{prefix}- {key}: {value}"
+                continue
+            if value is None:
+                continue
+            if isinstance(value, str):
+                if not value.strip():
+                    continue
+                prompt_parts.append(f"{prefix}- {key}: {value}")
+                has_non_overwrite_content = True
+            elif isinstance(value, (dict, list)):
+                nested = _flatten_prompt_data(
+                    value,
+                    indent + 1,
+                    include_overwrite=include_overwrite,
+                )
+                if nested:
+                    prompt_parts.append(f"{prefix}- {key}:")
+                    prompt_parts.append(nested)
+                    has_non_overwrite_content = True
             else:
                 prompt_parts.append(f"{prefix}- {key}: {value}")
+                has_non_overwrite_content = True
+
+        if has_non_overwrite_content and deferred_overwrite is not None:
+            prompt_parts.append(deferred_overwrite)
     elif isinstance(data, list):
         for item in data:
-            if isinstance(item, (dict, list)):
-                prompt_parts.append(_flatten_prompt_data(item, indent + 1))
+            if item is None:
+                continue
+            if isinstance(item, str):
+                if not item.strip():
+                    continue
+                prompt_parts.append(f"{prefix}- {item}")
+            elif isinstance(item, (dict, list)):
+                nested = _flatten_prompt_data(
+                    item,
+                    indent + 1,
+                    include_overwrite=include_overwrite,
+                )
+                if nested:
+                    prompt_parts.append(nested)
             else:
                 prompt_parts.append(f"{prefix}- {item}")
-    
+
     return "\n".join(prompt_parts)
 
 
@@ -1899,7 +1935,10 @@ class CommonTranslator(InfererModule):
         # --- 处理自定义提示词 ---
         custom_prompt_str = ""
         if custom_prompt_json:
-            custom_prompt_str = _flatten_prompt_data(custom_prompt_json)
+            custom_prompt_str = _flatten_prompt_data(
+                custom_prompt_json,
+                include_overwrite=extract_glossary,
+            )
 
         # --- 处理断句提示词 ---
         line_break_prompt_str = ""

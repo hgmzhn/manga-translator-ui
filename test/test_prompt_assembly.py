@@ -1,4 +1,8 @@
-from manga_translator.translators.common import VALID_LANGUAGES, CommonTranslator
+from manga_translator.translators.common import (
+    VALID_LANGUAGES,
+    CommonTranslator,
+    _flatten_prompt_data,
+)
 
 
 class _DummyTranslator(CommonTranslator):
@@ -113,4 +117,85 @@ def test_hq_user_prompt_single_image_uses_singular_header():
     assert "The attached image has numbered colored boxes" in prompt
     assert "- Image 1: ID 1 (1 region)" in prompt
     assert prompt.count("こんにちは") == 1
+
+
+def test_flatten_prompt_data_prunes_empty_fields_and_redundant_overwrite():
+    blank_template = {
+        "system_prompt": "",
+        "glossary": {
+            "Person": [
+                {
+                    "original": "",
+                    "aliases": [
+                        {
+                            "original": "",
+                            "translations": [{"text": "", "condition": ""}],
+                        }
+                    ],
+                    "description": "",
+                    "overwrite": False,
+                }
+            ],
+            "Location": [],
+            "Org": [],
+        },
+    }
+    assert _flatten_prompt_data(blank_template, include_overwrite=False) == ""
+    assert _flatten_prompt_data(blank_template, include_overwrite=True) == ""
+
+    translator = _DummyTranslator()
+    prompt_from_blank = translator._build_system_prompt(
+        "JPN",
+        "CHS",
+        custom_prompt_json=blank_template,
+        extract_glossary=False,
+    )
+    assert "**USER CUSTOM INSTRUCTIONS & GLOSSARY:**" not in prompt_from_blank
+
+    populated = {
+        "system_prompt": "  ",
+        "glossary": {
+            "Person": [
+                {
+                    "original": "Artoria",
+                    "aliases": [
+                        {
+                            "original": "Artoria",
+                            "translations": [{"text": "阿尔托莉雅", "condition": ""}],
+                        }
+                    ],
+                    "description": "",
+                    "overwrite": True,
+                },
+                {
+                    "original": "Iris",
+                    "aliases": [
+                        {
+                            "original": "Iris",
+                            "translations": [{"text": "伊莉丝", "condition": "formal"}],
+                        }
+                    ],
+                    "description": "",
+                    "overwrite": False,
+                },
+            ],
+            "Location": [],
+        },
+    }
+
+    flat_no_extract = _flatten_prompt_data(populated, include_overwrite=False)
+    assert "阿尔托莉雅" in flat_no_extract
+    assert "伊莉丝" in flat_no_extract
+    assert "condition: formal" in flat_no_extract
+    assert "Location" not in flat_no_extract
+    assert "description" not in flat_no_extract
+    assert "system_prompt" not in flat_no_extract
+    assert "overwrite" not in flat_no_extract
+
+    flat_with_extract = _flatten_prompt_data(populated, include_overwrite=True)
+    assert "overwrite: True" in flat_with_extract
+    assert "overwrite: False" not in flat_with_extract
+    assert "Location" not in flat_with_extract
+    assert "description" not in flat_with_extract
+
 
