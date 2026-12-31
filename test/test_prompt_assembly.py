@@ -171,11 +171,11 @@ def test_flatten_prompt_data_prunes_empty_fields_and_redundant_overwrite():
                     "overwrite": True,
                 },
                 {
-                    "original": "Iris",
+                    "original": "Bob",
                     "aliases": [
                         {
-                            "original": "Iris",
-                            "translations": [{"text": "伊莉丝", "condition": "formal"}],
+                            "original": "Bob",
+                            "translations": [{"text": "鲍勃", "condition": "formal"}],
                         }
                     ],
                     "description": "",
@@ -188,7 +188,7 @@ def test_flatten_prompt_data_prunes_empty_fields_and_redundant_overwrite():
 
     flat_no_extract = _flatten_prompt_data(populated, include_overwrite=False)
     assert "阿尔托莉雅" in flat_no_extract
-    assert "伊莉丝" in flat_no_extract
+    assert "鲍勃" in flat_no_extract
     assert "condition: formal" in flat_no_extract
     assert "Location" not in flat_no_extract
     assert "description" not in flat_no_extract
@@ -223,6 +223,4 @@ def test_build_prev_context_aligns_new_terms_schema_when_extract_glossary_enable
         "translations": [{"id": 1, "translation": "早安"}],
         "new_terms": [],
     }
-
-
 
