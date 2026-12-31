@@ -4399,7 +4399,14 @@ class MangaTranslator:
                 return True
         return False
 
-    def _build_prev_context(self, use_original_text=False, current_page_index=None, batch_index=None, batch_original_texts=None):
+    def _build_prev_context(
+        self,
+        use_original_text=False,
+        current_page_index=None,
+        batch_index=None,
+        batch_original_texts=None,
+        include_new_terms=False,
+    ):
         """
         跳过句子数为0的页面，取最近 context_size 个非空页面，构造成历史多轮对话：
         - user: 过去发送给 AI 的文本请求（不附带图片）
@@ -4412,6 +4419,7 @@ class MangaTranslator:
             current_page_index: 当前页面索引，用于确定上下文范围
             batch_index: 当前页面在批次中的索引（当前未使用）
             batch_original_texts: 当前批次的原文数据（当前未使用）
+            include_new_terms: 开启自动术语提取时在历史 assistant JSON 中补充 new_terms 字段以对齐输出 schema
         """
         if self.context_size <= 0:
             return ""
@@ -4473,6 +4481,8 @@ class MangaTranslator:
                     for index, entry in enumerate(page_entries)
                 ]
             }
+            if include_new_terms:
+                output_data["new_terms"] = []
             user_prompt = (
                 "Please translate the following manga text regions:\n\n"
                 "All texts to translate (JSON Array):\n"
@@ -6907,11 +6917,15 @@ class MangaTranslator:
                 logger.info(f"Context-aware translation enabled with {self.context_size} pages of history")
 
             # 构建上下文（简化版，不使用批次内上下文）
+            include_new_terms = bool(getattr(ctx, "custom_prompt_json", None)) and bool(
+                getattr(config.translator, "extract_glossary", False)
+            )
             prev_ctx = self._build_prev_context(
                 use_original_text=False,  # 始终使用翻译结果作为上下文
                 current_page_index=page_index,
                 batch_index=None,  # 不使用批次内上下文
-                batch_original_texts=None
+                batch_original_texts=None,
+                include_new_terms=include_new_terms,
             )
             translator.set_prev_context(prev_ctx)
 

@@ -1430,29 +1430,65 @@ class MTPEAdapter():
         return new_translations
 
 
-def _flatten_prompt_data(data, indent: int = 0) -> str:
+def _flatten_prompt_data(data, indent: int = 0, include_overwrite: bool = True) -> str:
     """Recursively flattens a dictionary or list into a formatted string.
-    
-    Used to convert custom prompt JSON/YAML data into a readable text block
-    for inclusion in system prompts.
+
+    Skips empty strings, None, empty containers, and redundant glossary
+    ``overwrite`` flags to avoid injecting template noise into system prompts.
     """
     prompt_parts = []
     prefix = "  " * indent
 
     if isinstance(data, dict):
+        has_non_overwrite_content = False
+        deferred_overwrite = None
         for key, value in data.items():
-            if isinstance(value, (dict, list)):
-                prompt_parts.append(f"{prefix}- {key}:")
-                prompt_parts.append(_flatten_prompt_data(value, indent + 1))
+            if key == "overwrite" and isinstance(value, bool):
+                if include_overwrite and value is True:
+                    deferred_overwrite = f"{prefix}- {key}: {value}"
+                continue
+            if value is None:
+                continue
+            if isinstance(value, str):
+                if not value.strip():
+                    continue
+                prompt_parts.append(f"{prefix}- {key}: {value}")
+                has_non_overwrite_content = True
+            elif isinstance(value, (dict, list)):
+                nested = _flatten_prompt_data(
+                    value,
+                    indent + 1,
+                    include_overwrite=include_overwrite,
+                )
+                if nested:
+                    prompt_parts.append(f"{prefix}- {key}:")
+                    prompt_parts.append(nested)
+                    has_non_overwrite_content = True
             else:
                 prompt_parts.append(f"{prefix}- {key}: {value}")
+                has_non_overwrite_content = True
+
+        if has_non_overwrite_content and deferred_overwrite is not None:
+            prompt_parts.append(deferred_overwrite)
     elif isinstance(data, list):
         for item in data:
-            if isinstance(item, (dict, list)):
-                prompt_parts.append(_flatten_prompt_data(item, indent + 1))
+            if item is None:
+                continue
+            if isinstance(item, str):
+                if not item.strip():
+                    continue
+                prompt_parts.append(f"{prefix}- {item}")
+            elif isinstance(item, (dict, list)):
+                nested = _flatten_prompt_data(
+                    item,
+                    indent + 1,
+                    include_overwrite=include_overwrite,
+                )
+                if nested:
+                    prompt_parts.append(nested)
             else:
                 prompt_parts.append(f"{prefix}- {item}")
-    
+
     return "\n".join(prompt_parts)
 
 
@@ -1795,6 +1831,18 @@ class CommonTranslator(InfererModule):
             messages.append({"role": "model", "parts": [{"text": turn["assistant"]}]})
         return messages
 
+    def _format_custom_prompt_section(self, custom_prompt_str: str) -> str:
+        """包装用户自定义提示词与术语表段，置于静态系统提示之后以最大化前缀缓存命中。"""
+        body = (custom_prompt_str or "").strip()
+        if not body:
+            return ""
+        return (
+            "**USER CUSTOM INSTRUCTIONS & GLOSSARY:**\n"
+            "Follow these user-defined style preferences and glossary entries "
+            "without violating the required JSON output format above.\n\n"
+            f"{body}"
+        )
+
     def _build_system_prompt_prefix(
         self,
         line_break_prompt_str: str,
@@ -1802,54 +1850,63 @@ class CommonTranslator(InfererModule):
         retry_attempt: int = 0,
         retry_reason: str = "",
     ) -> str:
-        """构建系统提示词前缀：[重试提示] → [断句提示] → [自定义提示]"""
-        prompt_prefix = ""
-
-        if retry_attempt > 0:
-            prompt_prefix += self._get_retry_hint(retry_attempt, retry_reason) + "\n"
-
-        if line_break_prompt_str:
-            prompt_prefix += f"{line_break_prompt_str}\n\n---\n\n"
-
-        if custom_prompt_str:
-            prompt_prefix += f"{custom_prompt_str}\n\n---\n\n"
-
-        return prompt_prefix
+        """保留兼容的旧辅助方法；系统提示词不再注入重试前缀以免击穿前缀缓存。"""
+        sections = [s for s in (line_break_prompt_str, custom_prompt_str) if s]
+        if not sections:
+            return ""
+        return "\n\n---\n\n".join(sections) + "\n\n---\n\n"
 
     def _build_system_prompt_without_glossary(
         self,
-        prompt_prefix: str,
         base_prompt: str,
         target_lang_full: str,
+        line_break_prompt_str: str = "",
+        custom_prompt_str: str = "",
     ) -> str:
-        """普通翻译模式：基础系统提示 + 标准 translations 输出格式。"""
-        final_prompt = prompt_prefix + base_prompt
+        """普通翻译模式：[基础系统提示] → [断句提示] → [标准输出格式] → [自定义提示与术语表]。"""
+        sections = [base_prompt]
+        if line_break_prompt_str:
+            sections.append(line_break_prompt_str)
+
         output_format_prompt = get_system_prompt_hq_format_prompt(target_lang_full, extract_glossary=False)
         if output_format_prompt:
-            final_prompt += "\n\n---\n\n" + output_format_prompt
+            sections.append(output_format_prompt)
         else:
             self.logger.info("Automatic term extraction is disabled, but no standard output format prompt was loaded.")
-        return final_prompt
+
+        custom_section = self._format_custom_prompt_section(custom_prompt_str)
+        if custom_section:
+            sections.append(custom_section)
+
+        return "\n\n---\n\n".join(sections)
 
     def _build_system_prompt_with_glossary(
         self,
-        prompt_prefix: str,
         base_prompt: str,
         target_lang_full: str,
+        line_break_prompt_str: str = "",
+        custom_prompt_str: str = "",
     ) -> str:
-        """术语提取模式：基础系统提示 + 术语提取规则 + 扩展输出格式。"""
-        final_prompt = prompt_prefix + base_prompt
+        """术语提取模式：[基础系统提示] → [断句提示] → [术语提取规则] → [扩展输出格式] → [自定义提示与术语表]。"""
+        sections = [base_prompt]
+        if line_break_prompt_str:
+            sections.append(line_break_prompt_str)
+
         extraction_prompt = get_glossary_extraction_prompt(target_lang_full)
         output_format_prompt = get_system_prompt_hq_format_prompt(target_lang_full, extract_glossary=True)
         glossary_sections = [p for p in (extraction_prompt, output_format_prompt) if p]
 
         if glossary_sections:
-            final_prompt += "\n\n---\n\n" + "\n\n---\n\n".join(glossary_sections)
+            sections.extend(glossary_sections)
             self.logger.info("Automatic term extraction is enabled; using the system prompt with the new_terms output format.")
         else:
             self.logger.info("Automatic term extraction is enabled, but no supplemental term extraction prompt was loaded.")
 
-        return final_prompt
+        custom_section = self._format_custom_prompt_section(custom_prompt_str)
+        if custom_section:
+            sections.append(custom_section)
+
+        return "\n\n---\n\n".join(sections)
 
     def _build_system_prompt(
         self,
@@ -1864,18 +1921,24 @@ class CommonTranslator(InfererModule):
         """
         构建完整的系统提示词（统一实现，所有翻译器共享）。
 
+        静态段在前、动态段在后，且不在系统提示词中注入重试提示（重试提示仅放 User Prompt），
+        避免重试或自动术语表增量更新击穿 LLM 前缀缓存（Prompt Cache）：
+
         不开启自动术语提取时：
-        [重试提示] → [断句提示] → [自定义提示] → [基础系统提示] → [标准输出格式]
+        [基础系统提示] → [断句提示] → [标准输出格式] → [自定义提示与术语表]
 
         开启自动术语提取时：
-        [重试提示] → [断句提示] → [自定义提示] → [基础系统提示] → [术语提取规则] → [扩展输出格式]
+        [基础系统提示] → [断句提示] → [术语提取规则] → [扩展输出格式] → [自定义提示与术语表]
         """
         target_lang_full = VALID_LANGUAGES.get(target_lang, target_lang)
 
         # --- 处理自定义提示词 ---
         custom_prompt_str = ""
         if custom_prompt_json:
-            custom_prompt_str = _flatten_prompt_data(custom_prompt_json)
+            custom_prompt_str = _flatten_prompt_data(
+                custom_prompt_json,
+                include_overwrite=extract_glossary,
+            )
 
         # --- 处理断句提示词 ---
         line_break_prompt_str = ""
@@ -1899,25 +1962,33 @@ class CommonTranslator(InfererModule):
         if custom_prompt_str:
             custom_prompt_str = custom_prompt_str.replace("{{{target_lang}}}", target_lang_full)
 
-        prompt_prefix = self._build_system_prompt_prefix(
-            line_break_prompt_str=line_break_prompt_str,
-            custom_prompt_str=custom_prompt_str,
-            retry_attempt=retry_attempt,
-            retry_reason=retry_reason,
-        )
-
         if extract_glossary:
             return self._build_system_prompt_with_glossary(
-                prompt_prefix=prompt_prefix,
                 base_prompt=base_prompt,
                 target_lang_full=target_lang_full,
+                line_break_prompt_str=line_break_prompt_str,
+                custom_prompt_str=custom_prompt_str,
             )
 
         return self._build_system_prompt_without_glossary(
-            prompt_prefix=prompt_prefix,
             base_prompt=base_prompt,
             target_lang_full=target_lang_full,
+            line_break_prompt_str=line_break_prompt_str,
+            custom_prompt_str=custom_prompt_str,
         )
+
+    @staticmethod
+    def _format_image_id_summary(ids: List[int]) -> str:
+        """将单张图片包含的文本 ID 列表压缩为紧凑摘要，避免重复输出全文。"""
+        count = len(ids)
+        if count == 0:
+            return "none (0 regions)"
+        if count == 1:
+            return f"ID {ids[0]} (1 region)"
+        if all(isinstance(x, int) for x in ids) and ids == list(range(ids[0], ids[0] + count)):
+            return f"IDs {ids[0]}-{ids[-1]} ({count} regions)"
+        joined = ", ".join(str(x) for x in ids)
+        return f"IDs {joined} ({count} regions)"
 
     def _build_unified_user_prompt(self, batch_data: List[Dict], ctx=None, prev_context: str = "", retry_attempt: int = 0, retry_reason: str = "", is_image_mode: bool = True) -> str:
         """
@@ -1942,34 +2013,14 @@ class CommonTranslator(InfererModule):
         if ctx and hasattr(ctx, 'config') and ctx.config and hasattr(ctx.config, 'render'):
             enable_ai_break = getattr(ctx.config.render, 'disable_auto_wrap', False)
 
-        prompt = ""
-
-        # 添加重试提示到最前面（如果是重试）
-        if retry_attempt > 0:
-            prompt += self._get_retry_hint(retry_attempt, retry_reason) + "\n"
-
-        if is_image_mode:
-            prompt += "Please translate the following manga text regions. I'm providing multiple images with their text regions in reading order:\n\n"
-            # 添加图片信息
-            for i, data in enumerate(batch_data):
-                prompt += f"=== Image {i+1} ===\n"
-                prompt += f"Text regions ({len(data['original_texts'])} regions):\n"
-                text_order = data.get('text_order', [])
-                for j, text in enumerate(data['original_texts']):
-                    if text is not None:
-                        display_id = text_order[j] if j < len(text_order) else (j + 1)
-                        prompt += f"  {display_id}. {text}\n"
-                prompt += "\n"
-        else:
-            prompt += "Please translate the following manga text regions:\n\n"
-
-        prompt += "All texts to translate (JSON Array):\n"
         input_data = []
+        image_id_groups: List[List[int]] = []
         text_index = 1
         for img_idx, data in enumerate(batch_data):
             # 获取 text_regions 用于 AI 断句
             text_regions = data.get('text_regions', [])
             text_order = data.get('text_order', [])
+            current_img_ids: List[int] = []
             
             for region_idx, text in enumerate(data['original_texts']):
                 # 跳过 None 值
@@ -2001,8 +2052,29 @@ class CommonTranslator(InfererModule):
                     item["original_region_count"] = region_count
                 
                 input_data.append(item)
+                current_img_ids.append(item_id)
                 text_index += 1
 
+            image_id_groups.append(current_img_ids)
+
+        prompt = ""
+
+        # 添加重试提示到最前面（如果是重试）
+        if retry_attempt > 0:
+            prompt += self._get_retry_hint(retry_attempt, retry_reason) + "\n"
+
+        if is_image_mode:
+            if len(batch_data) == 1:
+                prompt += 'Please translate the following manga text regions. The attached image has numbered colored boxes matching each JSON "id":\n'
+            else:
+                prompt += 'Please translate the following manga text regions. The attached images have numbered colored boxes matching each JSON "id" in reading order:\n'
+            for i, ids in enumerate(image_id_groups):
+                prompt += f"- Image {i+1}: {self._format_image_id_summary(ids)}\n"
+            prompt += "\n"
+        else:
+            prompt += "Please translate the following manga text regions:\n\n"
+
+        prompt += "All texts to translate (JSON Array):\n"
         prompt += json.dumps(input_data, ensure_ascii=False, indent=2)
         prompt += "\n\nCRITICAL: Provide translations in the exact same order as the input array. Follow the OUTPUT FORMAT specified in the System Prompt."
 
