@@ -22,7 +22,7 @@ lastUpdated: true
 3. 点击“跳转”列进入对应设置页的参数小节；没有独立显式锚点的参数行跳转到页面本身。
 4. 默认值、依赖、消费者和运行机理一律以跳转后的设置页正文为准，这里不展开。
 
-本页聚焦设置页的可见参数行。`settings_tab_layout.json` 有 110 个条目，其中 109 个渲染为可见参数；剩余的 `render.font_color` 因发行默认值为 `null` 且没有对应控件分支而不渲染。界面语言、主题、系统代理、更新检查和自动检查更新开关属于“关于应用”页面，不是设置页参数行。以下内容不属于本页：API 管理页的凭据、地址、模型、候选槽与轮询策略，编辑器属性面板参数，提示词列表与批量管理方案，以及十一种工作流的完整处理步骤。
+本页聚焦设置页的可见参数行。`settings_tab_layout.json` 有 117 个条目，其中 116 个渲染为可见参数；剩余的 `render.font_color` 因发行默认值为 `null` 且没有对应控件分支而不渲染。界面语言、主题、系统代理、更新检查和自动检查更新开关属于“关于应用”页面，不是设置页参数行。以下内容不属于本页：API 管理页的凭据、地址、模型、候选槽与轮询策略，编辑器属性面板参数，提示词列表与批量管理方案，以及十一种工作流的完整处理步骤。
 
 ## 设置页与页签 {#settings-tabs}
 
@@ -31,14 +31,14 @@ lastUpdated: true
 | 布局标题 / UI 调用 key | English 实际值 | 简体中文实际值 | 可见参数数 | 对应页面 |
 | --- | --- | --- | ---: | --- |
 | `General` | General | 通用 | 17 | [通用与应用设置](../desktop/settings/general-and-app.md)、[CLI、批量与输出](../desktop/settings/cli-batch-and-output.md) |
-| `OCR` | OCR | 文字识别 | 17 | [OCR、过滤与文本行合并](../desktop/settings/ocr-filter-and-merge.md) |
+| `OCR` | OCR | 文字识别 | 18 | [OCR、过滤与文本行合并](../desktop/settings/ocr-filter-and-merge.md) |
 | `Detection` | Detection | 检测 | 13 | [检测](../desktop/settings/detection.md) |
 | `Translation` | Translation | 翻译 | 11 | [翻译设置](../desktop/settings/translation.md) |
 | `Inpainting` | Inpainting | 修复 | 12 | [蒙版与图像修复](../desktop/settings/mask-and-inpainting.md) |
-| `Typesetting` | Typesetting | 排版 | 32 | [排版与渲染](../desktop/settings/typesetting-and-rendering.md) |
+| `Typesetting` | Typesetting | 排版 | 33 | [排版与渲染](../desktop/settings/typesetting-and-rendering.md) |
 | `Mode Specific` | Mode Specific | 模式相关 | 12 | [模式专用工作流与模板对齐](../desktop/settings/mode-specific.md)、[超分与上色](../desktop/settings/upscale-and-colorization.md) |
 
-七个页签合计 114 个可见参数行。
+七个页签合计 116 个可见参数行。
 
 ## 参数索引 {#parameter-index}
 
@@ -70,7 +70,7 @@ lastUpdated: true
 
 ### 文字识别 {#tab-ocr}
 
-本页签 17 个参数的说明见[OCR、过滤与文本行合并](../desktop/settings/ocr-filter-and-merge.md)。
+本页签 18 个参数的说明见[OCR、过滤与文本行合并](../desktop/settings/ocr-filter-and-merge.md)。
 
 | 存储值 | English 实际值 | 简体中文实际值 | 跳转 |
 | --- | --- | --- | --- |
@@ -87,6 +87,7 @@ lastUpdated: true
 | `ocr.merge_special_require_full_wrap` | Require Full Wrap In Special Pre-Merge | 模型辅助合并 | [#special-pre-merge](../desktop/settings/ocr-filter-and-merge.md#special-pre-merge) |
 | `ocr.model_bubble_overlap_threshold` | Model Bubble Overlap Threshold | 模型气泡重叠阈值 | [#model-bubble-filter](../desktop/settings/ocr-filter-and-merge.md#model-bubble-filter) |
 | `filter_text_enabled` | Enable Filter List | 启用过滤列表 | [#filter-text-enabled](../desktop/settings/ocr-filter-and-merge.md#filter-text-enabled) |
+| `ocr.text_color_mode` | Text Color Estimation | 文字取色方式 | [#ocr-text-color-mode](../desktop/settings/ocr-filter-and-merge.md#ocr-text-color-mode) |
 | `ocr.prob` | Text Region Min Probability | 文本区域最低概率 (prob) | [#ocr-prob](../desktop/settings/ocr-filter-and-merge.md#ocr-prob) |
 | `ocr.merge_gamma` | Merge Distance Tolerance | 合并-距离容忍度 | [#merge-tolerances](../desktop/settings/ocr-filter-and-merge.md#merge-tolerances) |
 | `ocr.merge_sigma` | Merge Outlier Tolerance | 合并-离群容忍度 | [#merge-tolerances](../desktop/settings/ocr-filter-and-merge.md#merge-tolerances) |
@@ -151,7 +152,7 @@ lastUpdated: true
 
 ### 排版 {#tab-typesetting}
 
-本页签 32 个参数的说明见[排版与渲染](../desktop/settings/typesetting-and-rendering.md)。该页参数小节没有独立显式锚点，全部跳转到页面本身。
+本页签 33 个参数的说明见[排版与渲染](../desktop/settings/typesetting-and-rendering.md)。该页参数小节没有独立显式锚点，全部跳转到页面本身。
 
 | 存储值 | English 实际值 | 简体中文实际值 | 跳转 |
 | --- | --- | --- | --- |
@@ -169,6 +170,7 @@ lastUpdated: true
 | `render.optimize_line_breaks` | AI Line Break Auto Enlarge | AI断句自动扩大文字 | [页面](../desktop/settings/typesetting-and-rendering.md) |
 | `render.strict_smart_scaling` | Don't Expand Box on Auto Enlarge | AI断句自动扩大文字下不扩大文本框 | [页面](../desktop/settings/typesetting-and-rendering.md) |
 | `render.balloon_fill_mask_layout` | Bubble Mask Layout | 气泡蒙版排版 | [页面](../desktop/settings/typesetting-and-rendering.md) |
+| `render.page_font_consistency` | Page Font Size Consistency | 页级字号一致性 | [页面](../desktop/settings/typesetting-and-rendering.md) |
 | `render.check_br_and_retry` | AI Line Break Check | AI断句检查 | [页面](../desktop/settings/typesetting-and-rendering.md) |
 | `render.stroke_width` | Stroke Width Ratio | 描边宽度比例 | [页面](../desktop/settings/typesetting-and-rendering.md) |
 | `render.disable_font_border` | Disable Font Border | 禁用字体边框 | [页面](../desktop/settings/typesetting-and-rendering.md) |

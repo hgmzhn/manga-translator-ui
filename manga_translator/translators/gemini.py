@@ -553,6 +553,8 @@ class GeminiTranslator(CommonTranslator):
                     self.logger.warning(f"[{log_attempt}] {retry_reason}. Retrying...")
                     self.logger.warning(f"Expected texts: {texts}")
                     self.logger.warning(f"Got translations: {translations}")
+                    raw_preview = repr(result_text[:300]) + ("..." if len(result_text) > 300 else "")
+                    self.logger.warning(f"Raw response preview: {raw_preview}")
                     
                     # 记录错误以便在达到最大尝试次数时显示
                     last_exception = Exception(f"Translation count mismatch: expected {len(texts)}, got {len(translations)}")

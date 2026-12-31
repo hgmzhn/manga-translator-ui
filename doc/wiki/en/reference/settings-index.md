@@ -22,7 +22,7 @@ Follow this order:
 3. Use the “Jump to” link to open the parameter section on the settings page; rows without a dedicated explicit anchor link to the page itself.
 4. Defaults, dependencies, consumers, and runtime behavior always come from the settings page you land on; this guide does not expand them.
 
-This guide focuses on the visible parameter rows of the settings page. `settings_tab_layout.json` has 110 entries, of which 109 render as visible parameters; the remaining one (`render.font_color`) is not rendered because its release default is `null` and it has no control branch. Interface language, theme, system proxy, update checks, and the automatic-update preference belong to About Application and are not settings-page parameter rows. The following are out of scope: API-management credentials, addresses, models, slots, and rotation strategies; editor property-panel parameters; prompt lists and batch-management schemes; and the full processing steps of the eleven workflows.
+This guide focuses on the visible parameter rows of the settings page. `settings_tab_layout.json` has 117 entries, of which 116 render as visible parameters; the remaining one (`render.font_color`) is not rendered because its release default is `null` and it has no control branch. Interface language, theme, system proxy, update checks, and the automatic-update preference belong to About Application and are not settings-page parameter rows. The following are out of scope: API-management credentials, addresses, models, slots, and rotation strategies; editor property-panel parameters; prompt lists and batch-management schemes; and the full processing steps of the eleven workflows.
 
 ## Settings tabs and pages {#settings-tabs}
 
@@ -31,14 +31,14 @@ The settings page groups parameters by the left-side tabs; tab titles come from 
 | Layout title / UI call key | English actual value | Simplified Chinese actual value | Visible parameter count | Page |
 | --- | --- | --- | ---: | --- |
 | `General` | General | 通用 | 17 | [General and Application Settings](../desktop/settings/general-and-app.md), [CLI, Batch, and Output](../desktop/settings/cli-batch-and-output.md) |
-| `OCR` | OCR | 文字识别 | 17 | [OCR, Filtering, and Text-Line Merging](../desktop/settings/ocr-filter-and-merge.md) |
+| `OCR` | OCR | 文字识别 | 18 | [OCR, Filtering, and Text-Line Merging](../desktop/settings/ocr-filter-and-merge.md) |
 | `Detection` | Detection | 检测 | 13 | [Detection](../desktop/settings/detection.md) |
 | `Translation` | Translation | 翻译 | 11 | [Translation settings](../desktop/settings/translation.md) |
 | `Inpainting` | Inpainting | 修复 | 12 | [Mask And Inpainting](../desktop/settings/mask-and-inpainting.md) |
-| `Typesetting` | Typesetting | 排版 | 32 | [Typesetting and Rendering](../desktop/settings/typesetting-and-rendering.md) |
+| `Typesetting` | Typesetting | 排版 | 33 | [Typesetting and Rendering](../desktop/settings/typesetting-and-rendering.md) |
 | `Mode Specific` | Mode Specific | 模式相关 | 12 | [Mode-Specific Workflows and Template Alignment](../desktop/settings/mode-specific.md), [Upscale and Colorization](../desktop/settings/upscale-and-colorization.md) |
 
-The seven tabs total 114 visible parameter rows.
+The seven tabs total 116 visible parameter rows.
 
 ## Parameter index {#parameter-index}
 
@@ -70,7 +70,7 @@ The 17 parameters of the General tab span two pages: application-level parameter
 
 ### OCR {#tab-ocr}
 
-The 17 parameters of this tab are explained in [OCR, Filtering, and Text-Line Merging](../desktop/settings/ocr-filter-and-merge.md).
+The 18 parameters of this tab are explained in [OCR, Filtering, and Text-Line Merging](../desktop/settings/ocr-filter-and-merge.md).
 
 | Stored value | English actual value | Simplified Chinese actual value | Jump to |
 | --- | --- | --- | --- |
@@ -87,6 +87,7 @@ The 17 parameters of this tab are explained in [OCR, Filtering, and Text-Line Me
 | `ocr.merge_special_require_full_wrap` | Require Full Wrap In Special Pre-Merge | 模型辅助合并 | [#special-pre-merge](../desktop/settings/ocr-filter-and-merge.md#special-pre-merge) |
 | `ocr.model_bubble_overlap_threshold` | Model Bubble Overlap Threshold | 模型气泡重叠阈值 | [#model-bubble-filter](../desktop/settings/ocr-filter-and-merge.md#model-bubble-filter) |
 | `filter_text_enabled` | Enable Filter List | 启用过滤列表 | [#filter-text-enabled](../desktop/settings/ocr-filter-and-merge.md#filter-text-enabled) |
+| `ocr.text_color_mode` | Text Color Estimation | 文字取色方式 | [#ocr-text-color-mode](../desktop/settings/ocr-filter-and-merge.md#ocr-text-color-mode) |
 | `ocr.prob` | Text Region Min Probability | 文本区域最低概率 (prob) | [#ocr-prob](../desktop/settings/ocr-filter-and-merge.md#ocr-prob) |
 | `ocr.merge_gamma` | Merge Distance Tolerance | 合并-距离容忍度 | [#merge-tolerances](../desktop/settings/ocr-filter-and-merge.md#merge-tolerances) |
 | `ocr.merge_sigma` | Merge Outlier Tolerance | 合并-离群容忍度 | [#merge-tolerances](../desktop/settings/ocr-filter-and-merge.md#merge-tolerances) |
@@ -151,7 +152,7 @@ The 12 parameters of this tab are explained in [Mask And Inpainting](../desktop/
 
 ### Typesetting {#tab-typesetting}
 
-The 32 parameters of this tab are explained in [Typesetting and Rendering](../desktop/settings/typesetting-and-rendering.md). The parameter sections of that page have no dedicated explicit anchors, so all rows link to the page itself.
+The 33 parameters of this tab are explained in [Typesetting and Rendering](../desktop/settings/typesetting-and-rendering.md). The parameter sections of that page have no dedicated explicit anchors, so all rows link to the page itself.
 
 | Stored value | English actual value | Simplified Chinese actual value | Jump to |
 | --- | --- | --- | --- |
@@ -169,6 +170,7 @@ The 32 parameters of this tab are explained in [Typesetting and Rendering](../de
 | `render.optimize_line_breaks` | AI Line Break Auto Enlarge | AI断句自动扩大文字 | [Page](../desktop/settings/typesetting-and-rendering.md) |
 | `render.strict_smart_scaling` | Don't Expand Box on Auto Enlarge | AI断句自动扩大文字下不扩大文本框 | [Page](../desktop/settings/typesetting-and-rendering.md) |
 | `render.balloon_fill_mask_layout` | Bubble Mask Layout | 气泡蒙版排版 | [Page](../desktop/settings/typesetting-and-rendering.md) |
+| `render.page_font_consistency` | Page Font Size Consistency | 页级字号一致性 | [Page](../desktop/settings/typesetting-and-rendering.md) |
 | `render.check_br_and_retry` | AI Line Break Check | AI断句检查 | [Page](../desktop/settings/typesetting-and-rendering.md) |
 | `render.stroke_width` | Stroke Width Ratio | 描边宽度比例 | [Page](../desktop/settings/typesetting-and-rendering.md) |
 | `render.disable_font_border` | Disable Font Border | 禁用字体边框 | [Page](../desktop/settings/typesetting-and-rendering.md) |

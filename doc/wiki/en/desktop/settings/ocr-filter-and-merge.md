@@ -62,6 +62,15 @@ flowchart TD
     F --> G
 ```
 
+#### Text Color Estimation {#ocr-text-color-mode}
+
+The “Text Color Estimation” combo box is under Settings → OCR → Advanced and independently controls how text foreground and outline colors are estimated so OCR engines without native color output still obtain reliable text colors. Default: `image`.
+
+- `image` (Image Analysis, Recommended): computes foreground and outline colors directly from original image pixels with no extra model download, zero VRAM usage, and fast CPU execution; applies to all OCR engines (including `32px`, `48px`, and `48px_ctc`, overriding their native color estimates).
+- `48px` (48px Model, Legacy): predicts colors with the 48px neural model; reuses native colors from `32px`, `48px`, and `48px_ctc` without running twice.
+
+When a fixed font color (`render.font_color`) is configured in Typesetting, explicit colors override the estimated values (setting both foreground and background skips estimation).
+
 #### Text Region Min Probability {#ocr-prob}
 
 “Text Region Min Probability” is a nullable numeric field. Lines below this value are dropped or sent to the hybrid fallback; it controls both hybrid fallback and per-line post-OCR filtering, and it is not the detector’s “Text Threshold”. A high value triggers more fallback and drops more text. Default: `0.1`.
