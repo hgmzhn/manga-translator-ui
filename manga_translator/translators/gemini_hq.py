@@ -45,9 +45,9 @@ def encode_image_for_gemini(image, max_size=1024):
         new_w, new_h = int(w * scale), int(h * scale)
         image = image.resize((new_w, new_h), Image.LANCZOS)
 
-    # 转换为 JPEG bytes
+    # 转换为高质量 JPEG bytes（与 openai_hq 对齐，4:4:4 保留彩框和编号锐度）
     buffer = BytesIO()
-    image.save(buffer, format='JPEG', quality=85)
+    image.save(buffer, format='JPEG', quality=90, subsampling=0)
     image_bytes = buffer.getvalue()
     
     return image_bytes, 'image/jpeg'
