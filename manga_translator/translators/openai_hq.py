@@ -45,9 +45,9 @@ def encode_image_for_openai(image, max_size=1024):
         new_w, new_h = int(w * scale), int(h * scale)
         image = image.resize((new_w, new_h), Image.LANCZOS)
 
-    # 编码为高质量 JPEG base64（与 gemini_hq 对齐，4:4:4 保留彩框和编号锐度）
+    # 编码为base64（使用PNG格式确保质量和兼容性）
     buf = BytesIO()
-    image.save(buf, format="JPEG", quality=90, subsampling=0)
+    image.save(buf, format="PNG")
     return base64.b64encode(buf.getvalue()).decode('utf-8')
 
 
@@ -276,9 +276,9 @@ class OpenAIHighQualityTranslator(CommonTranslator):
                 pass  # 忽略所有清理错误
 
 
-    def _build_user_prompt(self, batch_data: List[Dict], ctx: Any, retry_attempt: int = 0, retry_reason: str = "") -> str:
+    def _build_user_prompt(self, batch_data: List[Dict], ctx: Any, retry_attempt: int = 0, retry_reason: str = "", is_image_mode: bool = True) -> str:
         """构建用户提示词（高质量版）- 使用统一方法，只包含当前待翻译文本"""
-        return self._build_user_prompt_for_hq(batch_data, ctx, "", retry_attempt=retry_attempt, retry_reason=retry_reason)
+        return self._build_user_prompt_for_hq(batch_data, ctx, "", retry_attempt=retry_attempt, retry_reason=retry_reason, is_image_mode=is_image_mode)
     
     def _get_system_prompt(self, source_lang: str, target_lang: str, custom_prompt_json: Dict[str, Any] = None, line_break_prompt_json: Dict[str, Any] = None, retry_attempt: int = 0, retry_reason: str = "", extract_glossary: bool = False) -> str:
         """获取完整的系统提示词（包含断句提示词、自定义提示词和基础系统提示词）"""
@@ -316,7 +316,7 @@ class OpenAIHighQualityTranslator(CommonTranslator):
             base64_img = encode_image_for_openai(image)
             image_contents.append({
                 "type": "image_url",
-                "image_url": {"url": f"data:image/jpeg;base64,{base64_img}"}
+                "image_url": {"url": f"data:image/png;base64,{base64_img}"}
             })
         
         # 初始化重试信息
@@ -364,7 +364,7 @@ class OpenAIHighQualityTranslator(CommonTranslator):
 
             # 构建系统提示词和用户提示词（包含重试信息以避免缓存）
             system_prompt = self._get_system_prompt(source_lang, target_lang, custom_prompt_json=custom_prompt_json, line_break_prompt_json=line_break_prompt_json, retry_attempt=retry_attempt, retry_reason=retry_reason, extract_glossary=extract_glossary)
-            user_prompt = self._build_user_prompt(batch_data, ctx, retry_attempt=retry_attempt, retry_reason=retry_reason)
+            user_prompt = self._build_user_prompt(batch_data, ctx, retry_attempt=retry_attempt, retry_reason=retry_reason, is_image_mode=send_images)
             user_content = [{"type": "text", "text": user_prompt}]
             
             # 降级检查：如果 send_images 为 True，则发送图片

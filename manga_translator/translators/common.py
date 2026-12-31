@@ -1831,18 +1831,6 @@ class CommonTranslator(InfererModule):
             messages.append({"role": "model", "parts": [{"text": turn["assistant"]}]})
         return messages
 
-    def _format_custom_prompt_section(self, custom_prompt_str: str) -> str:
-        """包装用户自定义提示词与术语表段，置于静态系统提示之后以最大化前缀缓存命中。"""
-        body = (custom_prompt_str or "").strip()
-        if not body:
-            return ""
-        return (
-            "**USER CUSTOM INSTRUCTIONS & GLOSSARY:**\n"
-            "Follow these user-defined style preferences and glossary entries "
-            "without violating the required JSON output format above.\n\n"
-            f"{body}"
-        )
-
     def _build_system_prompt_prefix(
         self,
         line_break_prompt_str: str,
@@ -1850,63 +1838,54 @@ class CommonTranslator(InfererModule):
         retry_attempt: int = 0,
         retry_reason: str = "",
     ) -> str:
-        """保留兼容的旧辅助方法；系统提示词不再注入重试前缀以免击穿前缀缓存。"""
-        sections = [s for s in (line_break_prompt_str, custom_prompt_str) if s]
-        if not sections:
-            return ""
-        return "\n\n---\n\n".join(sections) + "\n\n---\n\n"
+        """构建系统提示词前缀：[重试提示] → [断句提示] → [自定义提示]"""
+        prompt_prefix = ""
+
+        if retry_attempt > 0:
+            prompt_prefix += self._get_retry_hint(retry_attempt, retry_reason) + "\n"
+
+        if line_break_prompt_str:
+            prompt_prefix += f"{line_break_prompt_str}\n\n---\n\n"
+
+        if custom_prompt_str:
+            prompt_prefix += f"{custom_prompt_str}\n\n---\n\n"
+
+        return prompt_prefix
 
     def _build_system_prompt_without_glossary(
         self,
+        prompt_prefix: str,
         base_prompt: str,
         target_lang_full: str,
-        line_break_prompt_str: str = "",
-        custom_prompt_str: str = "",
     ) -> str:
-        """普通翻译模式：[基础系统提示] → [断句提示] → [标准输出格式] → [自定义提示与术语表]。"""
-        sections = [base_prompt]
-        if line_break_prompt_str:
-            sections.append(line_break_prompt_str)
-
+        """普通翻译模式：基础系统提示 + 标准 translations 输出格式。"""
+        final_prompt = prompt_prefix + base_prompt
         output_format_prompt = get_system_prompt_hq_format_prompt(target_lang_full, extract_glossary=False)
         if output_format_prompt:
-            sections.append(output_format_prompt)
+            final_prompt += "\n\n---\n\n" + output_format_prompt
         else:
             self.logger.info("Automatic term extraction is disabled, but no standard output format prompt was loaded.")
-
-        custom_section = self._format_custom_prompt_section(custom_prompt_str)
-        if custom_section:
-            sections.append(custom_section)
-
-        return "\n\n---\n\n".join(sections)
+        return final_prompt
 
     def _build_system_prompt_with_glossary(
         self,
+        prompt_prefix: str,
         base_prompt: str,
         target_lang_full: str,
-        line_break_prompt_str: str = "",
-        custom_prompt_str: str = "",
     ) -> str:
-        """术语提取模式：[基础系统提示] → [断句提示] → [术语提取规则] → [扩展输出格式] → [自定义提示与术语表]。"""
-        sections = [base_prompt]
-        if line_break_prompt_str:
-            sections.append(line_break_prompt_str)
-
+        """术语提取模式：基础系统提示 + 术语提取规则 + 扩展输出格式。"""
+        final_prompt = prompt_prefix + base_prompt
         extraction_prompt = get_glossary_extraction_prompt(target_lang_full)
         output_format_prompt = get_system_prompt_hq_format_prompt(target_lang_full, extract_glossary=True)
         glossary_sections = [p for p in (extraction_prompt, output_format_prompt) if p]
 
         if glossary_sections:
-            sections.extend(glossary_sections)
+            final_prompt += "\n\n---\n\n" + "\n\n---\n\n".join(glossary_sections)
             self.logger.info("Automatic term extraction is enabled; using the system prompt with the new_terms output format.")
         else:
             self.logger.info("Automatic term extraction is enabled, but no supplemental term extraction prompt was loaded.")
 
-        custom_section = self._format_custom_prompt_section(custom_prompt_str)
-        if custom_section:
-            sections.append(custom_section)
-
-        return "\n\n---\n\n".join(sections)
+        return final_prompt
 
     def _build_system_prompt(
         self,
@@ -1921,14 +1900,11 @@ class CommonTranslator(InfererModule):
         """
         构建完整的系统提示词（统一实现，所有翻译器共享）。
 
-        静态段在前、动态段在后，且不在系统提示词中注入重试提示（重试提示仅放 User Prompt），
-        避免重试或自动术语表增量更新击穿 LLM 前缀缓存（Prompt Cache）：
-
         不开启自动术语提取时：
-        [基础系统提示] → [断句提示] → [标准输出格式] → [自定义提示与术语表]
+        [重试提示] → [断句提示] → [自定义提示] → [基础系统提示] → [标准输出格式]
 
         开启自动术语提取时：
-        [基础系统提示] → [断句提示] → [术语提取规则] → [扩展输出格式] → [自定义提示与术语表]
+        [重试提示] → [断句提示] → [自定义提示] → [基础系统提示] → [术语提取规则] → [扩展输出格式]
         """
         target_lang_full = VALID_LANGUAGES.get(target_lang, target_lang)
 
@@ -1962,19 +1938,24 @@ class CommonTranslator(InfererModule):
         if custom_prompt_str:
             custom_prompt_str = custom_prompt_str.replace("{{{target_lang}}}", target_lang_full)
 
+        prompt_prefix = self._build_system_prompt_prefix(
+            line_break_prompt_str=line_break_prompt_str,
+            custom_prompt_str=custom_prompt_str,
+            retry_attempt=retry_attempt,
+            retry_reason=retry_reason,
+        )
+
         if extract_glossary:
             return self._build_system_prompt_with_glossary(
+                prompt_prefix=prompt_prefix,
                 base_prompt=base_prompt,
                 target_lang_full=target_lang_full,
-                line_break_prompt_str=line_break_prompt_str,
-                custom_prompt_str=custom_prompt_str,
             )
 
         return self._build_system_prompt_without_glossary(
+            prompt_prefix=prompt_prefix,
             base_prompt=base_prompt,
             target_lang_full=target_lang_full,
-            line_break_prompt_str=line_break_prompt_str,
-            custom_prompt_str=custom_prompt_str,
         )
 
     @staticmethod
@@ -2080,9 +2061,9 @@ class CommonTranslator(InfererModule):
 
         return prompt
 
-    def _build_user_prompt_for_hq(self, batch_data: List, ctx=None, prev_context: str = "", retry_attempt: int = 0, retry_reason: str = "") -> str:
+    def _build_user_prompt_for_hq(self, batch_data: List, ctx=None, prev_context: str = "", retry_attempt: int = 0, retry_reason: str = "", is_image_mode: bool = True) -> str:
         """Alias for backward compatibility (HQ mode)"""
-        return self._build_unified_user_prompt(batch_data, ctx, prev_context, retry_attempt, retry_reason, is_image_mode=True)
+        return self._build_unified_user_prompt(batch_data, ctx, prev_context, retry_attempt, retry_reason, is_image_mode=is_image_mode)
 
     def _build_user_prompt_for_texts(self, texts: List[str], ctx=None, prev_context: str = "", retry_attempt: int = 0, retry_reason: str = "") -> str:
         """Alias for text mode: wraps texts into batch_data"""

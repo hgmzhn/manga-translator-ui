@@ -13,21 +13,12 @@ class _DummyTranslator(CommonTranslator):
         return queries
 
 
-def test_system_prompt_order_and_retry_cache_stability():
+def test_system_prompt_order_and_retry_prefix():
     translator = _DummyTranslator()
     custom_v1 = {
         "system_prompt": "Use corner brackets.",
         "glossary": {
             "Person": [{"original": "Alice", "translation": "爱丽丝"}],
-        },
-    }
-    custom_v2 = {
-        "system_prompt": "Use corner brackets.",
-        "glossary": {
-            "Person": [
-                {"original": "Alice", "translation": "爱丽丝"},
-                {"original": "Bob", "translation": "鲍勃"},
-            ],
         },
     }
     line_break = {"line_break_prompt": "LINE_BREAK_RULE_MARKER"}
@@ -51,32 +42,23 @@ def test_system_prompt_order_and_retry_cache_stability():
         extract_glossary=True,
     )
 
-    # Retry hints must stay out of the system prompt so prefix cache is preserved.
-    assert prompt_0 == prompt_retry
-    assert "Retry" not in prompt_retry
-    assert "count mismatch" not in prompt_retry
+    # Normal requests contain no retry hint; retries prepend it to the system prompt
+    # so models with weaker attention do not repeat the same cached mistake in a loop.
+    assert "count mismatch" not in prompt_0
+    assert prompt_retry.startswith("[This is attempt #2")
+    assert "count mismatch" in prompt_retry
+    assert prompt_retry.endswith(prompt_0)
 
-    # Static sections precede dynamic user prompt / glossary.
-    idx_base = prompt_0.index(f"**TARGET LANGUAGE: {VALID_LANGUAGES['CHS']}**")
+    # Preserve original attention-safe ordering:
+    # [retry] -> [line_break] -> [custom] -> [base] -> [extraction] -> [output_format]
     idx_line_break = prompt_0.index("LINE_BREAK_RULE_MARKER")
+    idx_custom = prompt_0.index("Use corner brackets.")
+    idx_base = prompt_0.index(f"**TARGET LANGUAGE: {VALID_LANGUAGES['CHS']}**")
     idx_extract = prompt_0.index("ADDITIONAL INSTRUCTION (GLOSSARY EXTRACTION)")
     idx_format = prompt_0.index("CRITICAL OUTPUT REQUIREMENTS")
-    idx_custom = prompt_0.index("**USER CUSTOM INSTRUCTIONS & GLOSSARY:**")
-    assert idx_base < idx_line_break < idx_extract < idx_format < idx_custom
+    assert idx_line_break < idx_custom < idx_base < idx_extract < idx_format
 
-    # Adding glossary entries must keep the entire static prefix byte-for-byte identical.
-    prompt_v2 = translator._build_system_prompt(
-        "JPN",
-        "CHS",
-        custom_prompt_json=custom_v2,
-        line_break_prompt_json=line_break,
-        extract_glossary=True,
-    )
-    marker = "**USER CUSTOM INSTRUCTIONS & GLOSSARY:**"
-    assert prompt_0.split(marker)[0] == prompt_v2.split(marker)[0]
-    assert "鲍勃" in prompt_v2.split(marker)[1]
-
-    # Retry hint still lives in the user prompt to bust exact-request response caches.
+    # Retry hint also stays in the user prompt.
     user_retry = translator._build_user_prompt_for_texts(
         ["テスト"],
         retry_attempt=2,
@@ -122,6 +104,19 @@ def test_hq_user_prompt_single_image_uses_singular_header():
     assert prompt.count("こんにちは") == 1
 
 
+def test_hq_user_prompt_text_only_fallback_omits_image_header():
+    translator = _DummyTranslator()
+    prompt = translator._build_user_prompt_for_hq(
+        [{"original_texts": ["こんにちは", "ありがとう"], "text_order": [3, 4]}],
+        is_image_mode=False,
+    )
+    assert "Please translate the following manga text regions:\n\n" in prompt
+    assert "attached image" not in prompt
+    assert "- Image 1:" not in prompt
+    assert '"id": 3' in prompt
+    assert '"id": 4' in prompt
+
+
 def test_flatten_prompt_data_prunes_empty_fields_and_redundant_overwrite():
     blank_template = {
         "system_prompt": "",
@@ -153,7 +148,13 @@ def test_flatten_prompt_data_prunes_empty_fields_and_redundant_overwrite():
         custom_prompt_json=blank_template,
         extract_glossary=False,
     )
-    assert "**USER CUSTOM INSTRUCTIONS & GLOSSARY:**" not in prompt_from_blank
+    prompt_from_none = translator._build_system_prompt(
+        "JPN",
+        "CHS",
+        custom_prompt_json=None,
+        extract_glossary=False,
+    )
+    assert prompt_from_blank == prompt_from_none
 
     populated = {
         "system_prompt": "  ",
