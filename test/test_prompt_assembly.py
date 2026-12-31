@@ -1,3 +1,6 @@
+import json
+
+from manga_translator.manga_translator import MangaTranslator
 from manga_translator.translators.common import (
     VALID_LANGUAGES,
     CommonTranslator,
@@ -197,5 +200,29 @@ def test_flatten_prompt_data_prunes_empty_fields_and_redundant_overwrite():
     assert "overwrite: False" not in flat_with_extract
     assert "Location" not in flat_with_extract
     assert "description" not in flat_with_extract
+
+
+def test_build_prev_context_aligns_new_terms_schema_when_extract_glossary_enabled():
+    mt = object.__new__(MangaTranslator)
+    mt.context_size = 2
+    mt.all_page_translations = [
+        [{"text": "おはよう", "translation": "早安"}],
+    ]
+
+    without_terms_raw = mt._build_prev_context(include_new_terms=False)
+    without_terms_turns = json.loads(without_terms_raw)
+    assert len(without_terms_turns) == 1
+    assert json.loads(without_terms_turns[0]["assistant"]) == {
+        "translations": [{"id": 1, "translation": "早安"}]
+    }
+
+    with_terms_raw = mt._build_prev_context(include_new_terms=True)
+    with_terms_turns = json.loads(with_terms_raw)
+    assert len(with_terms_turns) == 1
+    assert json.loads(with_terms_turns[0]["assistant"]) == {
+        "translations": [{"id": 1, "translation": "早安"}],
+        "new_terms": [],
+    }
+
 
 
