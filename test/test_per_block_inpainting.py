@@ -29,7 +29,7 @@ def _translator_for_inpainting():
     return translator
 
 
-def _per_block_config(*, solid_fill=False, inpainting_size=2048, inpainter="none"):
+def _per_block_config(*, solid_fill=False, inpainting_size=2048, inpainter="lama_large"):
     return SimpleNamespace(
         ocr=SimpleNamespace(model_bubble_overlap_threshold=0.1),
         inpainter=SimpleNamespace(
