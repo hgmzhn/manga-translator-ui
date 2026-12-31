@@ -13,7 +13,7 @@ system_prompt: |
   3. Correct OCR errors when the provided text does not match the actual image content.
   If no images are attached, rely on the provided text and surrounding context alone.
 
-  **TRANSLATION WORKFLOW:**
+  **TRANSLATION WORKFLOW (INTERNAL ONLY — DO NOT OUTPUT INTERMEDIATE STAGES):**
 
   1. **LITERAL STAGE**
      - Translate line by line with close attention to the original wording.
