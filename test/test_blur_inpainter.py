@@ -238,3 +238,64 @@ def test_lightweight_inpainter_blur_cache_key_and_scale(monkeypatch):
         assert seen_radii == [10, 0, 20]
     finally:
         li.shutdown()
+
+
+def test_non_model_inpainters_skip_solid_fill_and_per_block(monkeypatch):
+    import manga_translator.manga_translator as mt_mod
+
+    solid_calls = []
+    per_block_calls = []
+    dispatched = []
+
+    def fail_solid_fill(*_args, **_kwargs):
+        solid_calls.append(True)
+        raise AssertionError("solid_fill_pure_bubbles must be skipped for non-model inpainters")
+
+    async def fail_per_block(*_args, **_kwargs):
+        per_block_calls.append(True)
+        raise AssertionError("per_block_inpainting must be skipped for non-model inpainters")
+
+    async def fake_dispatch_inpainting(inpainter_key, image, mask, *_args, **_kwargs):
+        dispatched.append(inpainter_key)
+        return image.copy()
+
+    monkeypatch.setattr(mt_mod, "solid_fill_pure_bubbles", fail_solid_fill)
+    monkeypatch.setattr(mt_mod, "inpaint_regions_per_block", fail_per_block)
+    monkeypatch.setattr(mt_mod, "dispatch_inpainting", fake_dispatch_inpainting)
+
+    translator = mt_mod.MangaTranslator.__new__(mt_mod.MangaTranslator)
+    translator._check_cancelled = lambda: None
+    translator._get_cuda_memory_snapshot = lambda: None
+    translator._log_cuda_memory_snapshot = lambda *_a, **_kw: None
+    translator._model_usage_timestamps = {}
+    translator.device = "cpu"
+    translator.verbose = False
+
+    dummy_region = type("_R", (), {"xyxy": [16, 16, 32, 32]})()
+
+    for inpainter_mode in (Inpainter.original, Inpainter.none, Inpainter.blur):
+        cfg = Config()
+        cfg.inpainter.inpainter = inpainter_mode
+        cfg.inpainter.solid_fill_pure_bubbles = True
+        cfg.inpainter.per_block_inpainting = True
+        cfg.render.layout_mode = "smart_scaling"
+        cfg.render.center_text_in_bubble = False
+        cfg.ocr.limit_mask_dilation_to_bubble_mask = False
+        cfg.detector.use_yolo_obb = False
+
+        assert translator._should_prime_bubble_cache(cfg) is False
+
+        ctx = Context()
+        ctx.img_rgb = np.zeros((64, 64, 3), dtype=np.uint8)
+        ctx.mask = np.zeros((64, 64), dtype=np.uint8)
+        ctx.mask[16:32, 16:32] = 255
+        ctx.mask_raw = ctx.mask.copy()
+        ctx.text_regions = [dummy_region]
+
+        result = asyncio.run(translator._run_inpainting(cfg, ctx))
+        assert result.shape == (64, 64, 3)
+
+    assert solid_calls == []
+    assert per_block_calls == []
+    assert dispatched == [Inpainter.original, Inpainter.none, Inpainter.blur]
+

@@ -2384,7 +2384,9 @@ class MangaTranslator:
                 bool(getattr(ocr_cfg, 'use_model_bubble_filter', False)) and not translate_from_boxes,
                 bool(getattr(ocr_cfg, 'use_model_bubble_repair_intersection', False)),
                 bool(getattr(ocr_cfg, 'limit_mask_dilation_to_bubble_mask', False)),
-                bool(getattr(inpainter_cfg, 'solid_fill_pure_bubbles', False)),
+                bool(getattr(inpainter_cfg, 'solid_fill_pure_bubbles', False))
+                and getattr(inpainter_cfg, 'inpainter', None)
+                not in (Inpainter.original, Inpainter.none, Inpainter.blur),
                 (
                     not translate_from_boxes
                     and bool(getattr(detector_cfg, 'use_yolo_obb', False))
@@ -4587,10 +4589,18 @@ class MangaTranslator:
         # per_block_inpainting - 按优化蒙版连通块规划分镜内局部裁窗逐块修复
         img_for_inpaint = ctx.img_rgb
         mask_for_inpaint = ctx.mask
-        solid_fill = getattr(config.inpainter, 'solid_fill_pure_bubbles', False)
+        is_non_model_inpainter = config.inpainter.inpainter in (
+            Inpainter.original,
+            Inpainter.none,
+            Inpainter.blur,
+        )
+        solid_fill = (
+            getattr(config.inpainter, 'solid_fill_pure_bubbles', False)
+            and not is_non_model_inpainter
+        )
         per_block = (
             getattr(config.inpainter, 'per_block_inpainting', False)
-            and config.inpainter.inpainter != Inpainter.blur
+            and not is_non_model_inpainter
         )
         text_regions = getattr(ctx, 'text_regions', None) or []
         if (solid_fill and text_regions) or per_block:

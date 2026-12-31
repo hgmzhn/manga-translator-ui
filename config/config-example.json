@@ -84,7 +84,7 @@
     "inpainting_size": 2048,
     "inpainting_precision": "fp32",
     "force_use_torch_inpainting": false,
-    "solid_fill_pure_bubbles": false,
+    "solid_fill_pure_bubbles": true,
     "per_block_inpainting": false,
     "blur_radius": 0,
     "flux2_klein_steps": 20
@@ -99,7 +99,7 @@
     "direction": "auto",
     "uppercase": false,
     "lowercase": false,
-    "font_family": "Arial Unicode MS",
+    "font_family": "Microsoft YaHei UI",
     "outside_bubble_font_family": "",
     "disable_system_fonts": false,
     "display_font_filename": false,

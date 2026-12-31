@@ -70,7 +70,7 @@ Defaults: Keep Dilation Inside Bubble Mask `true`; Expand Bubble Repair Range `f
 
 ### Solid Fill Pure Bubbles
 
-When enabled, the bubble mask identifies text-matched bubbles with near-solid backgrounds, but direct background-color filling is limited to the intersection of the refined repair mask and the bubble mask. Filled pixels are removed from the pending inpainting mask; bubble detection failure or an empty intersection skips this optimization. Default: `false`.
+When enabled, the bubble mask identifies text-matched bubbles with near-solid backgrounds, but direct background-color filling is limited to the intersection of the refined repair mask and the bubble mask. Filled pixels are removed from the pending inpainting mask; bubble detection failure, an empty intersection, or non-model inpainters (`original`, `none`, `blur`) automatically skip this optimization. Default: `true`.
 
 ### Per-Block Inpainting
 
