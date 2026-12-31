@@ -104,6 +104,19 @@ def test_hq_user_prompt_single_image_uses_singular_header():
     assert prompt.count("こんにちは") == 1
 
 
+def test_hq_user_prompt_text_only_fallback_omits_image_header():
+    translator = _DummyTranslator()
+    prompt = translator._build_user_prompt_for_hq(
+        [{"original_texts": ["こんにちは", "ありがとう"], "text_order": [3, 4]}],
+        is_image_mode=False,
+    )
+    assert "Please translate the following manga text regions:\n\n" in prompt
+    assert "attached image" not in prompt
+    assert "- Image 1:" not in prompt
+    assert '"id": 3' in prompt
+    assert '"id": 4' in prompt
+
+
 def test_flatten_prompt_data_prunes_empty_fields_and_redundant_overwrite():
     blank_template = {
         "system_prompt": "",

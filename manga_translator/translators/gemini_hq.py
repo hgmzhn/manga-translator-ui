@@ -303,9 +303,9 @@ class GeminiHighQualityTranslator(CommonTranslator):
             self.client = None
 
 
-    def _build_user_prompt(self, batch_data: List[Dict], ctx: Any, retry_attempt: int = 0, retry_reason: str = "") -> str:
+    def _build_user_prompt(self, batch_data: List[Dict], ctx: Any, retry_attempt: int = 0, retry_reason: str = "", is_image_mode: bool = True) -> str:
         """构建用户提示词（高质量版）- 使用统一方法，只包含当前待翻译文本"""
-        return self._build_user_prompt_for_hq(batch_data, ctx, "", retry_attempt=retry_attempt, retry_reason=retry_reason)
+        return self._build_user_prompt_for_hq(batch_data, ctx, "", retry_attempt=retry_attempt, retry_reason=retry_reason, is_image_mode=is_image_mode)
     
     def _get_system_instruction(self, source_lang: str, target_lang: str, custom_prompt_json: Dict[str, Any] = None, line_break_prompt_json: Dict[str, Any] = None, retry_attempt: int = 0, retry_reason: str = "", extract_glossary: bool = False) -> str:
         """获取完整的系统指令（包含断句提示词、自定义提示词和基础系统提示词）"""
@@ -433,7 +433,7 @@ class GeminiHighQualityTranslator(CommonTranslator):
                 )
             
             # 构建用户提示词（包含重试信息以避免缓存）
-            user_prompt = self._build_user_prompt(batch_data, ctx, retry_attempt=retry_attempt, retry_reason=retry_reason)
+            user_prompt = self._build_user_prompt(batch_data, ctx, retry_attempt=retry_attempt, retry_reason=retry_reason, is_image_mode=send_images)
             contents = self._build_gemini_context_messages(self.prev_context)
 
             current_user_parts = [{"text": user_prompt}]
