@@ -3220,7 +3220,48 @@ def parse_hq_response(result_text: str) -> Tuple[List[str], List[Dict[str, Any]]
 
     translations = []
     new_terms = []
-    
+
+    def _extract_item_text(item: Any) -> Optional[str]:
+        if isinstance(item, dict):
+            for key in ("translation", "text"):
+                if key in item:
+                    val = item[key]
+                    return "" if val is None else str(val)
+            non_id_values = [v for k, v in item.items() if str(k).lower() != "id"]
+            if len(non_id_values) == 1:
+                val = non_id_values[0]
+                return "" if val is None else str(val)
+            if item:
+                first_val = next(iter(item.values()))
+                return "" if first_val is None else str(first_val)
+            return None
+        if isinstance(item, str):
+            return item
+        if item is not None:
+            return str(item)
+        return None
+
+    def _extract_trans_entries(value: Any) -> List[str]:
+        entries: List[str] = []
+        if isinstance(value, list):
+            for item in value:
+                text = _extract_item_text(item)
+                if text is not None:
+                    entries.append(text)
+        elif isinstance(value, dict):
+            if "translation" in value or "text" in value:
+                text = _extract_item_text(value)
+                if text is not None:
+                    entries.append(text)
+            elif value and all(str(k).strip().isdigit() for k in value.keys()):
+                for k in sorted(value.keys(), key=lambda x: int(str(x).strip())):
+                    text = _extract_item_text(value[k])
+                    if text is not None:
+                        entries.append(text)
+        elif isinstance(value, str):
+            entries.append(value)
+        return entries
+
     def _parse_candidate(candidate_text: str):
         parsed = None
         try:
@@ -3239,31 +3280,32 @@ def parse_hq_response(result_text: str) -> Tuple[List[str], List[Dict[str, Any]]
         out_terms = []
         try:
             if isinstance(parsed, dict):
-                trans_list = parsed.get("translations")
-                if not trans_list and "t" in parsed:
-                    trans_list = parsed.get("t")
-                if not trans_list:
-                    trans_list = []
-
-                if isinstance(trans_list, list):
-                    if trans_list and isinstance(trans_list[0], dict):
-                        for item in trans_list:
-                            text = item.get('translation') or item.get('text') or list(item.values())[0]
-                            out_trans.append(str(text) if text is not None else "")
-                    else:
-                        out_trans = [str(x) for x in trans_list]
+                if "translations" in parsed:
+                    out_trans = _extract_trans_entries(parsed.get("translations"))
+                if not out_trans and "t" in parsed:
+                    out_trans = _extract_trans_entries(parsed.get("t"))
+                if not out_trans and ("translation" in parsed or "text" in parsed):
+                    text = _extract_item_text(parsed)
+                    if text is not None:
+                        out_trans = [text]
+                elif (
+                    not out_trans
+                    and "translations" not in parsed
+                    and "t" not in parsed
+                    and parsed
+                    and all(str(k).strip().isdigit() for k in parsed.keys())
+                    and all(isinstance(v, (str, dict)) for v in parsed.values())
+                ):
+                    for k in sorted(parsed.keys(), key=lambda x: int(str(x).strip())):
+                        text = _extract_item_text(parsed[k])
+                        if text is not None:
+                            out_trans.append(text)
 
                 terms_list = parsed.get("new_terms") or parsed.get("glossary")
                 if isinstance(terms_list, list):
                     out_terms = terms_list
             elif isinstance(parsed, list):
-                if parsed:
-                    if isinstance(parsed[0], dict):
-                        for item in parsed:
-                            text = item.get('translation') or item.get('text') or list(item.values())[0]
-                            out_trans.append(str(text) if text is not None else "")
-                    else:
-                        out_trans = [str(x) for x in parsed]
+                out_trans = _extract_trans_entries(parsed)
             return out_trans, out_terms
         except Exception:
             return None
@@ -3303,7 +3345,7 @@ def parse_hq_response(result_text: str) -> Tuple[List[str], List[Dict[str, Any]]
     if matches:
          logger.warning(f"Regex extracted {len(matches)} translations (no IDs)")
          translations = [match.replace('\\"', '"').replace('\\n', '\n') for match in matches]
-         return translations, []
+         return translations, new_terms
 
     # 3.3 最后的兜底：按行分割 (仅当不像JSON时)
     if not result_text.startswith('{') and not result_text.startswith('['):
