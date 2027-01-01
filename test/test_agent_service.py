@@ -4874,3 +4874,34 @@ def test_mcp_tool_count_and_install_prompt_stay_in_sync():
         assert str(expected) in rendered
 
 
+def test_check_rendered_missing_glyphs_passes_configured_default_fallback(monkeypatch):
+    """Missing region fonts in glyph check fall back to configured default_font_family, matching rendering."""
+    from manga_translator.agent_service import _check_rendered_missing_glyphs
+    from manga_translator.rendering.text_render import _fonts as tr_fonts
+    from manga_translator.rendering.text_render import _glyphs as tr_glyphs
+    from manga_translator.utils import TextBlock
+
+    calls: list[tuple[str, str]] = []
+    orig_set_font = tr_fonts.set_font
+
+    def _spy_set_font(font: str, fallback: str = ""):
+        calls.append((font, fallback))
+        return orig_set_font(font, fallback=fallback)
+
+    monkeypatch.setattr(tr_fonts, "set_font", _spy_set_font)
+    monkeypatch.setattr(tr_glyphs, "_glyph_spec_via_layout", lambda ch, sz: object())
+
+    block = TextBlock(
+        lines=[[[0, 0], [100, 0], [100, 100], [0, 100]]],
+        texts=["原文"],
+        translation="测试",
+        font_family="NonExistentLegacyFont-XYZ",
+    )
+    block._agent_region_idx = 0
+
+    findings = _check_rendered_missing_glyphs([block], "Arial Unicode MS")
+    assert findings == []
+    assert calls == [("NonExistentLegacyFont-XYZ", "Arial Unicode MS")]
+
+
+

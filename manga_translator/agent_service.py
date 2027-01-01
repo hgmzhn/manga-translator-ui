@@ -2691,7 +2691,7 @@ def _check_rendered_missing_glyphs(
                     ok = glyph_ok_cache.get(cache_key)
                     if ok is None:
                         if active_key != (effective_font, is_bold):
-                            set_font(effective_font)
+                            set_font(effective_font, fallback=default_font_family)
                             state.bold = is_bold
                             active_key = (effective_font, is_bold)
                         ok = _glyph_spec_via_layout(ch, probe_size) is not None
