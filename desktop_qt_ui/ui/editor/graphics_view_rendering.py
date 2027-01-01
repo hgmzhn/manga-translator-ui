@@ -546,6 +546,7 @@ class GraphicsViewRenderingMixin:
             return
 
         render_parameter_service = get_render_parameter_service()
+        default_font_family = render_parameter_service.get_default_parameters().font_family
         layout_params = None
         try:
             layout_params = resolve_region_layout_parameters(
@@ -559,6 +560,7 @@ class GraphicsViewRenderingMixin:
                 layout_params,
                 override_dst_points=override_dst_points,
                 perspective_quad=getattr(snapshot, "white_frame_quad_world", None),
+                fallback_font=default_font_family,
             )
         except Exception as e:
             self._log_layout_failure(
@@ -601,6 +603,7 @@ class GraphicsViewRenderingMixin:
         ]
 
         render_parameter_service = get_render_parameter_service()
+        default_font_family = render_parameter_service.get_default_parameters().font_family
 
         dst_points_list = []
         for i, text_block in enumerate(self.render_coordinator.text_blocks):
@@ -625,6 +628,7 @@ class GraphicsViewRenderingMixin:
                         perspective_quad=getattr(
                             snapshot, "white_frame_quad_world", None
                         ),
+                        fallback_font=default_font_family,
                     )
                 )
             except Exception as e:

@@ -105,8 +105,46 @@ class FontRuntimeSimulationTest(unittest.TestCase):
             patch.object(_fonts, "_register_system_fonts", return_value=False),
             patch.object(_fonts, "_set_family") as set_family,
         ):
-            _fonts.set_font("missing-family")
+            _fonts.set_font("missing-family::Bold")
         set_family.assert_called_once_with(state, _fonts.DEFAULT_FONT_FAMILY, "")
+
+    def test_set_font_falls_back_to_configured_fallback_before_default(self):
+        state = _fonts.FontState()
+
+        def fake_match(family: str):
+            return "Source Han Sans SC" if family == "Source Han Sans SC" else None
+
+        with (
+            patch.object(_fonts._thread_state, "value", state, create=True),
+            patch.object(_fonts, "_resolve_existing_font_path", return_value=""),
+            patch.object(_fonts, "_ensure_qt_runtime"),
+            patch.object(_fonts, "_register_project_fonts") as reg_proj,
+            patch.object(_fonts, "_match_family", side_effect=fake_match),
+            patch.object(_fonts, "_register_system_fonts", return_value=False),
+            patch.object(_fonts, "_set_family") as set_family,
+        ):
+            _fonts.set_font("SourceHanSans K", fallback="Source Han Sans SC::Bold")
+        reg_proj.assert_called_once()
+        set_family.assert_called_once_with(state, "Source Han Sans SC", "Bold")
+
+    def test_set_font_empty_request_uses_configured_fallback(self):
+        state = _fonts.FontState()
+
+        def fake_match(family: str):
+            return "Source Han Sans SC" if family == "Source Han Sans SC" else None
+
+        with (
+            patch.object(_fonts._thread_state, "value", state, create=True),
+            patch.object(_fonts, "_resolve_existing_font_path", return_value=""),
+            patch.object(_fonts, "_ensure_qt_runtime"),
+            patch.object(_fonts, "_register_project_fonts") as reg_proj,
+            patch.object(_fonts, "_match_family", side_effect=fake_match),
+            patch.object(_fonts, "_register_system_fonts", return_value=False),
+            patch.object(_fonts, "_set_family") as set_family,
+        ):
+            _fonts.set_font("", fallback="Source Han Sans SC::Bold")
+        reg_proj.assert_called_once()
+        set_family.assert_called_once_with(state, "Source Han Sans SC", "Bold")
 
     def test_load_font_file_reports_missing_file(self):
         with (

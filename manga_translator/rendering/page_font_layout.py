@@ -366,7 +366,8 @@ def _measure_world_geometry(
     region = plan.region
     config._current_region = region
     region_font_family = getattr(region, "font_family", "") or ""
-    text_render.set_font(region_font_family or text_render.DEFAULT_FONT_FAMILY)
+    default_font_family = str(getattr(getattr(config, "render", None), "font_family", None) or "").strip()
+    text_render.set_font(region_font_family, fallback=default_font_family)
 
     metrics = text_render.measure_rich_text_line_boxes(
         fs,

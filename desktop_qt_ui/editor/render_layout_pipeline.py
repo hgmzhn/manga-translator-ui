@@ -35,6 +35,7 @@ def calculate_region_dst_points(
     params: RenderParameters,
     override_dst_points=None,
     perspective_quad=None,
+    fallback_font: str = "",
 ) -> Optional[object]:
     """计算文字渲染的目标四角点（世界坐标）。
 
@@ -47,7 +48,7 @@ def calculate_region_dst_points(
         return override_dst_points
 
     region_font = params.font_family or getattr(text_block, "font_family", "")
-    text_renderer_backend.apply_font_for_render(region_font)
+    text_renderer_backend.apply_font_for_render(region_font, fallback_font=fallback_font)
 
     if perspective_quad is not None:
         quad = np.asarray(perspective_quad, dtype=np.float32).reshape(-1, 2)

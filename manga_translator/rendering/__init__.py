@@ -1320,7 +1320,8 @@ def _finalize_region_font_sizes(
             region.font_size = _apply_final_font_constraints(region.font_size, config)
 
         config._current_region = region
-        text_render.set_font(getattr(region, 'font_family', '') or text_render.DEFAULT_FONT_FAMILY)
+        default_font_family = str(getattr(getattr(config, 'render', None), 'font_family', None) or '').strip()
+        text_render.set_font(getattr(region, 'font_family', '') or '', fallback=default_font_family)
         try:
             points = _calc_region_dst_points_for_font(
                 region=region,
@@ -1517,10 +1518,8 @@ def _layout_regions_to_font_size(
                 config._semantic_linebreak_current_region_idx = region_idx
 
             # 区域字体统一在布局测量前应用；后续候选字号、缩放和最终 dst_points 都用同一字体。
-            if region_font_family:
-                text_render.set_font(region_font_family)
-            else:
-                text_render.set_font(text_render.DEFAULT_FONT_FAMILY)
+            default_font_family = str(getattr(getattr(config, 'render', None), 'font_family', None) or '').strip()
+            text_render.set_font(region_font_family, fallback=default_font_family)
 
             # 如果 translation 为空,直接返回 min_rect,避免触发复杂的布局计算
             render_value = _region_render_value(region)
@@ -2797,10 +2796,8 @@ def render(
 ):
     # 区域只保存 family；字体文件在启动/导入阶段注册。
     region_font_family = getattr(region, 'font_family', '') or ''
-    if region_font_family:
-        text_render.set_font(region_font_family)
-    else:
-        text_render.set_font(text_render.DEFAULT_FONT_FAMILY)
+    default_font_family = str(getattr(getattr(config, 'render', None), 'font_family', None) or '').strip()
+    text_render.set_font(region_font_family, fallback=default_font_family)
 
     # --- START BRUTEFORCE COLOR FIX ---
     fg = (0, 0, 0) # Default to black

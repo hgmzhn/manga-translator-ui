@@ -355,15 +355,15 @@ class RenderParameterService:
         params = self.get_region_parameters(region_index, region_data)
         
         # 转换为后端可识别的格式
-        font_to_use = params.font_family
-        if not font_to_use:
-            default_params = self.get_default_parameters()
-            font_to_use = default_params.font_family
+        default_params = self.get_default_parameters()
+        default_font_family = default_params.font_family
+        font_to_use = params.font_family or default_font_family
         
         backend_params = {
             # 字体参数
             'font_size': params.font_size,
             'font_family': font_to_use,
+            'default_font_family': default_font_family,
 
             # 颜色参数
             'font_color': f"#{params.fg_color[0]:02x}{params.fg_color[1]:02x}{params.fg_color[2]:02x}" if isinstance(params.fg_color, (list, tuple)) and len(params.fg_color) == 3 else params.fg_color,

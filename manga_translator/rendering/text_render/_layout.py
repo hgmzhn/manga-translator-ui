@@ -1905,7 +1905,7 @@ def _ideographic_em_center_y(cdpt: str, font_size: int) -> float | None:
     """
     spec = _glyph_spec(cdpt, font_size)
     state = _state()
-    key = (spec.cache_key, int(font_size))
+    key = (spec.cache_key, int(font_size), bool(state.bold))
     if key in state.ideographic_centers:
         return state.ideographic_centers[key]
 

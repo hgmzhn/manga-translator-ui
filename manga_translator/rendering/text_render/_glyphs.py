@@ -163,6 +163,7 @@ def _rasterize_glyph_runs_hinted(
     min_y = math.inf
     max_x = -math.inf
     max_y = -math.inf
+    max_pixel_size = 0.0
     valid_runs = []
     for run in runs:
         raw_font = run.rawFont()
@@ -187,12 +188,16 @@ def _rasterize_glyph_runs_hinted(
             max_y = max(max_y, py + br.bottom())
             has_any = True
         if has_any:
+            try:
+                max_pixel_size = max(max_pixel_size, float(raw_font.pixelSize()))
+            except RuntimeError:
+                pass
             valid_runs.append(run)
 
     if not valid_runs or not math.isfinite(min_x) or max_x <= min_x or max_y <= min_y:
         return np.zeros((0, 0), dtype=np.uint8), 0, 0
 
-    margin = 4
+    margin = max(4, math.ceil(max_pixel_size * 0.12))
     canvas_left = math.floor(min_x) - margin
     canvas_top = math.floor(min_y) - margin
     width = max(1, math.ceil(max_x) - canvas_left + margin)

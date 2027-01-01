@@ -1,4 +1,5 @@
 import logging
+import threading
 
 import numpy as np
 from manga_translator.rendering import text_render
@@ -14,19 +15,20 @@ from editor.render_text_value import (
 
 logger = logging.getLogger("manga_translator")
 
-_APPLIED_FONT_TARGET = None
+_APPLIED_FONT_STATE = threading.local()
 
 
-def apply_font_for_render(font_value: str) -> str:
+def apply_font_for_render(font_value: str, fallback_font: str = "") -> str:
     """Apply a Qt family name for the current render call."""
-    global _APPLIED_FONT_TARGET
-
-    target_font = font_value or text_render.DEFAULT_FONT_FAMILY
-    if _APPLIED_FONT_TARGET == target_font:
+    fallback = str(fallback_font or "").strip()
+    target_font = str(font_value or "").strip() or fallback or text_render.DEFAULT_FONT_FAMILY
+    revision = text_render.font_registry_revision()
+    cache_key = (target_font, fallback, revision)
+    if getattr(_APPLIED_FONT_STATE, "key", None) == cache_key:
         return target_font
 
-    set_font(target_font)
-    _APPLIED_FONT_TARGET = target_font
+    set_font(target_font, fallback=fallback)
+    _APPLIED_FONT_STATE.key = (target_font, fallback, text_render.font_registry_revision())
     return target_font
 
 
@@ -123,7 +125,8 @@ def render_text_image_for_region(
     region_font = render_params.get("font_family") or getattr(
         text_block, "font_family", ""
     )
-    apply_font_for_render(region_font)
+    fallback_font = render_params.get("default_font_family") or ""
+    apply_font_for_render(region_font, fallback_font=fallback_font)
 
     disable_font_border = render_params.get("disable_font_border", False)
     dst_points_screen = _map_dst_points_to_screen(dst_points, transform)

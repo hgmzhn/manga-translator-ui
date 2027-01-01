@@ -124,9 +124,18 @@ def _stroke_alpha_from_text_alpha(text_alpha: np.ndarray, stroke_px: float):
     )
     if not np.any(padded):
         return padded, -pad, -pad
-    scale = 4
-    up_h, up_w = padded.shape[0] * scale, padded.shape[1] * scale
-    up = cv2.resize(padded, (up_w, up_h), interpolation=cv2.INTER_CUBIC)
+    pixel_count = padded.size
+    if pixel_count <= 160_000:
+        scale = 4
+    elif pixel_count <= 640_000:
+        scale = 2
+    else:
+        scale = 1
+    if scale > 1:
+        up_h, up_w = padded.shape[0] * scale, padded.shape[1] * scale
+        up = cv2.resize(padded, (up_w, up_h), interpolation=cv2.INTER_CUBIC)
+    else:
+        up = padded
     fg_mask = (up >= 96).astype(np.uint8) * 255
     if not np.any(fg_mask):
         fg_mask = (up >= 24).astype(np.uint8) * 255
@@ -137,9 +146,12 @@ def _stroke_alpha_from_text_alpha(text_alpha: np.ndarray, stroke_px: float):
     )
     stroke_up = np.clip(stroke_width * scale + 0.5 - dist, 0.0, 1.0) * 255.0
     stroke_up = np.maximum(stroke_up, up.astype(np.float32))
-    stroke_down = cv2.resize(
-        stroke_up, (padded.shape[1], padded.shape[0]), interpolation=cv2.INTER_AREA
-    )
+    if scale > 1:
+        stroke_down = cv2.resize(
+            stroke_up, (padded.shape[1], padded.shape[0]), interpolation=cv2.INTER_AREA
+        )
+    else:
+        stroke_down = stroke_up
     stroke_alpha = np.clip(np.round(stroke_down), 0, 255).astype(np.uint8)
     return np.maximum(stroke_alpha, padded), -pad, -pad
 

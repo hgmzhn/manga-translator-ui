@@ -457,35 +457,61 @@ def _match_family(requested: str):
     return family
 
 
-def set_font(font: str):
-    """Select a Qt family/style; a legacy font file path is mapped to its face."""
-    state = getattr(_thread_state, 'value', None) or FontState()
-    _thread_state.value = state
-    requested = str(font or '').strip()
+def _resolve_font_spec(requested: str, *, ensure_registered: bool = True) -> tuple[str, str] | None:
+    requested = str(requested or '').strip()
+    if not requested:
+        return None
     resolved = _resolve_existing_font_path(requested)
     if resolved:
         try:
             descriptor = _font_descriptor(resolved)
-            _set_family(state, descriptor.family, descriptor.style)
-            return
+            return descriptor.family, descriptor.style
         except Exception:
             logger.exception('Could not load font file: %s', resolved)
 
-    _ensure_qt_runtime()
-    _register_project_fonts()
+    if ensure_registered:
+        _ensure_qt_runtime()
+        _register_project_fonts()
     requested_family, requested_style = _split_font_value(requested)
     family = _match_family(requested_family)
-    if family is None and requested and _register_system_fonts():
+    if family is None and _register_system_fonts():
         family = _match_family(requested_family)
-    if family is not None and qt_family_is_ambiguous(family):
-        logger.warning('Bracketed font family may not match correctly in Qt: %s', family)
     if family is None:
+        return None
+    if qt_family_is_ambiguous(family):
+        logger.warning('Bracketed font family may not match correctly in Qt: %s', family)
+    return family, requested_style
+
+
+def set_font(font: str, fallback: str = ''):
+    """Select a Qt family/style; missing fonts fall back to ``fallback`` then ``DEFAULT_FONT_FAMILY``."""
+    state = getattr(_thread_state, 'value', None) or FontState()
+    _thread_state.value = state
+    requested = str(font or '').strip()
+    resolved = _resolve_font_spec(requested)
+    if resolved is not None:
+        _set_family(state, resolved[0], resolved[1])
+        return
+
+    if not requested:
+        _ensure_qt_runtime()
+        _register_project_fonts()
+    fallback_requested = str(fallback or '').strip()
+    fallback_resolved = (
+        _resolve_font_spec(fallback_requested, ensure_registered=False)
+        if fallback_requested and fallback_requested != requested
+        else None
+    )
+    if fallback_resolved is not None:
+        family, style = fallback_resolved
+    else:
         # 无头下 QGuiApplication.font() 是逻辑字体 "Sans Serif"，匹配结果随机，
-        # 直接回退到自带字体目录里保证存在的默认家族。
-        family = DEFAULT_FONT_FAMILY
-        if requested:
-            logger.warning('Qt font family not found: %s; using %s', requested, family)
-    _set_family(state, family, requested_style)
+        # 直接回退到自带字体目录里保证存在的默认家族，同时清空失效的 style。
+        family, style = DEFAULT_FONT_FAMILY, ''
+    if requested:
+        resolved_display = f'{family}{FONT_STYLE_SEPARATOR}{style}' if style else family
+        logger.warning('Qt font family not found: %s; using %s', requested, resolved_display)
+    _set_family(state, family, style)
 
 
 def load_font_file(path: str) -> str:
@@ -525,7 +551,12 @@ def _style_font_scope(style: TextStyle):
     previous_bold = state.bold
     requested_font = getattr(style, 'font_family', None)
     if requested_font:
-        set_font(requested_font)
+        previous_spec = (
+            f'{previous_family}{FONT_STYLE_SEPARATOR}{previous_style}'
+            if previous_family and previous_style
+            else previous_family
+        )
+        set_font(requested_font, fallback=previous_spec)
     state.bold = bool(getattr(style, 'bold', False))
     try:
         yield
