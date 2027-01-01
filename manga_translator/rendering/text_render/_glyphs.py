@@ -3,9 +3,19 @@
 import math
 from dataclasses import dataclass
 
+import cv2
 import numpy as np
 from PyQt6.QtCore import QPointF, Qt
-from PyQt6.QtGui import QColor, QImage, QPainter, QPainterPath, QPen, QRawFont, QTransform
+from PyQt6.QtGui import (
+    QColor,
+    QGlyphRun,
+    QImage,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QRawFont,
+    QTransform,
+)
 
 from ._fonts import _create_text_layout, _state
 from ._shared import (
@@ -136,6 +146,94 @@ def _qimage_alpha_to_array(image: QImage) -> np.ndarray:
     return arr[:, : image.width(), 3].copy()
 
 
+def _rasterize_glyph_runs_hinted(
+    glyph_runs,
+) -> tuple[np.ndarray, int, int]:
+    """使用系统原生字体引擎（DirectWrite / FreeType，带 Hinting）光栅化字形序列。
+
+    返回紧裁非零墨迹后的 ``(alpha, left, top)``，其中 ``(left, top)`` 与
+    ``glyph_runs`` 的原始坐标空间一致（单字时相对基线 ``(0, 0)``，横排行时相对
+    ``QTextLine`` 左上原点 ``(0, 0)``）。
+    """
+    runs = list(glyph_runs or ())
+    if not runs:
+        return np.zeros((0, 0), dtype=np.uint8), 0, 0
+
+    min_x = math.inf
+    min_y = math.inf
+    max_x = -math.inf
+    max_y = -math.inf
+    valid_runs = []
+    for run in runs:
+        raw_font = run.rawFont()
+        gids = run.glyphIndexes()
+        positions = run.positions()
+        if not gids or not positions:
+            continue
+        has_any = False
+        for gid, pos in zip(gids, positions):
+            if not gid:
+                continue
+            try:
+                br = raw_font.boundingRect(gid)
+            except RuntimeError:
+                continue
+            if br.isEmpty() or br.width() <= 0 or br.height() <= 0:
+                continue
+            px, py = float(pos.x()), float(pos.y())
+            min_x = min(min_x, px + br.left())
+            min_y = min(min_y, py + br.top())
+            max_x = max(max_x, px + br.right())
+            max_y = max(max_y, py + br.bottom())
+            has_any = True
+        if has_any:
+            valid_runs.append(run)
+
+    if not valid_runs or not math.isfinite(min_x) or max_x <= min_x or max_y <= min_y:
+        return np.zeros((0, 0), dtype=np.uint8), 0, 0
+
+    margin = 4
+    canvas_left = math.floor(min_x) - margin
+    canvas_top = math.floor(min_y) - margin
+    width = max(1, math.ceil(max_x) - canvas_left + margin)
+    height = max(1, math.ceil(max_y) - canvas_top + margin)
+
+    image = QImage(width, height, QImage.Format.Format_ARGB32_Premultiplied)
+    image.fill(0)
+    painter = QPainter(image)
+    try:
+        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+        painter.setPen(QColor(255, 255, 255, 255))
+        origin = QPointF(float(-canvas_left), float(-canvas_top))
+        for run in valid_runs:
+            painter.drawGlyphRun(origin, run)
+    finally:
+        painter.end()
+
+    alpha = _qimage_alpha_to_array(image)
+    nz = cv2.findNonZero(alpha)
+    if nz is None:
+        return np.zeros((0, 0), dtype=np.uint8), int(canvas_left), int(canvas_top)
+    x0, y0, bw, bh = cv2.boundingRect(nz)
+    return (
+        alpha[y0 : y0 + bh, x0 : x0 + bw].copy(),
+        int(canvas_left + x0),
+        int(canvas_top + y0),
+    )
+
+
+def _rasterize_single_glyph_hinted(
+    raw_font: QRawFont, glyph_id: int
+) -> tuple[np.ndarray, int, int]:
+    if not glyph_id:
+        return np.zeros((0, 0), dtype=np.uint8), 0, 0
+    glyph_run = QGlyphRun()
+    glyph_run.setRawFont(raw_font)
+    glyph_run.setGlyphIndexes([int(glyph_id)])
+    glyph_run.setPositions([QPointF(0.0, 0.0)])
+    return _rasterize_glyph_runs_hinted((glyph_run,))
+
+
 def _rasterize_path(path: QPainterPath) -> tuple[np.ndarray, int, int]:
     if path.isEmpty():
         return np.zeros((0, 0), dtype=np.uint8), 0, 0
@@ -246,6 +344,57 @@ def _glyph_raster(
     cached = _cache_get(state.glyphs, key)
     if cached is not None:
         return cached
+
+    advances = (
+        spec.raw_font.advancesForGlyphIndexes([spec.glyph_id]) if spec.glyph_id else []
+    )
+    advance = advances[0] if advances else QPointF(float(font_size), float(font_size))
+
+    use_hinted_raster = (
+        not shear
+        and scale_x == 1.0
+        and scale_y == 1.0
+        and rotation in (0.0, 90.0)
+    )
+    if use_hinted_raster:
+        alpha, left, top = _rasterize_single_glyph_hinted(
+            spec.raw_font, spec.glyph_id
+        )
+        if rotation == 90.0 and alpha.size:
+            old_h, old_w = alpha.shape[:2]
+            cx = float(left) + old_w / 2.0
+            cy = float(top) + old_h / 2.0
+            alpha = np.ascontiguousarray(np.rot90(alpha, k=-1))
+            left = round(cx - alpha.shape[1] / 2.0)
+            top = round(cy - alpha.shape[0] / 2.0)
+        ink_w = alpha.shape[1] if alpha.size else 0
+        ink_h = alpha.shape[0] if alpha.size else 0
+        # 仅当主体实墨（而非边缘低透明度抗锯齿像素）真正超出字号框时才扩大槽位推进，
+        # 避免 14~18px 小字号下个别字因 1px 抗锯齿灰边使竖排 advance_y 跳大 1~2px。
+        solid_nz = (
+            cv2.findNonZero((alpha >= 96).astype(np.uint8))
+            if alpha.size
+            else None
+        )
+        solid_h = int(cv2.boundingRect(solid_nz)[3]) if solid_nz is not None else ink_h
+        advance_x = (
+            round(advance.x()) if advance.x() else max(ink_w, font_size)
+        )
+        advance_y = (
+            round(advance.y()) if advance.y() else max(solid_h, font_size)
+        )
+        raster = GlyphRaster(
+            alpha,
+            int(left),
+            int(-top),
+            int(advance_x),
+            int(advance_y),
+            int(top),
+            max(ink_w, int(advance_x), 1),
+            path=None,
+        )
+        return _cache_put(state.glyphs, key, raster, _GLYPH_RASTER_CACHE_MAX)
+
     path = spec.raw_font.pathForGlyph(spec.glyph_id)
     if shear:
         path = QTransform(1.0, 0.0, float(shear), 1.0, 0.0, 0.0).map(path)
@@ -255,10 +404,6 @@ def _glyph_raster(
         path = _map_path_about_center(path, rotation_transform)
     path = _scale_path_about_center(path, scale_x, scale_y)
     alpha, left, top = _rasterize_path(path)
-    advances = (
-        spec.raw_font.advancesForGlyphIndexes([spec.glyph_id]) if spec.glyph_id else []
-    )
-    advance = advances[0] if advances else QPointF(float(font_size), float(font_size))
     metrics = path.boundingRect()
     advance_x = (
         round(advance.x()) if advance.x() else max(round(metrics.width()), font_size)

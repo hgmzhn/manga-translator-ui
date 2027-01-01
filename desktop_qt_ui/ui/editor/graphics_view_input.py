@@ -438,6 +438,9 @@ class GraphicsViewInputMixin:
         pixmap.fill(Qt.GlobalColor.transparent)
         if self._preview_item is None:
             self._preview_item = self.scene.addPixmap(pixmap)
+            self._preview_item.setTransformationMode(
+                Qt.TransformationMode.SmoothTransformation
+            )
             # 预览应该在蒙版之上、文字之下，避免盖住文本渲染
             self._preview_item.setZValue(12)
             self._scale_mask_item(self._preview_item)

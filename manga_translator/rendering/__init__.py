@@ -2739,11 +2739,22 @@ def _premultiply_rgba(rgba: np.ndarray) -> np.ndarray:
     alpha = premultiplied[:, :, 3].astype(np.float32) / 255.0
     for channel in range(3):
         premultiplied[:, :, channel] = np.clip(
-            premultiplied[:, :, channel].astype(np.float32) * alpha,
+            np.round(premultiplied[:, :, channel].astype(np.float32) * alpha),
             0,
             255,
         ).astype(np.uint8)
     return premultiplied
+
+
+def _clamp_premultiplied_float_rgba(warped: np.ndarray) -> np.ndarray:
+    if warped.ndim != 3 or warped.shape[2] != 4:
+        return np.clip(np.round(warped), 0, 255).astype(np.uint8)
+    alpha = np.clip(warped[:, :, 3], 0.0, 255.0)
+    rgb = np.minimum(np.clip(warped[:, :, :3], 0.0, 255.0), alpha[..., None])
+    out = np.empty(warped.shape, dtype=np.uint8)
+    out[:, :, :3] = np.round(rgb).astype(np.uint8)
+    out[:, :, 3] = np.round(alpha).astype(np.uint8)
+    return out
 
 
 def _rotate_native_rgba(premultiplied: np.ndarray, angle: float) -> np.ndarray:
@@ -2762,14 +2773,15 @@ def _rotate_native_rgba(premultiplied: np.ndarray, angle: float) -> np.ndarray:
     bound_h = max(1, int(math.ceil(height * abs_cos + width * abs_sin)))
     matrix[0, 2] += bound_w / 2.0 - center[0]
     matrix[1, 2] += bound_h / 2.0 - center[1]
-    return cv2.warpAffine(
-        premultiplied,
+    warped = cv2.warpAffine(
+        premultiplied.astype(np.float32),
         matrix,
         (bound_w, bound_h),
-        flags=cv2.INTER_LINEAR,
+        flags=cv2.INTER_LANCZOS4,
         borderMode=cv2.BORDER_CONSTANT,
-        borderValue=(0, 0, 0, 0),
+        borderValue=(0.0, 0.0, 0.0, 0.0),
     )
+    return _clamp_premultiplied_float_rgba(warped)
 
 
 def render(
@@ -2936,14 +2948,15 @@ def render(
             homography = translate @ homography
             out_w = clip_x2 - clip_x1
             out_h = clip_y2 - clip_y1
-            warped = cv2.warpPerspective(
-                premultiplied,
+            warped_f = cv2.warpPerspective(
+                premultiplied.astype(np.float32),
                 homography,
                 (out_w, out_h),
-                flags=cv2.INTER_LINEAR,
+                flags=cv2.INTER_LANCZOS4,
                 borderMode=cv2.BORDER_CONSTANT,
-                borderValue=(0, 0, 0, 0),
+                borderValue=(0.0, 0.0, 0.0, 0.0),
             )
+            warped = _clamp_premultiplied_float_rgba(warped_f)
             region.dst_points = quad.reshape(1, 4, 2)
             return _paste_premultiplied_rgba(
                 img,

@@ -45,7 +45,10 @@ from ._fonts import (
 from ._glyphs import (
     GlyphRaster,
     _glyph_raster,
+    _glyph_spec,
+    _rasterize_glyph_runs_hinted,
     _rasterize_path,
+    _rasterize_single_glyph_hinted,
     _rasterize_stroked_path,
     _scale_path_about_center,
 )
@@ -470,10 +473,84 @@ def _line_ink_geometry(
 ) -> dict:
     """Return the fixed pixel frame of the shaped glyph ink.
 
-    The floor/ceil policy is identical to ``_rasterize_path``. Stroke padding
-    is part of the frame, so measurement and rendering use one geometry without
-    the former outer ``calc_box_from_font`` padding estimate.
+    When no outline shear/stretch is active, rasterizes directly through Qt's
+    hinted font engine (``drawGlyphRun``) and caches ``fill_alpha`` for the
+    paint pass so measurement and rendering share the exact hinted pixel bounds.
     """
+    use_hinted_raster = not shear and scale_x == 1.0 and scale_y == 1.0
+    if use_hinted_raster:
+        stage_t0 = perf_counter() if profile_stats is not None else None
+        _normalized, _, layout, line = _horizontal_line(
+            line_text, font_size, letter_spacing
+        )
+        _profile_add(profile_stats, "tr_layout_ms", stage_t0)
+        logical_width = 0.0 if line is None else _line_logical_width(line)
+        ascent = (
+            float(_line_metrics("", font_size, letter_spacing)["ascent"])
+            if line is None
+            else float(line.ascent())
+        )
+        descent = (
+            float(_line_metrics("", font_size, letter_spacing)["descent"])
+            if line is None
+            else float(line.descent())
+        )
+        if not line_text or line is None or layout is None:
+            return {
+                "path": None,
+                "fill_alpha": None,
+                "logical_width": float(logical_width),
+                "ascent": ascent,
+                "descent": descent,
+                "left_rel": 0.0,
+                "top_rel": 0.0,
+                "width": 0,
+                "height": 0,
+                "has_ink": False,
+            }
+        stage_t0 = perf_counter() if profile_stats is not None else None
+        fill_alpha, fill_left, fill_top = _rasterize_glyph_runs_hinted(
+            layout.glyphRuns()
+        )
+        _profile_add(profile_stats, "tr_raster_ms", stage_t0)
+        if fill_alpha.size == 0:
+            return {
+                "path": None,
+                "fill_alpha": None,
+                "logical_width": float(logical_width),
+                "ascent": ascent,
+                "descent": descent,
+                "left_rel": 0.0,
+                "top_rel": 0.0,
+                "width": 0,
+                "height": 0,
+                "has_ink": False,
+            }
+        pad = _stroke_pad_px(font_size, stroke_ratio)
+        left = int(fill_left) - pad
+        top = int(fill_top) - pad
+        right = int(fill_left) + int(fill_alpha.shape[1]) + pad
+        bottom = int(fill_top) + int(fill_alpha.shape[0]) + pad
+        origin_x = -logical_width if reversed_direction else 0.0
+        return {
+            "path": None,
+            "fill_alpha": fill_alpha,
+            "layout": layout,
+            "logical_width": float(logical_width),
+            "ascent": ascent,
+            "descent": descent,
+            "left_rel": float(left) - origin_x,
+            "top_rel": float(top) - ascent,
+            "width": max(0, int(right - left)),
+            "height": max(0, int(bottom - top)),
+            "has_ink": right > left and bottom > top,
+            "frame_left": int(left),
+            "frame_top": int(top),
+            "fill_left": int(fill_left),
+            "fill_top": int(fill_top),
+            "pad": int(pad),
+        }
+
     _normalized, layout, line, path = _horizontal_glyph_path(
         line_text,
         font_size,
@@ -572,9 +649,15 @@ def _line_surface(
         path = geometry["path"]
         if not geometry["has_ink"]:
             return None
-        stage_t0 = perf_counter() if profile_stats is not None else None
-        fill_alpha, fill_left, fill_top = _rasterize_path(path)
-        _profile_add(profile_stats, "tr_raster_ms", stage_t0)
+        cached_fill = geometry.get("fill_alpha")
+        if cached_fill is not None:
+            fill_alpha = cached_fill
+            fill_left = int(geometry["fill_left"])
+            fill_top = int(geometry["fill_top"])
+        else:
+            stage_t0 = perf_counter() if profile_stats is not None else None
+            fill_alpha, fill_left, fill_top = _rasterize_path(path)
+            _profile_add(profile_stats, "tr_raster_ms", stage_t0)
         if fill_alpha.size == 0:
             return None
         frame_left = int(geometry["frame_left"])
@@ -1810,6 +1893,49 @@ def _vertical_free_rotation_advance(
     return max(math.ceil(round(projected_height, 6)), 1)
 
 
+_IDEOGRAPHIC_REF_CHARS = "国田口十"
+
+
+def _ideographic_em_center_y(cdpt: str, font_size: int) -> float | None:
+    """返回字符实际命中物理字体在 ``font_size`` 下的汉字字面框（EM Box）纵向中心（基线相对坐标）。
+
+    对所有直立汉字共享同一字面框基线偏移，可保留字体原本设计的汉字光学重心
+    （如「一、上、下、丁、只、心」的天然上下留白比例），并彻底消除单字按
+    ``ink_h`` 奇偶像素取整造成的 ±1px 纵向跳动。
+    """
+    spec = _glyph_spec(cdpt, font_size)
+    state = _state()
+    key = (spec.cache_key, int(font_size))
+    if key in state.ideographic_centers:
+        return state.ideographic_centers[key]
+
+    raw_font = spec.raw_font
+    centers = []
+    try:
+        ref_gids = raw_font.glyphIndexesForString(_IDEOGRAPHIC_REF_CHARS)
+    except RuntimeError:
+        ref_gids = []
+    for gid in ref_gids:
+        if not gid:
+            continue
+        alpha, _left, top = _rasterize_single_glyph_hinted(raw_font, int(gid))
+        if alpha.size:
+            centers.append(float(top) + alpha.shape[0] / 2.0)
+
+    if centers:
+        center_y = sum(centers) / len(centers)
+    else:
+        try:
+            center_y = (float(raw_font.descent()) - float(raw_font.ascent())) / 2.0
+        except RuntimeError:
+            center_y = None
+
+    if len(state.ideographic_centers) >= 256:
+        state.ideographic_centers.clear()
+    state.ideographic_centers[key] = center_y
+    return center_y
+
+
 def _vertical_space_advance(font_size: int, letter_spacing: float = 1.0) -> int:
     width = _measure_horizontal_text_width(" ", font_size, 1.0)
     if width <= 0:
@@ -1942,6 +2068,18 @@ def _vertical_base(
             y = -ink_y
             if translated in _VERTICAL_PUNCT_CENTER:
                 y += max(0.0, center_gap)
+        elif (
+            not rotated
+            and not shear
+            and scale_y == 1.0
+            and not _is_vertical_ellipsis_char(translated)
+            and translated not in _VERTICAL_HALF_ADVANCE
+            and _CJK_CHAR_RE.match(translated)
+        ):
+            em_center_y = _ideographic_em_center_y(translated, font_size)
+            if em_center_y is not None:
+                baseline_in_slot = round(advance_y / 2.0 - em_center_y)
+                y = baseline_in_slot + glyph.vert_bearing_y
 
     base = VerticalGlyphBase(
         translated=translated,

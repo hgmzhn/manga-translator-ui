@@ -196,6 +196,7 @@ class TransparentPixmapItem(QGraphicsPixmapItem):
         self.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
         self.setAcceptHoverEvents(False)
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsSelectable, False)
+        self.setTransformationMode(Qt.TransformationMode.SmoothTransformation)
 
     def shape(self) -> QPainterPath:
         return QPainterPath()

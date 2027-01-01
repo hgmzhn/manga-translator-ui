@@ -64,6 +64,7 @@ class FontState:
     glyphs: dict = field(default_factory=OrderedDict)
     measures: dict = field(default_factory=dict)
     vertical: dict = field(default_factory=OrderedDict)
+    ideographic_centers: dict = field(default_factory=dict)
 
 
 def _bootstrap_qt_fontdir_for_offscreen() -> None:
@@ -350,7 +351,7 @@ def _state() -> FontState:
         set_font(DEFAULT_FONT_FAMILY)
     if state.registry_revision != _font_registry_revision:
         for cache in (state.raw_fonts, state.qfonts, state.glyph_specs, state.glyphs,
-                      state.measures, state.vertical):
+                      state.measures, state.vertical, state.ideographic_centers):
             cache.clear()
         state.registry_revision = _font_registry_revision
     return _thread_state.value
@@ -546,8 +547,7 @@ def _layout_font(font_size: int, letter_spacing: float) -> QFont:
         if state.bold or not style:
             qfont.setBold(state.bold)
         qfont.setPixelSize(key[3])
-        qfont.setHintingPreference(QFont.HintingPreference.PreferNoHinting)
-        qfont.setStyleStrategy(QFont.StyleStrategy.PreferOutline)
+        qfont.setHintingPreference(QFont.HintingPreference.PreferDefaultHinting)
         qfont.setKerning(True)
         qfont.setLetterSpacing(QFont.SpacingType.PercentageSpacing, float(letter_spacing) * 100.0)
         _cache_put(state.qfonts, key, qfont, _QFONT_CACHE_MAX)

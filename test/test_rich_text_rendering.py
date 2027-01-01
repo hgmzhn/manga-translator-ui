@@ -1238,7 +1238,8 @@ class RichTextRenderingTest(unittest.TestCase):
             run = layout_module._build_horizontal_run_plan(
                 span, 32, 0.07, (0, 0, 0), False, 1.0
             )
-            metrics = text_render._line_metrics(span.text, span_font, 1.0)
+            with layout_module._style_font_scope(span.style):
+                metrics = text_render._line_metrics(span.text, span_font, 1.0)
 
             self.assertTrue(run.has_ink)
             self.assertEqual(float(metrics["logical_width"]), run.logical_width)
@@ -2423,6 +2424,38 @@ class RichTextRenderingTest(unittest.TestCase):
                 ).sum()
             )
             self.assertGreater(solid_white, 50)
+
+    def test_vertical_cjk_shares_ideographic_em_baseline_without_ink_parity_jitter(self):
+        # 直立汉字在竖排槽位中应共享字体 EM 字面框基线（base.y - glyph.vert_bearing_y 恒定），
+        # 不随单字 ink_h 奇偶像素或「一/上/下/丁」不对称留白产生逐字居中跳变。
+        from manga_translator.rendering.text_render._glyphs import _glyph_raster
+
+        text_render.set_font("Arial-Unicode-Regular.ttf")
+        baselines = set()
+        for ch in "国口十一上下丁只心":
+            glyph = _glyph_raster(ch, 22)
+            base = text_render._vertical_base(22, ch)
+            baselines.add(int(base.y) - int(glyph.vert_bearing_y))
+        self.assertEqual(len(baselines), 1)
+
+    def test_premultiplied_lanczos_rotation_clamps_rgb_within_alpha(self):
+        from manga_translator.rendering import _premultiply_rgba, _rotate_native_rgba
+
+        surface = text_render.put_text_vertical(
+            20,
+            "旋转锐度[BR]测试文字",
+            200,
+            "center",
+            (15, 15, 15),
+            (255, 255, 255),
+            line_spacing=1.0,
+            stroke_width=0.09,
+        )
+        self.assertIsNotNone(surface)
+        rotated = _rotate_native_rgba(_premultiply_rgba(surface), 4.5)
+        self.assertEqual(rotated.dtype, np.uint8)
+        for ch in range(3):
+            self.assertTrue(np.all(rotated[:, :, ch] <= rotated[:, :, 3]))
 
 
 if __name__ == "__main__":

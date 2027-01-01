@@ -122,11 +122,25 @@ def _stroke_alpha_from_text_alpha(text_alpha: np.ndarray, stroke_px: float):
     padded = cv2.copyMakeBorder(
         text_alpha, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=0
     )
-    fg_mask = (padded >= 128).astype(np.uint8) * 255
-    bg_mask = cv2.bitwise_not(fg_mask)
-    dist = cv2.distanceTransform(bg_mask, cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
-    stroke_region = np.clip((stroke_width + 0.5 - dist), 0.0, 1.0)
-    stroke_alpha = (stroke_region * 255).astype(np.uint8)
+    if not np.any(padded):
+        return padded, -pad, -pad
+    scale = 4
+    up_h, up_w = padded.shape[0] * scale, padded.shape[1] * scale
+    up = cv2.resize(padded, (up_w, up_h), interpolation=cv2.INTER_CUBIC)
+    fg_mask = (up >= 96).astype(np.uint8) * 255
+    if not np.any(fg_mask):
+        fg_mask = (up >= 24).astype(np.uint8) * 255
+    if not np.any(fg_mask):
+        return padded, -pad, -pad
+    dist = cv2.distanceTransform(
+        cv2.bitwise_not(fg_mask), cv2.DIST_L2, cv2.DIST_MASK_PRECISE
+    )
+    stroke_up = np.clip(stroke_width * scale + 0.5 - dist, 0.0, 1.0) * 255.0
+    stroke_up = np.maximum(stroke_up, up.astype(np.float32))
+    stroke_down = cv2.resize(
+        stroke_up, (padded.shape[1], padded.shape[0]), interpolation=cv2.INTER_AREA
+    )
+    stroke_alpha = np.clip(np.round(stroke_down), 0, 255).astype(np.uint8)
     return np.maximum(stroke_alpha, padded), -pad, -pad
 
 
@@ -218,14 +232,24 @@ def _warp_rgba_layer(layer: np.ndarray, matrix: np.ndarray):
     adjusted = matrix.copy()
     adjusted[0, 2] -= min_x
     adjusted[1, 2] -= min_y
-    warped = cv2.warpAffine(
-        layer,
+    alpha_f = layer[:, :, 3:4].astype(np.float32) / 255.0
+    premul = np.empty((h, w, 4), dtype=np.float32)
+    premul[:, :, :3] = layer[:, :, :3].astype(np.float32) * alpha_f
+    premul[:, :, 3:4] = layer[:, :, 3:4].astype(np.float32)
+    warped_pre = cv2.warpAffine(
+        premul,
         adjusted,
         (out_w, out_h),
-        flags=cv2.INTER_LINEAR,
+        flags=cv2.INTER_LANCZOS4,
         borderMode=cv2.BORDER_CONSTANT,
-        borderValue=(0, 0, 0, 0),
+        borderValue=(0.0, 0.0, 0.0, 0.0),
     )
+    out_alpha = np.clip(warped_pre[:, :, 3], 0.0, 255.0)
+    safe_alpha = np.where(out_alpha > 1e-3, out_alpha / 255.0, 1.0)
+    warped = np.zeros((out_h, out_w, 4), dtype=np.uint8)
+    unpremul_rgb = np.clip(warped_pre[:, :, :3], 0.0, out_alpha[..., None]) / safe_alpha[..., None]
+    warped[:, :, :3] = np.clip(np.round(unpremul_rgb), 0, 255).astype(np.uint8)
+    warped[:, :, 3] = np.round(out_alpha).astype(np.uint8)
     return warped, float(min_x), float(min_y)
 
 

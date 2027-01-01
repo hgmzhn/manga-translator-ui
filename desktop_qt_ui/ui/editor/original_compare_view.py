@@ -78,6 +78,9 @@ class OriginalCompareView(QGraphicsView):
             return
         pixmap = QPixmap.fromImage(self._q_image_ref)
         self._image_item = self.scene.addPixmap(pixmap)
+        self._image_item.setTransformationMode(
+            Qt.TransformationMode.SmoothTransformation
+        )
         if display_frame.is_downsampled:
             transform = QTransform()
             transform.scale(display_frame.scale_x, display_frame.scale_y)

@@ -178,6 +178,9 @@ class GraphicsViewLayersMixin:
         self._display_source_image_ref = image
         if self._image_item is None:
             self._image_item = self.scene.addPixmap(pixmap)
+            self._image_item.setTransformationMode(
+                Qt.TransformationMode.SmoothTransformation
+            )
             self._image_item.setZValue(2)
         else:
             self._image_item.setPixmap(pixmap)

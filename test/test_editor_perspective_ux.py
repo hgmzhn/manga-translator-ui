@@ -339,3 +339,13 @@ def test_perspective_ux_locale_keys_present_in_all_locales():
             assert key in data and isinstance(data[key], str) and data[key].strip(), (
                 f"Missing {key!r} in {path.name}"
             )
+
+
+def test_transparent_pixmap_item_uses_smooth_transformation():
+    from PyQt6.QtCore import Qt
+    from PyQt6.QtWidgets import QApplication
+    from ui.editor.graphics_items import TransparentPixmapItem
+
+    _app = QApplication.instance() or QApplication([])
+    item = TransparentPixmapItem()
+    assert item.transformationMode() == Qt.TransformationMode.SmoothTransformation
