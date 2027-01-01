@@ -2480,6 +2480,71 @@ class RichTextRenderingTest(unittest.TestCase):
         )
         self.assertEqual(_vertical_ellipsis_advance(glyph, 17, dots), 17)
 
+    def test_vertical_tall_punctuation_and_symbols_keep_full_em_slot(self):
+        # 问号/感叹号/冒号分号及双联/装饰符号在竖排下应保留完整 1em 槽位并居中，
+        # 避免退化为 advance_y == ink_h（0px 上下留白）导致连打时彼此粘连；
+        # 同时句号/逗号保持紧凑槽位、括号保持 0.5em 半格。
+        text_render.set_font("Arial-Unicode-Regular.ttf")
+        fs = 40
+        for ch in ("！", "？", "!", "?", "︕", "︖", "：", "；", "‼", "⁉", "♥"):
+            base = text_render._vertical_base(fs, ch, 1.0)
+            self.assertGreaterEqual(base.advance_y, fs, f"{ch!r} collapsed below 1em")
+            if base.bitmap is not None and base.bitmap.shape[0] < base.advance_y:
+                self.assertGreater(base.y, 0, f"{ch!r} missing top padding in slot")
+
+        for ch in ("。", "，", "、", "︒", "︐"):
+            base = text_render._vertical_base(fs, ch, 1.0)
+            self.assertLess(base.advance_y, fs, f"{ch!r} should remain compact")
+
+        for ch in ("「", "」"):
+            self.assertEqual(text_render._vertical_base(fs, ch, 1.0).advance_y, fs // 2)
+
+    def test_vertical_tcy_default_slot_uses_full_em_and_scales_with_letter_spacing(
+        self,
+    ):
+        text_render.set_font("Arial-Unicode-Regular.ttf")
+        doc = ensure_rich_text_document(
+            {
+                "format": RICH_TEXT_FORMAT,
+                "blocks": [
+                    {
+                        "type": "paragraph",
+                        "inlines": [
+                            {"type": "text", "text": "吗", "style": {}},
+                            {
+                                "type": "tcy",
+                                "content": [{"type": "text", "text": "！？", "style": {}}],
+                            },
+                            {
+                                "type": "tcy",
+                                "content": [{"type": "text", "text": "！？", "style": {}}],
+                            },
+                        ],
+                    }
+                ],
+            }
+        )
+        tcy_span = doc.paragraphs[0].spans[1]
+        plan_no_stroke = _build_tcy_plan(tcy_span, 40, 0.0, None, 1.0)
+        plan_stroked = _build_tcy_plan(tcy_span, 40, 0.12, (255, 255, 255), 1.0)
+        plan_spaced = _build_tcy_plan(tcy_span, 40, 0.0, None, 1.25)
+
+        self.assertGreaterEqual(plan_no_stroke.advance_main, 40)
+        self.assertEqual(plan_no_stroke.advance_main, plan_stroked.advance_main)
+        self.assertGreater(plan_spaced.advance_main, plan_no_stroke.advance_main)
+        self.assertEqual(text_render.get_string_height(40, doc), 120)
+
+        metrics = text_render.measure_rich_text_metrics(
+            40, doc, False, 1.0, stroke_width=0.07
+        )
+        surface = text_render.put_text_vertical(
+            40, doc, 300, "left", (0, 0, 0), (255, 255, 255), 1.0, stroke_width=0.07
+        )
+        self.assertEqual(
+            (surface.shape[1], surface.shape[0]),
+            (metrics["width"], metrics["height"]),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

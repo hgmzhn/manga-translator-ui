@@ -143,23 +143,13 @@ _VERTICAL_PUNCT_UP = {
 _VERTICAL_ROTATE_CHARS = (
     _VERTICAL_ROTATE_OPEN_SPECIALS | _VERTICAL_ROTATE_CLOSE_SPECIALS
 )
-_VERTICAL_COMPACT_SLOT = (
-    _VERTICAL_OPEN_BRACKETS | _VERTICAL_CLOSE_BRACKETS | _VERTICAL_PUNCT_UP
-)
 _VERTICAL_HALF_ADVANCE = _VERTICAL_OPEN_BRACKETS | _VERTICAL_CLOSE_BRACKETS
 
 _VERTICAL_ALIGN_TOP_RIGHT = {"﹁", "﹃"} | _VERTICAL_ROTATE_OPEN_SPECIALS
 _VERTICAL_ALIGN_BOTTOM_LEFT = {"﹂", "﹄"} | _VERTICAL_ROTATE_CLOSE_SPECIALS
 _VERTICAL_ALIGN_TOP_CENTER = {"︵", "︷", "︹", "︻", "︽", "︿", "﹇"}
 _VERTICAL_ALIGN_BOTTOM_CENTER = {"︶", "︸", "︺", "︼", "︾", "﹀", "﹈"}
-_VERTICAL_PUNCT_CENTER = {"。", "．", "，", "、", "·", "︒", "︐", "︑", "﹅"}
-_VERTICAL_FORCE_COMPACT_RE = re.compile(
-    "["
-    + r"\u2700-\u275A\u2761-\u2767\u2776-\u27BF"
-    + r"\u2600-\u26FF"
-    + r"⁁⁂⁇⁈⁉⁊⁋⁎※⁑⁒⁕⁖⁘⁙⁛⁜‼‽"
-    + "]"
-)
+_VERTICAL_PUNCT_CENTER = {"。", "．", "，", "、", "·", "︒", "︐", "︑", "﹅", "﹆"}
 
 
 def CJK_Compatibility_Forms_translate(cdpt: str, direction: int):
@@ -1380,11 +1370,11 @@ def _build_tcy_plan(
     )
     forced_advance = _forced_vertical_advance(font_size, span.style.vertical_advance)
     advance_main = (
-        geometry.spacing_height
+        _scale_advance(max(font_size, geometry.spacing_height), letter_spacing)
         if forced_advance is None
         else _scale_advance(forced_advance, letter_spacing)
     )
-    # 强制推进时按正文高度居中，描边与特效的外扩不参与槽位补偿。
+    # 槽位内按正文高度上下居中，描边与特效的外扩不参与槽位补偿。
     slot_offset_y = (float(advance_main) - geometry.spacing_height) / 2.0
     return TcyPlan(
         source=span,
@@ -1877,9 +1867,9 @@ def _vertical_ellipsis_advance(
 
 
 def _vertical_force_compact_slot(cdpt: str) -> bool:
-    return (
-        cdpt in _VERTICAL_PUNCT_UP or _VERTICAL_FORCE_COMPACT_RE.match(cdpt) is not None
-    )
+    # 仅对句号、逗号、顿号、中点等小标点做紧凑槽位，避免全角感叹号、问号、
+    # 冒号分号及 ‼⁉♥★♪ 等满高符号按 0px 留白贴死粘连。
+    return cdpt in _VERTICAL_PUNCT_CENTER
 
 
 def _vertical_rotated_advance(
@@ -2048,11 +2038,8 @@ def _vertical_base(
         advance_y = glyph.advance_y if glyph.advance_y > 0 else font_size
 
     if force_compact and ink_h > 0:
-        if translated in _VERTICAL_PUNCT_CENTER:
-            metrics = QFontMetricsF(_layout_font(font_size, letter_spacing))
-            advance_y = ink_h + max(0.0, float(metrics.descent()))
-        else:
-            advance_y = ink_h
+        metrics = QFontMetricsF(_layout_font(font_size, letter_spacing))
+        advance_y = ink_h + max(0.0, float(metrics.descent()))
     advance_y = _scale_advance(round(advance_y), letter_spacing)
 
     frame_width = max(font_size, round(ink_w) if ink_w else 0, 1)
@@ -2076,9 +2063,7 @@ def _vertical_base(
         ):
             y = advance_y - ink_h - padding - ink_y
         elif force_compact:
-            y = -ink_y
-            if translated in _VERTICAL_PUNCT_CENTER:
-                y += max(0.0, center_gap)
+            y = max(0.0, center_gap) - ink_y
         elif (
             not rotated
             and not shear

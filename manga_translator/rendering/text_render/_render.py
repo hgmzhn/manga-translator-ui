@@ -42,6 +42,7 @@ from ._glyphs import _rasterize_stroked_path
 from ._layout import (
     _build_rich_horizontal_layout,
     _build_rich_vertical_layout,
+    _forced_vertical_advance,
     _line_surface,
     _measure_horizontal_text_width,
     _rich_horizontal_layout_geometry,
@@ -49,6 +50,7 @@ from ._layout import (
     _rich_vertical_column_positions,
     _rich_vertical_layout_geometry,
     _rich_vertical_tcy_layer_x,
+    _scale_advance,
     _vertical_base,
     _vertical_line_origin_y,
     calc_horizontal_block_height,
@@ -1185,9 +1187,18 @@ def _rich_paragraph_vertical_metrics(
         span_font_size = _style_font_size(font_size, span.style)
         if span.tcy:
             with _style_font_scope(span.style):
-                line_height += calc_horizontal_block_height(
-                    span_font_size, span.text, letter_spacing=letter_spacing
+                forced = _forced_vertical_advance(
+                    span_font_size, span.style.vertical_advance
                 )
+                if forced is not None:
+                    line_height += _scale_advance(forced, letter_spacing)
+                else:
+                    block_h = calc_horizontal_block_height(
+                        span_font_size, span.text, letter_spacing=letter_spacing
+                    )
+                    line_height += _scale_advance(
+                        max(span_font_size, block_h), letter_spacing
+                    )
         else:
             with _style_font_scope(span.style):
                 line_height += sum(
