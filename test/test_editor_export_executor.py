@@ -276,6 +276,16 @@ def test_backend_inpaint_success_persists_and_returns_generated_artifact(
     generated = np.full((6, 8, 3), 149, dtype=np.uint8)
     persisted = []
     saved = []
+    source_path = tmp_path / "page.png"
+    sidecar_path = tmp_path / "page_inpainted.png"
+
+    Image.new("RGB", (8, 6), "white").save(source_path)
+    service.save_editor_project(
+        str(source_path),
+        [],
+        _backend_inpaint_base().mask,
+        {},
+    )
 
     monkeypatch.setattr(
         service,
@@ -285,11 +295,12 @@ def test_backend_inpaint_success_persists_and_returns_generated_artifact(
             generated,
         ),
     )
-    monkeypatch.setattr(
-        service,
-        "save_inpainted_image",
-        lambda *args, **kwargs: persisted.append((args, kwargs)) or "paired.png",
-    )
+    def fake_save_inpainted_image(*args, **kwargs):
+        Image.fromarray(np.asarray(args[1])).save(sidecar_path)
+        persisted.append((args, kwargs))
+        return str(sidecar_path)
+
+    monkeypatch.setattr(service, "save_inpainted_image", fake_save_inpainted_image)
     monkeypatch.setattr(
         service,
         "_save_rendered_image",
@@ -308,6 +319,7 @@ def test_backend_inpaint_success_persists_and_returns_generated_artifact(
     assert np.array_equal(persist_args[1], generated)
     assert persist_args[2]["upscale"]["upscale_ratio"] is None
     assert len(saved) == 1
+    assert outcome.inpainted_persisted is True
 
 
 def test_export_job_wraps_generated_image_with_snapshot_identity(
@@ -361,18 +373,26 @@ def test_failed_output_save_after_inpaint_persisted_still_invalidates_prefetch_a
     rendered = Image.new("RGB", (8, 6), "white")
     source_path = tmp_path / "page.png"
     rendered.save(source_path)
+    ExportService().save_editor_project(
+        str(source_path),
+        [],
+        _backend_inpaint_base().mask,
+        {},
+    )
 
     persisted_paths = []
+    sidecar_path = tmp_path / "page_inpainted.png"
     monkeypatch.setattr(
         ExportService,
         "_execute_backend_render",
         lambda *_args, **_kwargs: BackendRenderResult(rendered, generated),
     )
-    monkeypatch.setattr(
-        ExportService,
-        "save_inpainted_image",
-        lambda _self, path, _img, _cfg: persisted_paths.append(path) or path,
-    )
+    def _save_inpainted(_self, path, img, _cfg):
+        persisted_paths.append(path)
+        Image.fromarray(np.asarray(img)).save(sidecar_path)
+        return str(sidecar_path)
+
+    monkeypatch.setattr(ExportService, "save_inpainted_image", _save_inpainted)
 
     def _fail_save_rendered(*_args, **_kwargs):
         raise OSError("disk full")

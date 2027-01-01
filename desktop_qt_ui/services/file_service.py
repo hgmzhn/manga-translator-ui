@@ -57,6 +57,7 @@ class FileService:
             'paint': None,
             'stamp': None,
             'paste_overlays': [],
+            'inpaint_manifest': None,
         }
 
         if not json_path:
@@ -83,6 +84,7 @@ class FileService:
 
             regions = image_data.get('regions', [])
             overlays['detect_only'] = bool(image_data.get('detect_only', False))
+            overlays['inpaint_manifest'] = image_data.get('inpaint_manifest')
 
             config = self.config_service.get_config()
             default_target_lang = config.translator.target_lang if config else None
@@ -141,7 +143,12 @@ class FileService:
             import traceback
             self.logger.error(f"Failed to load or parse JSON file {json_path}: {e}")
             self.logger.error(f"Traceback: {traceback.format_exc()}")
-            return [], None, None, {'paint': None, 'stamp': None, 'paste_overlays': []}
+            return [], None, None, {
+                'paint': None,
+                'stamp': None,
+                'paste_overlays': [],
+                'inpaint_manifest': None,
+            }
 
         return regions, raw_mask, original_size, overlays
         

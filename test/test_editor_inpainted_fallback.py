@@ -77,7 +77,7 @@ def _worker_with_sidecar(image, warnings):
     return DocumentLoadWorker(service, "page.png", None)
 
 
-def test_same_page_legacy_sidecar_loads_without_manifest():
+def test_legacy_sidecar_without_manifest_is_ignored_with_warning():
     warnings = []
     inpainted = np.full((6, 8, 3), 191, dtype=np.uint8)
     loaded = _worker_with_sidecar(inpainted, warnings)._load_inpaint_sidecar(
@@ -86,9 +86,9 @@ def test_same_page_legacy_sidecar_loads_without_manifest():
         (8, 6),
     )
 
-    assert loaded is not None
-    assert np.array_equal(loaded.image, inpainted)
-    assert warnings == []
+    # Without a manifest, same-page pixel data cannot be tied to the current mask.
+    assert loaded is None
+    assert len(warnings) == 1
 
 
 def test_sidecar_with_incompatible_dimensions_is_ignored():

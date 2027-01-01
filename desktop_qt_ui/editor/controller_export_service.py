@@ -201,11 +201,20 @@ class EditorControllerExportService:
             if mask is None:
                 mask = self.model.get_raw_mask()
 
+            # Only a result explicitly marked ready for this mask may be part of
+            # a persisted project.  The display layer can be a stale placeholder
+            # left over from an earlier save, which is not safe to reuse.
+            ready_artifact = None
+            get_ready_artifact = getattr(
+                self.model, "get_ready_inpaint_artifact", None
+            )
+            if callable(get_ready_artifact):
+                ready_artifact = get_ready_artifact()
             inpainted_image = None
-            if mask is not None and np.any(mask):
-                display_layers = self.model.get_display_layers()
-                if display_layers is not None:
-                    inpainted_image = display_layers.inpaint_display_image
+            if ready_artifact is not None:
+                inpainted_image = getattr(ready_artifact, "image", None)
+                if inpainted_image is not None:
+                    mask = ready_artifact.mask
 
             source_path = os.path.abspath(source_path)
             config = self._build_config_dict(self.config_service.get_config())
@@ -217,13 +226,9 @@ class EditorControllerExportService:
                 paint_overlay=self.model.get_paint_overlay_image(),
                 stamp_overlay=self.model.get_stamp_overlay_image(),
                 paste_overlays=self.model.get_paste_overlays() or [],
+                inpaint_image=inpainted_image,
+                clear_inpaint=inpainted_image is None,
             )
-            if inpainted_image is not None:
-                self._export_service.save_inpainted_image(
-                    source_path, inpainted_image, config
-                )
-            else:
-                self._export_service.delete_inpainted_image(source_path)
             was_detect_only = bool(
                 getattr(self.model, "is_detect_only", lambda: False)()
             )

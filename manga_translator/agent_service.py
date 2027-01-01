@@ -7515,6 +7515,20 @@ class AgentPageService:
                                 inp_pil.close()
 
                             encoded_mask = encode_single_channel_mask_b64(refined_mask)
+                            inpaint_manifest = None
+                            if encoded_mask and np.any(refined_mask):
+                                try:
+                                    from manga_translator.utils.inpaint_manifest import (
+                                        build_inpaint_manifest,
+                                    )
+
+                                    inpaint_manifest = build_inpaint_manifest(
+                                        refined_mask, inpainted_path
+                                    )
+                                except Exception as manifest_error:
+                                    logger.warning(
+                                        f"Failed to build inpaint manifest for {inpainted_path}: {manifest_error}"
+                                    )
                             with self._json_io_lock:
                                 fresh_path, fresh_doc, fresh_key, _, fresh_indent = self._read_page_json_safe(source_path)
                                 if fresh_path and fresh_doc is not None and fresh_key is not None:
@@ -7525,6 +7539,9 @@ class AgentPageService:
                                     if encoded_mask:
                                         working_page["mask_raw"] = encoded_mask
                                         working_page["mask_is_refined"] = True
+                                    working_page.pop("inpaint_manifest", None)
+                                    if encoded_mask and inpaint_manifest is not None:
+                                        working_page["inpaint_manifest"] = inpaint_manifest
                                     backup_path = _atomic_write_json(
                                         fresh_path, working_doc, indent=fresh_indent, backup=backup_flag
                                     )

@@ -1000,6 +1000,29 @@ class MangaTranslator:
             except Exception as e:
                 logger.error(f"Failed to encode mask to base64: {e}")
 
+        inpaint_manifest = None
+        manifest_matches = None
+        inpaint_sidecar_path = None
+        if 'mask_raw' in data_to_save and mask_to_save is not None:
+            try:
+                from manga_translator.utils.inpaint_manifest import (
+                    inpaint_manifest_matches,
+                    mask_sha256,
+                )
+
+                manifest_matches = inpaint_manifest_matches
+                inpaint_sidecar_path = get_inpainted_path(image_path, create_dir=False)
+                manifest_index = getattr(self, '_inpaint_manifest_index', None) or {}
+                generated = manifest_index.get(
+                    (os.path.abspath(image_path), mask_sha256(mask_to_save))
+                )
+                if generated is not None and inpaint_manifest_matches(
+                    generated, mask_to_save, inpaint_sidecar_path
+                ):
+                    inpaint_manifest = generated
+            except Exception as manifest_error:
+                logger.warning(f"Failed to bind inpaint manifest to project JSON: {manifest_error}")
+
         # 保留编辑器写入的画笔/印章图层（后端回写不生产这两个键，避免覆盖丢失）
         if os.path.exists(text_output_file):
             try:
@@ -1016,8 +1039,22 @@ class MangaTranslator:
                         paste_overlays_value = existing_image_data.get('paste_overlays')
                         if isinstance(paste_overlays_value, list):
                             data_to_save['paste_overlays'] = list(paste_overlays_value)
+                        # A backend rewrite is also a save boundary: preserve an
+                        # existing manifest only when it still matches both mask
+                        # and the sidecar bytes currently on disk.
+                        existing_manifest = existing_image_data.get('inpaint_manifest')
+                        if (
+                            inpaint_manifest is None
+                            and manifest_matches is not None
+                            and inpaint_sidecar_path is not None
+                            and manifest_matches(existing_manifest, mask_to_save, inpaint_sidecar_path)
+                        ):
+                            inpaint_manifest = existing_manifest
             except Exception as e:
                 logger.debug(f"Failed to preserve overlay layers from existing JSON {text_output_file}: {e}")
+
+        if inpaint_manifest is not None:
+            data_to_save['inpaint_manifest'] = inpaint_manifest
 
         # 记录本次主翻译流程的输出目录，编辑器再次导出时回写到原目录
         final_output_dir = getattr(ctx, 'final_output_dir', None)
@@ -1369,16 +1406,32 @@ class MangaTranslator:
         self,
         image_path: str,
         inpainted_img: np.ndarray,
+        mask: Optional[np.ndarray] = None,
     ) -> Optional[str]:
         if inpainted_img is None:
             return None
         inpainted_path = get_inpainted_path(image_path, create_dir=True)
-        return self._save_image_to_path(
+        saved_path = self._save_image_to_path(
             inpainted_path,
             inpainted_img,
             "Inpainted image",
             source_image_path=image_path,
         )
+        if saved_path and mask is not None:
+            # Bind these exact sidecar bytes to the mask that produced them.
+            # The manifest is attached when the matching project JSON is saved.
+            try:
+                from manga_translator.utils.inpaint_manifest import build_inpaint_manifest
+
+                manifest = build_inpaint_manifest(mask, saved_path)
+                index = getattr(self, '_inpaint_manifest_index', None)
+                if index is None:
+                    index = {}
+                    self._inpaint_manifest_index = index
+                index[(os.path.abspath(image_path), manifest['mask_sha256'])] = manifest
+            except Exception as manifest_error:
+                logger.warning(f"Failed to record inpaint manifest for {saved_path}: {manifest_error}")
+        return saved_path
 
     def _save_work_image(self, image_path: str, image_data, label: str = "Work image") -> Optional[str]:
         """保存编辑器专用的上色/超分底图到 editor_base 目录。"""
@@ -5570,6 +5623,7 @@ class MangaTranslator:
                                         self._save_inpainted_image(
                                             image_name,
                                             ctx.img_inpainted,
+                                            mask=ctx.mask,
                                         )
 
                                     # 画笔/印章层合成（放在保存 inpainted 之后，避免涂层被烤进修复图文件）
@@ -5649,6 +5703,7 @@ class MangaTranslator:
                                     self._save_inpainted_image(
                                         image_name,
                                         ctx.img_inpainted,
+                                        mask=ctx.mask,
                                     )
 
                                 # 画笔/印章层合成（放在保存 inpainted 之后，避免涂层被烤进修复图文件）
@@ -7235,6 +7290,7 @@ class MangaTranslator:
             self._save_inpainted_image(
                 ctx.image_name,
                 ctx.img_inpainted,
+                mask=ctx.mask,
             )
 
         # -- Rendering

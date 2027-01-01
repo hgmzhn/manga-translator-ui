@@ -640,7 +640,11 @@ async def translate_batch_replace_translation(translator, images_with_configs: L
                             # 保存修复后的图片（inpainted）到新目录结构
                             # 与正常翻译流程保持一致
                             if translator.save_text and hasattr(raw_ctx, 'img_inpainted') and raw_ctx.img_inpainted is not None:
-                                translator._save_inpainted_image(image_name, raw_ctx.img_inpainted)
+                                translator._save_inpainted_image(
+                                    image_name,
+                                    raw_ctx.img_inpainted,
+                                    mask=raw_ctx.mask,
+                                )
                             
                             # 保存翻译数据JSON
                             if translator.save_text:
