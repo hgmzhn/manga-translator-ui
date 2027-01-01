@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+from dataclasses import replace
 from collections.abc import Iterable
 
 from PyQt6.QtCore import QPoint, Qt, QTimer, pyqtSignal
@@ -50,6 +51,33 @@ from .rich_text_editor_components import (
 )
 
 
+def _merge_multiline_segments(
+    segments: list, editor_text: str
+) -> list:
+    """Merge adjacent plain-styled runs separated only by line breaks into one card."""
+    if len(segments) <= 1:
+        return segments
+    merged = [segments[0]]
+    for seg in segments[1:]:
+        prev = merged[-1]
+        gap = editor_text[prev.end : seg.start]
+        if (
+            prev.node_type is None
+            and seg.node_type is None
+            and prev.style == seg.style
+            and gap
+            and all(ch == "\n" for ch in gap)
+        ):
+            merged[-1] = replace(
+                prev,
+                end=seg.end,
+                text=editor_text[prev.start : seg.end],
+            )
+        else:
+            merged.append(seg)
+    return merged
+
+
 class _DragHandle(QWidget):
     """Transparent edge hit area with deterministic drag-cursor feedback."""
 
@@ -93,9 +121,9 @@ class RichTextFloatingEditor(SimpleCardWidget):
     # applying a size change to a side-docked editor.
     layout_size_changed = pyqtSignal(bool)
 
-    _DRAG_BORDER_WIDTH = 12
+    _DRAG_BORDER_WIDTH = 10
     _WINDOW_FLAGS = Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint
-    _MAIN_PANEL_WIDTH = 440
+    _MAIN_PANEL_WIDTH = 420
 
     def _normalBackgroundColor(self) -> QColor:
         """Provide the opaque surface a top-level Fluent card normally inherits."""
@@ -113,7 +141,7 @@ class RichTextFloatingEditor(SimpleCardWidget):
         # from the canvas; clicking the editor still focuses it normally.
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.setMouseTracking(True)
-        self.setMinimumHeight(210)
+        self.setMinimumHeight(184)
 
         self._state = RichTextEditorState()
         self._updating = False
@@ -149,14 +177,14 @@ class RichTextFloatingEditor(SimpleCardWidget):
         self.main_panel = QWidget(self)
         self.main_panel.setFixedWidth(self._MAIN_PANEL_WIDTH)
         layout = QVBoxLayout(self.main_panel)
-        layout.setContentsMargins(12, 12, 12, 12)
-        layout.setSpacing(6)
+        layout.setContentsMargins(10, 10, 10, 10)
+        layout.setSpacing(5)
 
         self.text_box = RichTextBodyEdit(self.main_panel)
         text_font = self.text_box.font()
-        text_font.setPointSize(14)
+        text_font.setPointSize(12)
         self.text_box.setFont(text_font)
-        self.text_box.setFixedHeight(120)
+        self.text_box.setFixedHeight(92)
         self.text_box.setUndoRedoEnabled(True)
         layout.addWidget(self.text_box)
 
@@ -171,6 +199,9 @@ class RichTextFloatingEditor(SimpleCardWidget):
         layout.addWidget(self.run_list)
 
         self.preset_sidebar = RichTextPresetSidebar(self)
+        self.preset_sidebar.set_collapsed(
+            self._initial_preset_sidebar_collapsed(), emit=False
+        )
         self.preset_sidebar.setFixedHeight(self.minimumHeight())
         self._sidebar_separator = VerticalSeparator(self)
         root_layout.addWidget(self.main_panel)
@@ -265,6 +296,7 @@ class RichTextFloatingEditor(SimpleCardWidget):
             combo.refresh_ui_texts()
         self.toolbar.refresh_ui_texts()
         self.preset_sidebar.refresh_ui_texts()
+        self.run_list._cards_signature = ()
         if self._state.has_region:
             self._refresh_inspector()
         else:
@@ -477,7 +509,7 @@ class RichTextFloatingEditor(SimpleCardWidget):
             return
         document = apply_style_to_range(self._state.document, start, end, patch)
         if (
-            key in {"I", "Rot", "K", "PK", "XY"}
+            key in {"I", "Rot", "K", "XY"}
             and patch != clear_style_patch(key)
             and not style_row_coverage(document, start, end, key)[0]
         ):
@@ -575,8 +607,11 @@ class RichTextFloatingEditor(SimpleCardWidget):
 
     def _preset_payload_for_range(self, start: int, end: int) -> dict | None:
         """Read the live document so in-place spin edits are never stale."""
-        segments = styled_segments_for_range(
-            self._state.document, start, end, expand_empty=False
+        segments = _merge_multiline_segments(
+            styled_segments_for_range(
+                self._state.document, start, end, expand_empty=False
+            ),
+            self._state.editor_text,
         )
         if len(segments) != 1:
             return None
@@ -681,9 +716,43 @@ class RichTextFloatingEditor(SimpleCardWidget):
             + self.preset_sidebar.width()
         )
 
-    def _on_preset_sidebar_collapsed(self, _collapsed: bool) -> None:
+    def _initial_preset_sidebar_collapsed(self) -> bool:
+        service = self.config_service
+        if service is None:
+            return True
+        try:
+            config = service.get_config()
+        except Exception:
+            return True
+        return bool(
+            getattr(
+                getattr(config, "app", None),
+                "editor_rich_text_presets_collapsed",
+                True,
+            )
+        )
+
+    def _on_preset_sidebar_collapsed(self, collapsed: bool) -> None:
         self._sync_window_width_to_sidebar()
         self._queue_layout_refresh(emit_position=True)
+        service = self.config_service
+        if service is not None:
+            try:
+                config_ref = service.get_config_reference()
+                app_section = getattr(config_ref, "app", None)
+                if (
+                    app_section is not None
+                    and getattr(
+                        app_section, "editor_rich_text_presets_collapsed", None
+                    )
+                    != bool(collapsed)
+                ):
+                    app_section.editor_rich_text_presets_collapsed = bool(
+                        collapsed
+                    )
+                    service.save_config_file()
+            except Exception:
+                pass
 
     def _commit_document(self, document: dict) -> None:
         if self._state.replace_document(document):
@@ -755,11 +824,14 @@ class RichTextFloatingEditor(SimpleCardWidget):
                     or (key == "R" and self._state.ruby_draft is not None),
                 )
 
-            segments = styled_segments_for_range(
-                self._state.document,
-                start,
-                end,
-                expand_empty=True,
+            segments = _merge_multiline_segments(
+                styled_segments_for_range(
+                    self._state.document,
+                    start,
+                    end,
+                    expand_empty=True,
+                ),
+                self._state.editor_text,
             )
             ruby_draft = None
             if self._state.ruby_draft is not None:

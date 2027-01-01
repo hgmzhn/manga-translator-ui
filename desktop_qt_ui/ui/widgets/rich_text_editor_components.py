@@ -81,20 +81,18 @@ STYLE_SPECS: dict[str, StyleSpec] = {
     "%": StyleSpec("Scale", "Scale", {"scale": 1.20}),
     "F": StyleSpec("Font", "Font Family", {}),
     "O": StyleSpec("Stroke", "Stroke", {"stroke": {"color": "#ffffff", "width": 0.07}}),
-    "G": StyleSpec("Glow", "Glow", {"glow": {"color": "#00ffff", "blur": 0.10}}),
-    "BL": StyleSpec("Blur", "Blur", {"blur": 0.08}),
     "OS": StyleSpec(
         "Outer Stroke",
         "Outer Stroke",
         {"outerStroke": {"color": "#000000", "width": 0.20}},
     ),
+    "G": StyleSpec("Glow", "Glow", {"glow": {"color": "#00ffff", "blur": 0.10}}),
     "D": StyleSpec("Emphasis", "Emphasis", {"emphasis": True}),
     "FA": StyleSpec("Force Advance", "Force Advance", {"verticalAdvance": "half"}),
     "T": StyleSpec("TCY", "Vertical-in-Horizontal (TCY)", {}),
     "R": StyleSpec("Ruby", "Ruby Text", {}),
     "Rot": StyleSpec("Rotation", "Rotation", {"transform": {"rotation": -90.0}}),
-    "K": StyleSpec("Kerning", "Kerning", {"kerning": 0.0}),
-    "PK": StyleSpec("Pre Kerning", "Pre Kerning", {"preKerning": 0.0}),
+    "K": StyleSpec("Kerning", "Kerning", {"preKerning": 0.0, "kerning": 0.0}),
     "LK": StyleSpec("Line Kerning", "Line Kerning", {"lineKerning": 0.0}),
     "NK": StyleSpec("Next Kerning", "Next Kerning", {"nextKerning": 0.0}),
     "XY": StyleSpec(
@@ -111,6 +109,7 @@ STYLE_SPECS: dict[str, StyleSpec] = {
     "MV": StyleSpec(
         "Mirror Vertical", "Mirror Vertical", {"transform": {"mirrorY": True}}
     ),
+    "BL": StyleSpec("Blur", "Blur", {"blur": 0.08}),
 }
 
 STYLE_KEYS = tuple(STYLE_SPECS)
@@ -276,12 +275,12 @@ class RichTextToolbar(QWidget):
         super().__init__(parent)
         layout = QGridLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setHorizontalSpacing(4)
-        layout.setVerticalSpacing(4)
+        layout.setHorizontalSpacing(3)
+        layout.setVerticalSpacing(3)
         self.buttons: dict[str, TogglePushButton] = {}
         for index, key in enumerate(STYLE_KEYS):
             button = TogglePushButton(key, self)
-            button.setFixedSize(48, 30)
+            button.setFixedSize(47, 27)
             button.setCursor(Qt.CursorShape.PointingHandCursor)
             button.clicked.connect(
                 lambda checked=False, style_key=key: self.toggled.emit(
@@ -312,8 +311,8 @@ class RichTextPresetSidebar(SimpleCardWidget):
     delete_requested = pyqtSignal(str)
     collapsed_changed = pyqtSignal(bool)
 
-    EXPANDED_WIDTH = 248
-    COLLAPSED_WIDTH = 38
+    EXPANDED_WIDTH = 200
+    COLLAPSED_WIDTH = 34
 
     def _normalBackgroundColor(self) -> QColor:
         """Use an opaque Fluent surface because the panel owns its background."""
@@ -325,11 +324,12 @@ class RichTextPresetSidebar(SimpleCardWidget):
         # Keeping it Fluent-backed makes qconfig.themeChanged propagate to it.
         self.setBorderRadius(0)
         self._names: list[str] = []
-        self._collapsed = False
-        self.setFixedWidth(self.EXPANDED_WIDTH)
+        self._collapsed = True
+        self.setFixedWidth(self.COLLAPSED_WIDTH)
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(8, 8, 8, 8)
+        self._root_layout = root
+        root.setContentsMargins(4, 8, 4, 8)
         root.setSpacing(6)
 
         header = QHBoxLayout()
@@ -461,6 +461,9 @@ class RichTextPresetSidebar(SimpleCardWidget):
         self.set_collapsed(not self._collapsed)
 
     def _refresh_toggle_state(self, *, emit: bool) -> None:
+        if hasattr(self, "_root_layout"):
+            margin_x = 4 if self._collapsed else 8
+            self._root_layout.setContentsMargins(margin_x, 8, margin_x, 8)
         self.setFixedWidth(
             self.COLLAPSED_WIDTH if self._collapsed else self.EXPANDED_WIDTH
         )
@@ -560,8 +563,7 @@ def style_keys_for_segment(
         "T": segment.node_type == "tcy",
         "R": segment.node_type == "ruby",
         "Rot": "rotation" in transform,
-        "K": "kerning" in style,
-        "PK": "preKerning" in style,
+        "K": "preKerning" in style or "kerning" in style,
         "LK": "lineKerning" in style,
         "NK": "nextKerning" in style,
         "XY": "offsetX" in transform or "offsetY" in transform,
@@ -587,6 +589,49 @@ RUN_CARD_SIGNALS = (
 )
 
 
+class _ElidedHeaderButton(PushButton):
+    """Single-line button that elides long or multi-line run previews."""
+
+    def __init__(self, raw_text: str = "", parent=None):
+        super().__init__(parent=parent)
+        self._full_text = ""
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.setFixedHeight(28)
+        self.set_full_text(raw_text)
+
+    def set_full_text(self, raw_text: str) -> None:
+        single_line = " ".join(str(raw_text or "").split())
+        self._full_text = single_line
+        hint = single_line if len(single_line) <= 160 else f"{single_line[:159]}…"
+        set_hover_hint(self, hint)
+        self.setAccessibleName(single_line)
+        self._update_elided_text()
+
+    def full_text(self) -> str:
+        return self._full_text
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._update_elided_text()
+
+    def _update_elided_text(self) -> None:
+        available = max(24, self.width() - 20)
+        elided = self.fontMetrics().elidedText(
+            self._full_text, Qt.TextElideMode.ElideRight, available
+        )
+        super().setText(elided)
+
+
+def _mirror_mode_from_transform(transform: dict) -> str:
+    mx = bool(transform.get("mirrorX"))
+    my = bool(transform.get("mirrorY"))
+    if mx and my:
+        return "xy"
+    if my:
+        return "y"
+    return "x"
+
+
 class StyleRunCard(SimpleCardWidget):
     range_selected = pyqtSignal(int, int)
     patch_requested = pyqtSignal(int, int, str, object)
@@ -601,8 +646,18 @@ class StyleRunCard(SimpleCardWidget):
     # Paired controls share the compact width available after the key/name
     # columns.  Keeping this policy here makes every pair (effects and offsets)
     # behave consistently as the editor width changes.
-    _PAIR_CONTROL_MIN_WIDTH = 88
-    _PAIR_CONTROL_MAX_WIDTH = 132
+    _PAIR_CONTROL_MIN_WIDTH = 68
+    _PAIR_CONTROL_MAX_WIDTH = 120
+
+    @staticmethod
+    def _has_persistable_style(segment: StyledTextSegment) -> bool:
+        if segment.style:
+            return True
+        if segment.node_type == "tcy":
+            return True
+        if segment.node_type == "ruby" and bool(segment.ruby_text):
+            return True
+        return False
 
     def refresh_theme(self) -> None:
         """Refresh the card surface after a runtime Fluent theme change."""
@@ -634,21 +689,21 @@ class StyleRunCard(SimpleCardWidget):
         header_layout.setContentsMargins(0, 0, 0, 0)
         header_layout.setSpacing(5)
 
-        self.header = PushButton(segment.text, header_row)
-        self.header.setSizePolicy(
-            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
-        )
+        self.header = _ElidedHeaderButton(segment.text, header_row)
         self.header.clicked.connect(
             lambda: self.range_selected.emit(segment.start, segment.end)
         )
-        save_preset = ToolButton(FIF.ADD, header_row)
-        save_preset.setFixedSize(28, 30)
+        save_preset = ToolButton(FIF.SAVE, header_row)
+        save_preset.setFixedSize(28, 28)
         set_hover_hint(save_preset, _tr("Save Style"))
         save_preset.setAccessibleName(_tr("Save Style"))
-        clear_styles = ToolButton(FIF.REMOVE, header_row)
-        clear_styles.setFixedSize(28, 30)
+        save_preset.setEnabled(self._has_persistable_style(segment))
+        self.save_preset_button = save_preset
+        clear_styles = ToolButton(FIF.DELETE, header_row)
+        clear_styles.setFixedSize(28, 28)
         set_hover_hint(clear_styles, _tr("Clear all styles from this text"))
         clear_styles.setAccessibleName(_tr("Clear all styles from this text"))
+        self.clear_styles_button = clear_styles
         header_layout.addWidget(self.header, 1)
         header_layout.addWidget(save_preset)
         header_layout.addWidget(clear_styles)
@@ -733,6 +788,8 @@ class StyleRunCard(SimpleCardWidget):
         （header/删除按钮等连接）在复用期间保持有效。
         """
         self.segment = segment
+        self.header.set_full_text(segment.text)
+        self.save_preset_button.setEnabled(self._has_persistable_style(segment))
         style = segment.style or {}
         transform = style.get("transform") or {}
         for appliers in self._value_appliers.values():
@@ -757,8 +814,8 @@ class StyleRunCard(SimpleCardWidget):
         key_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         name_label = CaptionLabel(_tr(STYLE_SPECS[key].name), row)
         name_label.setTextColor(QColor(0, 0, 0, 150), QColor(255, 255, 255, 158))
-        name_label.setMinimumWidth(84)
-        name_label.setMaximumWidth(116)
+        name_label.setMinimumWidth(56)
+        name_label.setMaximumWidth(88)
         name_label.setAlignment(
             Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft
         )
@@ -1126,10 +1183,34 @@ class StyleRunCard(SimpleCardWidget):
                 control.setValue,
             )
             return control
-        if key in {"K", "PK", "LK", "NK"}:
+        if key == "K":
+            pre_control = _double_spin_box(style.get("preKerning", 0.0), -5.0, 5.0)
+            post_control = _double_spin_box(style.get("kerning", 0.0), -5.0, 5.0)
+            pre_control.setSymbolVisible(False)
+            post_control.setSymbolVisible(False)
+            set_hover_hint(pre_control, _tr("Pre Kerning"))
+            set_hover_hint(post_control, _tr("Kerning"))
+            pre_control.valueChanged.connect(
+                lambda value: self._emit_patch(key, {"preKerning": float(value)})
+            )
+            post_control.valueChanged.connect(
+                lambda value: self._emit_patch(key, {"kerning": float(value)})
+            )
+            self._register_applier(
+                key,
+                pre_control,
+                lambda s, *_: float(s.get("preKerning", 0.0)),
+                pre_control.setValue,
+            )
+            self._register_applier(
+                key,
+                post_control,
+                lambda s, *_: float(s.get("kerning", 0.0)),
+                post_control.setValue,
+            )
+            return self._pair(pre_control, post_control, "←", "→")
+        if key in {"LK", "NK"}:
             field = {
-                "K": "kerning",
-                "PK": "preKerning",
                 "LK": "lineKerning",
                 "NK": "nextKerning",
             }[key]
@@ -1146,10 +1227,10 @@ class StyleRunCard(SimpleCardWidget):
             return control
         if key == "XY":
             x_control = _double_spin_box(
-                transform.get("offsetX", 0.0), -500.0, 500.0, 1
+                transform.get("offsetX", 0.0), -500.0, 500.0, 1, step=5.0
             )
             y_control = _double_spin_box(
-                transform.get("offsetY", 0.0), -500.0, 500.0, 1
+                transform.get("offsetY", 0.0), -500.0, 500.0, 1, step=5.0
             )
             # Paired fields are intentionally wheel/text driven: Fluent's two
             # 31 px arrow buttons otherwise leave too little room for values.

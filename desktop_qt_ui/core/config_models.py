@@ -233,6 +233,9 @@ class AppSection(BaseModel):
     editor_long_strip_mode: bool = False  # 编辑器长条漫模式：切图适宽置顶，滚轮垂直滚动、Alt+滚轮缩放
     editor_rich_text_popup_enabled: bool = True  # 是否显示编辑器富文本浮动弹窗
     editor_rich_text_popup_pinned: bool = False  # 是否固定富文本浮窗位置并阻止自动隐藏
+    editor_rich_text_presets_collapsed: bool = (
+        True  # 富文本浮窗右侧预设侧栏是否收起（默认收起以节省画布空间）
+    )
     editor_auto_save_on_switch: bool = True  # 切图时自动保存工程数据
     editor_auto_export_on_switch: bool = True  # 切图时自动导出渲染图片
     editor_suppress_unsaved_warning: bool = False  # 切图时不再提醒未保存编辑

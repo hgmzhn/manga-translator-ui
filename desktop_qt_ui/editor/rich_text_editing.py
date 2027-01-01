@@ -831,7 +831,6 @@ _DIRECT_STYLE_ROWS = {
     "%": "scale",
     "F": "fontFamily",
     "FA": "verticalAdvance",
-    "K": "kerning",
     "PK": "preKerning",
     "LK": "lineKerning",
     "NK": "nextKerning",
@@ -898,6 +897,10 @@ def _style_row_value(entry: _CharEntry, row_key: str) -> Any:
         return True if node is not None and node.get("type") == "tcy" else _UNSET
 
     style = entry.style or {}
+    if row_key == "K":
+        if "preKerning" in style or "kerning" in style:
+            return (style.get("preKerning", 0.0), style.get("kerning", 0.0))
+        return _UNSET
     boolean_key = _BOOLEAN_STYLE_ROWS.get(row_key)
     if boolean_key is not None:
         return True if style.get(boolean_key) else _UNSET

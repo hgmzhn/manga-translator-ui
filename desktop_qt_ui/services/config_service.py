@@ -513,6 +513,7 @@ class ConfigService(QObject):
                     "editor_long_strip_mode": False,
                     "editor_rich_text_popup_enabled": True,
                     "editor_rich_text_popup_pinned": False,
+                    "editor_rich_text_presets_collapsed": True,
                     "editor_auto_save_on_switch": True,
                     "editor_auto_export_on_switch": True,
                     "editor_suppress_unsaved_warning": False,
