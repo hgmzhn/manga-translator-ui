@@ -2,7 +2,7 @@ import logging
 from typing import Optional
 
 from PyQt6.QtCore import QSize, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QColor, QWheelEvent
+from PyQt6.QtGui import QColor, QPainter, QWheelEvent
 from PyQt6.QtWidgets import (
     QAbstractSpinBox,
     QButtonGroup,
@@ -29,6 +29,8 @@ from qfluentwidgets import (
     TextEdit,
     TogglePushButton,
     ToolButton,
+    TransparentToolButton,
+    isDarkTheme,
 )
 from qfluentwidgets import (
     FluentIcon as FIF,
@@ -41,7 +43,6 @@ from editor.rich_text_editing import (
 from editor.region_geometry_state import normalize_region_geometry_data
 from services import get_config_service, get_i18n_manager
 
-# from .collapsible_frame import CollapsibleFrame  # 不再使用折叠框
 from ui.secondary_pages.themed_text_input_dialog import themed_get_text
 from utils.font_list import FontComboBox
 
@@ -55,24 +56,145 @@ from .wheel_filter import install_wheel_filter
 logger = logging.getLogger("manga_translator")
 
 
-class PanelSettingCardGroup(QWidget):
-    """Fluent card group for complex editor forms."""
+class _CollapsibleGroupHeader(QWidget):
+    """Clickable header bar for collapsible property-panel card groups."""
+
+    clicked = pyqtSignal()
 
     def __init__(self, title: str, parent=None):
         super().__init__(parent)
+        self._hovered = False
+        self._pressed = False
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(4, 2, 2, 2)
+        layout.setSpacing(6)
+
         self.titleLabel = StrongBodyLabel(title, self)
+        self.titleLabel.setAttribute(
+            Qt.WidgetAttribute.WA_TransparentForMouseEvents, True
+        )
+        layout.addWidget(self.titleLabel)
+        layout.addStretch(1)
+
+        self.collapseButton = TransparentToolButton(FIF.CHEVRON_DOWN_MED, self)
+        self.collapseButton.setFixedSize(24, 24)
+        self.collapseButton.setIconSize(QSize(12, 12))
+        self.collapseButton.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.collapseButton.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.collapseButton.clicked.connect(self.clicked.emit)
+        layout.addWidget(self.collapseButton)
+
+    def set_collapsed(self, collapsed: bool) -> None:
+        self.collapseButton.setIcon(
+            FIF.CHEVRON_RIGHT_MED if collapsed else FIF.CHEVRON_DOWN_MED
+        )
+
+    def enterEvent(self, event):
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hovered = False
+        self._pressed = False
+        self.update()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._pressed = True
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if self._pressed and event.button() == Qt.MouseButton.LeftButton:
+            self._pressed = False
+            if self.rect().contains(event.position().toPoint()):
+                self.clicked.emit()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def paintEvent(self, event):
+        if self._hovered:
+            painter = QPainter(self)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setPen(Qt.PenStyle.NoPen)
+            hover_color = (
+                QColor(255, 255, 255, 18)
+                if isDarkTheme()
+                else QColor(0, 0, 0, 14)
+            )
+            painter.setBrush(hover_color)
+            painter.drawRoundedRect(self.rect(), 5.0, 5.0)
+        super().paintEvent(event)
+
+
+class PanelSettingCardGroup(QWidget):
+    """Fluent card group for complex editor forms with collapsible header."""
+
+    collapsed_changed = pyqtSignal(bool)
+
+    def __init__(self, title: str, parent=None, *, section_key: str = ""):
+        super().__init__(parent)
+        self.section_key = section_key
+        self._collapsed = False
+        self.headerWidget = _CollapsibleGroupHeader(title, self)
+        self.titleLabel = self.headerWidget.titleLabel
+        self.collapseButton = self.headerWidget.collapseButton
+        self.headerWidget.clicked.connect(self.toggle_collapsed)
+
         self.vBoxLayout = QVBoxLayout(self)
         self.vBoxLayout.setContentsMargins(0, 0, 0, 0)
-        self.vBoxLayout.setSpacing(8)
-        self.vBoxLayout.addWidget(self.titleLabel)
+        self.vBoxLayout.setSpacing(6)
+        self.vBoxLayout.addWidget(self.headerWidget)
         self._card: CardWidget | None = None
         self._syncing_height = False
 
     def addSettingCard(self, card):
         card.setParent(self)
         self._card = card
+        card.setVisible(not self._collapsed)
         self.vBoxLayout.addWidget(card)
         QTimer.singleShot(0, self.sync_content_height)
+
+    def is_collapsed(self) -> bool:
+        return self._collapsed
+
+    def set_collapsed(self, collapsed: bool, *, emit_signal: bool = True) -> None:
+        collapsed = bool(collapsed)
+        if self._collapsed == collapsed:
+            return
+        self._collapsed = collapsed
+        self.headerWidget.set_collapsed(collapsed)
+        if self._card is not None:
+            self._card.setVisible(not collapsed)
+            if not collapsed:
+                card_layout = self._card.layout()
+                if card_layout is not None:
+                    card_layout.invalidate()
+                    card_layout.activate()
+        self.sync_content_height()
+        if not collapsed:
+            QTimer.singleShot(0, self.sync_content_height)
+        if emit_signal:
+            self.collapsed_changed.emit(collapsed)
+
+    def toggle_collapsed(self) -> None:
+        self.set_collapsed(not self._collapsed, emit_signal=True)
+
+    def setContentEnabled(self, enabled: bool) -> None:
+        """Disable/enable card controls without locking the collapsible header."""
+        if self._card is not None:
+            self._card.setEnabled(bool(enabled))
+
+    def isContentEnabled(self) -> bool:
+        if self._card is not None:
+            return bool(self._card.isEnabled())
+        return bool(self.isEnabled())
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -84,14 +206,24 @@ class PanelSettingCardGroup(QWidget):
         if self._card is None:
             return
 
-        card_layout = self._card.layout()
-        card_height = (
-            card_layout.totalSizeHint().height()
-            if card_layout is not None
-            else self._card.sizeHint().height()
+        header_layout = self.headerWidget.layout()
+        header_height = (
+            header_layout.totalSizeHint().height()
+            if header_layout is not None
+            else self.headerWidget.sizeHint().height()
         )
-        title_height = self.titleLabel.sizeHint().height()
-        height = max(title_height + card_height + self.vBoxLayout.spacing(), 1)
+        if self._collapsed:
+            height = max(header_height, 1)
+        else:
+            card_layout = self._card.layout()
+            card_height = (
+                card_layout.totalSizeHint().height()
+                if card_layout is not None
+                else self._card.sizeHint().height()
+            )
+            height = max(
+                header_height + card_height + self.vBoxLayout.spacing(), 1
+            )
         if (
             height == self.height()
             and height == self.minimumHeight()
@@ -158,6 +290,10 @@ class PropertyPanel(QWidget):
     MASK_ROUTE = "property_mask_page"
     PAINT_ROUTE = "property_paint_page"
     STAMP_ROUTE = "property_stamp_page"
+    SECTION_IMAGE = "image_editing"
+    SECTION_TEXT = "text_content"
+    SECTION_STYLE = "style_settings"
+    SECTION_ACTION = "actions"
     FONT_SIZE_MIN = 8
     FONT_SIZE_MAX = 1000
 
@@ -210,6 +346,7 @@ class PropertyPanel(QWidget):
         self.paint_stack: PopUpAniStackedWidget | None = None
         self._paint_route_indexes: dict[str, int] = {}
         self._updating_paint_route = False
+        self._section_groups: dict[str, PanelSettingCardGroup] = {}
 
         # 译文框编辑操作记录器(采集/收窄逻辑在后端 text_edit_ops)
         from manga_translator.utils.text_edit_ops import EditOpRecorder
@@ -261,15 +398,76 @@ class PropertyPanel(QWidget):
         main_layout.addWidget(scroll_area)
         # 统一滚轮语义：无焦点的滑块/数值框/下拉框不吞滚轮，事件直通滚动区域
         self._wheel_filter = install_wheel_filter(self)
+        self._restore_collapsed_sections()
+        if self.config_service is not None and hasattr(
+            self.config_service, "config_changed"
+        ):
+            self.config_service.config_changed.connect(
+                self._on_config_changed_for_sections
+            )
         self.sync_sidebar_layout()
 
         # 不再使用语法高亮器,改用符号替换
         # self.highlighter = HorizontalTagHighlighter(self.translated_text_box.document())
 
-    def _make_group(self, title: str) -> tuple[PanelSettingCardGroup, CardWidget]:
-        group = PanelSettingCardGroup(title, self)
+    def _make_group(
+        self, title: str, section_key: str = ""
+    ) -> tuple[PanelSettingCardGroup, CardWidget]:
+        group = PanelSettingCardGroup(title, self, section_key=section_key)
+        if section_key:
+            self._section_groups[section_key] = group
+            group.collapsed_changed.connect(
+                lambda collapsed, key=section_key: self._on_section_collapsed_changed(
+                    key, collapsed
+                )
+            )
         card = SimpleCardWidget(group)
         return group, card
+
+    def _get_saved_collapsed_sections(self) -> dict[str, bool]:
+        if self.config_service is None:
+            return {}
+        config_ref = self.config_service.get_config_reference()
+        raw = getattr(
+            getattr(config_ref, "app", None), "editor_collapsed_sections", None
+        )
+        if not isinstance(raw, dict):
+            return {}
+        return {
+            key: bool(value)
+            for key, value in raw.items()
+            if key in self._section_groups and isinstance(value, bool)
+        }
+
+    def _restore_collapsed_sections(self) -> None:
+        saved = self._get_saved_collapsed_sections()
+        for key, group in self._section_groups.items():
+            group.set_collapsed(saved.get(key, False), emit_signal=False)
+
+    def _on_config_changed_for_sections(self, _config: dict) -> None:
+        self._restore_collapsed_sections()
+        self.sync_sidebar_layout()
+
+    def _on_section_collapsed_changed(
+        self, _section_key: str, _collapsed: bool
+    ) -> None:
+        self.sync_sidebar_layout()
+        QTimer.singleShot(0, self.sync_sidebar_layout)
+        if self.config_service is None:
+            return
+        config_ref = self.config_service.get_config_reference()
+        app_section = getattr(config_ref, "app", None)
+        if app_section is None:
+            return
+        collapsed_map = {
+            key: True
+            for key, group in self._section_groups.items()
+            if group.is_collapsed()
+        }
+        new_value = collapsed_map or None
+        if getattr(app_section, "editor_collapsed_sections", None) != new_value:
+            app_section.editor_collapsed_sections = new_value
+            self.config_service.save_config_file()
 
     def _finish_group(self, group: PanelSettingCardGroup, card: CardWidget):
         group.addSettingCard(card)
@@ -324,7 +522,9 @@ class PropertyPanel(QWidget):
             combo.blockSignals(False)
 
     def _create_mask_edit_section(self, layout):
-        self.mask_edit_frame, mask_card = self._make_group(self._t("Image Editing"))
+        self.mask_edit_frame, mask_card = self._make_group(
+            self._t("Image Editing"), self.SECTION_IMAGE
+        )
         frame_layout = QVBoxLayout(mask_card)
         frame_layout.setContentsMargins(6, 8, 6, 6)
         frame_layout.setSpacing(6)
@@ -653,7 +853,9 @@ class PropertyPanel(QWidget):
         page_buttons[self._paint_current_index()][position].click()
 
     def _create_text_section(self, layout):
-        self.text_edit_frame, text_card = self._make_group(self._t("Text Content"))
+        self.text_edit_frame, text_card = self._make_group(
+            self._t("Text Content"), self.SECTION_TEXT
+        )
         text_layout = QVBoxLayout(text_card)
         text_layout.setContentsMargins(8, 8, 8, 6)
         text_layout.setSpacing(8)
@@ -744,7 +946,9 @@ class PropertyPanel(QWidget):
         layout.addWidget(self.text_edit_frame)
 
     def _create_style_section(self, layout):
-        self.style_edit_frame, style_card = self._make_group(self._t("Style Settings"))
+        self.style_edit_frame, style_card = self._make_group(
+            self._t("Style Settings"), self.SECTION_STYLE
+        )
         style_layout = QFormLayout(style_card)
         style_layout.setContentsMargins(8, 8, 8, 6)
         style_layout.setHorizontalSpacing(8)
@@ -867,7 +1071,9 @@ class PropertyPanel(QWidget):
         layout.addWidget(self.style_edit_frame)
 
     def _create_action_section(self, layout):
-        self.action_frame, action_card = self._make_group(self._t("Actions"))
+        self.action_frame, action_card = self._make_group(
+            self._t("Actions"), self.SECTION_ACTION
+        )
         action_layout = QHBoxLayout(action_card)
         action_layout.setContentsMargins(8, 8, 8, 6)
         action_layout.setSpacing(6)
@@ -1640,9 +1846,9 @@ class PropertyPanel(QWidget):
             self.clear_and_disable_selection_dependent()
         elif len(selected_indices) == 1:
             # 单选，显示该区域的详细信息
-            self.text_edit_frame.setEnabled(True)
-            self.style_edit_frame.setEnabled(True)
-            self.action_frame.setEnabled(True)
+            self.text_edit_frame.setContentEnabled(True)
+            self.style_edit_frame.setContentEnabled(True)
+            self.action_frame.setContentEnabled(True)
             region_index = selected_indices[0]
             self.current_region_index = region_index
             regions = self.model.get_regions()
@@ -1653,9 +1859,9 @@ class PropertyPanel(QWidget):
         else:
             # 多选，启用样式编辑，但禁用文本编辑。样式值沿用第一个选中区域，
             # 与通过 Ctrl+点击形成多选时的显示口径一致。
-            self.text_edit_frame.setEnabled(False)
-            self.style_edit_frame.setEnabled(True)
-            self.action_frame.setEnabled(True)
+            self.text_edit_frame.setContentEnabled(False)
+            self.style_edit_frame.setContentEnabled(True)
+            self.action_frame.setContentEnabled(True)
             self.current_region_index = -1
 
             regions = self.model.get_regions()
@@ -1689,9 +1895,9 @@ class PropertyPanel(QWidget):
     def clear_and_disable_selection_dependent(self):
         """Clears selection-dependent fields and disables their sections."""
         # Disable sections that depend on a selection
-        self.text_edit_frame.setEnabled(False)
-        self.style_edit_frame.setEnabled(False)
-        self.action_frame.setEnabled(False)
+        self.text_edit_frame.setContentEnabled(False)
+        self.style_edit_frame.setContentEnabled(False)
+        self.action_frame.setContentEnabled(False)
 
         self.current_region_index = -1
 

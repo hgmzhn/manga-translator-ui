@@ -240,6 +240,9 @@ class AppSection(BaseModel):
         True  # 编辑译文时自动应用富文本规则（命中已带手工富文本则整段跳过）
     )
     editor_delete_and_recover: bool = False  # 删除文本框时同时移除其蒙版并恢复原图
+    editor_collapsed_sections: Optional[Dict[str, bool]] = (
+        None  # 编辑器属性面板各板块的折叠状态
+    )
     unload_models_after_translation: bool = (
         False  # 翻译完成后卸载模型（释放内存更彻底，但下次使用需要重新加载）
     )

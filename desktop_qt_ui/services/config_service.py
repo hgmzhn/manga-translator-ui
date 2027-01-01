@@ -518,6 +518,7 @@ class ConfigService(QObject):
                     "editor_suppress_unsaved_warning": False,
                     "editor_auto_rich_text_rules": True,
                     "editor_delete_and_recover": False,
+                    "editor_collapsed_sections": None,
                     "saved_colors": None,
                     "saved_style_presets": None,
                     "saved_rich_text_presets": None,
