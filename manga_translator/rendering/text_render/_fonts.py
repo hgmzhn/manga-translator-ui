@@ -65,6 +65,7 @@ class FontState:
     measures: dict = field(default_factory=dict)
     vertical: dict = field(default_factory=OrderedDict)
     ideographic_centers: dict = field(default_factory=dict)
+    hinting_prefs: dict = field(default_factory=dict)
 
 
 def _bootstrap_qt_fontdir_for_offscreen() -> None:
@@ -351,7 +352,8 @@ def _state() -> FontState:
         set_font(DEFAULT_FONT_FAMILY)
     if state.registry_revision != _font_registry_revision:
         for cache in (state.raw_fonts, state.qfonts, state.glyph_specs, state.glyphs,
-                      state.measures, state.vertical, state.ideographic_centers):
+                      state.measures, state.vertical, state.ideographic_centers,
+                      state.hinting_prefs):
             cache.clear()
         state.registry_revision = _font_registry_revision
     return _thread_state.value
@@ -565,6 +567,41 @@ def _style_font_scope(style: TextStyle):
         state.bold = previous_bold
 
 
+def _resolve_hinting_preference(qfont: QFont, family: str, style: str, bold: bool):
+    """选择安全的 Hinting 策略。
+
+    Windows 桌面后端（``windows``）下，Qt6 对 TrueType（.ttf/.ttc）启用
+    ``PreferDefaultHinting`` 会回退到老 Win32 GDI 网格对齐，导致部分中漫
+    TrueType 字体在 14–18px 触发 1-bit 锯齿或字形缺角；而 OpenType CFF（.otf，
+    如思源黑体）与离屏/非 Windows FreeType 后端在 ``PreferDefaultHinting`` 下
+    均保持干净锐利。
+    """
+    app = QGuiApplication.instance()
+    if app is None or app.platformName() != 'windows':
+        return QFont.HintingPreference.PreferDefaultHinting
+    state = _state()
+    cache_key = (family, style, bool(bold))
+    cached = state.hinting_prefs.get(cache_key)
+    if cached is not None:
+        return cached
+    is_cff = False
+    try:
+        raw = QRawFont.fromFont(qfont)
+        if raw.isValid():
+            is_cff = bool(raw.fontTable(b'CFF ')) or bool(raw.fontTable(b'CFF2'))
+    except Exception:
+        is_cff = False
+    pref = (
+        QFont.HintingPreference.PreferDefaultHinting
+        if is_cff
+        else QFont.HintingPreference.PreferNoHinting
+    )
+    if len(state.hinting_prefs) >= 256:
+        state.hinting_prefs.clear()
+    state.hinting_prefs[cache_key] = pref
+    return pref
+
+
 def _layout_font(font_size: int, letter_spacing: float) -> QFont:
     state = _state()
     family = state.font_family or DEFAULT_FONT_FAMILY
@@ -578,7 +615,7 @@ def _layout_font(font_size: int, letter_spacing: float) -> QFont:
         if state.bold or not style:
             qfont.setBold(state.bold)
         qfont.setPixelSize(key[3])
-        qfont.setHintingPreference(QFont.HintingPreference.PreferDefaultHinting)
+        qfont.setHintingPreference(_resolve_hinting_preference(qfont, family, style, state.bold))
         qfont.setKerning(True)
         qfont.setLetterSpacing(QFont.SpacingType.PercentageSpacing, float(letter_spacing) * 100.0)
         _cache_put(state.qfonts, key, qfont, _QFONT_CACHE_MAX)

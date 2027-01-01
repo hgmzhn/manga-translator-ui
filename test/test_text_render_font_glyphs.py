@@ -176,6 +176,52 @@ class FontRuntimeSimulationTest(unittest.TestCase):
         self.assertIsNone(_fonts._hyphenator_cache["en_US"])
         _fonts._hyphenator_cache.pop("en_US", None)
 
+    def test_resolve_hinting_preference_uses_no_hinting_for_ttf_on_windows_only(self):
+        from PyQt6.QtGui import QFont
+
+        state = _fonts.FontState()
+        fake_app_win = Mock()
+        fake_app_win.platformName.return_value = "windows"
+        fake_app_off = Mock()
+        fake_app_off.platformName.return_value = "offscreen"
+
+        raw_ttf = Mock()
+        raw_ttf.isValid.return_value = True
+        raw_ttf.fontTable.return_value = b""
+
+        raw_otf = Mock()
+        raw_otf.isValid.return_value = True
+        raw_otf.fontTable.side_effect = lambda tag: b"cff-data" if tag == b"CFF " else b""
+
+        with (
+            patch.object(_fonts._thread_state, "value", state, create=True),
+            patch.object(_fonts.QGuiApplication, "instance", return_value=fake_app_win),
+            patch.object(_fonts.QRawFont, "fromFont", return_value=raw_ttf),
+        ):
+            self.assertEqual(
+                _fonts._resolve_hinting_preference(Mock(), "JiaoHei", "", False),
+                QFont.HintingPreference.PreferNoHinting,
+            )
+
+        with (
+            patch.object(_fonts._thread_state, "value", state, create=True),
+            patch.object(_fonts.QGuiApplication, "instance", return_value=fake_app_win),
+            patch.object(_fonts.QRawFont, "fromFont", return_value=raw_otf),
+        ):
+            self.assertEqual(
+                _fonts._resolve_hinting_preference(Mock(), "Source Han Sans SC", "Bold", False),
+                QFont.HintingPreference.PreferDefaultHinting,
+            )
+
+        with (
+            patch.object(_fonts._thread_state, "value", state, create=True),
+            patch.object(_fonts.QGuiApplication, "instance", return_value=fake_app_off),
+        ):
+            self.assertEqual(
+                _fonts._resolve_hinting_preference(Mock(), "JiaoHei", "", False),
+                QFont.HintingPreference.PreferDefaultHinting,
+            )
+
 
 class GlyphSimulationTest(unittest.TestCase):
     def test_glyph_advance_and_renderability_handle_missing_qt_data(self):
