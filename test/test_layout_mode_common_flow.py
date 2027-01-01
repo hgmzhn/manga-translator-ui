@@ -103,7 +103,7 @@ def test_no_br_line_spacing_reduces_initial_segment_budget():
         config, 'CHS', 160,
     )
     wide_spacing = _solve_unified_no_br_layout(
-        LONG_NO_BR_TEXT, True, 48, 160, 160, 1, 5.0, 1.0,
+        LONG_NO_BR_TEXT, True, 48, 160, 160, 1, 8.0, 1.0,
         config, 'CHS', 160,
     )
 

@@ -2457,6 +2457,29 @@ class RichTextRenderingTest(unittest.TestCase):
         for ch in range(3):
             self.assertTrue(np.all(rotated[:, :, ch] <= rotated[:, :, 3]))
 
+    def test_vertical_horizontal_ellipsis_does_not_collapse_slot_advance(self):
+        # 水平三点省略号（…）在竖排中若未被替换为纵向三点（︙），槽高不能因为
+        # ink_h + 负数 vert_bearing_y 接近 1px 而塌缩并撞进相邻字符。
+        from manga_translator.rendering.text_render._glyphs import GlyphRaster
+        from manga_translator.rendering.text_render._layout import (
+            _vertical_ellipsis_advance,
+        )
+
+        dots = np.zeros((2, 14), dtype=np.uint8)
+        dots[:, 1:3] = 255
+        dots[:, 6:8] = 255
+        dots[:, 11:13] = 255
+        glyph = GlyphRaster(
+            alpha=dots,
+            left=1,
+            top=1,
+            advance_x=17,
+            advance_y=17,
+            vert_bearing_y=-1,
+            frame_width=17,
+        )
+        self.assertEqual(_vertical_ellipsis_advance(glyph, 17, dots), 17)
+
 
 if __name__ == "__main__":
     unittest.main()

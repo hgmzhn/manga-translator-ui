@@ -1843,26 +1843,37 @@ def _is_vertical_ellipsis_char(cdpt: str) -> bool:
 def _estimate_ellipsis_gap(bitmap_char: np.ndarray) -> float | None:
     if bitmap_char is None or bitmap_char.size == 0:
         return None
+    if bitmap_char.shape[0] < bitmap_char.shape[1]:
+        return None
     labels, _, stats, centers = cv2.connectedComponentsWithStats(
         (bitmap_char > 0).astype(np.uint8), connectivity=8
     )
     ys = sorted(
         float(centers[i][1]) for i in range(1, labels) if stats[i, cv2.CC_STAT_AREA] > 0
     )
-    return None if len(ys) < 3 else (ys[1] - ys[0] + ys[2] - ys[1]) / 2.0
+    if len(ys) < 3:
+        return None
+    gap = (ys[1] - ys[0] + ys[2] - ys[1]) / 2.0
+    return gap if gap >= 1.5 else None
 
 
 def _vertical_ellipsis_advance(
     glyph: GlyphRaster, font_size: int, bitmap_char: np.ndarray | None = None
 ) -> int:
-    raw = (
-        bitmap_char.shape[0] + glyph.vert_bearing_y
+    ink_h = (
+        int(bitmap_char.shape[0])
         if bitmap_char is not None and bitmap_char.size
-        else glyph.advance_y
+        else 0
     )
-    raw = raw if raw > 0 else font_size
+    fallback = max(
+        int(glyph.advance_y) if glyph.advance_y > 0 else int(font_size),
+        ink_h,
+        1,
+    )
     gap = _estimate_ellipsis_gap(bitmap_char)
-    return max(1, round(3.0 * gap)) if gap and gap > 0 else max(1, raw)
+    if gap and gap > 0:
+        return max(ink_h, round(3.0 * gap), 1)
+    return fallback
 
 
 def _vertical_force_compact_slot(cdpt: str) -> bool:
