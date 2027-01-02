@@ -110,3 +110,12 @@ def test_paddleocr_vl_recognition_keeps_native_vertical_crop():
     assert result[0].text == "お・・・"
     assert (result[0].fg_r, result[0].fg_g, result[0].fg_b) == (0, 0, 0)
     assert (result[0].bg_r, result[0].bg_g, result[0].bg_b) == (255, 255, 255)
+
+
+def test_paddleocr_vl_generation_enables_kv_cache():
+    assert ModelPaddleOCRVL._OCR_VL_RETRY_GENERATION_CONFIGS
+    assert all(
+        cfg.get("use_cache") is True
+        for cfg in ModelPaddleOCRVL._OCR_VL_RETRY_GENERATION_CONFIGS
+    )
+
