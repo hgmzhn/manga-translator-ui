@@ -893,6 +893,7 @@ class ConcurrentPipeline:
                     
                     # Rendering may release context arrays; retain the generated sidecar image.
                     inpainted_snapshot = None
+                    inpainted_mask_snapshot = None
                     if (
                         (self.translator.save_text or self.translator.text_output_file)
                         and getattr(ctx, 'img_inpainted', None) is not None
@@ -900,6 +901,7 @@ class ConcurrentPipeline:
                         and np.any(ctx.mask)
                     ):
                         inpainted_snapshot = np.copy(ctx.img_inpainted)
+                        inpainted_mask_snapshot = np.copy(ctx.mask)
                         logger.debug("[Rendering] Backed up the inpainted image for saving")
                     
                     if not ctx.text_regions:
@@ -937,6 +939,7 @@ class ConcurrentPipeline:
                                         saved_inpainted_path = self.translator._save_inpainted_image(
                                             ctx.image_name,
                                             inpainted_snapshot,
+                                            mask=inpainted_mask_snapshot,
                                         )
                                         if saved_inpainted_path is None:
                                             raise OSError(
@@ -944,6 +947,7 @@ class ConcurrentPipeline:
                                             )
                                     finally:
                                         inpainted_snapshot = None
+                                        inpainted_mask_snapshot = None
                                 
                                 # 保存翻译结果和导出PSD
                                 self.translator._save_and_cleanup_context(ctx, save_info, config, "CONCURRENT")

@@ -124,6 +124,11 @@ class _PersistenceService:
 
     def save_editor_project(self, source_path, regions, mask, config, **kwargs):
         self.calls.append((regions, None, source_path, mask, config, kwargs))
+        inpaint_image = kwargs.get("inpaint_image")
+        if inpaint_image is not None:
+            self.saved_images.append(np.array(inpaint_image, copy=True))
+        if kwargs.get("clear_inpaint"):
+            self.delete_inpainted_image(source_path)
 
     def save_inpainted_image(self, _source_path, image, _config):
         self.saved_images.append(np.array(image, copy=True))
@@ -201,7 +206,8 @@ def test_save_editor_state_with_empty_mask_deletes_sidecar_without_exporting(
     assert service.save_editor_state() is True
     assert controller.commits == 1
     assert controller.history_service.clean is True
-    assert controller.model.ready_calls == 0
+    assert controller.model.ready_calls == 1
+    assert _PersistenceService.saved_images == []
     assert submitted == []
     assert len(_PersistenceService.calls) == 1
     regions, _json_path, saved_source_path, mask, _config, _kwargs = (
@@ -215,7 +221,7 @@ def test_save_editor_state_with_empty_mask_deletes_sidecar_without_exporting(
     service.shutdown()
 
 
-def test_save_uses_current_in_memory_inpaint_image(monkeypatch, tmp_path):
+def test_save_uses_ready_inpaint_artifact_not_display_image(monkeypatch, tmp_path):
     from services import export_service
 
     _PersistenceService.calls.clear()
@@ -227,12 +233,13 @@ def test_save_uses_current_in_memory_inpaint_image(monkeypatch, tmp_path):
     controller = _Controller(
         source_path,
         mask=artifact.mask.copy(),
-        display_image=artifact.image,
+        artifact=artifact,
+        display_image=np.full((8, 8, 3), 77, dtype=np.uint8),
     )
     service = EditorControllerExportService(controller)
 
     assert service.save_editor_state() is True
-    assert controller.model.ready_calls == 0
+    assert controller.model.ready_calls == 1
     assert np.array_equal(_PersistenceService.calls[0][3], artifact.mask)
     assert np.array_equal(_PersistenceService.saved_images[0], artifact.image)
     assert service.unfinished_count() == 0
@@ -311,13 +318,13 @@ def test_save_does_not_wait_for_inpaint_and_export_still_queues_backend(
     )
 
     assert service.save_editor_state() is True
-    assert controller.model.ready_calls == 0
+    assert controller.model.ready_calls == 1
     assert np.array_equal(_PersistenceService.calls[0][3], mask)
-    assert np.array_equal(_PersistenceService.saved_images[0], display_image)
+    assert _PersistenceService.saved_images == []
     assert controller.history_service.clean is True
 
     assert service.export_image() is not None
-    assert controller.model.ready_calls == 0
+    assert controller.model.ready_calls == 1
     assert len(submitted) == 1
     assert submitted[0].export_base.kind == "backend_inpaint"
     assert np.array_equal(submitted[0].export_base.mask, mask)

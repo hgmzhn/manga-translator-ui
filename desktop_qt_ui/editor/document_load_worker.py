@@ -13,6 +13,7 @@ from manga_translator.utils.path_manager import (
 from PIL import Image
 
 from .document_state import DocumentLoadFailure, DocumentSnapshot, LoadedInpaintSidecar
+from .inpaint_persistence import inpaint_manifest_matches
 
 if TYPE_CHECKING:
     from .controller_document_service import EditorControllerDocumentService
@@ -84,7 +85,10 @@ class DocumentLoadWorker:
 
             regions, raw_mask, json_overlays = futures["json"].result()
             inpaint_sidecar = self._load_inpaint_sidecar(
-                aux_paths["inpainted"], raw_mask, image_size
+                aux_paths["inpainted"],
+                raw_mask,
+                image_size,
+                json_overlays.get("inpaint_manifest"),
             )
 
             paint_overlay_path, legacy_paint_overlay = futures["paint_overlay"].result()
@@ -195,8 +199,15 @@ class DocumentLoadWorker:
         inpainted_path: str | None,
         mask,
         image_size,
+        manifest=None,
     ) -> LoadedInpaintSidecar | None:
         if not inpainted_path or mask is None or not np.any(mask):
+            return None
+        if not inpaint_manifest_matches(manifest, mask, inpainted_path):
+            self.logger.warning(
+                "Ignoring inpaint sidecar whose versioned mask/bytes manifest is missing or mismatched: %s",
+                inpainted_path,
+            )
             return None
         try:
             image = self.controller._load_detached_image_array(
@@ -206,6 +217,14 @@ class DocumentLoadWorker:
             )
         except Exception as error:
             self.logger.error("Error loading inpaint image: %s", error)
+            return None
+        # Re-check after decoding so a sidecar replaced mid-load is never
+        # paired with the manifest that was validated before opening it.
+        if not inpaint_manifest_matches(manifest, mask, inpainted_path):
+            self.logger.warning(
+                "Ignoring inpaint sidecar because it changed while being loaded: %s",
+                inpainted_path,
+            )
             return None
         image_array = np.asarray(image)
         mask_array = np.asarray(mask)

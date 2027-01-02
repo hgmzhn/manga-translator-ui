@@ -4,6 +4,7 @@ import copy
 import json
 import logging
 import os
+import tempfile
 import time
 import traceback
 import unicodedata
@@ -142,6 +143,59 @@ from .utils.translation_text import remove_trailing_period_if_needed
 
 # Will be overwritten by __main__.py if module is being run directly (with python -m)
 logger = logging.getLogger('manga_translator')
+
+_WINDOWS_TRANSIENT_REPLACE_WINERRORS = frozenset({5, 32})
+_ATOMIC_REPLACE_RETRY_DELAYS = (0.02, 0.05, 0.1, 0.15, 0.2, 0.3)
+
+
+def _atomic_replace_file(src: str, dst: str) -> None:
+    """Atomically replace dst with src, retrying briefly on transient Windows locks."""
+    for attempt, delay in enumerate((*_ATOMIC_REPLACE_RETRY_DELAYS, None)):
+        try:
+            os.replace(src, dst)
+            return
+        except OSError as exc:
+            winerror = getattr(exc, 'winerror', None)
+            is_transient_windows_lock = os.name == 'nt' and (
+                isinstance(exc, PermissionError)
+                or winerror in _WINDOWS_TRANSIENT_REPLACE_WINERRORS
+            )
+            if not is_transient_windows_lock or delay is None:
+                raise
+            logger.warning(
+                'Transient error replacing %s -> %s (attempt %d/%d): %s; retrying in %.2fs',
+                src,
+                dst,
+                attempt + 1,
+                len(_ATOMIC_REPLACE_RETRY_DELAYS),
+                exc,
+                delay,
+            )
+            time.sleep(delay)
+
+
+def _atomic_write_text_file(path: str, text: str) -> None:
+    """Commit a complete UTF-8 text file without truncating the existing file on failure."""
+    directory = os.path.dirname(os.path.abspath(path)) or '.'
+    temp_path = None
+    try:
+        fd, temp_path = tempfile.mkstemp(
+            dir=directory,
+            prefix=f'.{os.path.basename(path)}.',
+            suffix='.tmp',
+        )
+        with os.fdopen(fd, 'w', encoding='utf-8', newline='\n') as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        _atomic_replace_file(temp_path, path)
+        temp_path = None
+    finally:
+        if temp_path:
+            try:
+                os.unlink(temp_path)
+            except OSError:
+                pass
 
 
 def _translation_plain_text(value) -> str:
@@ -1000,6 +1054,29 @@ class MangaTranslator:
             except Exception as e:
                 logger.error(f"Failed to encode mask to base64: {e}")
 
+        inpaint_manifest = None
+        manifest_matches = None
+        inpaint_sidecar_path = None
+        if 'mask_raw' in data_to_save and mask_to_save is not None:
+            try:
+                from manga_translator.utils.inpaint_manifest import (
+                    inpaint_manifest_matches,
+                    mask_sha256,
+                )
+
+                manifest_matches = inpaint_manifest_matches
+                inpaint_sidecar_path = get_inpainted_path(image_path, create_dir=False)
+                manifest_index = getattr(self, '_inpaint_manifest_index', None) or {}
+                generated = manifest_index.get(
+                    (os.path.abspath(image_path), mask_sha256(mask_to_save))
+                )
+                if generated is not None and inpaint_manifest_matches(
+                    generated, mask_to_save, inpaint_sidecar_path
+                ):
+                    inpaint_manifest = generated
+            except Exception as manifest_error:
+                logger.warning(f"Failed to bind inpaint manifest to project JSON: {manifest_error}")
+
         # 保留编辑器写入的画笔/印章图层（后端回写不生产这两个键，避免覆盖丢失）
         if os.path.exists(text_output_file):
             try:
@@ -1016,8 +1093,22 @@ class MangaTranslator:
                         paste_overlays_value = existing_image_data.get('paste_overlays')
                         if isinstance(paste_overlays_value, list):
                             data_to_save['paste_overlays'] = list(paste_overlays_value)
+                        # A backend rewrite is also a save boundary: preserve an
+                        # existing manifest only when it still matches both mask
+                        # and the sidecar bytes currently on disk.
+                        existing_manifest = existing_image_data.get('inpaint_manifest')
+                        if (
+                            inpaint_manifest is None
+                            and manifest_matches is not None
+                            and inpaint_sidecar_path is not None
+                            and manifest_matches(existing_manifest, mask_to_save, inpaint_sidecar_path)
+                        ):
+                            inpaint_manifest = existing_manifest
             except Exception as e:
                 logger.debug(f"Failed to preserve overlay layers from existing JSON {text_output_file}: {e}")
+
+        if inpaint_manifest is not None:
+            data_to_save['inpaint_manifest'] = inpaint_manifest
 
         # 记录本次主翻译流程的输出目录，编辑器再次导出时回写到原目录
         final_output_dir = getattr(ctx, 'final_output_dir', None)
@@ -1120,13 +1211,57 @@ class MangaTranslator:
             except Exception as e:
                 logger.error(f"Failed to encode mask to base64: {e}")
 
+        # load_text can regenerate a missing sidecar without going through
+        # _save_text_to_file.  Attach that generated manifest to the existing
+        # project metadata only when it still belongs to the saved mask and
+        # the sidecar bytes currently on disk.
+        try:
+            import hmac
+
+            from manga_translator.utils.inpaint_manifest import (
+                INPAINT_MANIFEST_VERSION,
+                file_sha256,
+                mask_sha256_from_json_entry,
+            )
+
+            saved_mask_digest = mask_sha256_from_json_entry(existing_image_data)
+            manifest_index = getattr(self, '_inpaint_manifest_index', None) or {}
+            generated_manifest = (
+                manifest_index.get((os.path.abspath(image_path), saved_mask_digest))
+                if saved_mask_digest
+                else None
+            )
+            if isinstance(generated_manifest, dict):
+                sidecar_path = get_inpainted_path(image_path, create_dir=False)
+                expected_sidecar_digest = generated_manifest.get('sidecar_sha256')
+                if (
+                    type(generated_manifest.get('version')) is int
+                    and generated_manifest.get('version') == INPAINT_MANIFEST_VERSION
+                    and generated_manifest.get('mask_sha256') == saved_mask_digest
+                    and isinstance(expected_sidecar_digest, str)
+                    and os.path.isfile(sidecar_path)
+                    and hmac.compare_digest(
+                        file_sha256(sidecar_path), expected_sidecar_digest
+                    )
+                ):
+                    if existing_image_data.get('inpaint_manifest') != generated_manifest:
+                        existing_image_data['inpaint_manifest'] = generated_manifest
+                        changed = True
+                else:
+                    logger.warning(
+                        f"Ignoring generated inpaint manifest for {sidecar_path}: saved mask or sidecar bytes no longer match"
+                    )
+        except Exception as e:
+            logger.warning(
+                f"Failed to attach generated inpaint manifest during metadata update for {text_output_file}: {e}"
+            )
+
         if not changed:
             return True
 
         try:
             json_string = json.dumps(existing_data, ensure_ascii=False, indent=4)
-            with open(text_output_file, 'wb') as f:
-                f.write(json_string.encode('utf-8'))
+            _atomic_write_text_file(text_output_file, json_string)
             logger.info(f"Updated JSON metadata (regions preserved): {text_output_file}")
             return True
         except Exception as e:
@@ -1369,16 +1504,32 @@ class MangaTranslator:
         self,
         image_path: str,
         inpainted_img: np.ndarray,
+        mask: Optional[np.ndarray] = None,
     ) -> Optional[str]:
         if inpainted_img is None:
             return None
         inpainted_path = get_inpainted_path(image_path, create_dir=True)
-        return self._save_image_to_path(
+        saved_path = self._save_image_to_path(
             inpainted_path,
             inpainted_img,
             "Inpainted image",
             source_image_path=image_path,
         )
+        if saved_path and mask is not None:
+            # Bind these exact sidecar bytes to the mask that produced them.
+            # The manifest is attached when the matching project JSON is saved.
+            try:
+                from manga_translator.utils.inpaint_manifest import build_inpaint_manifest
+
+                manifest = build_inpaint_manifest(mask, saved_path)
+                index = getattr(self, '_inpaint_manifest_index', None)
+                if index is None:
+                    index = {}
+                    self._inpaint_manifest_index = index
+                index[(os.path.abspath(image_path), manifest['mask_sha256'])] = manifest
+            except Exception as manifest_error:
+                logger.warning(f"Failed to record inpaint manifest for {saved_path}: {manifest_error}")
+        return saved_path
 
     def _save_work_image(self, image_path: str, image_data, label: str = "Work image") -> Optional[str]:
         """保存编辑器专用的上色/超分底图到 editor_base 目录。"""
@@ -5570,6 +5721,7 @@ class MangaTranslator:
                                         self._save_inpainted_image(
                                             image_name,
                                             ctx.img_inpainted,
+                                            mask=ctx.mask,
                                         )
 
                                     # 画笔/印章层合成（放在保存 inpainted 之后，避免涂层被烤进修复图文件）
@@ -5649,6 +5801,7 @@ class MangaTranslator:
                                     self._save_inpainted_image(
                                         image_name,
                                         ctx.img_inpainted,
+                                        mask=ctx.mask,
                                     )
 
                                 # 画笔/印章层合成（放在保存 inpainted 之后，避免涂层被烤进修复图文件）
@@ -7235,6 +7388,7 @@ class MangaTranslator:
             self._save_inpainted_image(
                 ctx.image_name,
                 ctx.img_inpainted,
+                mask=ctx.mask,
             )
 
         # -- Rendering

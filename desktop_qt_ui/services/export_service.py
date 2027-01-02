@@ -9,6 +9,7 @@ import asyncio
 import json
 import logging
 import os
+import shutil
 import tempfile
 import threading
 import time
@@ -28,6 +29,11 @@ from PIL import Image
 
 from editor.document_state import ExportBase
 from editor.image_utils import image_like_to_pil, image_like_to_rgb_array
+from editor.inpaint_persistence import (
+    build_inpaint_manifest,
+    mask_sha256,
+    mask_sha256_from_json_entry,
+)
 from editor.render_text_value import all_regions_have_translation
 from utils.asyncio_cleanup import shutdown_event_loop
 from utils.json_encoder import CustomJSONEncoder
@@ -182,6 +188,275 @@ class ExportService:
         self.logger.info(f"Deleted stale inpainted image: {inpainted_path}")
         return True
 
+    def _backup_inpainted_sidecar(self, inpainted_path: str) -> Optional[str]:
+        """Copy an existing sidecar aside so a failed JSON commit can restore it."""
+        if not os.path.isfile(inpainted_path):
+            return None
+
+        backup_path = None
+        try:
+            fd, backup_path = tempfile.mkstemp(
+                prefix=f".{os.path.basename(inpainted_path)}.",
+                suffix=".bak",
+                dir=os.path.dirname(inpainted_path),
+            )
+            os.close(fd)
+            shutil.copy2(inpainted_path, backup_path)
+            return backup_path
+        except Exception:
+            if backup_path:
+                try:
+                    os.remove(backup_path)
+                except OSError:
+                    pass
+            raise
+
+    def _restore_inpainted_sidecar(
+        self, inpainted_path: str, backup_path: Optional[str]
+    ) -> bool:
+        """Undo a sidecar replacement after the project JSON failed to commit."""
+        try:
+            if backup_path is not None:
+                if not os.path.isfile(backup_path):
+                    self.logger.error(
+                        "Cannot restore previous inpainted sidecar; backup is missing: %s",
+                        backup_path,
+                    )
+                    return False
+                _atomic_replace_file(backup_path, inpainted_path, logger=self.logger)
+            else:
+                try:
+                    os.remove(inpainted_path)
+                except FileNotFoundError:
+                    pass
+            return True
+        except Exception as exc:
+            self.logger.error(
+                "Failed to restore previous inpainted sidecar after project save failure: %s; backup=%s; error=%s",
+                inpainted_path,
+                backup_path,
+                exc,
+            )
+            return False
+
+    def _discard_inpainted_sidecar_backup(self, backup_path: Optional[str]) -> None:
+        if not backup_path:
+            return
+        try:
+            os.remove(backup_path)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            self.logger.warning(
+                "Failed to remove inpainted sidecar backup %s: %s",
+                backup_path,
+                exc,
+            )
+
+    @staticmethod
+    def _find_exact_image_entry(
+        data: Dict[str, Any], image_path: str
+    ) -> tuple[Optional[str], Optional[Dict[str, Any]]]:
+        """Find this image's project entry without falling back to another image."""
+        absolute_key = os.path.abspath(image_path)
+        direct = data.get(absolute_key)
+        if isinstance(direct, dict):
+            return absolute_key, direct
+        normalized_path = os.path.normcase(absolute_key)
+        for key, value in data.items():
+            if not isinstance(key, str) or not isinstance(value, dict):
+                continue
+            try:
+                normalized_key = os.path.normcase(os.path.abspath(key))
+            except (OSError, ValueError):
+                continue
+            if normalized_key == normalized_path:
+                return key, value
+        return None, None
+
+    @staticmethod
+    def _inpaint_image_matches_mask(inpainted_image: Any, mask: Optional[np.ndarray]) -> bool:
+        if inpainted_image is None or mask is None:
+            return False
+        try:
+            mask_array = np.asarray(mask)
+            if mask_array.ndim == 3:
+                mask_array = mask_array[..., 0]
+            if mask_array.ndim != 2:
+                return False
+            if isinstance(inpainted_image, Image.Image):
+                image_size = (inpainted_image.height, inpainted_image.width)
+            else:
+                image_array = np.asarray(inpainted_image)
+                if image_array.ndim < 2:
+                    return False
+                image_size = image_array.shape[:2]
+            return image_size == mask_array.shape
+        except Exception:
+            return False
+
+    def _atomic_write_json_data(self, json_path: str, data: Dict[str, Any]) -> None:
+        output_dir = os.path.dirname(os.path.abspath(json_path))
+        os.makedirs(output_dir, exist_ok=True)
+        temp_path = None
+        try:
+            fd, temp_path = tempfile.mkstemp(
+                prefix=f".{os.path.basename(json_path)}.",
+                suffix=".tmp",
+                dir=output_dir,
+            )
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+                json.dump(
+                    data,
+                    handle,
+                    indent=2,
+                    ensure_ascii=False,
+                    cls=CustomJSONEncoder,
+                )
+                handle.flush()
+                os.fsync(handle.fileno())
+            _atomic_replace_file(temp_path, json_path, logger=self.logger)
+            temp_path = None
+        finally:
+            if temp_path and os.path.exists(temp_path):
+                try:
+                    os.remove(temp_path)
+                except OSError:
+                    pass
+
+    def _write_inpaint_manifest_to_project(
+        self,
+        json_path: str,
+        source_image_path: str,
+        manifest: Optional[Dict[str, Any]],
+    ) -> bool:
+        """Update only the manifest field while preserving all other project data."""
+        with _JSON_WRITE_LOCK:
+            try:
+                with open(json_path, "r", encoding="utf-8") as handle:
+                    project_data = json.load(handle)
+            except Exception as exc:
+                self.logger.warning(
+                    f"Failed to read project JSON for inpaint manifest: {json_path}: {exc}"
+                )
+                return False
+            if not isinstance(project_data, dict):
+                return False
+            _, entry = self._find_exact_image_entry(project_data, source_image_path)
+            if entry is None:
+                self.logger.warning(
+                    f"Cannot find exact project entry for inpaint manifest: {source_image_path}"
+                )
+                return False
+            if manifest is None:
+                entry.pop("inpaint_manifest", None)
+            else:
+                entry["inpaint_manifest"] = manifest
+            try:
+                self._atomic_write_json_data(json_path, project_data)
+            except Exception as exc:
+                self.logger.warning(
+                    f"Failed to write inpaint manifest to project JSON: {json_path}: {exc}"
+                )
+                return False
+            return True
+
+    def persist_generated_inpaint(
+        self,
+        source_image_path: str,
+        inpainted_image: Any,
+        mask: Optional[np.ndarray],
+        config: Optional[Dict[str, Any]] = None,
+    ) -> bool:
+        """Persist a backend-rendered sidecar only if it belongs to the saved mask.
+
+        Regions and other editor edits are never rewritten here.  If the user
+        saved a different mask while the backend job was running, the freshly
+        rendered image is still usable by the in-memory export, but it must not
+        become the project's persisted inpaint base.
+        """
+        if (
+            not source_image_path
+            or inpainted_image is None
+            or mask is None
+            or not bool(np.any(mask))
+        ):
+            return False
+        with _JSON_WRITE_LOCK:
+            json_path = find_json_path(source_image_path)
+            if not json_path or not os.path.isfile(json_path):
+                self.logger.warning(
+                    f"Skipping inpaint persistence; project JSON not found: {source_image_path}"
+                )
+                return False
+            try:
+                with open(json_path, "r", encoding="utf-8") as handle:
+                    project_data = json.load(handle)
+            except Exception as exc:
+                self.logger.warning(
+                    f"Skipping inpaint persistence; failed to read project JSON: {json_path}: {exc}"
+                )
+                return False
+            if not isinstance(project_data, dict):
+                return False
+            _, entry = self._find_exact_image_entry(project_data, source_image_path)
+            if entry is None:
+                self.logger.warning(
+                    f"Skipping inpaint persistence; exact project entry not found: {source_image_path}"
+                )
+                return False
+            try:
+                job_mask_digest = mask_sha256(mask)
+            except (TypeError, ValueError) as exc:
+                self.logger.warning(f"Skipping inpaint persistence; invalid mask: {exc}")
+                return False
+            saved_mask_digest = mask_sha256_from_json_entry(entry)
+            if saved_mask_digest is None or saved_mask_digest != job_mask_digest:
+                self.logger.warning(
+                    "Skipping inpaint persistence; project mask changed while backend export was running: %s",
+                    source_image_path,
+                )
+                return False
+            if not self._inpaint_image_matches_mask(inpainted_image, mask):
+                self.logger.warning(
+                    "Skipping inpaint persistence; generated image dimensions do not match the saved mask: %s",
+                    source_image_path,
+                )
+                return False
+
+            inpainted_path = get_inpainted_path(source_image_path, create_dir=False)
+            backup_path = self._backup_inpainted_sidecar(inpainted_path)
+            sidecar_replaced = False
+            try:
+                saved_path = self.save_inpainted_image(
+                    source_image_path, inpainted_image, config
+                )
+                sidecar_replaced = True
+                inpainted_path = saved_path or inpainted_path
+                manifest = build_inpaint_manifest(mask, inpainted_path)
+                if not self._write_inpaint_manifest_to_project(
+                    json_path, source_image_path, manifest
+                ):
+                    self.logger.warning(
+                        "Project manifest write failed; restoring the previous inpaint state: %s",
+                        inpainted_path,
+                    )
+                    if self._restore_inpainted_sidecar(inpainted_path, backup_path):
+                        backup_path = None
+                    return False
+            except Exception:
+                if sidecar_replaced:
+                    if self._restore_inpainted_sidecar(inpainted_path, backup_path):
+                        backup_path = None
+                else:
+                    self._discard_inpainted_sidecar_backup(backup_path)
+                    backup_path = None
+                raise
+            else:
+                self._discard_inpainted_sidecar_backup(backup_path)
+                backup_path = None
+                return True
+
     def get_saved_export_directory(self, source_path: str) -> Optional[str]:
         json_path = find_json_path(source_path)
         if not json_path:
@@ -289,8 +564,12 @@ class ExportService:
             if job.export_base.kind == "backend_inpaint":
                 if generated is None:
                     raise RuntimeError("Backend inpainting did not produce the final inpainted image")
-                self.save_inpainted_image(job.source_path, generated, job.config)
-                inpainted_persisted = True
+                inpainted_persisted = self.persist_generated_inpaint(
+                    job.source_path,
+                    generated,
+                    job.export_base.mask,
+                    job.config,
+                )
             elif generated is not None:
                 raise RuntimeError(
                     f"{job.export_base.kind} export unexpectedly generated an inpaint image"
@@ -340,6 +619,8 @@ class ExportService:
         paint_overlay: Optional[np.ndarray] = None,
         stamp_overlay: Optional[np.ndarray] = None,
         paste_overlays: Optional[List[Dict[str, Any]]] = None,
+        inpaint_image: Optional[Any] = None,
+        clear_inpaint: bool = False,
     ) -> str:
         """Atomically persist the editor snapshot without render-only geometry changes."""
         json_path = find_json_path(image_path) or get_json_path(
@@ -348,19 +629,61 @@ class ExportService:
         )
         image_key = os.path.abspath(image_path)
         with _JSON_WRITE_LOCK:
-            self._save_regions_data_internal(
-                regions_data,
-                json_path,
-                image_key,
-                mask,
-                config,
-                # 编辑器 translation 已是替换后终稿；白框坐标仍相对源区域中心。
-                skip_text_replacements=True,
-                preserve_existing_preprocess_flags=True,
-                paint_overlay=paint_overlay,
-                stamp_overlay=stamp_overlay,
-                paste_overlays=paste_overlays,
-            )
+            inpaint_manifest = None
+            inpainted_path = None
+            backup_path = None
+            sidecar_replaced = False
+            try:
+                if inpaint_image is not None:
+                    if mask is None or not bool(np.any(mask)):
+                        raise ValueError(
+                            "cannot save an inpaint image without an effective mask"
+                        )
+                    if not self._inpaint_image_matches_mask(inpaint_image, mask):
+                        raise ValueError(
+                            "inpaint image dimensions do not match the mask being saved"
+                        )
+                    inpainted_path = get_inpainted_path(image_path, create_dir=False)
+                    backup_path = self._backup_inpainted_sidecar(inpainted_path)
+                    self.save_inpainted_image(image_path, inpaint_image, config)
+                    sidecar_replaced = True
+                    inpaint_manifest = build_inpaint_manifest(mask, inpainted_path)
+                self._save_regions_data_internal(
+                    regions_data,
+                    json_path,
+                    image_key,
+                    mask,
+                    config,
+                    # 编辑器 translation 已是替换后终稿；白框坐标仍相对源区域中心。
+                    skip_text_replacements=True,
+                    preserve_existing_preprocess_flags=True,
+                    paint_overlay=paint_overlay,
+                    stamp_overlay=stamp_overlay,
+                    paste_overlays=paste_overlays,
+                    inpaint_manifest=inpaint_manifest,
+                )
+            except Exception:
+                if sidecar_replaced:
+                    if self._restore_inpainted_sidecar(inpainted_path, backup_path):
+                        backup_path = None
+                else:
+                    self._discard_inpainted_sidecar_backup(backup_path)
+                    backup_path = None
+                raise
+            else:
+                self._discard_inpainted_sidecar_backup(backup_path)
+                backup_path = None
+                if clear_inpaint and inpaint_image is None:
+                    # Only drop the old sidecar after the JSON commit succeeds;
+                    # a failed save must leave the previous project intact.
+                    try:
+                        self.delete_inpainted_image(image_path)
+                    except Exception as exc:
+                        self.logger.warning(
+                            "Project JSON was saved, but deleting the stale inpainted image failed: %s: %s",
+                            image_path,
+                            exc,
+                        )
         return json_path
 
     def _save_regions_data(
@@ -760,6 +1083,7 @@ class ExportService:
         paint_overlay: Optional[np.ndarray] = None,
         stamp_overlay: Optional[np.ndarray] = None,
         paste_overlays: Optional[List[Dict[str, Any]]] = None,
+        inpaint_manifest: Optional[Dict[str, Any]] = None,
     ):
         """保存区域数据到JSON文件的内部实现"""
         existing_image_data = (
@@ -829,6 +1153,11 @@ class ExportService:
             self.logger.info(
                 "Mask saved as base64 and marked as refined; backend will skip mask refinement"
             )
+
+        if inpaint_manifest is not None:
+            if not has_effective_mask:
+                raise ValueError("cannot persist an inpaint manifest without a mask")
+            formatted_data[image_key]["inpaint_manifest"] = inpaint_manifest
 
         # 必须在写入 mask_raw 之后再决定是否保留 detect_only，防止涂蒙版后保存仍残留 detect_only: true
         if preserve_existing_preprocess_flags:
