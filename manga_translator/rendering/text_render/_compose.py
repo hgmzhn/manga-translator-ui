@@ -335,14 +335,17 @@ def _style_layer_effects_geometry(
     if height <= 0 or width <= 0:
         return height, width, 0.0, 0.0
 
-    paint_pad = (
-        _style_paint_effect_pad(style, font_size) if include_paint_effects else 0
+    pad_x, pad_y = (
+        _style_paint_effect_pad_xy(style, font_size)
+        if include_paint_effects
+        else (0, 0)
     )
-    if paint_pad:
-        height += paint_pad * 2
-        width += paint_pad * 2
-    offset_x = float(-paint_pad)
-    offset_y = float(-paint_pad)
+    if pad_y:
+        height += pad_y * 2
+    if pad_x:
+        width += pad_x * 2
+    offset_x = float(-pad_x)
+    offset_y = float(-pad_y)
 
     if style.transform.rotation:
         matrix = cv2.getRotationMatrix2D(
@@ -355,8 +358,21 @@ def _style_layer_effects_geometry(
     return height, width, offset_x, offset_y
 
 
-def _style_paint_effect_pad(style: TextStyle, font_size: int) -> int:
-    """局部外描边/发光/模糊按字号比例换算后的像素包络。"""
+def _effective_motion_blur_distance(style: TextStyle, font_size: int) -> float:
+    """Resolve vertical shake distance in px (explicit legacy px or blur * 2em)."""
+    explicit = max(
+        0.0, float(getattr(style, "blur_motion_distance", 0.0) or 0.0)
+    )
+    if explicit > 0.0:
+        return explicit
+    blur_px = max(0.0, float(getattr(style, "blur", 0.0) or 0.0)) * max(
+        float(font_size), 1.0
+    )
+    return blur_px * 2.0
+
+
+def _style_paint_effect_pad_xy(style: TextStyle, font_size: int) -> tuple[int, int]:
+    """局部外描边/发光/模糊按字号比例换算后的 (水平, 垂直) 像素包络。"""
     outer_px = 0.0
     if style.outer_stroke and style.outer_stroke.width is not None:
         outer_px = max(0.0, float(style.outer_stroke.width)) * max(
@@ -368,22 +384,27 @@ def _style_paint_effect_pad(style: TextStyle, font_size: int) -> int:
     blur_px = max(0.0, float(getattr(style, "blur", 0.0) or 0.0)) * max(
         float(font_size), 1.0
     )
-    motion_px = max(
-        0.0, float(getattr(style, "blur_motion_distance", 0.0) or 0.0)
-    )
+    base_pad = max(outer_px + 1.0 if outer_px else 0.0, glow_px * 3.0)
+    if getattr(style, "blur_motion", False) and blur_px > 0:
+        effective_motion = _effective_motion_blur_distance(style, font_size)
+        # Vertical shake spreads along Y only; do not add horizontal dead air.
+        return math.ceil(base_pad), math.ceil(base_pad + effective_motion * 0.5 + 1.0)
     if (
         getattr(style, "blur_angle", None) is not None
         or getattr(style, "blur_radial", False)
-        or getattr(style, "blur_motion", False)
     ):
         # Directional/radial blur is applied to the effects layer as well; the
         # glow / outer-stroke extent alone does not leave room for the blur tail.
-        pad = max(outer_px + 1.0 if outer_px else 0.0, glow_px * 3.0) + max(
-            blur_px * 3.0, motion_px * 0.5 + 1.0
-        )
-    else:
-        pad = max(outer_px + 1.0 if outer_px else 0.0, glow_px * 3.0, blur_px * 3.0)
-    return math.ceil(pad)
+        pad = math.ceil(base_pad + blur_px * 3.0)
+        return pad, pad
+    pad = math.ceil(max(base_pad, blur_px * 3.0))
+    return pad, pad
+
+
+def _style_paint_effect_pad(style: TextStyle, font_size: int) -> int:
+    """局部外描边/发光/模糊按字号比例换算后的最大单边像素包络。"""
+    pad_x, pad_y = _style_paint_effect_pad_xy(style, font_size)
+    return max(pad_x, pad_y)
 
 
 def _colored_alpha_layer(alpha: np.ndarray, color) -> np.ndarray:
@@ -393,23 +414,42 @@ def _colored_alpha_layer(alpha: np.ndarray, color) -> np.ndarray:
     return layer
 
 
+def _fast_gaussian_blur(arr: np.ndarray, sigma: float) -> np.ndarray:
+    """Gaussian blur with mip-downsampling for large sigmas (4-10x faster)."""
+    sigma = float(sigma)
+    if sigma <= 0.0:
+        return arr
+    h, w = arr.shape[:2]
+    scale = 1
+    if sigma >= 12.0 and min(h, w) >= 32:
+        scale = 4
+    elif sigma >= 4.0 and min(h, w) >= 16:
+        scale = 2
+    if scale == 1:
+        return cv2.GaussianBlur(arr, (0, 0), sigmaX=sigma, sigmaY=sigma)
+    small_w = max(1, (w + scale - 1) // scale)
+    small_h = max(1, (h + scale - 1) // scale)
+    small = cv2.resize(arr, (small_w, small_h), interpolation=cv2.INTER_AREA)
+    blurred_small = cv2.GaussianBlur(
+        small, (0, 0), sigmaX=sigma / scale, sigmaY=sigma / scale
+    )
+    return cv2.resize(blurred_small, (w, h), interpolation=cv2.INTER_LINEAR)
+
+
 def _blur_rgba_layer(layer: np.ndarray, sigma: float) -> np.ndarray:
     """对 RGBA 图层做预乘高斯模糊，避免透明边缘发黑。"""
     if layer is None or layer.size == 0 or sigma <= 0:
         return layer
-    alpha = layer[:, :, 3].astype(np.float32) / 255.0
-    rgb = layer[:, :, :3].astype(np.float32)
-    premultiplied = rgb * alpha[..., None]
-    blurred_pre = cv2.GaussianBlur(
-        premultiplied, (0, 0), sigmaX=float(sigma), sigmaY=float(sigma)
-    )
-    blurred_alpha = cv2.GaussianBlur(
-        alpha, (0, 0), sigmaX=float(sigma), sigmaY=float(sigma)
-    )
+    pre_rgba = layer.astype(np.float32)
+    alpha = pre_rgba[:, :, 3] * (1.0 / 255.0)
+    pre_rgba[:, :, :3] *= alpha[..., None]
+    pre_rgba[:, :, 3] = alpha
+    blurred = _fast_gaussian_blur(pre_rgba, float(sigma))
+    blurred_alpha = blurred[:, :, 3]
     safe_alpha = np.maximum(blurred_alpha, 1e-6)
     out = np.empty_like(layer)
     out[:, :, :3] = np.clip(
-        blurred_pre / safe_alpha[..., None], 0, 255
+        blurred[:, :, :3] / safe_alpha[..., None], 0, 255
     ).astype(np.uint8)
     out[:, :, 3] = np.clip(blurred_alpha * 255.0, 0, 255).astype(np.uint8)
     return out
@@ -420,21 +460,22 @@ def _motion_blur_canvas(layer: np.ndarray, distance: float) -> np.ndarray:
     if layer is None or layer.size == 0 or distance < 0.5:
         return layer
     radius = max(1, int(round(float(distance) * 0.5)))
-    kernel = np.zeros((radius * 2 + 1, 1), dtype=np.float32)
-    kernel[:, 0] = 1.0 / float(kernel.shape[0])
-    alpha = layer[:, :, 3].astype(np.float32) / 255.0
-    rgb = layer[:, :, :3].astype(np.float32)
-    premultiplied = rgb * alpha[..., None]
-    blurred_pre = cv2.filter2D(
-        premultiplied, -1, kernel, borderType=cv2.BORDER_CONSTANT
+    pre_rgba = layer.astype(np.float32)
+    alpha = pre_rgba[:, :, 3] * (1.0 / 255.0)
+    pre_rgba[:, :, :3] *= alpha[..., None]
+    pre_rgba[:, :, 3] = alpha
+    blurred = cv2.boxFilter(
+        pre_rgba,
+        -1,
+        (1, radius * 2 + 1),
+        normalize=True,
+        borderType=cv2.BORDER_CONSTANT,
     )
-    blurred_alpha = cv2.filter2D(
-        alpha, -1, kernel, borderType=cv2.BORDER_CONSTANT
-    )
+    blurred_alpha = blurred[:, :, 3]
     safe_alpha = np.maximum(blurred_alpha, 1e-6)
     out = np.empty_like(layer)
     out[:, :, :3] = np.clip(
-        blurred_pre / safe_alpha[..., None], 0, 255
+        blurred[:, :, :3] / safe_alpha[..., None], 0, 255
     ).astype(np.uint8)
     out[:, :, 3] = np.clip(blurred_alpha * 255.0, 0, 255).astype(np.uint8)
     return out
@@ -445,7 +486,7 @@ def _gradient_blur_canvas(
     sigma_max: float,
     box: tuple[float, float, float, float],
     angle_deg: float,
-    levels: int = 5,
+    levels: int = 4,
     radial: bool = False,
 ) -> np.ndarray:
     """沿 box 内的一条方向渐变模糊：一端清晰，另一端达到 sigma_max。
@@ -462,7 +503,8 @@ def _gradient_blur_canvas(
     box_w = max(box_w, 1.0)
     box_h = max(box_h, 1.0)
 
-    yy, xx = np.mgrid[0:height, 0:width].astype(np.float32)
+    yy = np.arange(height, dtype=np.float32)[:, None]
+    xx = np.arange(width, dtype=np.float32)[None, :]
     center_x = box_x + box_w / 2.0
     center_y = box_y + box_h / 2.0
     if radial:
@@ -482,9 +524,10 @@ def _gradient_blur_canvas(
     t = np.clip(t, 0.0, 1.0)
     t = t * t * (3.0 - 2.0 * t)
 
-    alpha = layer[:, :, 3].astype(np.float32) / 255.0
-    rgb = layer[:, :, :3].astype(np.float32)
-    premultiplied = rgb * alpha[..., None]
+    pre_rgba = layer.astype(np.float32)
+    alpha = pre_rgba[:, :, 3] * (1.0 / 255.0)
+    pre_rgba[:, :, :3] *= alpha[..., None]
+    pre_rgba[:, :, 3] = alpha
 
     count = max(2, int(levels))
     position = t * (count - 1)
@@ -492,28 +535,24 @@ def _gradient_blur_canvas(
     upper = np.minimum(lower + 1, count - 1)
     fraction = position - lower
 
-    blended_pre = np.zeros_like(premultiplied)
-    blended_alpha = np.zeros_like(alpha)
+    blended = np.zeros_like(pre_rgba)
     for index in range(count):
         if index == 0:
-            level_pre, level_alpha = premultiplied, alpha
+            level_rgba = pre_rgba
         else:
             sigma = sigma_max * index / (count - 1)
-            level_pre = cv2.GaussianBlur(
-                premultiplied, (0, 0), sigmaX=sigma, sigmaY=sigma
-            )
-            level_alpha = cv2.GaussianBlur(alpha, (0, 0), sigmaX=sigma, sigmaY=sigma)
+            level_rgba = _fast_gaussian_blur(pre_rgba, sigma)
         weight = (lower == index).astype(np.float32) * (1.0 - fraction)
         weight += (upper == index).astype(np.float32) * fraction
-        blended_pre += level_pre * weight[..., None]
-        blended_alpha += level_alpha * weight
+        blended += level_rgba * weight[..., None]
 
-    safe_alpha = np.maximum(blended_alpha, 1e-6)
+    blurred_alpha = blended[:, :, 3]
+    safe_alpha = np.maximum(blurred_alpha, 1e-6)
     out = np.empty_like(layer)
     out[:, :, :3] = np.clip(
-        blended_pre / safe_alpha[..., None], 0, 255
+        blended[:, :, :3] / safe_alpha[..., None], 0, 255
     ).astype(np.uint8)
-    out[:, :, 3] = np.clip(blended_alpha * 255.0, 0, 255).astype(np.uint8)
+    out[:, :, 3] = np.clip(blurred_alpha * 255.0, 0, 255).astype(np.uint8)
     return out
 
 
@@ -527,19 +566,28 @@ def _apply_style_paint_effects(
     """构造同尺寸的特效/正文图层，供渲染器执行全局先特效后正文。"""
     if layer is None or layer.size == 0:
         return layer
-    pad = _style_paint_effect_pad(style, font_size)
-    if pad <= 0:
+    pad_x, pad_y = _style_paint_effect_pad_xy(style, font_size)
+    if pad_x <= 0 and pad_y <= 0:
         return None if paint_part == "effects" else layer
 
+    has_glow = paint_part != "body" and bool(style.glow and style.glow.blur > 0)
+    has_outer_stroke = paint_part != "body" and bool(
+        style.outer_stroke
+        and style.outer_stroke.width is not None
+        and style.outer_stroke.width > 0
+    )
+    if paint_part == "effects" and not (has_glow or has_outer_stroke):
+        return None
+
     canvas = np.zeros(
-        (layer.shape[0] + pad * 2, layer.shape[1] + pad * 2, 4), dtype=np.uint8
+        (layer.shape[0] + pad_y * 2, layer.shape[1] + pad_x * 2, 4), dtype=np.uint8
     )
     alpha = layer[:, :, 3]
 
-    if paint_part != "body" and style.glow and style.glow.blur > 0:
+    if has_glow:
         blur = max(0.0, float(style.glow.blur)) * max(float(font_size), 1.0)
         padded_alpha = cv2.copyMakeBorder(
-            alpha, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=0
+            alpha, pad_y, pad_y, pad_x, pad_x, cv2.BORDER_CONSTANT, value=0
         )
         glow_alpha = cv2.GaussianBlur(padded_alpha, (0, 0), sigmaX=blur, sigmaY=blur)
         _paste_rgba(
@@ -549,17 +597,12 @@ def _apply_style_paint_effects(
             0,
         )
 
-    if (
-        paint_part != "body"
-        and style.outer_stroke
-        and style.outer_stroke.width is not None
-        and style.outer_stroke.width > 0
-    ):
+    if has_outer_stroke:
         width = max(
             1, round(float(style.outer_stroke.width) * max(float(font_size), 1.0))
         )
         padded_alpha = cv2.copyMakeBorder(
-            alpha, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=0
+            alpha, pad_y, pad_y, pad_x, pad_x, cv2.BORDER_CONSTANT, value=0
         )
         kernel = cv2.getStructuringElement(
             cv2.MORPH_ELLIPSE, (width * 2 + 1, width * 2 + 1)
@@ -573,7 +616,7 @@ def _apply_style_paint_effects(
         )
 
     if paint_part != "effects":
-        _paste_rgba(canvas, layer, pad, pad)
+        _paste_rgba(canvas, layer, pad_x, pad_y)
 
     blur_px = max(0.0, float(getattr(style, "blur", 0.0) or 0.0)) * max(
         float(font_size), 1.0
@@ -583,11 +626,7 @@ def _apply_style_paint_effects(
         blur_radial = bool(getattr(style, "blur_radial", False))
         blur_motion = bool(getattr(style, "blur_motion", False))
         if blur_motion:
-            motion_distance = float(
-                getattr(style, "blur_motion_distance", 0.0) or 0.0
-            )
-            if motion_distance <= 0:
-                motion_distance = blur_px * 0.8
+            motion_distance = _effective_motion_blur_distance(style, font_size)
             canvas = _motion_blur_canvas(canvas, motion_distance)
         elif blur_angle is None and not blur_radial:
             # Preserve the existing uniform-blur semantics: only the text
@@ -598,19 +637,19 @@ def _apply_style_paint_effects(
             # 方向/径向模糊按当前 span/字符图层处理，不能对整张文档画布
             # 统一模糊，否则会波及没有设置该样式的文字。
             if gradient_box is None:
-                # The canvas is the text layer grown by ``pad``; gradient
-                # coordinates should span the text itself, while the pad
+                # The canvas is the text layer grown by ``(pad_x, pad_y)``;
+                # gradient coordinates span the text itself, while the pad
                 # is where the blurred ink is allowed to spread.
                 box = (
-                    float(pad),
-                    float(pad),
-                    float(max(1, canvas.shape[1] - pad * 2)),
-                    float(max(1, canvas.shape[0] - pad * 2)),
+                    float(pad_x),
+                    float(pad_y),
+                    float(max(1, canvas.shape[1] - pad_x * 2)),
+                    float(max(1, canvas.shape[0] - pad_y * 2)),
                 )
             else:
                 box = (
-                    float(gradient_box[0]) + pad,
-                    float(gradient_box[1]) + pad,
+                    float(gradient_box[0]) + pad_x,
+                    float(gradient_box[1]) + pad_y,
                     float(gradient_box[2]),
                     float(gradient_box[3]),
                 )

@@ -154,6 +154,7 @@ def _sync_white_frame_size_for_font_change(
             return
 
         from manga_translator.rendering import calc_box_from_font
+        from editor.text_renderer_backend import strip_blur_from_document
 
         def _box_metrics(data: dict, params):
             """返回 (框宽, 框高, 正文差值)；文本/字号无效时返回 None。"""
@@ -163,13 +164,15 @@ def _sync_white_frame_size_for_font_change(
             value = render_text_value_from_region(data)
             if font_size <= 0 or not has_renderable_text(value):
                 return None
+            # 模糊羽化只扩展底层透明画布，编辑器白框锁定在未模糊正文尺寸。
+            measure_value = strip_blur_from_document(value) or value
             direction = data.get("direction") or getattr(params, "direction", "h")
             is_horizontal = direction in ("h", "horizontal", "hr")
             line_spacing = float(getattr(params, "line_spacing", 1.0) or 1.0)
             letter_spacing = float(getattr(params, "letter_spacing", 1.0) or 1.0)
             w, h, _, (body_x, body_y) = calc_box_from_font(
                 font_size,
-                value,
+                measure_value,
                 is_horizontal,
                 line_spacing,
                 None,

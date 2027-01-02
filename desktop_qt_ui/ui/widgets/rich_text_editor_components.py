@@ -94,9 +94,7 @@ STYLE_SPECS: dict[str, StyleSpec] = {
     "T": StyleSpec("TCY", "Vertical-in-Horizontal (TCY)", {}),
     "R": StyleSpec("Ruby", "Ruby Text", {}),
     "Rot": StyleSpec("Rotation", "Rotation", {"transform": {"rotation": -90.0}}),
-    "K": StyleSpec(
-        "Char Spacing", "Pre / Post Kerning", {"preKerning": 0.0, "kerning": 0.0}
-    ),
+    "K": StyleSpec("Char Spacing", "Char Spacing", {"kerning": 0.0}),
     "LK": StyleSpec("Line Kerning", "Line Kerning", {"lineKerning": 0.0}),
     "NK": StyleSpec("Next Kerning", "Next Kerning", {"nextKerning": 0.0}),
     "XY": StyleSpec(
@@ -151,12 +149,15 @@ def clear_style_patch(key: str) -> dict:
         field: ({sub: None for sub in value} if field == "transform" else None)
         for field, value in default_style_patch(key).items()
     }
+    if key == "K":
+        patch["preKerning"] = None
     # Removing blur must also remove the direction; otherwise re-enabling BL
     # silently restores the previous gradient instead of uniform blur.
     if key == "BL":
         patch["blurAngle"] = None
         patch["blurRadial"] = None
         patch["blurMotion"] = None
+        patch["blurMotionDistance"] = None
     return patch
 
 
@@ -1030,82 +1031,66 @@ class StyleRunCard(SimpleCardWidget):
                 step=0.01,
                 compact=True,
             )
-            amount.valueChanged.connect(
-                lambda value: self._emit_patch(key, {"blur": float(value)})
-            )
             direction = ComboBox(self)
             direction.addItem(_tr("Uniform"), userData=None)
+            direction.addItem(_tr("Vertical Shake"), userData="motion")
+            direction.addItem(_tr("Radial"), userData="radial")
             for label, angle in (
                 ("→", 0.0),
-                ("↘", 45.0),
                 ("↓", 90.0),
-                ("↙", 135.0),
                 ("←", 180.0),
-                ("↖", 225.0),
                 ("↑", 270.0),
-                ("↗", 315.0),
             ):
                 direction.addItem(label, userData=angle)
-            direction.addItem(_tr("Radial"), userData="radial")
-            direction.addItem(_tr("Vertical Shake"), userData="motion")
-            motion_distance = _double_spin_box(
-                float(style.get("blurMotionDistance") or 8.0),
-                0.0,
-                200.0,
-                step=1.0,
-            )
-            motion_distance.setDecimals(1)
-            motion_distance.setSuffix(" px")
-            motion_distance.setEnabled(bool(style.get("blurMotion", False)))
-            motion_distance.valueChanged.connect(
-                lambda value: self._emit_patch(
-                    key, {"blurMotionDistance": float(value)}
-                )
-            )
             _select_blur_angle(
                 direction,
                 style.get("blurAngle"),
                 bool(style.get("blurRadial", False)),
                 bool(style.get("blurMotion", False)),
             )
+
+            def _on_amount_changed(value: float):
+                patch: dict = {"blur": float(value)}
+                if direction.currentData() == "motion":
+                    # Hand over from any legacy explicit px distance to the
+                    # unified font-proportional blur intensity.
+                    patch["blurMotionDistance"] = None
+                self._emit_patch(key, patch)
+
             def _on_direction_changed(_index):
                 data = direction.currentData()
                 if data == "radial":
-                    motion_distance.setEnabled(False)
                     self._emit_patch(
                         key,
                         {
                             "blurRadial": True,
                             "blurMotion": False,
+                            "blurMotionDistance": None,
                             "blurAngle": 0.0,
                         },
                     )
                 elif data == "motion":
-                    motion_distance.setEnabled(True)
-                    if motion_distance.value() <= 0:
-                        motion_distance.setValue(8.0)
                     self._emit_patch(
                         key,
                         {
                             "blurRadial": False,
                             "blurMotion": True,
-                            "blurMotionDistance": float(
-                                motion_distance.value()
-                            ),
+                            "blurMotionDistance": None,
                             "blurAngle": None,
                         },
                     )
                 else:
-                    motion_distance.setEnabled(False)
                     self._emit_patch(
                         key,
                         {
                             "blurRadial": False,
                             "blurMotion": False,
+                            "blurMotionDistance": None,
                             "blurAngle": data,
                         },
                     )
 
+            amount.valueChanged.connect(_on_amount_changed)
             direction.currentIndexChanged.connect(_on_direction_changed)
             self._register_applier(
                 key,
@@ -1125,17 +1110,9 @@ class StyleRunCard(SimpleCardWidget):
                     _combo, value[0], value[1], value[2]
                 ),
             )
-            self._register_applier(
-                key,
-                motion_distance,
-                lambda s, *_: float(s.get("blurMotionDistance") or 8.0),
-                motion_distance.setValue,
-            )
+
             container = QWidget(self)
-            outer_layout = QVBoxLayout(container)
-            outer_layout.setContentsMargins(0, 0, 0, 0)
-            outer_layout.setSpacing(4)
-            top_row = QHBoxLayout()
+            top_row = QHBoxLayout(container)
             top_row.setContentsMargins(0, 0, 0, 0)
             top_row.setSpacing(4)
             for control in (amount, direction):
@@ -1143,19 +1120,9 @@ class StyleRunCard(SimpleCardWidget):
                 control.setMaximumWidth(self._PAIR_CONTROL_MAX_WIDTH)
             top_row.addWidget(amount, 1)
             top_row.addWidget(direction, 1)
-            outer_layout.addLayout(top_row)
-
-            bottom_row = QHBoxLayout()
-            bottom_row.setContentsMargins(0, 0, 0, 0)
-            bottom_row.setSpacing(4)
-            distance_label = CaptionLabel(_tr("Shake Distance"), self)
-            bottom_row.addWidget(distance_label)
-            bottom_row.addWidget(motion_distance, 1)
-            outer_layout.addLayout(bottom_row)
 
             set_hover_hint(amount, _tr("Blur Amount"))
             set_hover_hint(direction, _tr("Direction"))
-            set_hover_hint(motion_distance, _tr("Shake Distance"))
             return container
         if key in _EFFECT_SPECS:
             source, color_title, color_default, number_key, number_default = (
@@ -1266,33 +1233,45 @@ class StyleRunCard(SimpleCardWidget):
             )
             return control
         if key == "K":
-            pre_control = _double_spin_box(
-                style.get("preKerning", 0.0), -5.0, 5.0, compact=True
-            )
-            post_control = _double_spin_box(
-                style.get("kerning", 0.0), -5.0, 5.0, compact=True
-            )
-            set_hover_hint(pre_control, _tr("Pre Kerning"))
-            set_hover_hint(post_control, _tr("Kerning"))
-            pre_control.valueChanged.connect(
-                lambda value: self._emit_patch(key, {"preKerning": float(value)})
-            )
-            post_control.valueChanged.connect(
+            if "preKerning" in style:
+                pre_control = _double_spin_box(
+                    style.get("preKerning", 0.0), -5.0, 5.0, compact=True
+                )
+                post_control = _double_spin_box(
+                    style.get("kerning", 0.0), -5.0, 5.0, compact=True
+                )
+                set_hover_hint(pre_control, _tr("Pre Kerning"))
+                set_hover_hint(post_control, _tr("Kerning"))
+                pre_control.valueChanged.connect(
+                    lambda value: self._emit_patch(key, {"preKerning": float(value)})
+                )
+                post_control.valueChanged.connect(
+                    lambda value: self._emit_patch(key, {"kerning": float(value)})
+                )
+                self._register_applier(
+                    key,
+                    pre_control,
+                    lambda s, *_: float(s.get("preKerning", 0.0)),
+                    pre_control.setValue,
+                )
+                self._register_applier(
+                    key,
+                    post_control,
+                    lambda s, *_: float(s.get("kerning", 0.0)),
+                    post_control.setValue,
+                )
+                return self._pair(pre_control, post_control, "←", "→")
+            control = _double_spin_box(style.get("kerning", 0.0), -5.0, 5.0)
+            control.valueChanged.connect(
                 lambda value: self._emit_patch(key, {"kerning": float(value)})
             )
             self._register_applier(
                 key,
-                pre_control,
-                lambda s, *_: float(s.get("preKerning", 0.0)),
-                pre_control.setValue,
-            )
-            self._register_applier(
-                key,
-                post_control,
+                control,
                 lambda s, *_: float(s.get("kerning", 0.0)),
-                post_control.setValue,
+                control.setValue,
             )
-            return self._pair(pre_control, post_control, "←", "→")
+            return control
         if key in {"LK", "NK"}:
             field = {
                 "LK": "lineKerning",

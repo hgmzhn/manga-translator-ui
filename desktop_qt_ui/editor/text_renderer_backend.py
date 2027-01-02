@@ -1,3 +1,4 @@
+import copy
 import logging
 import threading
 
@@ -85,6 +86,58 @@ def _is_perspective_quad(points) -> bool:
     denom = max(top_len * right_len, 1e-6)
     perpendicular = abs(float(np.dot(top, right))) / denom <= 0.01
     return not (parallel and perpendicular)
+
+
+_BLUR_STYLE_KEYS = (
+    "blur",
+    "blurAngle",
+    "blurRadial",
+    "blurMotion",
+    "blurMotionDistance",
+)
+
+
+def strip_blur_from_document(value):
+    """Return a blur-free rich-text dict if any run enables blur, else None."""
+    if isinstance(value, dict):
+        if value.get("format") != "richtext.v1":
+            return None
+        doc = copy.deepcopy(value)
+    elif hasattr(value, "to_dict"):
+        doc = value.to_dict()
+    else:
+        return None
+    found = False
+
+    def _clean_inlines(inlines):
+        nonlocal found
+        if not isinstance(inlines, list):
+            return
+        for item in inlines:
+            if not isinstance(item, dict):
+                continue
+            item_type = item.get("type", "text")
+            if item_type == "ruby":
+                _clean_inlines(item.get("base"))
+                _clean_inlines(item.get("text"))
+            elif item_type == "tcy":
+                _clean_inlines(item.get("content"))
+            else:
+                style = item.get("style")
+                if isinstance(style, dict):
+                    try:
+                        blur_val = float(style.get("blur") or 0.0)
+                    except (TypeError, ValueError):
+                        blur_val = 0.0
+                    if blur_val > 0.0:
+                        found = True
+                        for key in _BLUR_STYLE_KEYS:
+                            style.pop(key, None)
+
+    for block in doc.get("blocks", ()):
+        if isinstance(block, dict):
+            _clean_inlines(block.get("inlines"))
+    return doc if found else None
 
 
 def _native_rect_points(center, width: int, height: int, angle: float) -> np.ndarray:
@@ -211,10 +264,30 @@ def render_text_image_for_region(
         # 局部坐标系中做透视变换显示。
         native_dst_points = dst_quad
     else:
+        box_w, box_h = w, h
+        unblurred_doc = strip_blur_from_document(text_to_render)
+        if unblurred_doc is not None:
+            try:
+                base_metrics = text_render.measure_rich_text_metrics(
+                    font_size,
+                    unblurred_doc,
+                    bool(text_block.horizontal),
+                    line_spacing_multiplier,
+                    config=None,
+                    stroke_width=0.0 if bg_color is None else stroke_width,
+                    letter_spacing=letter_spacing_multiplier,
+                )
+                mw = int(base_metrics.get("width", 0) or 0)
+                mh = int(base_metrics.get("height", 0) or 0)
+                if mw > 0 and mh > 0:
+                    box_w = min(w, mw)
+                    box_h = min(h, mh)
+            except Exception:
+                pass
         native_dst_points = _native_rect_points(
             target_center,
-            w,
-            h,
+            box_w,
+            box_h,
             getattr(text_block, "angle", 0.0),
         )
     final_image = _rgba_image_to_qimage(native_image)

@@ -383,7 +383,7 @@ class RichTextFloatingEditor(SimpleCardWidget):
         self._state.set_selection_from_qt(
             cursor.selectionStart(), cursor.selectionEnd()
         )
-        self._emit_debounce_timer.start()
+        self._emit_debounce_timer.start(180)
         self._refresh_inspector()
 
     def _on_cursor_position_changed(self):
@@ -498,6 +498,20 @@ class RichTextFloatingEditor(SimpleCardWidget):
             return
         self._apply_style_to_explicit_range(start, end, key, patch)
 
+    @staticmethod
+    def _should_debounce_style_patch(key: str, patch: dict) -> bool:
+        """Debounce continuous spinbox tweaks while keeping discrete clicks instant."""
+        if not patch or patch == clear_style_patch(key):
+            return False
+        if key in {"I", "S", "%", "Rot", "K", "LK", "NK", "XY", "WH"}:
+            return True
+        if key in {"O", "OS", "G"}:
+            nested = next(iter(patch.values()), None)
+            return isinstance(nested, dict) and "color" not in nested
+        if key == "BL":
+            return "blur" in patch
+        return False
+
     def _apply_style_to_explicit_range(
         self,
         start: int,
@@ -509,7 +523,7 @@ class RichTextFloatingEditor(SimpleCardWidget):
             return
         document = apply_style_to_range(self._state.document, start, end, patch)
         if (
-            key in {"I", "Rot", "K", "XY"}
+            key in {"I", "Rot", "K", "XY", "BL"}
             and patch != clear_style_patch(key)
             and not style_row_coverage(document, start, end, key)[0]
         ):
@@ -522,7 +536,9 @@ class RichTextFloatingEditor(SimpleCardWidget):
             self._state.discard_pending_style(key, start, end)
         # 结构签名不变时 run list 会自动就地复用卡片（持焦点的控件不覆盖），
         # 无需再显式标记 allow_reuse。
-        self._commit_document(document)
+        self._commit_document(
+            document, debounce=self._should_debounce_style_patch(key, patch)
+        )
 
     def _remove_style_from_explicit_range(self, start: int, end: int, key: str) -> None:
         if self._updating or not self._state.has_region or start >= end:
@@ -684,8 +700,12 @@ class RichTextFloatingEditor(SimpleCardWidget):
         if self._updating or not self._state.has_region:
             return
         start, end = self._state.selected_range
-        if start >= end:
-            return
+        if start == end:
+            # 未选中 = 作用于全文，与工具栏按钮语义保持一致
+            self._select_python_range(0, len(self._state.editor_text))
+            start, end = self._state.selected_range
+            if start >= end:
+                return
         preset = self._preset_store.load().get(name)
         if preset is None:
             self._refresh_preset_sidebar()
@@ -754,9 +774,14 @@ class RichTextFloatingEditor(SimpleCardWidget):
             except Exception:
                 pass
 
-    def _commit_document(self, document: dict) -> None:
+    def _commit_document(
+        self, document: dict, *, debounce: bool = False
+    ) -> None:
         if self._state.replace_document(document):
-            self._emit_pending_document()
+            if debounce:
+                self._emit_debounce_timer.start(140)
+            else:
+                self._emit_pending_document()
         self._refresh_inspector()
 
     # ------------------------------------------------------------------

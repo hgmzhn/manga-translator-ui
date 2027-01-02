@@ -64,10 +64,13 @@ def calculate_region_dst_points(
     line_spacing = params.line_spacing or 1.0
     letter_spacing = params.letter_spacing or 1.0
     target_lang = text_block.target_lang or "en_US"
-    # 编辑器尺寸计算与最终渲染保持一致，避免预览白框和最终文字尺寸不一致。
+    # 编辑器白框尺寸排除模糊羽化留白，避免调模糊时选框不断外扩。
+    measure_translation = (
+        text_renderer_backend.strip_blur_from_document(translation) or translation
+    )
     box_w, box_h, _, _ = calc_box_from_font(
         font_size,
-        translation,
+        measure_translation,
         is_horizontal,
         line_spacing,
         None,

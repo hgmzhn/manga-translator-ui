@@ -35,6 +35,7 @@ from ._compose import (
     _style_fill_color,
     _style_font_size,
     _style_italic_shear,
+    _style_paint_effect_pad,
     _style_stroke_color,
 )
 from ._fonts import _state, _style_font_scope
@@ -283,18 +284,27 @@ def _vertical_char_parts(plan: VerticalCharPlan, gradient_box=None):
 
 
 def _document_max_blur_pad(document: RichTextDocument, font_size: int) -> int:
-    """Whole-document blur spread in pixels, so crop bounds keep blur tails."""
-    max_blur = 0.0
-    for block in getattr(document, "blocks", ()):
-        for span in getattr(block, "spans", ()):
+    """Extra canvas margin only when blurred decorations exist.
+
+    Text and ruby layers already include ``_style_paint_effect_pad`` inside
+    their own ``paint_bounds``; adding a second global ``3 * sigma`` margin
+    double-pads every blurred text box.
+    """
+    max_pad = 0
+    for paragraph in getattr(document, "paragraphs", ()):
+        for span in getattr(paragraph, "spans", ()):
             style = getattr(span, "style", None)
-            if style is None:
+            if style is None or not float(getattr(style, "blur", 0.0) or 0.0):
                 continue
-            try:
-                max_blur = max(max_blur, float(getattr(style, "blur", 0.0) or 0.0))
-            except (TypeError, ValueError):
+            if not (style.underline or style.strikethrough or style.emphasis):
                 continue
-    return int(math.ceil(max(0.0, max_blur) * max(float(font_size), 1.0) * 3.0))
+            max_pad = max(
+                max_pad,
+                _style_paint_effect_pad(
+                    style, _style_font_size(font_size, style)
+                ),
+            )
+    return max_pad
 
 
 def _render_rich_text_horizontal(
@@ -559,7 +569,7 @@ def _render_rich_text_horizontal(
                 sigma = blur * max(float(extra_font_size), 1.0)
                 if motion:
                     layer = _motion_blur_canvas(
-                        layer, motion_distance if motion_distance > 0 else sigma * 0.8
+                        layer, motion_distance if motion_distance > 0 else sigma * 2.0
                     )
                 elif angle is None and not radial:
                     layer = _blur_rgba_layer(layer, sigma)
@@ -848,7 +858,7 @@ def _render_rich_text_vertical(
                 sigma = blur * max(float(extra_font_size), 1.0)
                 if motion:
                     layer = _motion_blur_canvas(
-                        layer, motion_distance if motion_distance > 0 else sigma * 0.8
+                        layer, motion_distance if motion_distance > 0 else sigma * 2.0
                     )
                 elif angle is None and not radial:
                     layer = _blur_rgba_layer(layer, sigma)
