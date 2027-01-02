@@ -775,3 +775,101 @@ def test_metadata_update_does_not_stamp_manifest_after_sidecar_changed(
 
     assert "inpaint_manifest" not in _read_saved_entry(json_path)
     assert json_path.read_bytes() == previous_json
+
+
+def test_metadata_update_atomically_replaces_json_after_complete_write(
+    tmp_path: Path, monkeypatch
+):
+    source_path, mask = _make_source(tmp_path)
+    exporter = ExportService()
+    json_path = Path(
+        exporter.save_editor_project(
+            str(source_path), [], mask, {}, clear_inpaint=True
+        )
+    )
+    project = json.loads(json_path.read_text(encoding="utf-8"))
+    next(iter(project.values()))["regions"] = [{"marker": "keep-me"}]
+    json_path.write_text(
+        json.dumps(project, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    previous_json = json_path.read_bytes()
+    translator = _make_translator_for_pipeline(source_path, tmp_path)
+    sidecar = translator._save_inpainted_image(
+        str(source_path),
+        np.full((10, 12, 3), 180, dtype=np.uint8),
+        mask=mask,
+    )
+    assert sidecar
+    ctx = _make_pipeline_context(mask)
+    ctx.mask = None
+
+    from manga_translator import manga_translator as manga_translator_module
+
+    real_replace = manga_translator_module.os.replace
+    staged = {}
+
+    def observe_replace(src, dst):
+        staged["src"] = Path(src)
+        staged["dst"] = Path(dst)
+        staged["original_before_replace"] = Path(dst).read_bytes()
+        staged["temp_before_replace"] = Path(src).read_bytes()
+        real_replace(src, dst)
+
+    monkeypatch.setattr(manga_translator_module.os, "replace", observe_replace)
+
+    assert translator._update_existing_json_metadata_after_load_text(
+        str(source_path), ctx
+    )
+
+    assert staged["dst"] == json_path
+    assert staged["src"].parent == json_path.parent
+    assert staged["original_before_replace"] == previous_json
+    staged_project = json.loads(staged["temp_before_replace"].decode("utf-8"))
+    staged_entry = next(iter(staged_project.values()))
+    assert staged_entry["regions"] == [{"marker": "keep-me"}]
+    assert inpaint_manifest_matches(staged_entry["inpaint_manifest"], mask, sidecar)
+    assert not list(json_path.parent.glob(f".{json_path.name}.*.tmp"))
+
+
+@pytest.mark.parametrize("failure_stage", ["fsync", "replace"])
+def test_metadata_update_preserves_json_when_atomic_commit_fails(
+    tmp_path: Path, monkeypatch, failure_stage
+):
+    source_path, mask = _make_source(tmp_path)
+    exporter = ExportService()
+    json_path = Path(
+        exporter.save_editor_project(
+            str(source_path), [], mask, {}, clear_inpaint=True
+        )
+    )
+    project = json.loads(json_path.read_text(encoding="utf-8"))
+    next(iter(project.values()))["regions"] = [{"marker": "keep-me"}]
+    json_path.write_text(
+        json.dumps(project, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    previous_json = json_path.read_bytes()
+    translator = _make_translator_for_pipeline(source_path, tmp_path)
+    sidecar = translator._save_inpainted_image(
+        str(source_path),
+        np.full((10, 12, 3), 180, dtype=np.uint8),
+        mask=mask,
+    )
+    assert sidecar
+    ctx = _make_pipeline_context(mask)
+    ctx.mask = None
+
+    from manga_translator import manga_translator as manga_translator_module
+
+    def fail_write(*args, **kwargs):
+        raise OSError("simulated metadata write failure")
+
+    monkeypatch.setattr(
+        manga_translator_module.os, failure_stage, fail_write
+    )
+
+    assert not translator._update_existing_json_metadata_after_load_text(
+        str(source_path), ctx
+    )
+
+    assert json_path.read_bytes() == previous_json
+    assert not list(json_path.parent.glob(f".{json_path.name}.*.tmp"))

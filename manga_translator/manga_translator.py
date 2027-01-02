@@ -4,6 +4,7 @@ import copy
 import json
 import logging
 import os
+import tempfile
 import time
 import traceback
 import unicodedata
@@ -142,6 +143,59 @@ from .utils.translation_text import remove_trailing_period_if_needed
 
 # Will be overwritten by __main__.py if module is being run directly (with python -m)
 logger = logging.getLogger('manga_translator')
+
+_WINDOWS_TRANSIENT_REPLACE_WINERRORS = frozenset({5, 32})
+_ATOMIC_REPLACE_RETRY_DELAYS = (0.02, 0.05, 0.1, 0.15, 0.2, 0.3)
+
+
+def _atomic_replace_file(src: str, dst: str) -> None:
+    """Atomically replace dst with src, retrying briefly on transient Windows locks."""
+    for attempt, delay in enumerate((*_ATOMIC_REPLACE_RETRY_DELAYS, None)):
+        try:
+            os.replace(src, dst)
+            return
+        except OSError as exc:
+            winerror = getattr(exc, 'winerror', None)
+            is_transient_windows_lock = os.name == 'nt' and (
+                isinstance(exc, PermissionError)
+                or winerror in _WINDOWS_TRANSIENT_REPLACE_WINERRORS
+            )
+            if not is_transient_windows_lock or delay is None:
+                raise
+            logger.warning(
+                'Transient error replacing %s -> %s (attempt %d/%d): %s; retrying in %.2fs',
+                src,
+                dst,
+                attempt + 1,
+                len(_ATOMIC_REPLACE_RETRY_DELAYS),
+                exc,
+                delay,
+            )
+            time.sleep(delay)
+
+
+def _atomic_write_text_file(path: str, text: str) -> None:
+    """Commit a complete UTF-8 text file without truncating the existing file on failure."""
+    directory = os.path.dirname(os.path.abspath(path)) or '.'
+    temp_path = None
+    try:
+        fd, temp_path = tempfile.mkstemp(
+            dir=directory,
+            prefix=f'.{os.path.basename(path)}.',
+            suffix='.tmp',
+        )
+        with os.fdopen(fd, 'w', encoding='utf-8', newline='\n') as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        _atomic_replace_file(temp_path, path)
+        temp_path = None
+    finally:
+        if temp_path:
+            try:
+                os.unlink(temp_path)
+            except OSError:
+                pass
 
 
 def _translation_plain_text(value) -> str:
@@ -1207,8 +1261,7 @@ class MangaTranslator:
 
         try:
             json_string = json.dumps(existing_data, ensure_ascii=False, indent=4)
-            with open(text_output_file, 'wb') as f:
-                f.write(json_string.encode('utf-8'))
+            _atomic_write_text_file(text_output_file, json_string)
             logger.info(f"Updated JSON metadata (regions preserved): {text_output_file}")
             return True
         except Exception as e:
