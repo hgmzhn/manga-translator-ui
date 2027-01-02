@@ -586,6 +586,21 @@ class EditorController(QObject):
             if outcome.generated_artifact is not None:
                 if self.model.install_inpaint_artifact(outcome.generated_artifact):
                     self.inpaint_service.clear_inpaint_feedback()
+                    if (
+                        outcome.inpainted_persisted
+                        and outcome.inpainted_file_signature is not None
+                    ):
+                        from manga_translator.utils.path_manager import get_inpainted_path
+
+                        mark_persisted = getattr(
+                            self.model, "mark_inpaint_image_persisted", None
+                        )
+                        if callable(mark_persisted):
+                            mark_persisted(
+                                outcome.generated_artifact.image,
+                                get_inpainted_path(outcome.source_path, create_dir=False),
+                                file_signature=outcome.inpainted_file_signature,
+                            )
             if not outcome.automatic and outcome.detect_only_cleared:
                 if self._is_same_source_image(
                     self.model.get_source_image_path(), outcome.source_path

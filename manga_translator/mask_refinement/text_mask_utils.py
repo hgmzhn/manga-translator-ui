@@ -384,7 +384,7 @@ def _complete_mask_core(
     logger.debug(f"--- MASK_REFINEMENT_DEBUG: Number of textlines (M) = {M} ---")
     logger.debug(f"--- MASK_REFINEMENT_DEBUG: Number of connected components (num_labels) = {num_labels} ---")
 
-    textline_ccs = [np.zeros_like(mask) for _ in range(M)]
+    textline_labels: List[List[Tuple[int, int, int, int, int]]] = [[] for _ in range(M)]
     iinfo = np.iinfo(labels.dtype)
     textline_rects = np.full(shape = (M, 4), fill_value = [iinfo.max, iinfo.max, iinfo.min, iinfo.min], dtype = labels.dtype)
     ratio_mat = np.zeros(shape = (num_labels, M), dtype = np.float32)
@@ -437,7 +437,7 @@ def _complete_mask_core(
             if dist_mat[label, avg] >= 0.5 * unit:
                 continue
 
-        textline_ccs[avg][y1:y1+h1, x1:x1+w1][labels[y1:y1+h1, x1:x1+w1] == label] = 255
+        textline_labels[avg].append((label, int(x1), int(y1), int(w1), int(h1)))
         textline_rects[avg, 0] = min(textline_rects[avg, 0], x1)
         textline_rects[avg, 1] = min(textline_rects[avg, 1], y1)
         textline_rects[avg, 2] = max(textline_rects[avg, 2], x1 + w1)
@@ -451,22 +451,53 @@ def _complete_mask_core(
     textline_rects[:, 3] -= textline_rects[:, 1]
     
     final_mask = np.zeros_like(mask)
-    img = cv2.bilateralFilter(img, 17, 80, 80)
-    for i, cc in enumerate(tqdm(textline_ccs, '[mask]', disable=not show_progress)):
-        x1, y1, w1, h1 = textline_rects[i]
+    img_h, img_w = img.shape[:2]
+    bilateral_d = 17
+    bilateral_r = bilateral_d // 2
+    for i in tqdm(range(M), '[mask]', disable=not show_progress):
+        if not textline_labels[i]:
+            continue
+        x1, y1, w1, h1 = map(int, textline_rects[i])
         text_size = min(w1, h1, textlines[i].font_size)
-        x1, y1, w1, h1 = extend_rect(x1, y1, w1, h1, img.shape[1], img.shape[0], int(text_size * 0.1))
+        x1, y1, w1, h1 = extend_rect(x1, y1, w1, h1, img_w, img_h, int(text_size * 0.1))
+        if w1 <= 0 or h1 <= 0:
+            continue
         dilate_size = max((int((text_size + dilation_offset) * 0.3) // 2) * 2 + 1, 3)
         kern = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dilate_size, dilate_size))
-        cc_region = np.ascontiguousarray(cc[y1: y1 + h1, x1: x1 + w1])
+        x2, y2, w2, h2 = extend_rect(x1, y1, w1, h1, img_w, img_h, -(-dilate_size // 2))
+        if w2 <= 0 or h2 <= 0:
+            continue
+
+        cc_box = np.zeros((h2, w2), dtype=mask.dtype)
+        for lbl, lx, ly, lw, lh in textline_labels[i]:
+            ix1 = max(lx, x2)
+            iy1 = max(ly, y2)
+            ix2 = min(lx + lw, x2 + w2)
+            iy2 = min(ly + lh, y2 + h2)
+            if ix2 > ix1 and iy2 > iy1:
+                cc_box[iy1 - y2:iy2 - y2, ix1 - x2:ix2 - x2][labels[iy1:iy2, ix1:ix2] == lbl] = 255
+
+        oy = y1 - y2
+        ox = x1 - x2
+        cc_region = np.ascontiguousarray(cc_box[oy:oy + h1, ox:ox + w1])
         if cc_region.size == 0:
             continue
-        img_region = np.ascontiguousarray(img[y1: y1 + h1, x1: x1 + w1])
+        # d=17 的双边滤波支持半径固定为 8px，仅对局部外扩 8px 窗口滤波并裁回，
+        # 无论位于图内还是贴边（OpenCV 默认 BORDER_REFLECT_101），结果均与全图滤波严格一致。
+        px1 = max(0, x1 - bilateral_r)
+        py1 = max(0, y1 - bilateral_r)
+        px2 = min(img_w, x1 + w1 + bilateral_r)
+        py2 = min(img_h, y1 + h1 + bilateral_r)
+        filtered_crop = cv2.bilateralFilter(img[py1:py2, px1:px2], bilateral_d, 80, 80)
+        img_region = np.ascontiguousarray(
+            filtered_crop[y1 - py1:y1 - py1 + h1, x1 - px1:x1 - px1 + w1]
+        )
         cc_region = refine_mask(img_region, cc_region)
-        cc[y1: y1 + h1, x1: x1 + w1] = cc_region
-        x2, y2, w2, h2 = extend_rect(x1, y1, w1, h1, img.shape[1], img.shape[0], -(-dilate_size // 2))
-        cc[y2:y2+h2, x2:x2+w2] = cv2.dilate(cc[y2:y2+h2, x2:x2+w2], kern)
-        final_mask[y2:y2+h2, x2:x2+w2] = cv2.bitwise_or(final_mask[y2:y2+h2, x2:x2+w2], cc[y2:y2+h2, x2:x2+w2])
+        cc_box[oy:oy + h1, ox:ox + w1] = cc_region
+        cc_box = cv2.dilate(cc_box, kern)
+        final_mask[y2:y2 + h2, x2:x2 + w2] = cv2.bitwise_or(
+            final_mask[y2:y2 + h2, x2:x2 + w2], cc_box
+        )
     if kernel_size and kernel_size > 1:
         kern = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kernel_size, kernel_size))
         return cv2.dilate(final_mask, kern)

@@ -20,6 +20,7 @@ from ..utils import (
     build_region_reference_mask as _build_region_reference_mask,
     fg_bg_compare,
     get_logger,
+    region_intersects_bubble_mask as _region_intersects_bubble_mask,
     rotate_polygons,
 )
 from . import text_render
@@ -481,12 +482,14 @@ def find_largest_inscribed_rect(mask: np.ndarray) -> tuple:
     columns before running the histogram/stack algorithm. Group weights retain
     the original pixel dimensions; neither the mask nor the result is scaled.
     """
-    binary = np.asarray(mask) > 0
-    if binary.ndim != 2 or not np.any(binary):
+    arr = np.asarray(mask)
+    if arr.ndim != 2:
         return 0, 0, 0, 0
-
-    offset_x, offset_y, roi_width, roi_height = cv2.boundingRect(binary.astype(np.uint8))
-    roi = binary[offset_y:offset_y + roi_height, offset_x:offset_x + roi_width]
+    mask_u8 = arr if arr.dtype == np.uint8 else (arr > 0).astype(np.uint8)
+    offset_x, offset_y, roi_width, roi_height = cv2.boundingRect(mask_u8)
+    if roi_width <= 0 or roi_height <= 0:
+        return 0, 0, 0, 0
+    roi = mask_u8[offset_y:offset_y + roi_height, offset_x:offset_x + roi_width] > 0
     row_starts = np.r_[0, np.flatnonzero(np.any(roi[1:] != roi[:-1], axis=1)) + 1]
     row_ends = np.r_[row_starts[1:], roi_height]
     row_weights = row_ends - row_starts
@@ -1434,6 +1437,8 @@ def _layout_regions_to_font_size(
     balloon_fill_mask = None
     balloon_fill_label_map = None
     balloon_fill_label_count = None
+    balloon_fill_label_stats = None
+    balloon_fill_has_pixels = False
     # skip_font_scaling（编辑器授权布局）恒用 center_box 锚点，气泡蒙版不参与摆放；
     # 仅 verbose 调试图仍需要蒙版做可视化
     if (
@@ -1454,8 +1459,14 @@ def _layout_regions_to_font_size(
                 if mask_pixels == 0 and debug_img is not None:
                     logger.warning("balloon_fill global bubble mask is empty (mask_pixels=0), blue overlay will not be visible")
                 if mask_pixels > 0:
-                    balloon_fill_label_count, balloon_fill_label_map = cv2.connectedComponents(
-                        np.where(balloon_fill_mask > 0, 1, 0).astype(np.uint8),
+                    balloon_fill_has_pixels = True
+                    (
+                        balloon_fill_label_count,
+                        balloon_fill_label_map,
+                        balloon_fill_label_stats,
+                        _,
+                    ) = cv2.connectedComponentsWithStats(
+                        (balloon_fill_mask > 0).astype(np.uint8),
                         connectivity=8,
                     )
                     if debug_img is not None:
@@ -1475,12 +1486,15 @@ def _layout_regions_to_font_size(
             balloon_fill_mask = np.zeros(original_img.shape[:2], dtype=np.uint8)
             balloon_fill_label_map = None
             balloon_fill_label_count = None
+            balloon_fill_label_stats = None
+            balloon_fill_has_pixels = False
 
     # Bubble mask for center_text_in_bubble: reuse the mask passed from the image context.
     # （skip_font_scaling 时锚点固定为 center_box，气泡居中不生效，不做无谓的蒙版构建）
     center_check_mask = balloon_fill_mask
     center_check_label_map = balloon_fill_label_map
     center_check_label_count = balloon_fill_label_count
+    center_check_has_pixels = balloon_fill_has_pixels
     if (
         center_check_mask is None
         and config.render.center_text_in_bubble
@@ -1491,11 +1505,13 @@ def _layout_regions_to_font_size(
             if bubble_mask is not None:
                 center_check_mask = bubble_mask
                 if center_check_mask is not None and np.count_nonzero(center_check_mask) > 0:
+                    center_check_has_pixels = True
                     center_check_label_count, center_check_label_map = cv2.connectedComponents(
-                        np.where(center_check_mask > 0, 1, 0).astype(np.uint8), connectivity=8
+                        (center_check_mask > 0).astype(np.uint8), connectivity=8
                     )
                 else:
                     center_check_mask = None
+                    center_check_has_pixels = False
         except Exception:
             pass
 
@@ -1542,11 +1558,10 @@ def _layout_regions_to_font_size(
 
             # 判断是否需要气泡内居中：开启设置 且 区域确实在检测到的气泡内
             apply_bubble_centering = config.render.center_text_in_bubble
-            if apply_bubble_centering and center_check_mask is not None and np.count_nonzero(center_check_mask) > 0:
-                _rm = _build_region_reference_mask(
-                    region, center_check_mask, center_check_label_map, center_check_label_count
+            if apply_bubble_centering and center_check_has_pixels and center_check_mask is not None:
+                apply_bubble_centering = _region_intersects_bubble_mask(
+                    region, center_check_mask, center_check_label_map
                 )
-                apply_bubble_centering = np.count_nonzero(_rm) > 0
             normal_anchor_mode = _resolve_layout_anchor_mode(
                 apply_bubble_centering=apply_bubble_centering,
                 skip_font_scaling=False,
@@ -1648,20 +1663,29 @@ def _layout_regions_to_font_size(
             layout_box_height = float(line_box_height)
 
             region_bubble_mask = None
+            region_bubble_has_pixels = False
             bubble_layout_rect = None
 
             lines_fully_enclosed = False
             if (mode == 'balloon_fill' or page_font_consistency_active) and original_img is not None:
                 try:
-                    if balloon_fill_mask is not None and np.count_nonzero(balloon_fill_mask) > 0:
-                        region_bubble_mask = _build_region_reference_mask(
-                            region, balloon_fill_mask, balloon_fill_label_map, balloon_fill_label_count
-                        )
-                        if page_font_consistency_active:
-                            region_bubble_masks[region_idx] = extract_bubble_mask_crop(region_bubble_mask)
+                    if balloon_fill_has_pixels and balloon_fill_mask is not None:
+                        if _region_intersects_bubble_mask(region, balloon_fill_mask, balloon_fill_label_map):
+                            region_bubble_mask = _build_region_reference_mask(
+                                region,
+                                balloon_fill_mask,
+                                balloon_fill_label_map,
+                                balloon_fill_label_count,
+                                label_stats=balloon_fill_label_stats,
+                            )
+                            region_bubble_has_pixels = True
+                            if page_font_consistency_active:
+                                region_bubble_masks[region_idx] = extract_bubble_mask_crop(region_bubble_mask)
+                        else:
+                            region_bubble_mask = np.zeros(balloon_fill_mask.shape[:2], dtype=np.uint8)
+                            region_bubble_has_pixels = False
                     lines_fully_enclosed = (
-                        region_bubble_mask is not None
-                        and np.count_nonzero(region_bubble_mask) > 0
+                        region_bubble_has_pixels
                         and _region_lines_fully_inside_mask(region, region_bubble_mask)
                     )
                 except Exception as exc:
@@ -1705,7 +1729,7 @@ def _layout_regions_to_font_size(
                     try:
                         if (
                             region_bubble_mask is not None
-                            and np.count_nonzero(region_bubble_mask) > 0
+                            and region_bubble_has_pixels
                             and lines_fully_enclosed
                         ):
                             best_font_size, _ = _binary_search_font_for_bubble_mask(
@@ -1829,7 +1853,7 @@ def _layout_regions_to_font_size(
                         ocr_poly = np.asarray(region.min_rect).reshape(-1, 2).astype(np.int32)
                         if ocr_poly.shape[0] >= 4:
                             cv2.polylines(debug_img, [ocr_poly], True, (0, 0, 255), 2)
-                        if region_bubble_mask is not None and np.count_nonzero(region_bubble_mask) > 0:
+                        if region_bubble_mask is not None and region_bubble_has_pixels:
                             contours, _ = cv2.findContours(
                                 np.where(region_bubble_mask > 0, 255, 0).astype(np.uint8),
                                 cv2.RETR_EXTERNAL,
@@ -1932,7 +1956,7 @@ def _layout_regions_to_font_size(
                         if (
                             bool(getattr(config.render, 'semantic_linebreak', False))
                             and _is_chinese_lang(getattr(region, 'target_lang', '') or '')
-                            and np.count_nonzero(region_bubble_mask) > 0
+                            and region_bubble_has_pixels
                         ):
                             _bubble_x, _bubble_y, bubble_w, bubble_h = find_largest_inscribed_rect(region_bubble_mask)
                             line_budget = float(bubble_w if render_horizontally else bubble_h)
@@ -2285,7 +2309,7 @@ def _layout_regions_to_font_size(
                                 1,
                             )
 
-                        if np.count_nonzero(region_bubble_mask) > 0:
+                        if region_bubble_has_pixels:
                             component_contours, _ = cv2.findContours(region_bubble_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
                             if component_contours:
                                 cv2.drawContours(debug_img, component_contours, -1, (0, 255, 255), 1)

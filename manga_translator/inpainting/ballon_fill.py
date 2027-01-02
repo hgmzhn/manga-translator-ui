@@ -4,8 +4,6 @@ from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 import cv2
 import numpy as np
 
-from ..utils.bubble import calc_bbox_mask_overlap_ratio
-
 
 MODEL_BUBBLE_SHRINK_RATIO = 0.02
 
@@ -35,16 +33,15 @@ def solid_fill_pure_bubbles(
     filled_img = img.copy()
     remaining_mask = mask.copy()
     rgb = filled_img[:, :, :3] if filled_img.ndim == 3 and filled_img.shape[2] == 4 else filled_img
-    tight_bin = np.where(mask_tight >= 127, 255, 0).astype(np.uint8)
-    bubble_bin = np.where(bubble_mask > 0, 255, 0).astype(np.uint8)
-    if not np.any(bubble_bin):
+    if not np.any(bubble_mask > 0):
         return filled_img, remaining_mask, 0
 
-    num_labels, label_map = cv2.connectedComponents(
-        np.where(bubble_bin > 0, 1, 0).astype(np.uint8),
+    num_labels, label_map, stats, _ = cv2.connectedComponentsWithStats(
+        (bubble_mask > 0).astype(np.uint8),
         connectivity=8,
     )
     overlap_threshold = max(0.0, min(float(overlap_threshold), 1.0))
+    img_h, img_w = label_map.shape[:2]
 
     region_bboxes = []
     for region in text_regions:
@@ -53,20 +50,42 @@ def solid_fill_pure_bubbles(
         except Exception:
             continue
         if x2 > x1 and y2 > y1:
-            region_bboxes.append((x1, y1, x2 - x1, y2 - y1))
+            clamped_x1 = max(x1, 0)
+            clamped_y1 = max(y1, 0)
+            clamped_x2 = min(x2, img_w)
+            clamped_y2 = min(y2, img_h)
+            denom = max(float((x2 - x1) * (y2 - y1)), 1.0)
+            region_bboxes.append((clamped_x1, clamped_y1, clamped_x2, clamped_y2, denom))
 
     filled_regions = set()
     for label_idx in range(1, num_labels):
-        region_bubble = np.where(label_map == label_idx, 255, 0).astype(np.uint8)
-        matched_regions = {
-            idx for idx, bbox in enumerate(region_bboxes)
-            if calc_bbox_mask_overlap_ratio(bbox, region_bubble) >= overlap_threshold
-        }
+        lx, ly, lw, lh, area = map(int, stats[label_idx])
+        if area <= 0 or lw <= 0 or lh <= 0:
+            continue
+        lx2, ly2 = lx + lw, ly + lh
+        local_bubble = label_map[ly:ly2, lx:lx2] == label_idx
+
+        matched_regions = set()
+        for idx, (bx1, by1, bx2, by2, denom) in enumerate(region_bboxes):
+            ix1 = max(bx1, lx)
+            iy1 = max(by1, ly)
+            ix2 = min(bx2, lx2)
+            iy2 = min(by2, ly2)
+            if ix2 > ix1 and iy2 > iy1:
+                overlap = (
+                    np.count_nonzero(local_bubble[iy1 - ly:iy2 - ly, ix1 - lx:ix2 - lx])
+                    / denom
+                )
+            else:
+                overlap = 0.0
+            if overlap >= overlap_threshold:
+                matched_regions.add(idx)
         if not matched_regions:
             continue
 
-        non_text_mask = cv2.bitwise_and(region_bubble, 255 - tight_bin)
-        non_text_px = rgb[non_text_mask > 0]
+        local_non_text = local_bubble & (mask_tight[ly:ly2, lx:lx2] < 127)
+        rgb_roi = rgb[ly:ly2, lx:lx2]
+        non_text_px = rgb_roi[local_non_text]
         if not non_text_px.size:
             continue
         average_bg_color = np.median(non_text_px, axis=0)
@@ -76,11 +95,11 @@ def solid_fill_pure_bubbles(
             continue
 
         # 气泡蒙版只负责识别候选气泡；实际填色严格限制在修复蒙版内。
-        fill_region = (region_bubble > 0) & (mask > 0)
-        if not np.any(fill_region):
+        local_fill = local_bubble & (mask[ly:ly2, lx:lx2] > 0)
+        if not np.any(local_fill):
             continue
-        rgb[fill_region] = np.clip(np.round(average_bg_color), 0, 255).astype(np.uint8)
-        remaining_mask[fill_region] = 0
+        rgb_roi[local_fill] = np.clip(np.round(average_bg_color), 0, 255).astype(np.uint8)
+        remaining_mask[ly:ly2, lx:lx2][local_fill] = 0
         filled_regions.update(matched_regions)
 
     return filled_img, remaining_mask, len(filled_regions)

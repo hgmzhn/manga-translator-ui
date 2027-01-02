@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import os
 from dataclasses import dataclass, field
 from typing import Any, Literal, Optional
 
@@ -104,6 +105,8 @@ class LoadedInpaintSidecar:
     """Decoded same-page inpaint sidecar ready for document installation."""
 
     image: np.ndarray
+    path: Optional[str] = None
+    file_signature: Optional[tuple[int, int]] = None
 
     def __post_init__(self) -> None:
         image = np.asarray(self.image)
@@ -367,6 +370,7 @@ class EditorDocument:
     inpaint_display_image: Any
     inpaint: InpaintState = field(default_factory=InpaintState)
     _source_rgb: Optional[np.ndarray] = None
+    _persisted_inpaint: Optional[tuple[Any, str, tuple[int, int]]] = None
     paste_overlays: list[dict] = field(default_factory=list)
     detect_only: bool = False
 
@@ -414,6 +418,12 @@ class EditorDocument:
             )
             document.inpaint.install_ready(artifact)
             document.inpaint_display_image = artifact.image
+            if stored.path and stored.file_signature is not None:
+                document._persisted_inpaint = (
+                    artifact.image,
+                    os.path.normcase(os.path.abspath(stored.path)),
+                    stored.file_signature,
+                )
         return document
 
     def inpaint_key(self) -> InpaintKey:
@@ -488,6 +498,8 @@ class EditorDocument:
             clear_committed = current_effective is None or not np.any(current_effective)
             committed = self.inpaint.committed
             self.inpaint.invalidate(clear_committed=clear_committed)
+            if clear_committed:
+                self._persisted_inpaint = None
             self.inpaint_display_image = (
                 self.source_image
                 if clear_committed or committed is None
@@ -534,7 +546,59 @@ class EditorDocument:
             return False
         self.inpaint.install_ready(artifact)
         self.inpaint_display_image = artifact.image
+        if (
+            self._persisted_inpaint is not None
+            and self._persisted_inpaint[0] is not artifact.image
+        ):
+            self._persisted_inpaint = None
         return True
+
+    def is_inpaint_image_persisted(self, image: Any, target_path: str) -> bool:
+        """仅当目标磁盘文件仍与当前只读修复图对象及 stat 签名一致时返回 True。"""
+        if image is None or not target_path or self._persisted_inpaint is None:
+            return False
+        persisted_image, persisted_path, persisted_sig = self._persisted_inpaint
+        if persisted_image is not image:
+            return False
+        if not (isinstance(image, np.ndarray) and not image.flags.writeable):
+            return False
+        norm_target = os.path.normcase(os.path.abspath(target_path))
+        if persisted_path != norm_target:
+            return False
+        try:
+            st = os.stat(target_path)
+        except OSError:
+            return False
+        return (st.st_mtime_ns, st.st_size) == persisted_sig
+
+    def mark_inpaint_image_persisted(
+        self,
+        image: Any,
+        target_path: str,
+        file_signature: Optional[tuple[int, int]] = None,
+    ) -> None:
+        if (
+            not target_path
+            or not isinstance(image, np.ndarray)
+            or image.flags.writeable
+        ):
+            self._persisted_inpaint = None
+            return
+        if file_signature is None:
+            try:
+                st = os.stat(target_path)
+                file_signature = (st.st_mtime_ns, st.st_size)
+            except OSError:
+                self._persisted_inpaint = None
+                return
+        self._persisted_inpaint = (
+            image,
+            os.path.normcase(os.path.abspath(target_path)),
+            file_signature,
+        )
+
+    def clear_persisted_inpaint(self) -> None:
+        self._persisted_inpaint = None
 
     def display_layers(self, source_opacity: float) -> DisplayLayers:
         return DisplayLayers(

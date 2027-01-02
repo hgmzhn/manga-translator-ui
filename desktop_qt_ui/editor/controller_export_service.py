@@ -151,6 +151,7 @@ class ExportOutcome:
     error: Optional[str] = None
     generated_artifact: Optional[InpaintArtifact] = None
     inpainted_persisted: bool = False
+    inpainted_file_signature: Optional[tuple[int, int]] = None
     detect_only_cleared: bool = False
 
 
@@ -224,11 +225,27 @@ class EditorControllerExportService:
                 paste_overlays=self.model.get_paste_overlays() or [],
             )
             if inpainted_image is not None:
-                self._export_service.save_inpainted_image(
-                    source_path, inpainted_image, config
-                )
+                from manga_translator.utils.path_manager import get_inpainted_path
+
+                inpainted_path = get_inpainted_path(source_path, create_dir=False)
+                is_persisted = getattr(self.model, "is_inpaint_image_persisted", None)
+                if not (
+                    callable(is_persisted)
+                    and is_persisted(inpainted_image, inpainted_path)
+                ):
+                    saved_path = self._export_service.save_inpainted_image(
+                        source_path, inpainted_image, config
+                    )
+                    mark_persisted = getattr(
+                        self.model, "mark_inpaint_image_persisted", None
+                    )
+                    if callable(mark_persisted) and saved_path:
+                        mark_persisted(inpainted_image, saved_path)
             else:
                 self._export_service.delete_inpainted_image(source_path)
+                clear_persisted = getattr(self.model, "clear_persisted_inpaint", None)
+                if callable(clear_persisted):
+                    clear_persisted()
             was_detect_only = bool(
                 getattr(self.model, "is_detect_only", lambda: False)()
             )
@@ -560,6 +577,7 @@ class EditorControllerExportService:
             )
 
         inpainted_persisted = bool(getattr(result, "inpainted_persisted", False))
+        inpainted_file_signature = getattr(result, "inpainted_file_signature", None)
         detect_only_cleared = bool(getattr(result, "detect_only_cleared", False))
         if result.error is not None:
             return ExportOutcome(
@@ -569,6 +587,7 @@ class EditorControllerExportService:
                 success=False,
                 error=result.error,
                 inpainted_persisted=inpainted_persisted,
+                inpainted_file_signature=inpainted_file_signature,
                 detect_only_cleared=detect_only_cleared,
             )
         generated_artifact = None
@@ -585,5 +604,6 @@ class EditorControllerExportService:
             success=True,
             generated_artifact=generated_artifact,
             inpainted_persisted=inpainted_persisted,
+            inpainted_file_signature=inpainted_file_signature,
             detect_only_cleared=detect_only_cleared,
         )

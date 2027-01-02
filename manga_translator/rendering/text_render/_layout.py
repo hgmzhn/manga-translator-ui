@@ -36,6 +36,7 @@ from ._compose import (
     _style_stroke_ratio,
 )
 from ._fonts import (
+    DEFAULT_FONT_FAMILY,
     _bold_scope,
     _create_text_layout,
     _layout_font,
@@ -67,7 +68,15 @@ from ._plans import (
     plan_underline,
 )
 from ._policy import RICH_TEXT_POLICY
-from ._shared import _VERTICAL_CACHE_MAX, _cache_get, _cache_put, _profile_add
+from ._shared import (
+    _LINE_INK_CACHE_MAX,
+    _LINE_INK_MAX_NBYTES,
+    _LINE_INK_TOTAL_MAX_NBYTES,
+    _VERTICAL_CACHE_MAX,
+    _cache_get,
+    _cache_put,
+    _profile_add,
+)
 from ._vertical_types import (
     VerticalCharPlan,
     VerticalColumnPlan,
@@ -450,6 +459,35 @@ def _horizontal_glyph_path(
     return normalized, layout, line, path
 
 
+def _line_ink_entry_nbytes(entry) -> int:
+    fill_alpha = entry[3]
+    return 0 if fill_alpha is None else int(fill_alpha.nbytes)
+
+
+def _line_ink_cache_put(state, key, value) -> None:
+    cache = state.line_ink
+    entry_nbytes = _line_ink_entry_nbytes(value)
+    if entry_nbytes > _LINE_INK_MAX_NBYTES or entry_nbytes > _LINE_INK_TOTAL_MAX_NBYTES:
+        return
+    if not cache:
+        state.line_ink_nbytes = 0
+    if key in cache:
+        old = cache.pop(key)
+        state.line_ink_nbytes = max(
+            0, state.line_ink_nbytes - _line_ink_entry_nbytes(old)
+        )
+    while cache and (
+        len(cache) >= _LINE_INK_CACHE_MAX
+        or state.line_ink_nbytes + entry_nbytes > _LINE_INK_TOTAL_MAX_NBYTES
+    ):
+        _, evicted = cache.popitem(last=False)
+        state.line_ink_nbytes = max(
+            0, state.line_ink_nbytes - _line_ink_entry_nbytes(evicted)
+        )
+    cache[key] = value
+    state.line_ink_nbytes += entry_nbytes
+
+
 def _line_ink_geometry(
     line_text: str,
     font_size: int,
@@ -469,41 +507,86 @@ def _line_ink_geometry(
     """
     use_hinted_raster = not shear and scale_x == 1.0 and scale_y == 1.0
     if use_hinted_raster:
-        stage_t0 = perf_counter() if profile_stats is not None else None
-        _normalized, _, layout, line = _horizontal_line(
-            line_text, font_size, letter_spacing
-        )
-        _profile_add(profile_stats, "tr_layout_ms", stage_t0)
-        logical_width = 0.0 if line is None else _line_logical_width(line)
-        ascent = (
-            float(_line_metrics("", font_size, letter_spacing)["ascent"])
-            if line is None
-            else float(line.ascent())
-        )
-        descent = (
-            float(_line_metrics("", font_size, letter_spacing)["descent"])
-            if line is None
-            else float(line.descent())
-        )
-        if not line_text or line is None or layout is None:
+        if not line_text:
+            empty_metrics = _line_metrics("", font_size, letter_spacing)
             return {
                 "path": None,
                 "fill_alpha": None,
-                "logical_width": float(logical_width),
-                "ascent": ascent,
-                "descent": descent,
+                "logical_width": 0.0,
+                "ascent": float(empty_metrics["ascent"]),
+                "descent": float(empty_metrics["descent"]),
                 "left_rel": 0.0,
                 "top_rel": 0.0,
                 "width": 0,
                 "height": 0,
                 "has_ink": False,
             }
-        stage_t0 = perf_counter() if profile_stats is not None else None
-        fill_alpha, fill_left, fill_top = _rasterize_glyph_runs_hinted(
-            layout.glyphRuns()
+        state = _state()
+        cache_key = (
+            state.font_family or DEFAULT_FONT_FAMILY,
+            state.font_style,
+            bool(state.bold),
+            line_text,
+            int(max(font_size, 1)),
+            round(float(letter_spacing), 4),
         )
-        _profile_add(profile_stats, "tr_raster_ms", stage_t0)
-        if fill_alpha.size == 0:
+        cached = _cache_get(state.line_ink, cache_key)
+        layout = None
+        if cached is not None:
+            logical_width, ascent, descent, fill_alpha, fill_left, fill_top = cached
+        else:
+            stage_t0 = perf_counter() if profile_stats is not None else None
+            _normalized, _, layout, line = _horizontal_line(
+                line_text, font_size, letter_spacing
+            )
+            _profile_add(profile_stats, "tr_layout_ms", stage_t0)
+            logical_width = 0.0 if line is None else _line_logical_width(line)
+            ascent = (
+                float(_line_metrics("", font_size, letter_spacing)["ascent"])
+                if line is None
+                else float(line.ascent())
+            )
+            descent = (
+                float(_line_metrics("", font_size, letter_spacing)["descent"])
+                if line is None
+                else float(line.descent())
+            )
+            if line is None or layout is None:
+                return {
+                    "path": None,
+                    "fill_alpha": None,
+                    "logical_width": float(logical_width),
+                    "ascent": ascent,
+                    "descent": descent,
+                    "left_rel": 0.0,
+                    "top_rel": 0.0,
+                    "width": 0,
+                    "height": 0,
+                    "has_ink": False,
+                }
+            stage_t0 = perf_counter() if profile_stats is not None else None
+            fill_alpha, fill_left, fill_top = _rasterize_glyph_runs_hinted(
+                layout.glyphRuns()
+            )
+            _profile_add(profile_stats, "tr_raster_ms", stage_t0)
+            if fill_alpha.size == 0:
+                fill_alpha = None
+            else:
+                fill_alpha.setflags(write=False)
+            _line_ink_cache_put(
+                state,
+                cache_key,
+                (
+                    float(logical_width),
+                    float(ascent),
+                    float(descent),
+                    fill_alpha,
+                    int(fill_left),
+                    int(fill_top),
+                ),
+            )
+
+        if fill_alpha is None:
             return {
                 "path": None,
                 "fill_alpha": None,

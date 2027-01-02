@@ -64,6 +64,8 @@ class FontState:
     glyphs: dict = field(default_factory=OrderedDict)
     measures: dict = field(default_factory=dict)
     vertical: dict = field(default_factory=OrderedDict)
+    line_ink: dict = field(default_factory=OrderedDict)
+    line_ink_nbytes: int = 0
     ideographic_centers: dict = field(default_factory=dict)
     hinting_prefs: dict = field(default_factory=dict)
 
@@ -352,9 +354,10 @@ def _state() -> FontState:
         set_font(DEFAULT_FONT_FAMILY)
     if state.registry_revision != _font_registry_revision:
         for cache in (state.raw_fonts, state.qfonts, state.glyph_specs, state.glyphs,
-                      state.measures, state.vertical, state.ideographic_centers,
-                      state.hinting_prefs):
+                      state.measures, state.vertical, state.line_ink,
+                      state.ideographic_centers, state.hinting_prefs):
             cache.clear()
+        state.line_ink_nbytes = 0
         state.registry_revision = _font_registry_revision
     return _thread_state.value
 
@@ -428,11 +431,9 @@ def _set_family(state: FontState, family: str, style: str = ''):
         return
     state.font_family = family
     state.font_style = style
-    state.qfonts.clear()
-    # glyph_specs/glyphs 的 key 含字体家族，切换字体时无需清空，
-    # 保留缓存避免重复解析大字体文件的字形数据
-    state.measures.clear()
-    state.vertical.clear()
+    # qfonts / glyph_specs / glyphs / measures / vertical / line_ink 的 key
+    # 均已包含 (font_family, font_style, bold)，切换字体时无需清空，
+    # 避免气泡内外字体交替时反复重建字体与字形测量缓存。
 
 
 def _match_family(requested: str):
@@ -530,8 +531,6 @@ def set_bold(bold: bool):
     if state.bold == value:
         return
     state.bold = value
-    state.measures.clear()
-    state.vertical.clear()
 
 
 @contextmanager

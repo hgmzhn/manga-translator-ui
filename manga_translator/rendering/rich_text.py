@@ -1,4 +1,3 @@
-import copy
 import math
 import re
 from collections.abc import Iterable
@@ -151,7 +150,61 @@ class TextStyle:
     ruby_inherit: bool = True
 
     def copy(self) -> "TextStyle":
-        return copy.deepcopy(self)
+        stroke = self.stroke
+        outer_stroke = self.outer_stroke
+        glow = self.glow
+        transform = self.transform
+        return TextStyle(
+            bold=self.bold,
+            italic=self.italic,
+            underline=self.underline,
+            color=self.color,
+            scale=self.scale,
+            font_size=self.font_size,
+            font_family=self.font_family,
+            stroke=(
+                StrokeStyle(color=stroke.color, width=stroke.width)
+                if stroke is not None
+                else None
+            ),
+            outer_stroke=(
+                StrokeStyle(color=outer_stroke.color, width=outer_stroke.width)
+                if outer_stroke is not None
+                else None
+            ),
+            glow=(
+                GlowStyle(color=glow.color, blur=glow.blur)
+                if glow is not None
+                else None
+            ),
+            emphasis=self.emphasis,
+            no_tcy=self.no_tcy,
+            vertical_advance=self.vertical_advance,
+            kerning=self.kerning,
+            pre_kerning=self.pre_kerning,
+            line_kerning=self.line_kerning,
+            next_kerning=self.next_kerning,
+            transform=(
+                TextTransform(
+                    offset_x=transform.offset_x,
+                    offset_y=transform.offset_y,
+                    rotation=transform.rotation,
+                    mirror_x=transform.mirror_x,
+                    mirror_y=transform.mirror_y,
+                    scale_x=transform.scale_x,
+                    scale_y=transform.scale_y,
+                )
+                if transform is not None
+                else None
+            ),
+            strikethrough=self.strikethrough,
+            blur=self.blur,
+            blur_angle=self.blur_angle,
+            blur_radial=self.blur_radial,
+            blur_motion=self.blur_motion,
+            blur_motion_distance=self.blur_motion_distance,
+            ruby_inherit=self.ruby_inherit,
+        )
 
     @classmethod
     def from_dict(cls, value: dict | None) -> "TextStyle":

@@ -85,6 +85,7 @@ class BackendExportResult:
     generated_inpainted_image: Optional[np.ndarray] = None
     error: Optional[str] = None
     inpainted_persisted: bool = False
+    inpainted_file_signature: Optional[tuple[int, int]] = None
     detect_only_cleared: bool = False
 
 
@@ -227,6 +228,7 @@ class ExportService:
         """Render, persist, and report one worker-owned export job."""
         rendered_image = None
         inpainted_persisted = False
+        inpainted_file_signature: Optional[tuple[int, int]] = None
         export_started = time.perf_counter()
 
         try:
@@ -289,8 +291,16 @@ class ExportService:
             if job.export_base.kind == "backend_inpaint":
                 if generated is None:
                     raise RuntimeError("Backend inpainting did not produce the final inpainted image")
-                self.save_inpainted_image(job.source_path, generated, job.config)
+                saved_inpainted_path = self.save_inpainted_image(
+                    job.source_path, generated, job.config
+                )
                 inpainted_persisted = True
+                if saved_inpainted_path:
+                    try:
+                        st = os.stat(saved_inpainted_path)
+                        inpainted_file_signature = (st.st_mtime_ns, st.st_size)
+                    except (OSError, TypeError):
+                        inpainted_file_signature = None
             elif generated is not None:
                 raise RuntimeError(
                     f"{job.export_base.kind} export unexpectedly generated an inpaint image"
@@ -314,6 +324,7 @@ class ExportService:
             return BackendExportResult(
                 generated,
                 inpainted_persisted=inpainted_persisted,
+                inpainted_file_signature=inpainted_file_signature,
                 detect_only_cleared=detect_only_cleared,
             )
         except Exception as error:
@@ -322,6 +333,7 @@ class ExportService:
             return BackendExportResult(
                 error=message,
                 inpainted_persisted=inpainted_persisted,
+                inpainted_file_signature=inpainted_file_signature,
             )
         finally:
             if rendered_image is not None:

@@ -198,6 +198,12 @@ class DocumentLoadWorker:
     ) -> LoadedInpaintSidecar | None:
         if not inpainted_path or mask is None or not np.any(mask):
             return None
+        sig_before = None
+        try:
+            st = os.stat(inpainted_path)
+            sig_before = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            sig_before = None
         try:
             image = self.controller._load_detached_image_array(
                 inpainted_path,
@@ -207,6 +213,14 @@ class DocumentLoadWorker:
         except Exception as error:
             self.logger.error("Error loading inpaint image: %s", error)
             return None
+        file_signature = None
+        if sig_before is not None:
+            try:
+                st_after = os.stat(inpainted_path)
+                if (st_after.st_mtime_ns, st_after.st_size) == sig_before:
+                    file_signature = sig_before
+            except OSError:
+                file_signature = None
         image_array = np.asarray(image)
         mask_array = np.asarray(mask)
         if mask_array.ndim == 3:
@@ -219,7 +233,11 @@ class DocumentLoadWorker:
             return None
         if image_array.flags.owndata:
             image_array.setflags(write=False)
-        return LoadedInpaintSidecar(image_array)
+        return LoadedInpaintSidecar(
+            image_array,
+            path=os.path.abspath(inpainted_path),
+            file_signature=file_signature,
+        )
 
     def _load_paint_overlay_image(self, paint_overlay_path: str | None, image_size):
         if not paint_overlay_path:

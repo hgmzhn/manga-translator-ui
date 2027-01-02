@@ -1,5 +1,10 @@
 
-from .bubble import build_region_reference_mask, calc_bbox_mask_overlap_ratio, is_ignore
+from .bubble import (
+    build_region_reference_mask,
+    calc_bbox_mask_overlap_ratio,
+    is_ignore,
+    region_intersects_bubble_mask,
+)
 from .generic import *
 from .inference import *
 from .log import *

@@ -79,17 +79,12 @@ def calc_region_bubble_overlap_ratio(
     return inside_pixels / float(total_pixels)
 
 
-def build_region_reference_mask(
+def _region_bubble_labels(
     region,
     bubble_mask: np.ndarray,
     label_map: np.ndarray,
-    label_count: int | None = None,
-) -> np.ndarray:
-    """Return complete bubble components intersecting a text region.
-
-    ``label_count`` can reuse the count (including background) returned by
-    ``cv2.connectedComponents`` for this label map.
-    """
+) -> tuple[np.ndarray, int, int]:
+    """Return foreground connected-component label IDs intersecting ``region``."""
     h, w = bubble_mask.shape[:2]
     polygons = np.asarray(getattr(region, 'lines', []))
     if not polygons.size:
@@ -97,9 +92,10 @@ def build_region_reference_mask(
     try:
         polygons = polygons.astype(np.int32).reshape(-1, 4, 2)
     except (TypeError, ValueError):
-        return np.zeros((h, w), dtype=np.uint8)
+        return np.empty((0,), dtype=label_map.dtype), h, w
     if not polygons.size:
-        return np.zeros((h, w), dtype=np.uint8)
+        return np.empty((0,), dtype=label_map.dtype), h, w
+    polygons = polygons.copy()
     polygons[..., 0] = np.clip(polygons[..., 0], 0, max(w - 1, 0))
     polygons[..., 1] = np.clip(polygons[..., 1], 0, max(h - 1, 0))
     x, y, box_w, box_h = cv2.boundingRect(polygons.reshape(-1, 2))
@@ -109,13 +105,59 @@ def build_region_reference_mask(
     local_labels = label_map[y:y + box_h, x:x + box_w]
     local_bubbles = bubble_mask[y:y + box_h, x:x + box_w]
     labels = np.unique(local_labels[(region_mask > 0) & (local_bubbles > 0)])
-    labels = labels[labels > 0]
+    return labels[labels > 0], h, w
+
+
+def region_intersects_bubble_mask(
+    region,
+    bubble_mask: np.ndarray,
+    label_map: np.ndarray,
+) -> bool:
+    """Return True if ``region`` intersects at least one bubble component."""
+    labels, _, _ = _region_bubble_labels(region, bubble_mask, label_map)
+    return bool(labels.size)
+
+
+def build_region_reference_mask(
+    region,
+    bubble_mask: np.ndarray,
+    label_map: np.ndarray,
+    label_count: int | None = None,
+    label_stats: np.ndarray | None = None,
+) -> np.ndarray:
+    """Return complete bubble components intersecting a text region.
+
+    ``label_count`` can reuse the count (including background) returned by
+    ``cv2.connectedComponents`` / ``cv2.connectedComponentsWithStats`` for this
+    label map. When ``label_stats`` is provided, only the union bounding box of
+    matched components is indexed instead of scanning the full label map.
+    """
+    labels, h, w = _region_bubble_labels(region, bubble_mask, label_map)
     if not labels.size:
         return np.zeros((h, w), dtype=np.uint8)
     if label_count is None:
         label_count = int(label_map.max()) + 1
     lookup = np.zeros(label_count, dtype=np.uint8)
     lookup[labels] = 255
+    if label_stats is not None:
+        bx1 = min(int(label_stats[lbl, cv2.CC_STAT_LEFT]) for lbl in labels)
+        by1 = min(int(label_stats[lbl, cv2.CC_STAT_TOP]) for lbl in labels)
+        bx2 = max(
+            int(label_stats[lbl, cv2.CC_STAT_LEFT]) + int(label_stats[lbl, cv2.CC_STAT_WIDTH])
+            for lbl in labels
+        )
+        by2 = max(
+            int(label_stats[lbl, cv2.CC_STAT_TOP]) + int(label_stats[lbl, cv2.CC_STAT_HEIGHT])
+            for lbl in labels
+        )
+        bx1 = max(0, min(bx1, w))
+        by1 = max(0, min(by1, h))
+        bx2 = max(bx1, min(bx2, w))
+        by2 = max(by1, min(by2, h))
+        out = np.zeros((h, w), dtype=np.uint8)
+        if bx2 > bx1 and by2 > by1:
+            out[by1:by2, bx1:bx2] = lookup[label_map[by1:by2, bx1:bx2]]
+        return out
     return lookup[label_map]
 
 

@@ -402,3 +402,154 @@ def test_export_image_clears_pending_auto_export_on_success(monkeypatch, tmp_pat
     assert doc_service._pending_auto_export is False
     submitted[0].release_resources()
     service.shutdown()
+
+
+def test_save_editor_state_skips_rewriting_unchanged_loaded_inpaint_sidecar(
+    monkeypatch, tmp_path
+):
+    from PIL import Image
+    from editor.document_state import DocumentSnapshot, LoadedInpaintSidecar
+    from editor.session import EditorSession
+    from manga_translator.utils.path_manager import get_inpainted_path
+    from services import export_service
+
+    source_path = tmp_path / "page.png"
+    source_img = Image.new("RGB", (8, 8), (20, 20, 20))
+    source_img.save(source_path)
+
+    inpainted_path = get_inpainted_path(str(source_path), create_dir=True)
+    inpainted_arr = np.full((8, 8, 3), 180, dtype=np.uint8)
+    Image.fromarray(inpainted_arr).save(inpainted_path)
+    st = (tmp_path / "manga_translator_work" / "inpainted" / "page_inpainted.png").stat()
+    sig = (st.st_mtime_ns, st.st_size)
+
+    mask = np.full((8, 8), 255, dtype=np.uint8)
+    session = EditorSession()
+    session.load_document(
+        DocumentSnapshot(
+            source_path=str(source_path),
+            image=source_img,
+            regions=[{"translation": "edited text"}],
+            raw_mask=mask,
+            inpaint_sidecar=LoadedInpaintSidecar(
+                inpainted_arr, path=inpainted_path, file_signature=sig
+            ),
+        )
+    )
+
+    class _SessionModel:
+        def get_source_image_path(self):
+            return session.get_source_image_path()
+
+        def get_image(self):
+            return session.get_image()
+
+        def get_regions(self):
+            return session.get_regions()
+
+        def get_refined_mask(self):
+            return session.get_effective_mask()
+
+        def get_raw_mask(self):
+            return session.get_effective_mask()
+
+        def get_display_layers(self):
+            return session.get_display_layers()
+
+        def get_paint_overlay_image(self):
+            return None
+
+        def get_stamp_overlay_image(self):
+            return None
+
+        def get_paste_overlays(self):
+            return []
+
+        def is_inpaint_image_persisted(self, image, target_path):
+            return session.is_inpaint_image_persisted(image, target_path)
+
+        def mark_inpaint_image_persisted(self, image, target_path, file_signature=None):
+            session.mark_inpaint_image_persisted(
+                image, target_path, file_signature=file_signature
+            )
+
+        def clear_persisted_inpaint(self):
+            session.clear_persisted_inpaint()
+
+    saved_calls = []
+    project_calls = []
+
+    class _SpyPersistence:
+        def save_editor_project(self, src, regions, msk, cfg, **kwargs):
+            project_calls.append((src, regions))
+
+        def save_inpainted_image(self, src, image, cfg):
+            saved_calls.append(np.array(image, copy=True))
+            out_path = get_inpainted_path(src, create_dir=True)
+            Image.fromarray(np.asarray(image)).save(out_path)
+            return out_path
+
+        def delete_inpainted_image(self, src):
+            out_path = get_inpainted_path(src, create_dir=False)
+            if out_path and (tmp_path / "manga_translator_work" / "inpainted" / "page_inpainted.png").exists():
+                (tmp_path / "manga_translator_work" / "inpainted" / "page_inpainted.png").unlink()
+                return True
+            return False
+
+    monkeypatch.setattr(export_service, "ExportService", _SpyPersistence)
+    controller = _Controller(source_path)
+    controller.model = _SessionModel()
+    service = EditorControllerExportService(controller)
+
+    # 1. Text-only save skips rewriting unchanged sidecar PNG
+    assert service.save_editor_state() is True
+    assert len(project_calls) == 1
+    assert len(saved_calls) == 0
+
+    # 2. If sidecar file is deleted externally, save MUST rewrite it
+    (tmp_path / "manga_translator_work" / "inpainted" / "page_inpainted.png").unlink()
+    assert service.save_editor_state() is True
+    assert len(saved_calls) == 1
+
+    # 3. Subsequent save without inpaint changes skips rewriting again
+    assert service.save_editor_state() is True
+    assert len(saved_calls) == 1
+
+    # 4. Installing a new inpaint artifact clears stale persisted ref, triggers one write, then skips again
+    new_artifact = InpaintArtifact(
+        key=session.get_inpaint_key(),
+        mask=mask,
+        image=np.full((8, 8, 3), 99, dtype=np.uint8),
+    )
+    assert session.install_inpaint_artifact(new_artifact) is True
+    assert session._document._persisted_inpaint is None
+    assert service.save_editor_state() is True
+    assert len(saved_calls) == 2
+    assert np.all(saved_calls[-1] == 99)
+
+    assert service.save_editor_state() is True
+    assert len(saved_calls) == 2
+
+    # 5. Export worker written signature protects against concurrent disk overwrite before callback
+    worker_artifact = InpaintArtifact(
+        key=session.get_inpaint_key(),
+        mask=mask,
+        image=np.full((8, 8, 3), 55, dtype=np.uint8),
+    )
+    stale_sig = (1, 1)  # simulates worker's write signature before disk was overwritten
+    assert session.install_inpaint_artifact(worker_artifact) is True
+    session.mark_inpaint_image_persisted(
+        worker_artifact.image, inpainted_path, file_signature=stale_sig
+    )
+    assert session.is_inpaint_image_persisted(worker_artifact.image, inpainted_path) is False
+    assert service.save_editor_state() is True
+    assert len(saved_calls) == 3
+    assert np.all(saved_calls[-1] == 55)
+
+    # 6. Clearing mask immediately drops persisted ref and deletes sidecar on save
+    session.replace_masks(raw=np.zeros((8, 8), dtype=np.uint8), refined=np.zeros((8, 8), dtype=np.uint8))
+    assert session._document._persisted_inpaint is None
+    assert service.save_editor_state() is True
+    assert not (tmp_path / "manga_translator_work" / "inpainted" / "page_inpainted.png").exists()
+
+    service.shutdown()

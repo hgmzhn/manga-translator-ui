@@ -243,6 +243,30 @@ class EditorSession:
             document is not None and document.install_inpaint_artifact(artifact)
         )
 
+    def is_inpaint_image_persisted(self, image: Any, target_path: str) -> bool:
+        document = self._document
+        return bool(
+            document is not None
+            and document.is_inpaint_image_persisted(image, target_path)
+        )
+
+    def mark_inpaint_image_persisted(
+        self,
+        image: Any,
+        target_path: str,
+        file_signature: Optional[tuple[int, int]] = None,
+    ) -> None:
+        document = self._document
+        if document is not None:
+            document.mark_inpaint_image_persisted(
+                image, target_path, file_signature=file_signature
+            )
+
+    def clear_persisted_inpaint(self) -> None:
+        document = self._document
+        if document is not None:
+            document.clear_persisted_inpaint()
+
     def get_display_layers(self) -> Optional[DisplayLayers]:
         document = self._document
         if document is None:

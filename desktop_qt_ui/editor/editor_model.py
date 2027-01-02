@@ -246,6 +246,22 @@ class EditorModel(QObject):
         self.display_layers_changed.emit(self.get_display_layers())
         return True
 
+    def is_inpaint_image_persisted(self, image: Any, target_path: str) -> bool:
+        return self.session.is_inpaint_image_persisted(image, target_path)
+
+    def mark_inpaint_image_persisted(
+        self,
+        image: Any,
+        target_path: str,
+        file_signature: Optional[tuple[int, int]] = None,
+    ) -> None:
+        self.session.mark_inpaint_image_persisted(
+            image, target_path, file_signature=file_signature
+        )
+
+    def clear_persisted_inpaint(self) -> None:
+        self.session.clear_persisted_inpaint()
+
     def set_compare_image(self, image: Any):
         if self.session.set_compare_image(image):
             self.compare_image_changed.emit(image)
