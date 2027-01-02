@@ -62,7 +62,18 @@ from editor.region_geometry_state import RegionGeometryState
 
 logger = logging.getLogger("manga_translator")
 
-DRAWING_TOOLS = frozenset({"pen", "brush", "eraser", "paint", "paint_erase"})
+DRAWING_TOOLS = frozenset(
+    {
+        "pen",
+        "brush",
+        "eraser",
+        "paint",
+        "paint_erase",
+        "clone",
+        "stamp_erase",
+        "draw_textbox",
+    }
+)
 
 
 def _clamp_alpha(alpha: int) -> int:
@@ -252,6 +263,7 @@ class RegionTextItem(QGraphicsItemGroup):
         self.setAcceptHoverEvents(True)
         self._interaction_mode = "none"
         self._is_dragging = False
+        self._drag_moved = False
 
         # 拖拽状态变量
         self._drag_handle_indices = None
@@ -954,6 +966,7 @@ class RegionTextItem(QGraphicsItemGroup):
         ]
 
     def _clear_drag_context(self):
+        self._drag_moved = False
         self._drag_handle_indices = None
         self._drag_start_white_frame_local = None
         self._drag_start_white_frame_quad_local = None
@@ -967,6 +980,7 @@ class RegionTextItem(QGraphicsItemGroup):
     def _reset_interaction_state(self):
         self._interaction_mode = "none"
         self._is_dragging = False
+        self._drag_moved = False
         self._clear_drag_context()
         self._hide_angle_label()
         self._clear_guide_lines()
@@ -1654,10 +1668,13 @@ class RegionTextItem(QGraphicsItemGroup):
                 return
 
             if self._interaction_mode == "rotate":
+                self._drag_moved = True
                 self._handle_rotate_drag(event)
             elif self._interaction_mode in ("white_corner", "white_edge"):
+                self._drag_moved = True
                 self._handle_white_frame_edit(event)
             elif self._interaction_mode == "white_move":
+                self._drag_moved = True
                 self._handle_white_frame_move(event)
             else:
                 super().mouseMoveEvent(event)
@@ -1679,10 +1696,11 @@ class RegionTextItem(QGraphicsItemGroup):
         # 提交回调可能触发 regions_changed → item 重建，销毁本对象；
         # 回调返回后访问 self 必须先做存活检查，reset 只在最后调一次。
         mode = self._interaction_mode
+        drag_moved = self._drag_moved
         try:
-            if mode == "rotate":
+            if drag_moved and mode == "rotate":
                 self._commit_rotation(event)
-            elif mode in ("white_corner", "white_edge", "white_move"):
+            elif drag_moved and mode in ("white_corner", "white_edge", "white_move"):
                 self._commit_white_frame(event, mode)
             else:
                 super().mouseReleaseEvent(event)

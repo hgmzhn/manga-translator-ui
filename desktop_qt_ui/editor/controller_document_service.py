@@ -95,6 +95,10 @@ class EditorControllerDocumentService:
                 pass
             self.controller._loading_toast = None
 
+        clear_async_feedback = getattr(self.controller, "clear_async_feedback", None)
+        if callable(clear_async_feedback):
+            clear_async_feedback()
+
         inpaint_service = getattr(self.controller, "inpaint_service", None)
         if inpaint_service is not None and hasattr(
             inpaint_service, "clear_inpaint_feedback"

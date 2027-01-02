@@ -1438,6 +1438,7 @@ class PropertyPanel(QWidget):
         # 重新填充翻译器下拉菜单
         translator_map = self.app_logic.get_display_mapping("translator")
         if translator_map:
+            self.translator_display_to_key = {v: k for k, v in translator_map.items()}
             self._repopulate_combo(
                 self.translator_combo,
                 list(translator_map.values()),
@@ -1447,6 +1448,7 @@ class PropertyPanel(QWidget):
         # 重新填充目标语言下拉菜单
         lang_map = self.app_logic.get_display_mapping("target_lang")
         if lang_map:
+            self.lang_name_to_code = {v: k for k, v in lang_map.items()}
             self._repopulate_combo(
                 self.target_language_combo,
                 list(lang_map.values()),

@@ -230,6 +230,7 @@ class AppSection(BaseModel):
     editor_ocr: str = "mocr"  # 编辑器属性面板使用的 OCR 模型，与主页 OCR 设置分离
     editor_translator: str = "openai"  # 编辑器属性面板使用的翻译器，与主页翻译设置分离
     editor_snap_enabled: bool = False  # 编辑器文本框移动/旋转时是否启用吸附
+    editor_center_scale_enabled: bool = False  # 拖动文本框边/角时是否围绕中心对称缩放
     editor_long_strip_mode: bool = False  # 编辑器长条漫模式：切图适宽置顶，滚轮垂直滚动、Alt+滚轮缩放
     editor_rich_text_popup_enabled: bool = True  # 是否显示编辑器富文本浮动弹窗
     editor_rich_text_popup_pinned: bool = False  # 是否固定富文本浮窗位置并阻止自动隐藏
@@ -250,6 +251,7 @@ class AppSection(BaseModel):
         False  # 翻译完成后卸载模型（释放内存更彻底，但下次使用需要重新加载）
     )
     saved_colors: Optional[List[str]] = None  # 保存的常用颜色列表
+    saved_stroke_colors: Optional[List[str]] = None  # 保存的常用描边颜色列表
     saved_style_presets: Optional[Dict[str, Dict[str, Any]]] = (
         None  # 编辑器保存的样式组合
     )

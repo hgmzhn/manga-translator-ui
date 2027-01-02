@@ -166,18 +166,58 @@ def test_paste_region_style_copies_stroke_without_changing_text_or_geometry():
         "lines",
         "polygons",
         "angle",
-        "white_frame_rect_local",
         "has_custom_white_frame",
     ):
         assert pasted[key] == before[1][key], key
+    # 粘贴竖排 + 24 号字体后，白框应随新排版方向/字号刷新（变为竖框），而非停留在旧横框尺寸
+    wf = pasted["white_frame_rect_local"]
+    assert wf is not None and len(wf) == 4
+    assert (wf[3] - wf[1]) > (wf[2] - wf[0])
+    assert abs((wf[0] + wf[2]) / 2.0) < 1.0
+    assert abs((wf[1] + wf[3]) / 2.0) < 1.0
     assert model.get_regions()[0] == before[0]
     assert controller.history_service.undo_stack.count() == 1
     after = copy.deepcopy(model.get_regions())
+
+    # 再次粘贴完全相同样式应跳过无变化提交，不增加撤销步数
+    controller.paste_region_style(1)
+    assert controller.history_service.undo_stack.count() == 1
 
     controller.undo()
     assert model.get_regions() == before
     controller.redo()
     assert model.get_regions() == after
+
+
+def test_paste_region_style_color_only_preserves_white_frame():
+    """只改颜色/对齐等不影响字号度量的样式时，保留原白框尺寸不变。"""
+    source = _region((100.0, 100.0), 80.0)
+    source.update(font_color="#ff0000", alignment="left", bg_colors=[0, 0, 0])
+    target = _region((300.0, 200.0), 280.0)
+    target.update(
+        font_color="#000000",
+        alignment="center",
+        bg_colors=[255, 255, 255],
+        white_frame_rect_local=[-30.0, -15.0, 30.0, 15.0],
+        has_custom_white_frame=True,
+    )
+    model = _model_with_regions([source, target])
+    controller = _controller(model)
+    render_service = RenderParameterService()
+    render_service.set_region_parameters(0, RenderParameters())
+    render_service.set_region_parameters(1, RenderParameters())
+
+    with patch(
+        "editor.editor_controller.get_render_parameter_service",
+        return_value=render_service,
+    ):
+        controller.copy_region(0)
+    controller.paste_region_style(1)
+
+    pasted = model.get_regions()[1]
+    assert pasted["font_color"] == "#ff0000"
+    assert pasted["alignment"] == "left"
+    assert pasted["white_frame_rect_local"] == [-30.0, -15.0, 30.0, 15.0]
 
 
 def test_paste_region_style_restores_inherited_stroke_defaults():

@@ -712,7 +712,16 @@ def test_run_translation_for_selection_aligns_regions_with_selected_texts():
     assert len(captured["regions"]) == 1
     assert captured["regions"][0]["text"] == "三框第一行\n三框第二行"
     assert len(captured["regions"][0]["lines"]) == 2
-    assert queued == [([(model.get_region_id(2), "译文")], {"field_name": "translation", "task_kind": "translation"})]
+    assert queued == [
+        (
+            [(model.get_region_id(2), "译文")],
+            {
+                "field_name": "translation",
+                "task_kind": "translation",
+                "document_id": model.get_document_id(),
+            },
+        )
+    ]
 
     # 全选皆为空白框时，直接发提示且不提交翻译任务
     captured.clear()
@@ -720,5 +729,192 @@ def test_run_translation_for_selection_aligns_regions_with_selected_texts():
     controller.run_translation_for_selection()
     assert captured == {}
     assert warnings == [("warning", "未生成可应用的翻译结果")]
+
+
+def test_drawing_tools_include_clone_stamp_and_draw_textbox():
+    """仿制印章、印章橡皮擦和画文本框悬停在选中框上时不抢占画布光标。"""
+    from ui.editor.graphics_items import DRAWING_TOOLS
+
+    for tool in ("clone", "stamp_erase", "draw_textbox"):
+        assert tool in DRAWING_TOOLS
+
+
+def test_noop_region_geometry_click_does_not_dirty_or_push_undo():
+    """原地单击已选中框或提交无变化几何时，不压撤销栈、不标脏文档。"""
+    from unittest.mock import patch
+    from PIL import Image
+    from PyQt6.QtCore import QPointF, Qt
+    from PyQt6.QtWidgets import QApplication, QGraphicsScene
+    from services.history_service import EditorStateManager
+    from editor.editor_controller import EditorController
+    from ui.editor.graphics_items import RegionTextItem
+
+    _ = QApplication.instance() or QApplication([])
+    region = {
+        "text": "原文",
+        "translation": "译文",
+        "center": [100.0, 100.0],
+        "lines": [[[80.0, 90.0], [120.0, 90.0], [120.0, 110.0], [80.0, 110.0]]],
+        "polygons": [[[80.0, 90.0], [120.0, 90.0], [120.0, 110.0], [80.0, 110.0]]],
+        "white_frame_rect_local": [-20.0, -10.0, 20.0, 10.0],
+        "has_custom_white_frame": True,
+    }
+    model = EditorModel()
+    model.apply_document_snapshot(
+        DocumentSnapshot(
+            source_path="noop_click.png",
+            image=Image.new("RGB", (200, 200), (255, 255, 255)),
+            regions=[region],
+        )
+    )
+    history = EditorStateManager()
+    with patch("editor.editor_controller.get_history_service", return_value=history):
+        controller = EditorController(model)
+    history.mark_clean()
+
+    # 1. Controller 层判重：相同数据不压栈、不标脏
+    controller.update_region_geometry(0, model.get_region_by_index(0))
+    assert history.is_clean()
+    assert history.undo_stack.count() == 0
+
+    # 2. Item 层：只按下松手不触发 mouseMove 时不提交回调
+    callbacks = []
+    scene = QGraphicsScene()
+    item = RegionTextItem(region, 0, geometry_callback=lambda idx, data: callbacks.append((idx, data)))
+    scene.addItem(item)
+    item.setSelected(True)
+
+    class _FakeEvent:
+        def button(self):
+            return Qt.MouseButton.LeftButton
+
+        def pos(self):
+            return QPointF(0.0, 0.0)
+
+        def scenePos(self):
+            return QPointF(100.0, 100.0)
+
+        def accept(self):
+            pass
+
+    item._save_drag_start_state(_FakeEvent(), QPointF(0.0, 0.0), "white_move", (0, 0))
+    assert item._drag_moved is False
+    item.mouseReleaseEvent(_FakeEvent())
+    assert callbacks == []
+
+
+def test_async_region_update_drops_stale_document_and_closes_toasts_on_clear():
+    """切图后关闭残留 OCR/翻译提示，并丢弃属于旧文档的迟到异步写回。"""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    from PIL import Image
+    from services.history_service import EditorStateManager
+    from editor.editor_controller import EditorController, _AsyncRegionUpdateRequest
+
+    model = EditorModel()
+    model.apply_document_snapshot(
+        DocumentSnapshot(
+            source_path="page1.png",
+            image=Image.new("RGB", (100, 100), (255, 255, 255)),
+            regions=[{"text": "page1_orig", "translation": "p1"}],
+        )
+    )
+    page1_doc_id = model.get_document_id()
+    page1_region_id = model.get_region_id(0)
+
+    history = EditorStateManager()
+    with patch("editor.editor_controller.get_history_service", return_value=history):
+        controller = EditorController(model)
+
+    closed = []
+
+    class _FakeToast:
+        def __init__(self, name):
+            self.name = name
+
+        def close(self):
+            closed.append(self.name)
+
+    controller._ocr_toast = _FakeToast("ocr")
+    controller._translation_toast = _FakeToast("trans")
+    controller.document_service.clear_editor_state()
+    assert set(closed) == {"ocr", "trans"}
+    assert controller._ocr_toast is None
+    assert controller._translation_toast is None
+
+    # 加载下一页：region_id 同样从 0 开始，但 document_id 已变化
+    model.apply_document_snapshot(
+        DocumentSnapshot(
+            source_path="page2.png",
+            image=Image.new("RGB", (100, 100), (255, 255, 255)),
+            regions=[{"text": "page2_orig", "translation": "p2"}],
+        )
+    )
+    assert model.get_region_id(0) == page1_region_id
+    assert model.get_document_id() != page1_doc_id
+
+    stale_request = _AsyncRegionUpdateRequest(
+        field_name="translation",
+        updates=[(page1_region_id, "stale_page1_translation")],
+        task_kind="translation",
+        document_id=page1_doc_id,
+    )
+    controller.on_regions_update_finished(stale_request)
+    assert model.get_region_by_index(0)["translation"] == "p2"
+
+
+def test_property_panel_refresh_combo_boxes_updates_reverse_mappings():
+    """切换界面语言刷新下拉项后，反向映射字典必须同步更新。"""
+    from types import SimpleNamespace
+    from PyQt6.QtWidgets import QApplication
+    from ui.widgets.property_panel import PropertyPanel
+
+    _ = QApplication.instance() or QApplication([])
+
+    class _DummyCombo:
+        def __init__(self, items, idx=0):
+            self._items = list(items)
+            self._idx = idx
+
+        def currentIndex(self):
+            return self._idx
+
+        def currentText(self):
+            return self._items[self._idx] if 0 <= self._idx < len(self._items) else ""
+
+        def blockSignals(self, _b):
+            pass
+
+        def clear(self):
+            self._items.clear()
+
+        def addItems(self, items):
+            self._items.extend(items)
+
+        def count(self):
+            return len(self._items)
+
+        def setCurrentIndex(self, idx):
+            self._idx = idx
+
+    panel = PropertyPanel.__new__(PropertyPanel)
+    panel.translator_combo = _DummyCombo(["OpenAI (高质量)", "Gemini"], idx=0)
+    panel.target_language_combo = _DummyCombo(["简体中文", "English"], idx=0)
+    panel.alignment_combo = _DummyCombo(["自动"], idx=0)
+    panel.direction_combo = _DummyCombo(["横排", "竖排"], idx=0)
+    panel.translator_display_to_key = {"OpenAI (高质量)": "openai_hq", "Gemini": "gemini"}
+    panel.lang_name_to_code = {"简体中文": "CHS", "English": "ENG"}
+    panel.app_logic = SimpleNamespace(
+        get_display_mapping=lambda key: {
+            "translator": {"openai_hq": "OpenAI (HQ)", "gemini": "Gemini"},
+            "target_lang": {"CHS": "Simplified Chinese", "ENG": "English"},
+            "alignment": {"auto": "Auto"},
+            "direction": {"auto": "Auto", "h": "Horizontal", "v": "Vertical"},
+        }[key]
+    )
+
+    PropertyPanel._refresh_combo_boxes(panel)
+    assert panel.get_selected_translator() == "openai_hq"
+    assert panel.get_selected_target_language() == "CHS"
 
 

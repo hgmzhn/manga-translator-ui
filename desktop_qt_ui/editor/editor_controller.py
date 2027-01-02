@@ -57,6 +57,7 @@ class _AsyncRegionUpdateRequest:
     updates: list[tuple[Optional[int], str]]
     task_kind: str
     error_count: int = 0
+    document_id: Optional[int] = None
 
 
 # 改变这些字段会影响字号反算的文字像素尺寸，需要同步刷新白框：
@@ -294,6 +295,10 @@ class EditorController(QObject):
     def shutdown(self) -> None:
         """Stop cancellable editor work, then drain the durable export queue."""
         try:
+            self.clear_async_feedback()
+        except Exception as e:
+            self.logger.warning(f"Editor async feedback cleanup failed: {e}")
+        try:
             self.inpaint_service.clear_inpaint_feedback()
         except Exception as e:
             self.logger.warning(f"Editor inpaint feedback cleanup failed: {e}")
@@ -379,6 +384,7 @@ class EditorController(QObject):
         field_name: str,
         task_kind: str,
         error_count: int = 0,
+        document_id: Optional[int] = None,
     ) -> None:
         """把异步任务结果交给主线程按稳定 region_id 写回模型。
 
@@ -395,6 +401,7 @@ class EditorController(QObject):
                 updates=list(updates),
                 task_kind=task_kind,
                 error_count=error_count,
+                document_id=document_id,
             )
         )
 
@@ -437,16 +444,24 @@ class EditorController(QObject):
             else:
                 self._translation_finished.emit("warning", "未生成可应用的翻译结果")
 
-    def _finalize_progress_toast(
-        self, toast_attr: str, status: str, message: str
-    ) -> None:
-        toast = getattr(self, toast_attr, None)
+    def _close_progress_toast(self, toast_attr: str) -> None:
+        toast = self.__dict__.get(toast_attr)
         if toast is not None:
             try:
                 toast.close()
             except Exception:
                 pass
-            setattr(self, toast_attr, None)
+        self.__dict__[toast_attr] = None
+
+    def clear_async_feedback(self) -> None:
+        """切图或退出时关闭残留的 OCR / 翻译进行中提示。"""
+        self._close_progress_toast("_ocr_toast")
+        self._close_progress_toast("_translation_toast")
+
+    def _finalize_progress_toast(
+        self, toast_attr: str, status: str, message: str
+    ) -> None:
+        self._close_progress_toast(toast_attr)
 
         toast_manager = getattr(self, "toast_manager", None)
         if toast_manager is None or not message:
@@ -1198,6 +1213,20 @@ class EditorController(QObject):
 
         # 深拷贝以避免引用问题
         old_region_data = copy.deepcopy(old_region_data)
+        from editor.commands import _build_region_patch
+        from editor.region_geometry_state import normalize_region_geometry_data
+
+        normalized_new = normalize_region_geometry_data(new_region_data)
+        if not _build_region_patch(old_region_data, normalized_new):
+            graphics_view = self.get_graphics_view()
+            consume_pending = (
+                getattr(graphics_view, "_consume_pending_geometry_edit", None)
+                if graphics_view is not None
+                else None
+            )
+            if callable(consume_pending):
+                consume_pending(region_index)
+            return
 
         command = UpdateRegionCommand(
             model=self.model,
@@ -1719,8 +1748,8 @@ class EditorController(QObject):
             return
 
         # 复制样式相关属性，但保留位置和文本
-        old_region_data = region_data.copy()
-        new_region_data = region_data.copy()
+        old_region_data = self._merge_live_geometry_state(region_index, region_data)
+        new_region_data = copy.deepcopy(old_region_data)
 
         # 复制样式属性
         style_keys = [
@@ -1736,7 +1765,7 @@ class EditorController(QObject):
         ]
         for key in style_keys:
             if key in clipboard_data:
-                new_region_data[key] = clipboard_data[key]
+                new_region_data[key] = copy.deepcopy(clipboard_data[key])
 
         stroke_color = clipboard_data.get("bg_colors")
         if stroke_color is None:
@@ -1744,6 +1773,55 @@ class EditorController(QObject):
         if stroke_color is not None:
             new_region_data["bg_colors"] = list(stroke_color)
             new_region_data.pop("bg_color", None)
+
+        from editor.commands import _build_region_patch
+
+        if not _build_region_patch(old_region_data, new_region_data):
+            return
+
+        if get_render_parameter_service() is not None:
+            old_render_params = self._resolve_region_render_params(
+                region_index, old_region_data
+            )
+            new_render_params = self._resolve_region_render_params(
+                region_index, new_region_data
+            )
+            font_metrics_changed = any(
+                (
+                    old_region_data.get("font_size") != new_region_data.get("font_size"),
+                    old_region_data.get("font_family")
+                    != new_region_data.get("font_family"),
+                    old_region_data.get("direction") != new_region_data.get("direction"),
+                    not np.isclose(
+                        float(getattr(old_render_params, "line_spacing", 1.0) or 1.0),
+                        float(getattr(new_render_params, "line_spacing", 1.0) or 1.0),
+                        atol=1e-9,
+                    ),
+                    not np.isclose(
+                        float(getattr(old_render_params, "letter_spacing", 1.0) or 1.0),
+                        float(getattr(new_render_params, "letter_spacing", 1.0) or 1.0),
+                        atol=1e-9,
+                    ),
+                    not np.isclose(
+                        float(
+                            getattr(old_render_params, "effective_stroke_width", 0.0)
+                            or 0.0
+                        ),
+                        float(
+                            getattr(new_render_params, "effective_stroke_width", 0.0)
+                            or 0.0
+                        ),
+                        atol=1e-9,
+                    ),
+                )
+            )
+            if font_metrics_changed:
+                _sync_white_frame_size_for_font_change(
+                    new_region_data,
+                    old_region_data,
+                    new_render_params,
+                    old_render_params,
+                )
 
         command = UpdateRegionCommand(
             model=self.model,
@@ -2050,19 +2128,37 @@ class EditorController(QObject):
                         f"Invalid OCR selection '{selected_ocr}', using default: {e}"
                     )
 
-        # 显示开始Toast，保存引用以便后续关闭
-        self._ocr_toast = None
+        # 显示开始Toast，保存引用以便后续关闭（先关旧提示避免连续触发残留）
+        self._close_progress_toast("_ocr_toast")
         toast_manager = self.get_toast_manager()
         if toast_manager is not None:
             self._ocr_toast = toast_manager.show_info("正在识别...", duration=0)
 
+        document_id = self.model.get_document_id()
         self.async_service.submit_task(
-            self._async_ocr_task(image, selected_regions_data, region_ids, ocr_config)
+            self._async_ocr_task(
+                image,
+                selected_regions_data,
+                region_ids,
+                ocr_config,
+                document_id=document_id,
+            )
         )
 
     @pyqtSlot(object)
     def on_regions_update_finished(self, request):
         """OCR/翻译异步写回：主线程按 region_id 重新定位并合并通知视图。"""
+        if isinstance(request, _AsyncRegionUpdateRequest) and request.document_id is not None:
+            get_doc_id = getattr(self.model, "get_document_id", None)
+            if callable(get_doc_id) and get_doc_id() != request.document_id:
+                self.logger.debug(
+                    "Ignoring stale %s update for document %s (current %s)",
+                    request.task_kind,
+                    request.document_id,
+                    get_doc_id(),
+                )
+                return
+
         applied_count = 0
         skipped_count = 0
         try:
@@ -2160,7 +2256,9 @@ class EditorController(QObject):
         """翻译完成后在主线程处理Toast。"""
         self._finalize_progress_toast("_translation_toast", status, message)
 
-    async def _async_ocr_task(self, image, regions_to_process, region_ids, ocr_config):
+    async def _async_ocr_task(
+        self, image, regions_to_process, region_ids, ocr_config, *, document_id=None
+    ):
         pending_updates: list[tuple[int, str]] = []
         error_count = 0
         for i, region_data in enumerate(regions_to_process):
@@ -2174,12 +2272,16 @@ class EditorController(QObject):
                 self.logger.error(f"OCR failed: {e}")
                 error_count += 1
 
+        if document_id is not None and self.model.get_document_id() != document_id:
+            return
+
         if pending_updates:
             self._queue_async_region_updates(
                 pending_updates,
                 field_name="text",
                 task_kind="ocr",
                 error_count=error_count,
+                document_id=document_id,
             )
             return
 
@@ -2248,12 +2350,13 @@ class EditorController(QObject):
                     f"Using target language from property panel: {selected_target_lang}"
                 )
 
-        # 显示开始Toast，保存引用以便后续关闭
-        self._translation_toast = None
+        # 显示开始Toast，保存引用以便后续关闭（先关旧提示避免连续触发残留）
+        self._close_progress_toast("_translation_toast")
         toast_manager = self.get_toast_manager()
         if toast_manager is not None:
             self._translation_toast = toast_manager.show_info("正在翻译...", duration=0)
 
+        document_id = self.model.get_document_id()
         # 只传与待翻文本 1 对 1 对应的选中区域，保证 AI 断句原行数与校验下标对齐
         self.async_service.submit_task(
             self._async_translation_task(
@@ -2263,6 +2366,7 @@ class EditorController(QObject):
                 selected_regions_data,
                 translator_to_use,
                 target_lang_to_use,
+                document_id=document_id,
             )
         )
 
@@ -2274,6 +2378,8 @@ class EditorController(QObject):
         regions,
         translator_to_use,
         target_lang_to_use,
+        *,
+        document_id=None,
     ):
         # 将 image 和与 texts 一一对应的选中 regions 传给翻译服务
         try:
@@ -2284,6 +2390,8 @@ class EditorController(QObject):
                 image=image,
                 regions=regions,
             )
+            if document_id is not None and self.model.get_document_id() != document_id:
+                return
             pending_updates: list[tuple[int, str]] = []
             for i, result in enumerate(results):
                 if result and result.translated_text:
@@ -2294,11 +2402,14 @@ class EditorController(QObject):
                     pending_updates,
                     field_name="translation",
                     task_kind="translation",
+                    document_id=document_id,
                 )
                 return
 
             self._translation_finished.emit("warning", "未生成可应用的翻译结果")
         except Exception as e:
+            if document_id is not None and self.model.get_document_id() != document_id:
+                return
             self.logger.error(f"Translation failed: {e}", exc_info=True)
             self._translation_finished.emit("error", "翻译失败")
 
