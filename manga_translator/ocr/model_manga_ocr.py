@@ -11,15 +11,6 @@ from PIL import Image
 os.environ.setdefault('HF_ENDPOINT', 'https://hf-mirror.com')
 os.environ.setdefault('HF_HUB_ENDPOINT', 'https://hf-mirror.com')
 
-# 禁用 SSL 验证（解决 hf-mirror.com 证书问题）
-import ssl
-
-# import urllib.request
-ssl._create_default_https_context = ssl._create_unverified_context
-os.environ['CURL_CA_BUNDLE'] = ''
-os.environ['REQUESTS_CA_BUNDLE'] = ''
-os.environ['HF_HUB_DISABLE_SSL_VERIFY'] = '1'
-
 # 直接导入 transformers 组件，不依赖 manga_ocr 库
 from transformers import BertJapaneseTokenizer, VisionEncoderDecoderModel, ViTImageProcessor
 
@@ -39,10 +30,17 @@ class InternalMangaOcr:
         from ..utils.inference import ensure_serial_mps_loading
         ensure_serial_mps_loading(device)
 
-        # 加载模型组件
-        self.processor = ViTImageProcessor.from_pretrained(pretrained_model_name_or_path)
-        self.tokenizer = BertJapaneseTokenizer.from_pretrained(pretrained_model_name_or_path)
-        self.model = VisionEncoderDecoderModel.from_pretrained(pretrained_model_name_or_path)
+        # 加载模型组件（本地目录直接离线加载，避免联网探测 HF）
+        local_only = os.path.isdir(pretrained_model_name_or_path)
+        self.processor = ViTImageProcessor.from_pretrained(
+            pretrained_model_name_or_path, local_files_only=local_only
+        )
+        self.tokenizer = BertJapaneseTokenizer.from_pretrained(
+            pretrained_model_name_or_path, local_files_only=local_only
+        )
+        self.model = VisionEncoderDecoderModel.from_pretrained(
+            pretrained_model_name_or_path, local_files_only=local_only
+        )
         
         # 移动到指定设备
         self.device = device

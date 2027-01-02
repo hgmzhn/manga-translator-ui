@@ -82,10 +82,35 @@ def apply_gemini_sdk_generation_params(
     custom_params: Mapping[str, Any] | None,
 ) -> None:
     _, generation_params = split_gemini_request_params(custom_params)
+    thinking_overrides: dict[str, Any] = {}
     for api_key, value in generation_params.items():
         sdk_key = _GEMINI_SDK_KEY_MAP.get(api_key, _camel_to_snake(api_key))
+        if sdk_key in {"thinking_budget", "thinking_level", "include_thoughts"}:
+            thinking_overrides[sdk_key] = value
+            continue
+        if sdk_key == "thinking_config" and isinstance(value, Mapping):
+            for nested_key, nested_val in _iter_params(value):
+                thinking_overrides[_camel_to_snake(nested_key)] = nested_val
+            continue
         if hasattr(generation_config, sdk_key):
             setattr(generation_config, sdk_key, value)
+
+    if thinking_overrides and hasattr(generation_config, "thinking_config"):
+        existing_tc = getattr(generation_config, "thinking_config", None)
+        merged_tc: dict[str, Any] = {}
+        if existing_tc is not None:
+            if hasattr(existing_tc, "model_dump"):
+                merged_tc.update(existing_tc.model_dump(exclude_none=True))
+            elif isinstance(existing_tc, Mapping):
+                for nested_key, nested_val in _iter_params(existing_tc):
+                    merged_tc[_camel_to_snake(nested_key)] = nested_val
+        merged_tc.update(thinking_overrides)
+        try:
+            from google.genai import types as genai_types
+
+            setattr(generation_config, "thinking_config", genai_types.ThinkingConfig(**merged_tc))
+        except Exception:
+            setattr(generation_config, "thinking_config", merged_tc)
 
 
 def _iter_params(params: Mapping[str, Any] | None):

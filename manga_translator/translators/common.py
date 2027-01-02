@@ -649,12 +649,18 @@ class AsyncGeminiCurlCffi:
 
         async def generate_content(self, model, contents, generation_config=None, safety_settings=None, **kwargs):
             """生成内容请求"""
+            if generation_config is None and "config" in kwargs:
+                generation_config = kwargs.pop("config")
+
+            stream_mode = bool(kwargs.pop("stream", False))
+
             # 对模型名进行 URL 编码，处理包含 "/" 的模型名（如 z-ai/glm4.7）
             import urllib.parse
             encoded_model = urllib.parse.quote(model, safe='')
 
-            # 构建 URL - Gemini API 格式
-            url = f"{self.parent.base_url}/v1beta/models/{encoded_model}:generateContent"
+            # 构建 URL - Gemini REST API 格式（流式必须走 :streamGenerateContent）
+            endpoint_action = "streamGenerateContent" if stream_mode else "generateContent"
+            url = f"{self.parent.base_url}/v1beta/models/{encoded_model}:{endpoint_action}"
 
             # 实际请求使用完整的 API Key
             request_headers = {
@@ -716,23 +722,125 @@ class AsyncGeminiCurlCffi:
             else:
                 data["contents"] = [{"role": "user", "parts": [{"text": str(contents)}]}]
 
-            # 添加生成配置
+            def _camel_case_dict(obj):
+                if isinstance(obj, dict):
+                    out = {}
+                    for k, v in obj.items():
+                        if v is None:
+                            continue
+                        key_str = str(k)
+                        if "_" in key_str:
+                            parts = [p for p in key_str.split("_") if p]
+                            key_str = parts[0] + "".join(p[:1].upper() + p[1:] for p in parts[1:]) if parts else key_str
+                        out[key_str] = _camel_case_dict(v)
+                    return out
+                if isinstance(obj, list):
+                    return [_camel_case_dict(item) for item in obj]
+                return obj
+
+            def _normalize_safety_settings(settings_value):
+                if not settings_value:
+                    return []
+                normalized = []
+                for setting in settings_value:
+                    if isinstance(setting, dict):
+                        category_val = setting.get("category")
+                        threshold_val = setting.get("threshold")
+                    elif hasattr(setting, "category") and hasattr(setting, "threshold"):
+                        category_val = setting.category
+                        threshold_val = setting.threshold
+                    else:
+                        continue
+                    if category_val is None or threshold_val is None:
+                        continue
+                    category_str = getattr(category_val, "value", str(category_val))
+                    threshold_str = getattr(threshold_val, "value", str(threshold_val))
+                    if "." in str(category_str):
+                        category_str = str(category_str).split(".")[-1]
+                    if "." in str(threshold_str):
+                        threshold_str = str(threshold_str).split(".")[-1]
+                    normalized.append({
+                        "category": str(category_str),
+                        "threshold": str(threshold_str),
+                    })
+                return normalized
+
+            # 添加生成配置（过滤 None、透传完整自定义参数，并拆分顶层请求字段）
+            config_safety_settings = None
             if generation_config:
+                _ROOT_CONFIG_KEYS = {"tools", "toolConfig", "cachedContent", "labels"}
+                _SDK_ONLY_KEYS = {"httpOptions", "automaticFunctionCalling", "shouldReturnHttpResponse"}
                 config_dict = {}
-                if hasattr(generation_config, 'temperature'):
-                    config_dict['temperature'] = generation_config.temperature
-                if hasattr(generation_config, 'top_p'):
-                    config_dict['topP'] = generation_config.top_p
-                if hasattr(generation_config, 'top_k'):
-                    config_dict['topK'] = generation_config.top_k
-                if hasattr(generation_config, 'max_output_tokens'):
-                    config_dict['maxOutputTokens'] = generation_config.max_output_tokens
+                if isinstance(generation_config, dict):
+                    dumped_cfg = {}
+                    for raw_k, raw_v in generation_config.items():
+                        if raw_v is None:
+                            continue
+                        key_str = str(raw_k)
+                        if "_" in key_str:
+                            parts = [p for p in key_str.split("_") if p]
+                            key_str = parts[0] + "".join(p[:1].upper() + p[1:] for p in parts[1:]) if parts else key_str
+                        dumped_cfg[key_str] = (
+                            _camel_case_dict(raw_v) if key_str == "thinkingConfig" else raw_v
+                        )
+                    raw_sys = dumped_cfg.pop("systemInstruction", None)
+                    config_safety_settings = dumped_cfg.pop("safetySettings", None)
+                    for key, value in dumped_cfg.items():
+                        if value is None or key in _SDK_ONLY_KEYS:
+                            continue
+                        if key in _ROOT_CONFIG_KEYS:
+                            data[key] = value
+                        else:
+                            config_dict[key] = value
+                    system_instruction = _normalize_system_instruction(raw_sys)
+                elif hasattr(generation_config, "model_dump"):
+                    dumped_cfg = generation_config.model_dump(
+                        mode="json",
+                        by_alias=True,
+                        exclude_none=True,
+                    )
+                    dumped_cfg.pop("systemInstruction", None)
+                    dumped_cfg.pop("safetySettings", None)
+                    config_safety_settings = getattr(generation_config, "safety_settings", None)
+                    for key, value in dumped_cfg.items():
+                        if value is None or key in _SDK_ONLY_KEYS:
+                            continue
+                        normalized_val = _camel_case_dict(value) if key == "thinkingConfig" else value
+                        if key in _ROOT_CONFIG_KEYS:
+                            data[key] = normalized_val
+                        else:
+                            config_dict[key] = normalized_val
+                    system_instruction = _normalize_system_instruction(
+                        getattr(generation_config, "system_instruction", None)
+                    )
+                else:
+                    for sdk_attr, rest_key in (
+                        ("temperature", "temperature"),
+                        ("top_p", "topP"),
+                        ("top_k", "topK"),
+                        ("max_output_tokens", "maxOutputTokens"),
+                        ("candidate_count", "candidateCount"),
+                        ("stop_sequences", "stopSequences"),
+                        ("response_mime_type", "responseMimeType"),
+                        ("response_schema", "responseSchema"),
+                        ("response_modalities", "responseModalities"),
+                        ("presence_penalty", "presencePenalty"),
+                        ("frequency_penalty", "frequencyPenalty"),
+                        ("seed", "seed"),
+                        ("thinking_config", "thinkingConfig"),
+                    ):
+                        val = getattr(generation_config, sdk_attr, None)
+                        if val is not None:
+                            if hasattr(val, "model_dump"):
+                                val = val.model_dump(mode="json", by_alias=True, exclude_none=True)
+                            config_dict[rest_key] = _camel_case_dict(val) if rest_key == "thinkingConfig" else val
+                    config_safety_settings = getattr(generation_config, "safety_settings", None)
+                    system_instruction = _normalize_system_instruction(
+                        getattr(generation_config, "system_instruction", None)
+                    )
+
                 if config_dict:
                     data["generationConfig"] = config_dict
-
-                system_instruction = _normalize_system_instruction(
-                    getattr(generation_config, 'system_instruction', None)
-                )
                 if system_instruction:
                     data["systemInstruction"] = system_instruction
 
@@ -740,34 +848,15 @@ class AsyncGeminiCurlCffi:
             if kw_system_instruction:
                 data["systemInstruction"] = kw_system_instruction
 
-            # 添加安全设置
-            if safety_settings:
-                safety_list = []
-                for setting in safety_settings:
-                    if hasattr(setting, 'category') and hasattr(setting, 'threshold'):
-                        # 提取枚举值名称，去掉类名前缀
-                        # 例如: "HarmCategory.HARM_CATEGORY_HARASSMENT" -> "HARM_CATEGORY_HARASSMENT"
-                        # 例如: "HarmBlockThreshold.OFF" -> "OFF"
-                        category_str = str(setting.category)
-                        threshold_str = str(setting.threshold)
-
-                        # 去掉枚举类名前缀
-                        if '.' in category_str:
-                            category_str = category_str.split('.')[-1]
-                        if '.' in threshold_str:
-                            threshold_str = threshold_str.split('.')[-1]
-
-                        safety_list.append({
-                            "category": category_str,
-                            "threshold": threshold_str
-                        })
-                if safety_list:
-                    data["safetySettings"] = safety_list
+            # 添加安全设置（显式参数优先，否则从 generation_config.safety_settings 读取，确保流式模式不丢失）
+            effective_safety_settings = safety_settings if safety_settings is not None else config_safety_settings
+            safety_list = _normalize_safety_settings(effective_safety_settings)
+            if safety_list:
+                data["safetySettings"] = safety_list
 
             # 添加其他参数
             data.update(kwargs)
 
-            stream_mode = bool(data.pop("stream", False))
             if stream_mode:
                 return self._generate_content_stream(url, data, request_headers)
 
@@ -962,12 +1051,19 @@ class _GeminiResponse:
     class Candidate:
         class Content:
             class Part:
-                def __init__(self, text):
+                def __init__(self, text, thought: bool = False):
                     self.text = text if isinstance(text, str) else (str(text) if text is not None else "")
+                    self.thought = bool(thought)
 
             def __init__(self, parts_data):
                 parts_data = parts_data or []
-                self.parts = [self.Part(p.get('text', '') if p else '') for p in parts_data]
+                self.parts = [
+                    self.Part(
+                        p.get('text', '') if isinstance(p, dict) else '',
+                        thought=bool(p.get('thought', False)) if isinstance(p, dict) else False,
+                    )
+                    for p in parts_data
+                ]
 
         def __init__(self, candidate_data):
             content_data = candidate_data.get('content') or {}
@@ -988,9 +1084,10 @@ class _GeminiResponse:
         self.candidates = [self.Candidate(c) for c in candidates_data]
         self.prompt_feedback = self.PromptFeedback(self.raw.get('promptFeedback') or {})
 
-        # 提供便捷的 text 属性
+        # 提供便捷的 text 属性（跳过 thought 思考段并拼接多 part 正文，与官方 SDK 对齐）
         if self.candidates and self.candidates[0].content.parts:
-            self._text = self.candidates[0].content.parts[0].text
+            parts = self.candidates[0].content.parts
+            self._text = "".join(p.text for p in parts if p.text and not p.thought)
         else:
             self._text = ""
 

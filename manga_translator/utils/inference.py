@@ -7,6 +7,7 @@ import sys
 import tempfile
 from abc import ABC, abstractmethod
 from functools import cached_property
+from typing import Optional
 
 import torch
 
@@ -154,8 +155,8 @@ class ModelWrapper(ABC):
             elif 'file' in mapping and 'archive' in mapping:
                 raise InvalidModelMappingException(self._key, map_key, 'Properties file and archive are mutually exclusive')
 
-    async def _download_file(self, url, path):
-        """Download file with fallback URL support"""
+    async def _download_file(self, url, path, expected_hash: Optional[str] = None):
+        """Download file with fallback URL and hash verification support"""
         urls = url if isinstance(url, list) else [url]
         
         for i, current_url in enumerate(urls):
@@ -163,17 +164,25 @@ class ModelWrapper(ABC):
                 if i > 0:
                     print(f' -- Trying fallback URL {i}: "{current_url}"')
                     # 切换到备用链接时，清除之前下载的残留文件
-                    if os.path.exists(path):
-                        print(f' -- Removing incomplete download: "{path}"')
-                        os.remove(path)
-                    if os.path.exists(path + '.part'):
-                        print(f' -- Removing incomplete download: "{path}.part"')
-                        os.remove(path + '.part')
+                    for stale_path in (path, path + '.part'):
+                        if os.path.exists(stale_path):
+                            print(f' -- Removing incomplete download: "{stale_path}"')
+                            os.remove(stale_path)
                 else:
                     print(f' -- Downloading: "{current_url}"')
                 download_url_with_progressbar(current_url, path)
+                if expected_hash:
+                    await self._verify_file(expected_hash, path)
                 return  # Success, exit
             except Exception as e:
+                if isinstance(e, ModelVerificationException):
+                    # 校验失败时立即删除坏文件，避免后续重试或切源继续带 Range 撞 416
+                    for stale_path in (path, path + '.part'):
+                        if os.path.exists(stale_path):
+                            try:
+                                os.remove(stale_path)
+                            except OSError:
+                                pass
                 if i < len(urls) - 1:
                     print(f' -- Download failed: {e}')
                     print(' -- Switching to fallback URL...')
@@ -192,14 +201,24 @@ class ModelWrapper(ABC):
             print(' -- Verifying: OK!')
 
     def _on_verify_failure(self, sha256_calculated: str, sha256_pre_calculated: str):
-        print(f' -- Mismatch between downloaded and created hash: "{sha256_calculated}" <-> "{sha256_pre_calculated}"')
-        raise ModelVerificationException()
+        msg = f'Mismatch between downloaded and expected hash: "{sha256_calculated}" != "{sha256_pre_calculated}"'
+        print(f' -- {msg}')
+        raise ModelVerificationException(msg)
 
     @cached_property
     def _temp_working_directory(self):
         p = os.path.join(tempfile.gettempdir(), 'manga-image-translator', self._key.lower())
         os.makedirs(p, exist_ok=True)
         return p
+
+    @staticmethod
+    def _is_interactive_stdin() -> bool:
+        return (
+            sys.stdin is not None
+            and not getattr(sys.stdin, 'closed', False)
+            and callable(getattr(sys.stdin, 'isatty', None))
+            and bool(sys.stdin.isatty())
+        )
 
     async def download(self, force=False):
         '''
@@ -212,6 +231,8 @@ class ModelWrapper(ABC):
                     self._downloaded = True
                     break
                 except ModelVerificationException:
+                    if not self._is_interactive_stdin():
+                        raise
                     if not prompt_yes_no('Failed to verify signature. Do you want to restart the download?', default=True):
                         print('Aborting.', end='')
                         raise KeyboardInterrupt()
@@ -251,8 +272,7 @@ class ModelWrapper(ABC):
                     except ModelVerificationException:
                         print(' -- Resuming interrupted download')
                 if not downloaded:
-                    await self._download_file(mapping['url'], download_path)
-                    await self._verify_file(mapping['hash'], download_path)
+                    await self._download_file(mapping['url'], download_path, expected_hash=mapping['hash'])
             else:
                 await self._download_file(mapping['url'], download_path)
 
