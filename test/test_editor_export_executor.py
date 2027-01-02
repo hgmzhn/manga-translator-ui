@@ -418,3 +418,133 @@ def test_failed_output_save_after_inpaint_persisted_still_invalidates_prefetch_a
     assert installed == []
     assert len(errors) == 1
     assert "disk full" in errors[0][0]
+
+
+def test_manual_exports_deduplicate_same_source_and_output_only():
+    controller = _Controller()
+    service = EditorControllerExportService(controller)
+    first_started = threading.Event()
+    release_first = threading.Event()
+    ran = []
+
+    def run(job):
+        ran.append((job.output_path, job.regions))
+        if len(ran) == 1:
+            first_started.set()
+            assert release_first.wait(2)
+        return _success(job)
+
+    service.execute_export_job = run
+    try:
+        image = np.zeros((4, 6, 3), dtype=np.uint8)
+        first = service._submit_job(
+            ExportJob(
+                automatic=False,
+                source_path="same-source.png",
+                output_path="same-out.png",
+                export_base=ExportBase("source", image, image, None, None),
+                regions=[{"translation": "v1"}],
+                config={},
+            )
+        )
+        assert first is not None and first_started.wait(2)
+
+        queued_old = service._submit_job(
+            ExportJob(
+                automatic=False,
+                source_path="same-source.png",
+                output_path="same-out.png",
+                export_base=ExportBase("source", image, image, None, None),
+                regions=[{"translation": "v2"}],
+                config={},
+            )
+        )
+        distinct_output = service._submit_job(
+            ExportJob(
+                automatic=False,
+                source_path="same-source.png",
+                output_path="other-out.png",
+                export_base=ExportBase("source", image, image, None, None),
+                regions=[{"translation": "other"}],
+                config={},
+            )
+        )
+        queued_latest = service._submit_job(
+            ExportJob(
+                automatic=False,
+                source_path="same-source.png",
+                output_path="same-out.png",
+                export_base=ExportBase("source", image, image, None, None),
+                regions=[{"translation": "v3"}],
+                config={},
+            )
+        )
+        assert queued_old is not None and queued_old.cancelled()
+        assert distinct_output is not None and not distinct_output.cancelled()
+        assert queued_latest is not None and not queued_latest.cancelled()
+
+        release_first.set()
+        first.result(timeout=2)
+        distinct_output.result(timeout=2)
+        queued_latest.result(timeout=2)
+    finally:
+        release_first.set()
+        service.shutdown()
+
+    assert ran == [
+        ("same-out.png", [{"translation": "v1"}]),
+        ("other-out.png", [{"translation": "other"}]),
+        ("same-out.png", [{"translation": "v3"}]),
+    ]
+    assert service.unfinished_count() == 0
+
+
+def test_manual_supersedes_pending_auto_but_auto_never_cancels_manual():
+    controller = _Controller()
+    service = EditorControllerExportService(controller)
+    blocker_started = threading.Event()
+    release_blocker = threading.Event()
+    ran = []
+
+    def run(job):
+        ran.append((job.source_path, job.output_path, job.automatic))
+        if job.source_path == "blocker.png":
+            blocker_started.set()
+            assert release_blocker.wait(2)
+        return _success(job)
+
+    service.execute_export_job = run
+    try:
+        blocker = service._submit_job(
+            _job("blocker.png", source="blocker.png", automatic=False)
+        )
+        assert blocker is not None and blocker_started.wait(2)
+
+        pending_auto = service._submit_job(
+            _job("page-a-out.png", source="page-a.png", automatic=True)
+        )
+        manual_same = service._submit_job(
+            _job("page-a-out.png", source="page-a.png", automatic=False)
+        )
+        assert pending_auto is not None and pending_auto.cancelled()
+        assert manual_same is not None and not manual_same.cancelled()
+
+        later_auto = service._submit_job(
+            _job("page-a-out.png", source="page-a.png", automatic=True)
+        )
+        assert not manual_same.cancelled()
+        assert later_auto is not None and not later_auto.cancelled()
+
+        release_blocker.set()
+        blocker.result(timeout=2)
+        manual_same.result(timeout=2)
+        later_auto.result(timeout=2)
+    finally:
+        release_blocker.set()
+        service.shutdown()
+
+    assert ran == [
+        ("blocker.png", "blocker.png", False),
+        ("page-a.png", "page-a-out.png", False),
+        ("page-a.png", "page-a-out.png", True),
+    ]

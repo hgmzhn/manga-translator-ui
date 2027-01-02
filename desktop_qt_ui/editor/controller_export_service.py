@@ -131,6 +131,10 @@ class ExportJob:
     def source_key(self) -> str:
         return os.path.normcase(os.path.abspath(self.source_path))
 
+    @property
+    def output_key(self) -> str:
+        return os.path.normcase(os.path.abspath(self.output_path))
+
     def release_resources(self) -> None:
         _close_images(
             self.export_base.source_image,
@@ -162,7 +166,8 @@ class EditorControllerExportService:
         self._state_lock = threading.RLock()
         self._accepting = True
         self._unfinished = 0
-        self._pending_auto: dict[str, concurrent.futures.Future] = {}
+        self._pending_auto: dict[str, tuple[concurrent.futures.Future, str]] = {}
+        self._pending_manual: dict[tuple[str, str], concurrent.futures.Future] = {}
         from services.export_service import ExportService
 
         self._export_service = ExportService()
@@ -303,27 +308,51 @@ class EditorControllerExportService:
         return None
 
     def _submit_job(self, job: ExportJob) -> Optional[concurrent.futures.Future]:
-        source_key = job.source_key if job.automatic else None
+        source_key = job.source_key
+        output_key = job.output_key
+        manual_key = (source_key, output_key)
+        superseded: list[concurrent.futures.Future] = []
         with self._state_lock:
             if not self._accepting:
                 return None
-            previous = self._pending_auto.get(source_key) if source_key else None
+            pop_auto_on_submit = False
+            if job.automatic:
+                previous_auto = self._pending_auto.get(source_key)
+                if previous_auto is not None:
+                    superseded.append(previous_auto[0])
+            else:
+                previous_manual = self._pending_manual.get(manual_key)
+                if previous_manual is not None:
+                    superseded.append(previous_manual)
+                previous_auto = self._pending_auto.get(source_key)
+                if previous_auto is not None and previous_auto[1] == output_key:
+                    pop_auto_on_submit = True
+                    superseded.append(previous_auto[0])
             try:
                 future = self._executor.submit(self.execute_export_job, job)
             except RuntimeError:
                 return None
             self._unfinished += 1
-            if source_key:
-                self._pending_auto[source_key] = future
+            if job.automatic:
+                self._pending_auto[source_key] = (future, output_key)
+            else:
+                if pop_auto_on_submit:
+                    self._pending_auto.pop(source_key, None)
+                self._pending_manual[manual_key] = future
 
         future.add_done_callback(
-            lambda done, queued_job=job, key=source_key: self._on_job_done(
+            lambda done, queued_job=job, auto_key=(
+                source_key if job.automatic else None
+            ), man_key=(
+                None if job.automatic else manual_key
+            ): self._on_job_done(
                 done,
                 queued_job,
-                key,
+                auto_key,
+                man_key,
             )
         )
-        if previous is not None:
+        for previous in superseded:
             previous.cancel()
         self.controller._export_queue_status_signal.emit(self.unfinished_count())
         return future
@@ -332,7 +361,8 @@ class EditorControllerExportService:
         self,
         future: concurrent.futures.Future,
         job: ExportJob,
-        source_key: Optional[str],
+        auto_key: Optional[str],
+        manual_key: Optional[tuple[str, str]] = None,
     ) -> None:
         outcome = None
         if not future.cancelled():
@@ -350,8 +380,12 @@ class EditorControllerExportService:
 
         with self._state_lock:
             self._unfinished = max(0, self._unfinished - 1)
-            if source_key and self._pending_auto.get(source_key) is future:
-                self._pending_auto.pop(source_key, None)
+            if auto_key:
+                entry = self._pending_auto.get(auto_key)
+                if entry is not None and entry[0] is future:
+                    self._pending_auto.pop(auto_key, None)
+            if manual_key and self._pending_manual.get(manual_key) is future:
+                self._pending_manual.pop(manual_key, None)
             unfinished = self._unfinished
 
         job.release_resources()
