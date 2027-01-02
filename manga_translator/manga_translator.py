@@ -1157,6 +1157,51 @@ class MangaTranslator:
             except Exception as e:
                 logger.error(f"Failed to encode mask to base64: {e}")
 
+        # load_text can regenerate a missing sidecar without going through
+        # _save_text_to_file.  Attach that generated manifest to the existing
+        # project metadata only when it still belongs to the saved mask and
+        # the sidecar bytes currently on disk.
+        try:
+            import hmac
+
+            from manga_translator.utils.inpaint_manifest import (
+                INPAINT_MANIFEST_VERSION,
+                file_sha256,
+                mask_sha256_from_json_entry,
+            )
+
+            saved_mask_digest = mask_sha256_from_json_entry(existing_image_data)
+            manifest_index = getattr(self, '_inpaint_manifest_index', None) or {}
+            generated_manifest = (
+                manifest_index.get((os.path.abspath(image_path), saved_mask_digest))
+                if saved_mask_digest
+                else None
+            )
+            if isinstance(generated_manifest, dict):
+                sidecar_path = get_inpainted_path(image_path, create_dir=False)
+                expected_sidecar_digest = generated_manifest.get('sidecar_sha256')
+                if (
+                    type(generated_manifest.get('version')) is int
+                    and generated_manifest.get('version') == INPAINT_MANIFEST_VERSION
+                    and generated_manifest.get('mask_sha256') == saved_mask_digest
+                    and isinstance(expected_sidecar_digest, str)
+                    and os.path.isfile(sidecar_path)
+                    and hmac.compare_digest(
+                        file_sha256(sidecar_path), expected_sidecar_digest
+                    )
+                ):
+                    if existing_image_data.get('inpaint_manifest') != generated_manifest:
+                        existing_image_data['inpaint_manifest'] = generated_manifest
+                        changed = True
+                else:
+                    logger.warning(
+                        f"Ignoring generated inpaint manifest for {sidecar_path}: saved mask or sidecar bytes no longer match"
+                    )
+        except Exception as e:
+            logger.warning(
+                f"Failed to attach generated inpaint manifest during metadata update for {text_output_file}: {e}"
+            )
+
         if not changed:
             return True
 

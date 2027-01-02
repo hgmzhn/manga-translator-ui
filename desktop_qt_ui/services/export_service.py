@@ -9,6 +9,7 @@ import asyncio
 import json
 import logging
 import os
+import shutil
 import tempfile
 import threading
 import time
@@ -187,6 +188,71 @@ class ExportService:
         self.logger.info(f"Deleted stale inpainted image: {inpainted_path}")
         return True
 
+    def _backup_inpainted_sidecar(self, inpainted_path: str) -> Optional[str]:
+        """Copy an existing sidecar aside so a failed JSON commit can restore it."""
+        if not os.path.isfile(inpainted_path):
+            return None
+
+        backup_path = None
+        try:
+            fd, backup_path = tempfile.mkstemp(
+                prefix=f".{os.path.basename(inpainted_path)}.",
+                suffix=".bak",
+                dir=os.path.dirname(inpainted_path),
+            )
+            os.close(fd)
+            shutil.copy2(inpainted_path, backup_path)
+            return backup_path
+        except Exception:
+            if backup_path:
+                try:
+                    os.remove(backup_path)
+                except OSError:
+                    pass
+            raise
+
+    def _restore_inpainted_sidecar(
+        self, inpainted_path: str, backup_path: Optional[str]
+    ) -> bool:
+        """Undo a sidecar replacement after the project JSON failed to commit."""
+        try:
+            if backup_path is not None:
+                if not os.path.isfile(backup_path):
+                    self.logger.error(
+                        "Cannot restore previous inpainted sidecar; backup is missing: %s",
+                        backup_path,
+                    )
+                    return False
+                _atomic_replace_file(backup_path, inpainted_path, logger=self.logger)
+            else:
+                try:
+                    os.remove(inpainted_path)
+                except FileNotFoundError:
+                    pass
+            return True
+        except Exception as exc:
+            self.logger.error(
+                "Failed to restore previous inpainted sidecar after project save failure: %s; backup=%s; error=%s",
+                inpainted_path,
+                backup_path,
+                exc,
+            )
+            return False
+
+    def _discard_inpainted_sidecar_backup(self, backup_path: Optional[str]) -> None:
+        if not backup_path:
+            return
+        try:
+            os.remove(backup_path)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            self.logger.warning(
+                "Failed to remove inpainted sidecar backup %s: %s",
+                backup_path,
+                exc,
+            )
+
     @staticmethod
     def _find_exact_image_entry(
         data: Dict[str, Any], image_path: str
@@ -358,19 +424,38 @@ class ExportService:
                 )
                 return False
 
-            inpainted_path = self.save_inpainted_image(
-                source_image_path, inpainted_image, config
-            )
-            manifest = build_inpaint_manifest(mask, inpainted_path)
-            if not self._write_inpaint_manifest_to_project(
-                json_path, source_image_path, manifest
-            ):
-                self.logger.warning(
-                    "Inpaint sidecar was written without a valid project manifest; it will be treated as stale on reload: %s",
-                    inpainted_path,
+            inpainted_path = get_inpainted_path(source_image_path, create_dir=False)
+            backup_path = self._backup_inpainted_sidecar(inpainted_path)
+            sidecar_replaced = False
+            try:
+                saved_path = self.save_inpainted_image(
+                    source_image_path, inpainted_image, config
                 )
-                return False
-            return True
+                sidecar_replaced = True
+                inpainted_path = saved_path or inpainted_path
+                manifest = build_inpaint_manifest(mask, inpainted_path)
+                if not self._write_inpaint_manifest_to_project(
+                    json_path, source_image_path, manifest
+                ):
+                    self.logger.warning(
+                        "Project manifest write failed; restoring the previous inpaint state: %s",
+                        inpainted_path,
+                    )
+                    if self._restore_inpainted_sidecar(inpainted_path, backup_path):
+                        backup_path = None
+                    return False
+            except Exception:
+                if sidecar_replaced:
+                    if self._restore_inpainted_sidecar(inpainted_path, backup_path):
+                        backup_path = None
+                else:
+                    self._discard_inpainted_sidecar_backup(backup_path)
+                    backup_path = None
+                raise
+            else:
+                self._discard_inpainted_sidecar_backup(backup_path)
+                backup_path = None
+                return True
 
     def get_saved_export_directory(self, source_path: str) -> Optional[str]:
         json_path = find_json_path(source_path)
@@ -545,37 +630,60 @@ class ExportService:
         image_key = os.path.abspath(image_path)
         with _JSON_WRITE_LOCK:
             inpaint_manifest = None
-            if inpaint_image is not None:
-                if mask is None or not bool(np.any(mask)):
-                    raise ValueError(
-                        "cannot save an inpaint image without an effective mask"
-                    )
-                if not self._inpaint_image_matches_mask(inpaint_image, mask):
-                    raise ValueError(
-                        "inpaint image dimensions do not match the mask being saved"
-                    )
-                inpainted_path = self.save_inpainted_image(
-                    image_path, inpaint_image, config
+            inpainted_path = None
+            backup_path = None
+            sidecar_replaced = False
+            try:
+                if inpaint_image is not None:
+                    if mask is None or not bool(np.any(mask)):
+                        raise ValueError(
+                            "cannot save an inpaint image without an effective mask"
+                        )
+                    if not self._inpaint_image_matches_mask(inpaint_image, mask):
+                        raise ValueError(
+                            "inpaint image dimensions do not match the mask being saved"
+                        )
+                    inpainted_path = get_inpainted_path(image_path, create_dir=False)
+                    backup_path = self._backup_inpainted_sidecar(inpainted_path)
+                    self.save_inpainted_image(image_path, inpaint_image, config)
+                    sidecar_replaced = True
+                    inpaint_manifest = build_inpaint_manifest(mask, inpainted_path)
+                self._save_regions_data_internal(
+                    regions_data,
+                    json_path,
+                    image_key,
+                    mask,
+                    config,
+                    # 编辑器 translation 已是替换后终稿；白框坐标仍相对源区域中心。
+                    skip_text_replacements=True,
+                    preserve_existing_preprocess_flags=True,
+                    paint_overlay=paint_overlay,
+                    stamp_overlay=stamp_overlay,
+                    paste_overlays=paste_overlays,
+                    inpaint_manifest=inpaint_manifest,
                 )
-                inpaint_manifest = build_inpaint_manifest(mask, inpainted_path)
-            elif clear_inpaint:
-                # A save without a ready artifact must not leave an old sidecar
-                # that could still look like the current edited base image.
-                self.delete_inpainted_image(image_path)
-            self._save_regions_data_internal(
-                regions_data,
-                json_path,
-                image_key,
-                mask,
-                config,
-                # 编辑器 translation 已是替换后终稿；白框坐标仍相对源区域中心。
-                skip_text_replacements=True,
-                preserve_existing_preprocess_flags=True,
-                paint_overlay=paint_overlay,
-                stamp_overlay=stamp_overlay,
-                paste_overlays=paste_overlays,
-                inpaint_manifest=inpaint_manifest,
-            )
+            except Exception:
+                if sidecar_replaced:
+                    if self._restore_inpainted_sidecar(inpainted_path, backup_path):
+                        backup_path = None
+                else:
+                    self._discard_inpainted_sidecar_backup(backup_path)
+                    backup_path = None
+                raise
+            else:
+                self._discard_inpainted_sidecar_backup(backup_path)
+                backup_path = None
+                if clear_inpaint and inpaint_image is None:
+                    # Only drop the old sidecar after the JSON commit succeeds;
+                    # a failed save must leave the previous project intact.
+                    try:
+                        self.delete_inpainted_image(image_path)
+                    except Exception as exc:
+                        self.logger.warning(
+                            "Project JSON was saved, but deleting the stale inpainted image failed: %s: %s",
+                            image_path,
+                            exc,
+                        )
         return json_path
 
     def _save_regions_data(
