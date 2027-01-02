@@ -650,5 +650,75 @@ def test_property_panel_mask_and_stamp_hints():
         config_service.set_config(original_config)
 
 
+def test_run_translation_for_selection_aligns_regions_with_selected_texts():
+    """选中局部框翻译时，传给翻译服务的 regions 必须与 texts 1 对 1 对齐并跳过空原文框。"""
+    import asyncio
+    from types import SimpleNamespace
+    from PIL import Image
+    from editor.editor_controller import EditorController
+
+    model = EditorModel()
+    regions = [
+        {"text": "一框", "lines": [[[0, 0], [10, 0], [10, 10], [0, 10]]]},
+        {"text": "   ", "lines": [[[20, 0], [30, 0], [30, 10], [20, 10]]]},
+        {
+            "text": "三框第一行\n三框第二行",
+            "lines": [
+                [[40, 0], [50, 0], [50, 10], [40, 10]],
+                [[40, 12], [50, 12], [50, 22], [40, 22]],
+            ],
+        },
+    ]
+    model.apply_document_snapshot(
+        DocumentSnapshot(
+            source_path="sel_trans.png",
+            image=Image.new("RGB", (100, 100), (255, 255, 255)),
+            regions=regions,
+        )
+    )
+
+    captured = {}
+    warnings = []
+
+    class _DummyAsyncService:
+        def submit_task(self, coro):
+            asyncio.run(coro)
+
+    class _DummyTranslationService:
+        async def translate_text_batch(
+            self, texts, translator=None, target_lang=None, image=None, regions=None
+        ):
+            captured["texts"] = list(texts)
+            captured["regions"] = list(regions or [])
+            return [SimpleNamespace(translated_text="译文") for _ in texts]
+
+    controller = EditorController.__new__(EditorController)
+    controller.model = model
+    controller.logger = SimpleNamespace(info=lambda *a, **k: None, warning=lambda *a, **k: None, error=lambda *a, **k: None)
+    controller.async_service = _DummyAsyncService()
+    controller.translation_service = _DummyTranslationService()
+    controller.get_property_panel = lambda: None
+    controller.get_toast_manager = lambda: None
+    controller._translation_finished = SimpleNamespace(
+        emit=lambda status, msg: warnings.append((status, msg))
+    )
+    queued = []
+    controller._queue_async_region_updates = lambda updates, **kw: queued.append((updates, kw))
+
+    # 多选第 2 个（空白）和第 3 个（2 行文本）：只提交第 3 个，且 regions[0] 是第 3 个框而非第 1 个框
+    model.set_selection([1, 2])
+    controller.run_translation_for_selection()
+    assert captured["texts"] == ["三框第一行\n三框第二行"]
+    assert len(captured["regions"]) == 1
+    assert captured["regions"][0]["text"] == "三框第一行\n三框第二行"
+    assert len(captured["regions"][0]["lines"]) == 2
+    assert queued == [([(model.get_region_id(2), "译文")], {"field_name": "translation", "task_kind": "translation"})]
+
+    # 全选皆为空白框时，直接发提示且不提交翻译任务
+    captured.clear()
+    model.set_selection([1])
+    controller.run_translation_for_selection()
+    assert captured == {}
+    assert warnings == [("warning", "未生成可应用的翻译结果")]
 
 

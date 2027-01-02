@@ -2204,10 +2204,23 @@ class EditorController(QObject):
         if not valid_indices:
             return
 
-        selected_regions_data = [copy.deepcopy(all_regions[i]) for i in valid_indices]
-        texts_to_translate = [r.get("text", "") for r in selected_regions_data]
-        region_ids = [self.model.get_region_id(i) for i in valid_indices]
-        regions_context = copy.deepcopy(all_regions)
+        selected_regions_data = []
+        texts_to_translate = []
+        region_ids = []
+        for index in valid_indices:
+            region_data = copy.deepcopy(all_regions[index])
+            raw_text = region_data.get("text")
+            text = raw_text if isinstance(raw_text, str) else str(raw_text or "")
+            if not text.strip():
+                continue
+            selected_regions_data.append(region_data)
+            texts_to_translate.append(text)
+            region_ids.append(self.model.get_region_id(index))
+
+        if not texts_to_translate:
+            self._translation_finished.emit("warning", "未生成可应用的翻译结果")
+            return
+
         translator_to_use = None
         target_lang_to_use = None
 
@@ -2241,13 +2254,13 @@ class EditorController(QObject):
         if toast_manager is not None:
             self._translation_toast = toast_manager.show_info("正在翻译...", duration=0)
 
-        # 传递所有区域以提供上下文，但只翻译选中的文本
+        # 只传与待翻文本 1 对 1 对应的选中区域，保证 AI 断句原行数与校验下标对齐
         self.async_service.submit_task(
             self._async_translation_task(
                 texts_to_translate,
                 region_ids,
                 image,
-                regions_context,
+                selected_regions_data,
                 translator_to_use,
                 target_lang_to_use,
             )
@@ -2262,7 +2275,7 @@ class EditorController(QObject):
         translator_to_use,
         target_lang_to_use,
     ):
-        # 将image和所有regions信息传递给翻译服务以提供完整上下文
+        # 将 image 和与 texts 一一对应的选中 regions 传给翻译服务
         try:
             results = await self.translation_service.translate_text_batch(
                 texts,
