@@ -1408,6 +1408,7 @@
   "Image Editing": "图像编辑",
   "Clone Stamp": "印章",
   "Clone Stamp Hint": "仿制印章：右键取样，左键拖动涂抹",
+  "Mask Repair Model Hint": "修复模型：{model}（在参数设置切换）",
   "Clear Stamp Layer": "清除印章层",
   "Show Paint Layer": "显示画笔层",
   "Show Stamp Layer": "显示印章层",

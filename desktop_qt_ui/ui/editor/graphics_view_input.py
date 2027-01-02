@@ -847,8 +847,12 @@ class GraphicsViewInputMixin:
         self._clone_last_dab = None
         self._clone_drawing = True
 
-        # 与其它绘制工具共用预览 item，自维护一张持久 pixmap 做增量盖印
+        # 与其它绘制工具共用预览 item，自维护一张持久 pixmap 做增量盖印；
+        # 印章层处于隐藏状态时不显示拖拽预览，避免松手后整笔"突然消失"的违和感
+        stamp_visible = bool(self.overlay_layers.stamp_overlay.layer_visible)
         self._clone_preview_pixmap = self._show_stroke_preview()
+        if self._preview_item is not None and not stamp_visible:
+            self._preview_item.setVisible(False)
         self._clone_dab_segment(pos)
 
     def _build_clone_composite_rgb(self, shape: tuple[int, int], working_overlay):
@@ -989,7 +993,7 @@ class GraphicsViewInputMixin:
         self.viewport().update()
 
     def _commit_clone_stroke(self):
-        """Commit one clone stroke while preserving its sample offset."""
+        """Commit one clone stroke to the stamp overlay."""
         try:
             new_overlay = self._clone_working_overlay
             if new_overlay is None:
@@ -1005,6 +1009,7 @@ class GraphicsViewInputMixin:
 
     def _end_stroke(self, commit: bool) -> None:
         """Commit or discard a stroke, then release all shared preview state."""
+        was_clone_drawing = bool(self._clone_drawing)
         try:
             if commit:
                 if self._clone_drawing:
@@ -1024,6 +1029,13 @@ class GraphicsViewInputMixin:
             self._clone_last_dab = None
             self._clone_preview_pixmap = None
             self._clear_preview()
+            if was_clone_drawing:
+                self._clone_offset = None
+                if (
+                    self._active_tool == "clone"
+                    and self._clone_sample_image_point is not None
+                ):
+                    self._update_clone_marker(None)
 
     def _clear_preview(self):
         """移除预览 item 并置 None，与两个创建路径（懒创建）保持对称。
@@ -1076,6 +1088,18 @@ class GraphicsViewInputMixin:
             else:
                 self._brush_size = size
             self._update_cursor()
+            if (
+                self._active_tool == "clone"
+                and self._clone_sample_image_point is not None
+            ):
+                cursor_image_point = None
+                if self._clone_offset is not None and self._image_item is not None:
+                    vp = self.viewport()
+                    if vp is not None:
+                        cursor_image_point = self._scene_to_image_point(
+                            self.mapToScene(vp.mapFromGlobal(QCursor.pos()))
+                        )
+                self._update_clone_marker(cursor_image_point)
 
     @pyqtSlot(int)
     def _on_eraser_size_changed(self, size: int):

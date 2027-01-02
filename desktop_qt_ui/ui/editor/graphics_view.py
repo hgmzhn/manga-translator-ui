@@ -83,8 +83,8 @@ class GraphicsView(
         self._current_draw_mask_points: list[tuple[int, int]] = []
         self._current_draw_mask_shape: tuple[int, int] | None = None
 
-        # 仿制印章：右键取样点（图像像素坐标）；偏移在采样后首次落笔锁定，
-        # 跨笔画保持（传递仿制），再次右键取样时重置
+        # 仿制印章：右键取样点（图像像素坐标）；单笔落笔时锁定相对偏移，
+        # 抬笔后清空偏移使红圈回到右键取样点，避免下一笔取样跑偏
         self._clone_sample_image_point = None
         self._clone_offset = None  # (dx, dy)：src = dest + offset
         self._clone_marker_item = None

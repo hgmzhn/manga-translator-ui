@@ -1399,6 +1399,7 @@
   "Image Editing": "画像編集",
   "Clone Stamp": "スタンプ",
   "Clone Stamp Hint": "コピースタンプ：右クリックで採取、左ドラッグで描画",
+  "Mask Repair Model Hint": "修復モデル：{model}（設定で変更）",
   "Clear Stamp Layer": "スタンプレイヤーをクリア",
   "Show Paint Layer": "ペイントレイヤーを表示",
   "Show Stamp Layer": "スタンプレイヤーを表示",

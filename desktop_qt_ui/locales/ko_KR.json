@@ -1399,6 +1399,7 @@
   "Image Editing": "이미지 편집",
   "Clone Stamp": "도장",
   "Clone Stamp Hint": "복제 도장: 우클릭 샘플, 좌클릭 드래그로 칠하기",
+  "Mask Repair Model Hint": "복원 모델: {model} (설정에서 변경)",
   "Clear Stamp Layer": "도장 레이어 지우기",
   "Show Paint Layer": "페인트 레이어 표시",
   "Show Stamp Layer": "도장 레이어 표시",

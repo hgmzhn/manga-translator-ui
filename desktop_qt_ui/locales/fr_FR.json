@@ -1408,6 +1408,7 @@
   "Image Editing": "Édition d'image",
   "Clone Stamp": "Tampon de duplication",
   "Clone Stamp Hint": "Tampon de duplication : clic droit pour échantillonner, glisser gauche pour peindre",
+  "Mask Repair Model Hint": "Modèle de retouche : {model} (modifier dans Paramètres)",
   "Clear Stamp Layer": "Effacer le calque de tampon",
   "Show Paint Layer": "Afficher le calque de peinture",
   "Show Stamp Layer": "Afficher le calque de tampon",

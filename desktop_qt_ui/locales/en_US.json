@@ -1408,6 +1408,7 @@
   "Image Editing": "Image Editing",
   "Clone Stamp": "Clone",
   "Clone Stamp Hint": "Clone stamp: right-click to sample, left-drag to paint",
+  "Mask Repair Model Hint": "Repair model: {model} (change in Settings)",
   "Clear Stamp Layer": "Clear Stamp Layer",
   "Show Paint Layer": "Show Paint Layer",
   "Show Stamp Layer": "Show Stamp Layer",

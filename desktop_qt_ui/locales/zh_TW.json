@@ -1401,6 +1401,7 @@
   "Image Editing": "圖像編輯",
   "Clone Stamp": "印章",
   "Clone Stamp Hint": "仿製印章：右鍵取樣，左鍵拖動塗抹",
+  "Mask Repair Model Hint": "修復模型：{model}（在參數設定切換）",
   "Clear Stamp Layer": "清除印章層",
   "Show Paint Layer": "顯示畫筆層",
   "Show Stamp Layer": "顯示印章層",

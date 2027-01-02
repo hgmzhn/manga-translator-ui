@@ -1399,6 +1399,7 @@
   "Image Editing": "Edición de imagen",
   "Clone Stamp": "Tampón",
   "Clone Stamp Hint": "Tampón de clonar: clic der. para muestrear, arrastre izq. para pintar",
+  "Mask Repair Model Hint": "Modelo de reparación: {model} (cambiar en Ajustes)",
   "Clear Stamp Layer": "Borrar capa de tampón",
   "Show Paint Layer": "Mostrar capa de pintura",
   "Show Stamp Layer": "Mostrar capa de tampón",

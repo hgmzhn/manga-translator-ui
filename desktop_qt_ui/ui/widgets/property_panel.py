@@ -446,7 +446,38 @@ class PropertyPanel(QWidget):
 
     def _on_config_changed_for_sections(self, _config: dict) -> None:
         self._restore_collapsed_sections()
+        self._update_mask_inpainter_hint()
         self.sync_sidebar_layout()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._update_mask_inpainter_hint()
+
+    def _current_inpainter_name(self) -> str:
+        if self.config_service is None:
+            return "lama_large"
+        try:
+            config = self.config_service.get_config()
+            inpainter_cfg = getattr(config, "inpainter", None)
+            raw = getattr(inpainter_cfg, "inpainter", "lama_large")
+            if hasattr(raw, "value"):
+                raw = raw.value
+            name = str(raw or "lama_large").strip()
+            if "." in name:
+                name = name.split(".", 1)[1]
+            return name or "lama_large"
+        except Exception:
+            return "lama_large"
+
+    def _update_mask_inpainter_hint(self) -> None:
+        label = getattr(self, "mask_inpainter_hint_label", None)
+        if label is None:
+            return
+        model_name = self._current_inpainter_name()
+        text = self._t("Mask Repair Model Hint", model=model_name)
+        if text == "Mask Repair Model Hint":
+            text = f"Repair model: {model_name} (change in Settings)"
+        label.setText(text)
 
     def _on_section_collapsed_changed(
         self, _section_key: str, _collapsed: bool
@@ -602,6 +633,14 @@ class PropertyPanel(QWidget):
         self.clear_all_masks_button.setText(self._t("Clear All Masks"))
         self.clear_all_masks_button.setIcon(FIF.BROOM)
         mask_layout.addWidget(self.clear_all_masks_button)
+
+        self.mask_inpainter_hint_label = CaptionLabel()
+        self.mask_inpainter_hint_label.setWordWrap(True)
+        self.mask_inpainter_hint_label.setTextColor(
+            QColor(110, 110, 110), QColor(170, 170, 170)
+        )
+        mask_layout.addWidget(self.mask_inpainter_hint_label)
+        self._update_mask_inpainter_hint()
         mask_layout.addStretch()
 
         # ======= Tab 2：画笔（彩色涂鸦） =======
@@ -756,6 +795,13 @@ class PropertyPanel(QWidget):
         self.clear_stamp_overlay_button.setText(self._t("Clear Stamp Layer"))
         self.clear_stamp_overlay_button.setIcon(FIF.BROOM)
         stamp_layout.addWidget(self.clear_stamp_overlay_button)
+
+        self.stamp_hint_label = CaptionLabel(self._t("Clone Stamp Hint"))
+        self.stamp_hint_label.setWordWrap(True)
+        self.stamp_hint_label.setTextColor(
+            QColor(110, 110, 110), QColor(170, 170, 170)
+        )
+        stamp_layout.addWidget(self.stamp_hint_label)
         stamp_layout.addStretch()
 
         self._add_paint_page(self.MASK_ROUTE, mask_tab, self._t("Mask"))
@@ -1335,6 +1381,10 @@ class PropertyPanel(QWidget):
             self.show_paint_overlay_checkbox.setText(self._t("Show Paint Layer"))
         if hasattr(self, "show_stamp_overlay_checkbox"):
             self.show_stamp_overlay_checkbox.setText(self._t("Show Stamp Layer"))
+        if hasattr(self, "mask_inpainter_hint_label"):
+            self._update_mask_inpainter_hint()
+        if hasattr(self, "stamp_hint_label"):
+            self.stamp_hint_label.setText(self._t("Clone Stamp Hint"))
         if hasattr(self, "paint_color_label"):
             self.paint_color_label.setText(self._t("Brush Color:"))
         if hasattr(self, "paint_color_picker"):

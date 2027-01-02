@@ -550,4 +550,105 @@ def test_editor_ui_interaction_brush_and_eraser_size_switching():
     assert getattr(graphics_view, "_current_stroke_size", None) is None
 
 
+def test_clone_stamp_resets_sample_offset_after_stroke_and_respects_visibility():
+    """仿制印章单笔拖动时同步移动，抬笔后红圈回原取样点；改尺寸实时刷新；隐藏层不显示拖拽预览。"""
+    from PyQt6.QtCore import QPointF
+    from PyQt6.QtGui import QUndoStack
+    from PyQt6.QtWidgets import QApplication
+    from PIL import Image
+    from ui.editor.graphics_view import GraphicsView
+
+    _app = QApplication.instance() or QApplication([])
+
+    class _DummyController:
+        def __init__(self):
+            self.undo_stack = QUndoStack()
+
+        def execute_command(self, cmd):
+            self.undo_stack.push(cmd)
+
+    model = EditorModel()
+    controller = _DummyController()
+    view = GraphicsView(model, controller=controller)
+    view.resize(600, 600)
+
+    # 顶部长条黑色（y=90..110, x=150..260），其余全白
+    arr = np.full((600, 600, 3), 255, dtype=np.uint8)
+    arr[90:110, 150:260] = 0
+    model.apply_document_snapshot(
+        DocumentSnapshot(source_path="clone_test.png", image=Image.fromarray(arr))
+    )
+    model.set_active_group("stamp")
+    model.set_active_tool("clone")
+
+    # 右键取样 (200, 100)
+    view._set_clone_sample_point(view.mapFromScene(QPointF(200, 100)))
+    sample_pt = view._clone_sample_image_point
+    assert sample_pt is not None
+    assert abs(sample_pt.x() - 200) <= 2 and abs(sample_pt.y() - 100) <= 2
+
+    # 第一笔：在 (200, 260) 落笔并拖到 (240, 260)，期间红圈同步移动
+    view._start_clone_stroke(view.mapFromScene(QPointF(200, 260)))
+    assert view._clone_offset is not None
+    view._update_clone_marker(QPointF(240, 260))
+    view._clone_dab_segment(QPointF(240, 260))
+    mid_center = view._clone_marker_item.rect().center()
+    assert abs(mid_center.x() - 240) <= 3 and abs(mid_center.y() - 100) <= 3
+
+    # 抬笔提交后，偏移锁清空、红圈立刻回到原取样点 (200, 100)
+    view._end_stroke(commit=True)
+    assert view._clone_offset is None
+    reset_center = view._clone_marker_item.rect().center()
+    assert abs(reset_center.x() - sample_pt.x()) <= 1.0
+    assert abs(reset_center.y() - sample_pt.y()) <= 1.0
+
+    # 第二笔：在 (360, 400) 落笔，应重新从原取样点 (200, 100) 复制黑色像素，而非跑偏的白色区域
+    view._start_clone_stroke(view.mapFromScene(QPointF(360, 400)))
+    view._end_stroke(commit=True)
+    stamp = model.get_stamp_overlay_image()
+    assert stamp is not None
+    patch_y, patch_x = 400, 360
+    assert stamp[patch_y, patch_x, 3] == 255
+    assert int(stamp[patch_y, patch_x, 0]) == 0
+
+    # 调整画笔尺寸时，红圈直径立即跟随刷新
+    model.set_brush_size(60)
+    assert abs(view._clone_marker_item.rect().width() - 60.0) <= 1.0
+
+    # 隐藏印章层时开始涂抹，拖拽预览项保持不可见
+    view.overlay_layers.set_stamp_overlay_visible(False)
+    view._start_clone_stroke(view.mapFromScene(QPointF(100, 400)))
+    assert view._preview_item is not None
+    assert view._preview_item.isVisible() is False
+    view._end_stroke(commit=False)
+
+
+def test_property_panel_mask_and_stamp_hints():
+    """蒙版页显示当前修复模型提示且随配置刷新；印章页常驻操作提示。"""
+    from PyQt6.QtWidgets import QApplication
+    from services import ServiceManager, get_config_service
+    from ui.widgets.property_panel import PropertyPanel
+
+    ServiceManager.initialize(str(_bootstrap.ROOT))
+    _app = QApplication.instance() or QApplication([])
+    config_service = get_config_service()
+    original_config = config_service.get_config()
+    try:
+        model = EditorModel()
+        panel = PropertyPanel(model, None)
+
+        initial_model = str(original_config.inpainter.inpainter)
+        assert initial_model in panel.mask_inpainter_hint_label.text()
+        assert panel.stamp_hint_label.text() == panel._t("Clone Stamp Hint")
+
+        updated = config_service.get_config()
+        target_model = "blur" if initial_model != "blur" else "lama_mpe"
+        updated.inpainter.inpainter = target_model
+        config_service.set_config(updated)
+        assert target_model in panel.mask_inpainter_hint_label.text()
+    finally:
+        config_service.set_config(original_config)
+
+
+
 
