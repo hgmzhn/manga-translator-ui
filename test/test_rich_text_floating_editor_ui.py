@@ -86,6 +86,21 @@ def test_toolbar_24_key_layout_unified_kerning_and_split_mirrors(monkeypatch):
 
         assert editor.toolbar.buttons["K"].isChecked() is True
         assert len(editor.run_list.run_cards) == 1
+        k_card = editor.run_list.run_cards[0]
+        from qfluentwidgets import DoubleSpinBox
+
+        k_spinboxes = k_card.controls["K"].findChildren(DoubleSpinBox)
+        assert len(k_spinboxes) == 2
+        pre_spin, post_spin = k_spinboxes
+        assert pre_spin.upButton.isHidden() is False
+        assert post_spin.downButton.isHidden() is False
+        post_spin.upButton.click()
+        app.processEvents()
+        assert post_spin.value() == 0.05
+        assert (
+            editor._state.document["blocks"][0]["inlines"][0]["style"].get("kerning")
+            == 0.05
+        )
         editor._on_toolbar_toggled("K", False)
         app.processEvents()
         assert editor._state.document["blocks"][0]["inlines"][0].get("style", {}) == {}

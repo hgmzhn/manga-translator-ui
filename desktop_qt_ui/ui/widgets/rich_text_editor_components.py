@@ -10,13 +10,14 @@ import copy
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
 
-from PyQt6.QtCore import QEvent, Qt, pyqtSignal
-from PyQt6.QtGui import QColor, QFont, QPalette
+from PyQt6.QtCore import QEvent, QRectF, Qt, pyqtSignal
+from PyQt6.QtGui import QColor, QFont, QPainter, QPalette
 from PyQt6.QtWidgets import (
     QApplication,
     QGridLayout,
     QHBoxLayout,
     QSizePolicy,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -38,6 +39,7 @@ from qfluentwidgets import (
 from qfluentwidgets import (
     FluentIcon as FIF,
 )
+from qfluentwidgets.components.widgets.spin_box import SpinButton, SpinIcon
 
 from editor.rich_text_editing import StyledTextSegment
 from services import get_config_service, get_i18n_manager
@@ -92,7 +94,9 @@ STYLE_SPECS: dict[str, StyleSpec] = {
     "T": StyleSpec("TCY", "Vertical-in-Horizontal (TCY)", {}),
     "R": StyleSpec("Ruby", "Ruby Text", {}),
     "Rot": StyleSpec("Rotation", "Rotation", {"transform": {"rotation": -90.0}}),
-    "K": StyleSpec("Kerning", "Kerning", {"preKerning": 0.0, "kerning": 0.0}),
+    "K": StyleSpec(
+        "Char Spacing", "Pre / Post Kerning", {"preKerning": 0.0, "kerning": 0.0}
+    ),
     "LK": StyleSpec("Line Kerning", "Line Kerning", {"lineKerning": 0.0}),
     "NK": StyleSpec("Next Kerning", "Next Kerning", {"nextKerning": 0.0}),
     "XY": StyleSpec(
@@ -236,14 +240,86 @@ class RichTextBodyEdit(TextEdit):
         super().focusOutEvent(event)
 
 
+class _CompactSpinButton(SpinButton):
+    """Narrow SpinButton with centered chevron for stacked paired spinboxes."""
+
+    def __init__(self, icon: SpinIcon, parent=None):
+        super().__init__(icon, parent)
+        self.setFixedSize(20, 13)
+
+    def paintEvent(self, e):
+        QToolButton.paintEvent(self, e)
+        painter = QPainter(self)
+        painter.setRenderHints(
+            QPainter.RenderHint.Antialiasing
+            | QPainter.RenderHint.SmoothPixmapTransform
+        )
+        if not self.isEnabled():
+            painter.setOpacity(0.36)
+        elif self.isPressed:
+            painter.setOpacity(0.7)
+        size = 8.0
+        x = (self.width() - size) / 2.0
+        y = (self.height() - size) / 2.0
+        self._icon.render(painter, QRectF(x, y, size, size))
+
+
+class _CompactArrowDoubleSpinBox(DoubleSpinBox):
+    """DoubleSpinBox with vertically stacked up/down arrows (no flyout)."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        for old_btn in (self.upButton, self.downButton):
+            self.hBoxLayout.removeWidget(old_btn)
+            old_btn.hide()
+            old_btn.deleteLater()
+
+        self.upButton = _CompactSpinButton(SpinIcon.UP, self)
+        self.downButton = _CompactSpinButton(SpinIcon.DOWN, self)
+        self.upButton.clicked.connect(self.stepUp)
+        self.downButton.clicked.connect(self.stepDown)
+
+        stack = QVBoxLayout()
+        stack.setContentsMargins(0, 0, 0, 0)
+        stack.setSpacing(0)
+        stack.addWidget(self.upButton)
+        stack.addWidget(self.downButton)
+
+        self.hBoxLayout.setContentsMargins(0, 3, 3, 3)
+        self.hBoxLayout.setSpacing(0)
+        self.hBoxLayout.addLayout(stack)
+        self.hBoxLayout.setAlignment(
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        )
+
+        # Keep Fluent's compact 10px right QSS padding (instead of the 80px
+        # wide-button padding) and reserve the narrow stacked-button strip via
+        # lineEdit text margins so Light/Dark QSS stays completely native.
+        self.setProperty("symbolVisible", False)
+        self.setStyle(QApplication.style())
+        line_edit = self.lineEdit()
+        if line_edit is not None:
+            line_edit.setTextMargins(0, 0, 16, 0)
+
+    def setSymbolVisible(self, isVisible: bool):
+        visible = bool(isVisible)
+        self.upButton.setVisible(visible)
+        self.downButton.setVisible(visible)
+        line_edit = self.lineEdit()
+        if line_edit is not None:
+            line_edit.setTextMargins(0, 0, 16 if visible else 0, 0)
+
+
 def _double_spin_box(
     value: float,
     minimum: float,
     maximum: float,
     decimals: int = 2,
     step: float | None = None,
+    *,
+    compact: bool = False,
 ) -> DoubleSpinBox:
-    control = DoubleSpinBox()
+    control = _CompactArrowDoubleSpinBox() if compact else DoubleSpinBox()
     control.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
     control.setRange(minimum, maximum)
     control.setDecimals(decimals)
@@ -948,9 +1024,12 @@ class StyleRunCard(SimpleCardWidget):
             return control
         if key == "BL":
             amount = _double_spin_box(
-                float(style.get("blur", 0.08) or 0.0), 0.0, 1.0, step=0.01
+                float(style.get("blur", 0.08) or 0.0),
+                0.0,
+                1.0,
+                step=0.01,
+                compact=True,
             )
-            amount.setSymbolVisible(False)
             amount.valueChanged.connect(
                 lambda value: self._emit_patch(key, {"blur": float(value)})
             )
@@ -1089,9 +1168,12 @@ class StyleRunCard(SimpleCardWidget):
                 f"saved_{source}_colors",
             )
             number = _double_spin_box(
-                values.get(number_key, number_default), 0.0, 5.0, step=0.01
+                values.get(number_key, number_default),
+                0.0,
+                5.0,
+                step=0.01,
+                compact=True,
             )
-            number.setSymbolVisible(False)
             color.color_changed.connect(
                 lambda value, field=source: self._emit_patch(
                     key, {field: {"color": value}}
@@ -1184,10 +1266,12 @@ class StyleRunCard(SimpleCardWidget):
             )
             return control
         if key == "K":
-            pre_control = _double_spin_box(style.get("preKerning", 0.0), -5.0, 5.0)
-            post_control = _double_spin_box(style.get("kerning", 0.0), -5.0, 5.0)
-            pre_control.setSymbolVisible(False)
-            post_control.setSymbolVisible(False)
+            pre_control = _double_spin_box(
+                style.get("preKerning", 0.0), -5.0, 5.0, compact=True
+            )
+            post_control = _double_spin_box(
+                style.get("kerning", 0.0), -5.0, 5.0, compact=True
+            )
             set_hover_hint(pre_control, _tr("Pre Kerning"))
             set_hover_hint(post_control, _tr("Kerning"))
             pre_control.valueChanged.connect(
@@ -1227,15 +1311,21 @@ class StyleRunCard(SimpleCardWidget):
             return control
         if key == "XY":
             x_control = _double_spin_box(
-                transform.get("offsetX", 0.0), -500.0, 500.0, 1, step=5.0
+                transform.get("offsetX", 0.0),
+                -500.0,
+                500.0,
+                1,
+                step=5.0,
+                compact=True,
             )
             y_control = _double_spin_box(
-                transform.get("offsetY", 0.0), -500.0, 500.0, 1, step=5.0
+                transform.get("offsetY", 0.0),
+                -500.0,
+                500.0,
+                1,
+                step=5.0,
+                compact=True,
             )
-            # Paired fields are intentionally wheel/text driven: Fluent's two
-            # 31 px arrow buttons otherwise leave too little room for values.
-            x_control.setSymbolVisible(False)
-            y_control.setSymbolVisible(False)
             x_control.setSuffix("%")
             y_control.setSuffix("%")
             x_control.valueChanged.connect(
@@ -1262,12 +1352,12 @@ class StyleRunCard(SimpleCardWidget):
             )
             return self._pair(x_control, y_control, "X", "Y")
         if key == "WH":
-            width_control = _double_spin_box(transform.get("scaleX", 1.0), 0.1, 10.0, 2)
-            height_control = _double_spin_box(
-                transform.get("scaleY", 1.0), 0.1, 10.0, 2
+            width_control = _double_spin_box(
+                transform.get("scaleX", 1.0), 0.1, 10.0, 2, compact=True
             )
-            width_control.setSymbolVisible(False)
-            height_control.setSymbolVisible(False)
+            height_control = _double_spin_box(
+                transform.get("scaleY", 1.0), 0.1, 10.0, 2, compact=True
+            )
             width_control.valueChanged.connect(
                 lambda value: self._emit_patch(
                     key, {"transform": {"scaleX": float(value)}}

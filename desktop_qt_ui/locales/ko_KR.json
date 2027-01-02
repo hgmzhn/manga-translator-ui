@@ -69,6 +69,8 @@
   "Rotation": "회전",
   "Offset X": "X 오프셋",
   "Offset Y": "Y 오프셋",
+  "Char Spacing": "자간",
+  "Pre / Post Kerning": "글자 앞 / 뒤 간격",
   "Kerning": "글자 뒤 간격",
   "Pre Kerning": "글자 앞 간격",
   "Line Kerning": "이전 줄 간격",

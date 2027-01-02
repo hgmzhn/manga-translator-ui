@@ -738,6 +738,8 @@ def _build_horizontal_run_plan(
         top_rel=float(geometry["top_rel"]),
         ink_width=int(geometry["width"]),
         ink_height=int(geometry["height"]),
+        pre_advance=float(round(span.style.pre_kerning * font_size)),
+        post_advance=float(round(span.style.kerning * font_size)),
     )
     if geometry_sink is not None:
         geometry_sink[id(run)] = geometry
@@ -961,6 +963,7 @@ def _finalize_rich_horizontal_line(
     spacing_rects = []
     paint_rects = []
     for run in runs:
+        cursor += run.pre_advance
         main_rect = _rich_horizontal_main_rect(run)
         spacing_rect = _rich_horizontal_main_rect(run, include_paint_effects=False)
         run.main_rect = main_rect
@@ -1083,9 +1086,9 @@ def _finalize_rich_horizontal_line(
                 float(strikethrough.thickness),
             )
             paint_rects.append(decoration_rect)
-        cursor += run.logical_width
+        cursor += run.logical_width + run.post_advance
 
-    logical_width = sum(run.logical_width for run in runs)
+    logical_width = max(0.0, cursor)
     if not paint_rects:
         half = max(float(base_font_size), 1.0) / 2.0
         bounds = Bounds(0.0, -half, logical_width, half)
@@ -1147,27 +1150,37 @@ def _build_rich_horizontal_layout(
         for span in paragraph.spans:
             if not span.text:
                 continue
-            run = _build_horizontal_run_plan(
-                span,
-                base_font_size,
-                global_stroke_ratio,
-                bg,
-                reversed_direction,
-                letter_spacing,
-                profile_stats,
-                geometry_sink,
-            )
-            if span.ruby and run.has_ink:
-                ruby_paint = _build_horizontal_ruby_plan(
-                    run,
-                    bg,
-                    letter_spacing,
-                    profile_stats=profile_stats,
-                    geometry_sink=geometry_sink,
+            sub_spans = (
+                [RenderSpan(text=char, style=span.style) for char in span.text]
+                if (
+                    not span.ruby
+                    and len(span.text) > 1
+                    and (span.style.pre_kerning != 0.0 or span.style.kerning != 0.0)
                 )
-                if ruby_paint is not None:
-                    run.ruby = ruby_paint
-            runs.append(run)
+                else [span]
+            )
+            for sub_span in sub_spans:
+                run = _build_horizontal_run_plan(
+                    sub_span,
+                    base_font_size,
+                    global_stroke_ratio,
+                    bg,
+                    reversed_direction,
+                    letter_spacing,
+                    profile_stats,
+                    geometry_sink,
+                )
+                if sub_span.ruby and run.has_ink:
+                    ruby_paint = _build_horizontal_ruby_plan(
+                        run,
+                        bg,
+                        letter_spacing,
+                        profile_stats=profile_stats,
+                        geometry_sink=geometry_sink,
+                    )
+                    if ruby_paint is not None:
+                        run.ruby = ruby_paint
+                runs.append(run)
         line_kerning, next_kerning = _paragraph_line_spacing_values(paragraph)
         layouts.append(
             _finalize_rich_horizontal_line(

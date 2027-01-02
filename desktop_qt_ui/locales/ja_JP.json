@@ -69,6 +69,8 @@
   "Rotation": "回転",
   "Offset X": "X オフセット",
   "Offset Y": "Y オフセット",
+  "Char Spacing": "文字間隔",
+  "Pre / Post Kerning": "文字前 / 後間隔",
   "Kerning": "文字後間隔",
   "Pre Kerning": "文字前間隔",
   "Line Kerning": "前行間隔",

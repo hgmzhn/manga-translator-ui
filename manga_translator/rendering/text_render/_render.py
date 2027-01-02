@@ -380,6 +380,7 @@ def _render_rich_text_horizontal(
         baseline_y = float(padding) + float(normalized_baseline)
         cursor_x = line_left
         for run in layout.runs:
+            cursor_x += run.pre_advance
             span = run.span
             if run.has_ink and run.main_rect is not None:
                 item_x = round(cursor_x + run.main_rect.x)
@@ -486,7 +487,7 @@ def _render_rich_text_horizontal(
                         run.font_size,
                     )
                 )
-            cursor_x += run.logical_width
+            cursor_x += run.logical_width + run.post_advance
     blurred_extras = []
 
     def _draw_decoration(dst, kind, args):

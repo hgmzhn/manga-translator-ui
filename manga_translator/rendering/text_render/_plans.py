@@ -129,6 +129,8 @@ class HorizontalRunPlan:
     top_rel: float
     ink_width: int
     ink_height: int
+    pre_advance: float = 0.0
+    post_advance: float = 0.0
     main_rect: Rect | None = None
     ruby: RubyPlan | None = None
     emphasis: EmphasisPlan | None = None

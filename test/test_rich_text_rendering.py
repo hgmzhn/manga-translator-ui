@@ -2178,6 +2178,94 @@ class RichTextRenderingTest(unittest.TestCase):
         styled_advance = geometry["baselines"][1] - geometry["baselines"][0]
         self.assertAlmostEqual(styled_advance - default_advance, 12.0, places=3)
 
+    def test_horizontal_pre_kerning_and_kerning_adjust_character_advance(self):
+        base_doc = ensure_rich_text_document(
+            {
+                "format": RICH_TEXT_FORMAT,
+                "blocks": [
+                    {
+                        "type": "paragraph",
+                        "inlines": [{"type": "text", "text": "测试", "style": {}}],
+                    }
+                ],
+            }
+        )
+        post_doc = ensure_rich_text_document(
+            {
+                "format": RICH_TEXT_FORMAT,
+                "blocks": [
+                    {
+                        "type": "paragraph",
+                        "inlines": [
+                            {"type": "text", "text": "测试", "style": {"kerning": 0.5}}
+                        ],
+                    }
+                ],
+            }
+        )
+        pre_doc = ensure_rich_text_document(
+            {
+                "format": RICH_TEXT_FORMAT,
+                "blocks": [
+                    {
+                        "type": "paragraph",
+                        "inlines": [
+                            {"type": "text", "text": "测", "style": {}},
+                            {
+                                "type": "text",
+                                "text": "试",
+                                "style": {"preKerning": -0.25},
+                            },
+                        ],
+                    }
+                ],
+            }
+        )
+
+        base_layouts = text_render._build_rich_horizontal_layout(
+            base_doc, 40, 0.0, None, False, 1.0
+        )
+        post_layouts = text_render._build_rich_horizontal_layout(
+            post_doc, 40, 0.0, None, False, 1.0
+        )
+        pre_layouts = text_render._build_rich_horizontal_layout(
+            pre_doc, 40, 0.0, None, False, 1.0
+        )
+
+        # Normal zero-kerning span stays unsplit; kerning span splits per char.
+        self.assertEqual(len(base_layouts[0].runs), 1)
+        self.assertEqual(len(post_layouts[0].runs), 2)
+        self.assertGreater(
+            post_layouts[0].logical_width - base_layouts[0].logical_width, 30.0
+        )
+        self.assertLess(
+            pre_layouts[0].logical_width - base_layouts[0].logical_width, -5.0
+        )
+
+        base_metrics = text_render.measure_rich_text_metrics(
+            40, base_doc, True, 1.0, stroke_width=0.07
+        )
+        post_metrics = text_render.measure_rich_text_metrics(
+            40, post_doc, True, 1.0, stroke_width=0.07
+        )
+        post_surface = text_render.put_text_horizontal(
+            40,
+            post_doc,
+            10,
+            10,
+            "center",
+            False,
+            (0, 0, 0),
+            (255, 255, 255),
+            line_spacing=1.0,
+            stroke_width=0.07,
+        )
+        self.assertGreater(post_metrics["width"], base_metrics["width"] + 15)
+        self.assertEqual(
+            (post_surface.shape[1], post_surface.shape[0]),
+            (post_metrics["width"], post_metrics["height"]),
+        )
+
     def test_horizontal_uniform_latin_spacing_normalizes_commas_and_descenders(self):
         for text in (
             "Line 1\nLine 2\nLine 3,\nLine 4",

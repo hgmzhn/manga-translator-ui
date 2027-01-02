@@ -69,6 +69,8 @@
   "Rotation": "局部旋轉",
   "Offset X": "水平偏移",
   "Offset Y": "垂直偏移",
+  "Char Spacing": "字距",
+  "Pre / Post Kerning": "字前 / 字後間距",
   "Kerning": "字後間距",
   "Pre Kerning": "字前間距",
   "Line Kerning": "與前一行間距",

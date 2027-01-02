@@ -68,6 +68,8 @@
   "Stroke": "描边",
   "Outer Stroke": "外描边",
   "Glow": "发光",
+  "Char Spacing": "字距",
+  "Pre / Post Kerning": "字前 / 字后间距",
   "Kerning": "字后间距",
   "Pre Kerning": "字前间距",
   "Line Kerning": "与前一行间距",
